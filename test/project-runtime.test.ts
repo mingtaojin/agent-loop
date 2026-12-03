@@ -1943,3 +1943,69 @@ test('immediate dispatch then message starts the original Worker with its assign
   assert.match(creation.instructions, /send_agent_message.*send_group_message/);
   assert.equal(f.codex.starts.filter(entry => entry.threadId === worker.threadId).length, 1);
 });
+
+test('agent-message deliveries omit unchanged runtime instructions and inject updates only once when instructions change', async t => {
+  const f = await fixture(t); const coordinator = await f.initialize();
+  const { taskId: workerId } = dispatchReceipt.parse(await f.loop.projectAction(coordinator.id,
+    { action: 'dispatch', execution: testExecution.worker, requestId: 'dedup-dispatch', role: 'worker', prompt: 'Deliver concise evidence only.' }));
+  await f.loop.tick();
+  const worker = f.loop.store.task(workerId); assert.ok(worker.threadId);
+  const coordThread = coordinator.threadId!;
+  const hasFullInstructions = (input: unknown) => JSON.stringify(input).includes('Execution environment:');
+
+  const first = agentReceipt.parse(await nativeMessage(f, worker.id,
+    { tool: 'send_agent_message', arguments: { requestId: 'msg-1', taskId: coordinator.id, text: 'Deliverable ready.' } }));
+  await eventually(() => assert.equal(f.loop.store.input(coordinator.id, first.inputId)?.status, 'delivered'));
+  const second = agentReceipt.parse(await nativeMessage(f, worker.id,
+    { tool: 'send_agent_message', arguments: { requestId: 'msg-2', taskId: coordinator.id, text: 'Blocker found.' } }));
+  await eventually(() => assert.equal(f.loop.store.input(coordinator.id, second.inputId)?.status, 'delivered'));
+
+  const deliveredFirst = [...f.codex.starts, ...f.codex.steers].find(entry => entry.deliveryId === first.inputId);
+  const deliveredSecond = [...f.codex.starts, ...f.codex.steers].find(entry => entry.deliveryId === second.inputId);
+  assert.ok(deliveredFirst && deliveredSecond);
+  assert.equal(hasFullInstructions(deliveredFirst.input), false);
+  assert.equal(hasFullInstructions(deliveredSecond.input), false);
+
+  // Simulate an existing retained thread whose instructions changed after upgrade or policy update.
+  f.loop.store.deleteMeta(`delivered-instructions-hash:${coordinator.id}:${coordThread}`);
+  const failOnce = f.codex.steer.bind(f.codex);
+  let failed = false;
+  f.codex.steer = async input => {
+    if (!failed && input.threadId === coordThread) { failed = true; throw new Error('simulated transient steer failure'); }
+    return failOnce(input);
+  };
+  const uncertainMsg = agentReceipt.parse(await nativeMessage(f, worker.id,
+    { tool: 'send_agent_message', arguments: { requestId: 'msg-3-fail', taskId: coordinator.id, text: 'Uncertain delivery.' } }));
+  await eventually(() => assert.equal(f.loop.store.input(coordinator.id, uncertainMsg.inputId)?.status, 'uncertain'));
+  assert.equal(f.loop.store.meta(`delivered-instructions-hash:${coordinator.id}:${coordThread}`), null);
+
+  // Resolve the uncertain input and verify the next successful delivery injects updated instructions exactly once.
+  f.loop.store.markInput(uncertainMsg.inputId, 'dropped', 'discarded for retry test');
+  await f.idleCoordinator();
+  const third = agentReceipt.parse(await nativeMessage(f, worker.id,
+    { tool: 'send_agent_message', arguments: { requestId: 'msg-4-updated', taskId: coordinator.id, text: 'Updated policy check.' } }));
+  await eventually(() => assert.equal(f.loop.store.input(coordinator.id, third.inputId)?.status, 'delivered'));
+  const fourth = agentReceipt.parse(await nativeMessage(f, worker.id,
+    { tool: 'send_agent_message', arguments: { requestId: 'msg-5-clean', taskId: coordinator.id, text: 'Follow-up after update.' } }));
+  await eventually(() => assert.equal(f.loop.store.input(coordinator.id, fourth.inputId)?.status, 'delivered'));
+
+  const deliveredThird = [...f.codex.starts, ...f.codex.steers].find(entry => entry.deliveryId === third.inputId);
+  const deliveredFourth = [...f.codex.starts, ...f.codex.steers].find(entry => entry.deliveryId === fourth.inputId);
+  assert.ok(deliveredThird && deliveredFourth);
+  assert.equal(hasFullInstructions(deliveredThird.input), true);
+  assert.equal(hasFullInstructions(deliveredFourth.input), false);
+});
+
+test('role prompts and runtime instructions discourage routine progress chatter and bare acknowledgements', async t => {
+  const f = await fixture(t); const coordinator = await f.initialize();
+  const { taskId: workerId } = dispatchReceipt.parse(await f.loop.projectAction(coordinator.id,
+    { action: 'dispatch', execution: testExecution.worker, requestId: 'quiet-dispatch', role: 'worker', prompt: 'Investigate silently until deliverable.' }));
+  await f.loop.tick();
+  const coordCreation = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${coordinator.id}.`));
+  const workerCreation = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${workerId}.`));
+  assert.ok(coordCreation && workerCreation);
+  assert.match(workerCreation.instructions, /不要为“已收到\/已接手”.*常规阶段性过程进展/);
+  assert.match(coordCreation.instructions, /不要仅回复“收到”或催问无阻塞的常规进展/);
+  assert.match(workerCreation.instructions, /not routine progress or bare acknowledgements/);
+  assert.match(coordCreation.instructions, /not routine progress or bare acknowledgements/);
+});

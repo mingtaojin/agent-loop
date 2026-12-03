@@ -350,6 +350,16 @@ export class AgentLoop {
       ?? new URL(import.meta.url.endsWith('.ts') ? '../prompts/task.md' : '../../prompts/task.md', import.meta.url);
     return (await readFile(path, 'utf8')).trim();
   }
+  private deliveredInstructionsKey(taskId: string, threadId: string): string {
+    return `delivered-instructions-hash:${taskId}:${threadId}`;
+  }
+  private async pendingInstructionsUpdate(task: Task, threadId: string): Promise<{ text: string; hash: string } | null> {
+    if (!this.projects.ledger.membership(task.id)) return null;
+    const text = await this.instructions(task);
+    const hash = digest(text);
+    if (this.store.meta(this.deliveredInstructionsKey(task.id, threadId)) === hash) return null;
+    return { text, hash };
+  }
   private async instructions(task: Task): Promise<string> {
     const membership = this.requireMember(task);
     const rolePrompt = await readFile(new URL(`../${import.meta.url.endsWith('.ts') ? '' : '../'}prompts/${membership.role === 'coordinator' ? 'coordinator' : 'worker'}.md`, import.meta.url), 'utf8');
@@ -643,8 +653,18 @@ export class AgentLoop {
 
       const profile = this.executionProfile(task);
       const releaseAdmission = this.closeout.reserve(task.id);
-      try { task.threadId = await this.effect(task, generation ? `thread:${generation}` : 'thread', false, () => this.ports.codex.createThread({ cwd: this.executionDirectory(task), instructions,
-        model: profile.model, reasoningEffort: profile.reasoningEffort })); this.persist(task); } finally { releaseAdmission(); }
+      let createdThread = false;
+      try {
+        task.threadId = await this.effect(task, generation ? `thread:${generation}` : 'thread', false, async () => {
+          createdThread = true;
+          return this.ports.codex.createThread({ cwd: this.executionDirectory(task), instructions,
+            model: profile.model, reasoningEffort: profile.reasoningEffort });
+        });
+        this.store.transaction(() => {
+          this.persist(task);
+          if (createdThread && task.threadId) this.store.setMeta(this.deliveredInstructionsKey(task.id, task.threadId), digest(instructions));
+        });
+      } finally { releaseAdmission(); }
     }
     return true;
   }
@@ -1059,13 +1079,16 @@ export class AgentLoop {
           }
         }
         if (this.stopping) return;
+        const instructionsUpdate = await this.pendingInstructionsUpdate(task, threadId);
+        const deliveryInput = instructionsUpdate ? [...prepared, { kind: 'text' as const, text: instructionsUpdate.text }] : prepared;
         const releaseAdmission = this.closeout.reserve(task.id);
         this.store.transaction(() => { for (const input of initial) this.store.markInput(input.id, 'delivering'); });
         try {
-          task.turnId = await this.ports.codex.startTurn({ threadId: threadId, input: prepared, deliveryId: first.id, additionalContext: this.projects.context(task.id), additionalDeliveryIds: initial.slice(1).map(input => input.id) });
+          task.turnId = await this.ports.codex.startTurn({ threadId: threadId, input: deliveryInput, deliveryId: first.id, additionalContext: this.projects.context(task.id), additionalDeliveryIds: initial.slice(1).map(input => input.id) });
           this.store.transaction(() => {
             this.workerChatTurn(task, threadId, task.turnId)?.start();
             for (const input of initial) this.store.markInput(input.id, 'delivered');
+            if (instructionsUpdate) this.store.setMeta(this.deliveredInstructionsKey(task.id, threadId), instructionsUpdate.hash);
             task.status = 'running'; task.executionStatus = 'running'; task.reason = null; this.persist(task);
           });
         } catch (error) {
@@ -1105,11 +1128,13 @@ export class AgentLoop {
       const userQuestion = input.provenance.kind === 'user' && input.provenance.message.chatId === task.chatId;
       const questions = userQuestion || agentQuestion ? snapshot.requests.filter(request => request.kind === 'question') : [];
       if (questions.length > 1) { this.store.markInput(input.id, 'failed', '存在多个原生问题，无法唯一关联'); this.notify(task, '存在多个原生问题，回复已保存，需要明确关联后再投递。', `question-ambiguous:${input.id}`); break; }
+      const question = questions[0];
+      const instructionsUpdate = question ? null : await this.pendingInstructionsUpdate(task, threadId);
+      const deliveryInput = instructionsUpdate ? [...prepared, { kind: 'text' as const, text: instructionsUpdate.text }] : prepared;
       if (this.stopping) break;
       const releaseAdmission = this.closeout.reserve(task.id);
       this.store.markInput(input.id, 'delivering');
       try {
-        const question = questions[0];
         if (question) {
           this.store.associateRequest(input.id, task.id, question.id);
           if (input.message.attachments.length) throw new RejectedInputError('请先用文字回答当前原生问题，附件与文字已保留，可在问题结束后重试。');
@@ -1117,21 +1142,29 @@ export class AgentLoop {
         } else {
           let current = snapshot;
           if (('kind' in current ? current.kind : current.status) === 'running' && current.turnId) {
-            try { await this.ports.codex.steer({ threadId: threadId, turnId: current.turnId, input: prepared, deliveryId: input.id, additionalContext: this.projects.context(task.id) }); }
+            try { await this.ports.codex.steer({ threadId: threadId, turnId: current.turnId, input: deliveryInput, deliveryId: input.id, additionalContext: this.projects.context(task.id) }); }
             catch (error) {
               if (!(error instanceof TurnChangedError)) throw error;
               current = await this.inspect(threadId);
               this.publishWorkerSnapshot(task, current);
 
-              if (current.seenInputIds.includes(input.id)) { this.store.markInput(input.id, 'delivered'); continue; }
-              if (current.status === 'running' && current.turnId) await this.ports.codex.steer({ threadId: threadId, turnId: current.turnId, input: prepared, deliveryId: input.id, additionalContext: this.projects.context(task.id) });
-              else task.turnId = await this.ports.codex.startTurn({ threadId: threadId, input: prepared, deliveryId: input.id, additionalContext: this.projects.context(task.id) });
+              if (current.seenInputIds.includes(input.id)) {
+                this.store.transaction(() => {
+                  this.store.markInput(input.id, 'delivered');
+                  if (instructionsUpdate) this.store.setMeta(this.deliveredInstructionsKey(task.id, threadId), instructionsUpdate.hash);
+                });
+                continue;
+              }
+              if (current.status === 'running' && current.turnId) await this.ports.codex.steer({ threadId: threadId, turnId: current.turnId, input: deliveryInput, deliveryId: input.id, additionalContext: this.projects.context(task.id) });
+              else task.turnId = await this.ports.codex.startTurn({ threadId: threadId, input: deliveryInput, deliveryId: input.id, additionalContext: this.projects.context(task.id) });
             }
-          } else task.turnId = await this.ports.codex.startTurn({ threadId: threadId, input: prepared, deliveryId: input.id, additionalContext: this.projects.context(task.id) });
+          } else task.turnId = await this.ports.codex.startTurn({ threadId: threadId, input: deliveryInput, deliveryId: input.id, additionalContext: this.projects.context(task.id) });
         }
         this.store.transaction(() => {
           this.workerChatTurn(task, threadId, task.turnId)?.start();
-          this.store.markInput(input.id, 'delivered'); task.status = 'running'; task.executionStatus = 'running'; task.reason = null; this.persist(task);
+          this.store.markInput(input.id, 'delivered');
+          if (instructionsUpdate) this.store.setMeta(this.deliveredInstructionsKey(task.id, threadId), instructionsUpdate.hash);
+          task.status = 'running'; task.executionStatus = 'running'; task.reason = null; this.persist(task);
         });
       } catch (error) {
         if (error instanceof RejectedInputError) { this.store.markInput(input.id, 'failed', errorMessage(error)); this.notify(task, `原生问题回复未被接受，消息已保留。\n${errorMessage(error)}`, `reply-error:${input.id}`); break; }
@@ -1145,7 +1178,6 @@ export class AgentLoop {
     const result: AgentInput[] = [
       { kind: 'text', text: input.message.text },
       { kind: 'text', text: `Input provenance as data: ${JSON.stringify(input.provenance)}` },
-      ...(this.projects.ledger.membership(task.id) ? [{ kind: 'text' as const, text: await this.instructions(task) }] : []),
     ];
     const directory = resolve(this.config.dataDir, 'attachments', task.id, digest(input.id));
     await mkdir(directory, { recursive: true, mode: 0o700 });
