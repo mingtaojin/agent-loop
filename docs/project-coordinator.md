@@ -1,8 +1,8 @@
 # 配置项目协调者
 
-项目群就是用户与该项目协调者交流的入口，可以在这里讨论想法、澄清需求和交办工作。协调者组织 Worker、独立验证和交付，任务创建或委派本身不代表已获开发授权。
+项目群就是用户与该项目协调者交流的入口，可以在这里讨论想法、澄清需求和交办工作。协调者负责接单分流、授权把关、委派 Worker、成果核查和收尾记账，任务创建或委派本身不代表已获开发授权。
 
-每个项目通过自己的协调者接单，使用 pstack Orchestrate 委派和监督任务。Worker 使用 poteto-mode，自行选择调查、需求澄清、开发和验证方法。用户只在项目协调群交办，包括没有 Issue 的 Bug 和新需求。GitHub 收集作为协调者证据，Runtime 不自动创建普通执行任务。CLI 和私聊不再接单。
+每个项目通过自己的轻量协调者接单、把关授权并推进任务。具体调查、需求澄清、开发和常规验证由单个 Worker 端到端使用 `poteto-mode` 完成，仅在用户要求、高风险改动或交付证据存在缺口时再另派独立验证。用户只在项目协调群交办，包括没有 Issue 的 Bug 和新需求。GitHub 收集作为协调者证据，Runtime 不自动创建普通执行任务。CLI 和私聊不再接单。
 
 Worker 默认不建群。需要直接交流时，Worker 可以为自己建群，协调者也可以打开本项目指定 Worker 的群。
 
@@ -28,11 +28,13 @@ Worker 默认不建群。需要直接交流时，Worker 可以为自己建群，
         {"name": "example/frontend", "labelsAny": ["agent"], "assigneesAny": ["automation-account"]},
         {"name": "example/backend", "labelsAny": ["agent"], "assigneesAny": []}
       ],
-      "instructions": "优先处理 priority:urgent。用户保留亲自审核的 PR 等待确认。",
+      "instructions": "优先处理 priority:urgent。用户保留亲自审核的 PR 等待确认。"
     }
   ]
 }
 ```
+
+每个项目的 `instructions` 是可选字段，只用于补充该项目特有的授权与边界规则，通用协调行为由全局协调者提示词提供。
 
 仓库可以设置标签、账号或 `criteria`。设置标签或账号时，Issue 带任一指定标签，或者被指派给任一指定账号，即满足这部分条件。账号比较不区分大小写，标签按原文匹配。仅设置 `criteria` 时使用其收集条件。首次运行会接手符合条件的存量未关闭 Issue。PR 不作为 Issue 接手。
 
@@ -42,7 +44,7 @@ Worker 默认不建群。需要直接交流时，Worker 可以为自己建群，
 
 配置在启动时加载。启用实际配置前，按[本机服务操作](agents/operations.md)执行切换并核对。源码测试不代表正式实例已经启用。
 
-协调者和 Worker 使用实例级 `execution` 配置。`execution.coordinator` 指定协调者配置，`execution.worker` 是非空的完整配对允许列表，所有项目共用该配置。旧单配置可加载为只含一项的允许列表。Agent Loop 不提供 验证角色，独立验证由 pstack 负责。执行配置变化由 watcher 读取，协调者在下一次调用使用新配置；Worker 创建后固定使用保存值。
+协调者和 Worker 使用实例级 `execution` 配置。`execution.coordinator` 指定协调者配置，`execution.worker` 是非空的完整配对允许列表，所有项目共用该配置。旧单配置可加载为只含一项的允许列表。Agent Loop 不提供单独的验证角色，常规验证由 Worker 使用 `poteto-mode` 端到端完成，确需独立检查时再按例外单独派单。执行配置和 `engineering.coordinatorPromptPath` 的变化由 watcher 热重载，协调者在下一次调用或唤醒时使用新配置；Worker 创建后固定使用保存的执行配置。
 
 模型名必须能由本机 Codex 解析。Runtime 不按名称猜测模型家族，也不默默更换不可用模型。Worker 任务在创建或接管 intake 时保存完整 `workerExecution` 身份与派单来源。后续多轮、暂停恢复、provider 迁移和服务重启均沿用保存值。允许列表变化或删除仅限制新 Worker。`status` 的 `workerExecutionProfiles` 与协调者每轮上下文提供当前候选。派单必须显式携带完整 `execution`，即使允许列表只有一项。
 
@@ -50,7 +52,7 @@ Worker 默认不建群。需要直接交流时，Worker 可以为自己建群，
 
 ## 对话与角色指导
 
-Runtime 为项目建立一个协调 Task 及项目群。协调者使用 `prompts/coordinator.md`，Worker 使用 `prompts/worker.md`。用户在项目群交办或补充材料。CLI submit、answer 和私聊接单已经移除。`status --request-id` 保留为旧 CLI 请求的只读查询。
+Runtime 为项目建立一个协调 Task 及项目群。协调者默认使用 `prompts/coordinator.md`，也可以通过全局 `engineering.coordinatorPromptPath` 指定自定义提示词文件；Worker 固定使用内置 `prompts/worker.md`。用户在项目群交办或补充材料。CLI submit、answer 和私聊接单已经移除。`status --request-id` 保留为旧 CLI 请求的只读查询。
 
 GitHub 和历史接单记录保留原文、来源和附件，不自动创建执行 Thread、工作区或任务群。项目不明确时保留问题和现场，不回退到无项目执行。
 
@@ -81,7 +83,7 @@ Issue 评论先交协调者判断影响，再按需转给原 Worker。Worker 使
 | --- | --- | --- |
 | `status` | 查询项目、任务和持久记录 | 项目成员 |
 | `claim_intake` | 引用本项目群实际用户消息，原地认领明确的未归属旧请求，不启动执行 | 协调者 |
-| `dispatch` | 接管指定 intakeTaskId，或按请求身份创建 Worker、外部验证流程 | 协调者 |
+| `dispatch` | 接管指定 intakeTaskId，或按请求身份创建 Worker | 协调者 |
 | `open_group` | 打开或复用 Worker 任务群 | 协调者，或目标 Worker 自己 |
 | `plan_group_cleanup` | 冻结既有任务群清单，排除所有项目协调群 | 协调者 |
 | `confirm_group_cleanup` | 核对实际用户对清单的确认消息 | 协调者 |
@@ -140,7 +142,7 @@ record 的 scope 与作者分别保存。
   "expectedVersion": 8,
   "scope": {"kind": "task", "taskId": "<worker-task-id>"},
   "key": "export-v3-development-handoff",
-  "text": "需求 .scratch/export/spec.md v3，提交 <commit>；确认范围：导出当前筛选结果；不做：定时导出；验收：列顺序和数量与筛选一致；未决：无。用户文档确认来源 <message-id-1/group-id/sender-id>，开发授权来源 <message-id-2/group-id/sender-id>，原文及范围见这两条输入。协调者判断：可交接实现；下一步：原 Worker 在独立分支开发并提交独立验证。"
+  "text": "需求 .scratch/export/spec.md v3，提交 <commit>；确认范围：导出当前筛选结果；不做：定时导出；验收：列顺序和数量与筛选一致；未决：无。用户文档确认来源 <message-id-1/group-id/sender-id>，开发授权来源 <message-id-2/group-id/sender-id>，原文及范围见这两条输入。协调者判断：可交接实现；下一步：原 Worker 在独立分支完成开发与验证并提交结果。"
 }
 ```
 
@@ -148,9 +150,9 @@ record 的 scope 与作者分别保存。
 
 ### 公共提示词如何生效
 
-同一实例的项目角色共用该实例代码目录中的 `prompts/coordinator.md` 和 `prompts/worker.md`，Worker 也读取 Worker 模板。项目自己的规则与授权由项目配置和持久记录提供，公共模板不授予跨项目的合并或部署权限。其他安装实例需要各自发布对应文件；只更新一个工作树不会更新其他实例。
+同一实例的项目协调者默认共用代码目录中的 `prompts/coordinator.md`，也可以在顶层配置 `engineering.coordinatorPromptPath` 全局覆盖所有项目的协调者提示词。该路径相对于配置文件解析，必须指向可读且非空的文件。Worker 始终使用内置 `prompts/worker.md`。各项目的 `instructions` 保持可选，只补充项目特有的授权与边界，不重复通用协调流程；公共模板不授予跨项目的合并或部署权限。其他安装实例需要各自配置或发布对应文件，只更新一个工作树不会影响其他实例。
 
-`src/loop.ts` 在建立正式 Thread 和检查已有 Thread 时读取当前角色文件，再拼接项目指导和执行环境。源码入口从源码目录定位 `prompts/`，编译入口从 `dist/src/` 回到安装根目录的 `prompts/`，部署时也需保留这两个 Markdown 文件。项目成员不使用普通任务的 `engineering.promptPath`；Task 中保存的旧 prompt 不是角色指导的读取依据。
+`src/loop.ts` 在建立正式 Thread、检查已有 Thread 和下一次唤醒投递输入时实时读取当前角色提示词文件，再拼接项目指导和执行环境。通过修改配置中的 `engineering.coordinatorPromptPath`（由 watcher 热重载）或原地编辑提示词文件，保留的协调者 Thread 都会在下一次检查或唤醒时自动收到新指令，无需重建会话。配置路径删除后会自动回退到内置 `prompts/coordinator.md`。如果配置的协调者提示词文件在运行中被清空或无法读取，Runtime 会显式报错，不会静默回退或投递空指令。源码入口从源码目录定位 `prompts/`，编译入口从 `dist/src/` 回到安装根目录的 `prompts/`，部署时仍需保留这两个内置 Markdown 文件。项目成员不使用普通任务的 `engineering.promptPath`；Task 中保存的旧 prompt 不是角色指导的读取依据。
 
 `src/adapters/codex.ts` 在 `thread/start` 传入 `developerInstructions`。检查保留 Thread 时，指导发生变化会通过 `thread/resume` 传入当前内容；后续 `turn/start` 和 `turn/steer` 同时携带当前 Runtime 指导。正在运行的轮次不会因修改文件而立即重写已执行的行为，暂停任务也不因此恢复。保留 Thread 的动态工具限制与上文的本机客户端回退仍然适用。
 
@@ -162,7 +164,7 @@ record 的 scope 与作者分别保存。
 
 升级时，已经存在的正式任务依据保存的工程资源原地纳入协调，保留群、Thread、待处理输入、审批、资源和暂停或失败状态。尚未执行的旧任务作为接单请求交给协调者决定。无法确定项目的历史任务保留现场并等待澄清，不继续无项目归属的执行。`status` 的 `intakes` 分页保存未派发请求入口，协调者更换上下文后仍能找回。
 
-Runtime 不生成定时监督提醒。显式 Agent 消息、项目群用户输入、原生请求、执行异常、GitHub 更新及必要生命周期事件继续进入原协调者 Thread，运行中追加输入，空闲时启动下一轮。没有新事件时协调者持续等待，静默本身不证明任务失败。正常轮询仍负责观察执行状态、投递已有输入和有限恢复，不因时间流逝制造协调任务。具体核查、重规划与恢复方法由 Orchestrate 决定。
+Runtime 不生成定时监督提醒。显式 Agent 消息、项目群用户输入、原生请求、执行异常、GitHub 更新及必要生命周期事件继续进入原协调者 Thread，运行中追加输入，空闲时启动下一轮。没有新事件时协调者持续等待，静默本身不证明任务失败。正常轮询仍负责观察执行状态、投递已有输入和有限恢复，不因时间流逝制造协调任务。具体核查、调整与恢复由协调者按当前提示词与现场事实决定。
 
 当前项目配置不含监督间隔。显式配置和持久项目 catalog 的兼容入口只接受并移除历史合法 `supervisionIntervalMs`，不生成默认值；其他未知设置仍拒绝。正常保存 catalog 后旧字段消失，不改写用户配置文件。
 
@@ -174,7 +176,7 @@ Runtime 不生成定时监督提醒。显式 Agent 消息、项目群用户输�
 
 ## 交付与清理
 
-各项目的实际授权决定能否自动合并、关闭 Issue 和清理，公共角色指导本身不授予这些权限。已获项目授权时，独立验证、仓库检查和业务决定满足后，由 PR Owner 执行合并。协调者核对实际合并状态，完整目标满足后按授权关闭 Issue，保留交付说明与证据。GitHub 操作由 Agent 使用可用工具执行。Runtime 不将 PR 阶段编码为固定工作流。部署需要独立授权。
+各项目的实际授权决定能否自动合并、关闭 Issue 和清理，公共角色指导本身不授予这些权限。已获项目授权时，约定验证、仓库检查和业务决定满足后，由 PR Owner 执行合并。协调者核对实际合并状态，完整目标满足后按授权关闭 Issue，保留交付说明与证据。GitHub 操作由 Agent 使用可用工具执行。Runtime 不将 PR 阶段编码为固定工作流。部署需要独立授权。
 
 `release_workspace` 只处理调用方登记的 Git 工作树。当前会话工作目录、其他任务引用的目录和共享项目目录不能释放。存在改动、未跟踪文件或 ignored 文件时拒绝清理，先由 Worker 根据 pstack 保全成果、核查临时产物。
 

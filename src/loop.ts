@@ -360,9 +360,18 @@ export class AgentLoop {
     if (this.store.meta(this.deliveredInstructionsKey(task.id, threadId)) === hash) return null;
     return { text, hash };
   }
+  private async rolePrompt(role: 'coordinator' | 'worker'): Promise<string> {
+    const builtIn = new URL(`../${import.meta.url.endsWith('.ts') ? '' : '../'}prompts/${role === 'coordinator' ? 'coordinator' : 'worker'}.md`, import.meta.url);
+    if (role === 'worker') return readFile(builtIn, 'utf8');
+    const configured = this.config.engineering?.coordinatorPromptPath;
+    const source = configured ?? builtIn;
+    const content = await readFile(source, 'utf8');
+    if (!content.trim()) throw new Error(`Coordinator prompt file must be nonempty: ${configured ?? fileURLToPath(builtIn)}`);
+    return content;
+  }
   private async instructions(task: Task): Promise<string> {
     const membership = this.requireMember(task);
-    const rolePrompt = await readFile(new URL(`../${import.meta.url.endsWith('.ts') ? '' : '../'}prompts/${membership.role === 'coordinator' ? 'coordinator' : 'worker'}.md`, import.meta.url), 'utf8');
+    const rolePrompt = await this.rolePrompt(membership.role);
     let projectFallback = '';
     if (membership) {
       const capability = await this.workspaceBridge.grant(task.id);

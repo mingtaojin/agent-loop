@@ -69,6 +69,7 @@
   "executionPollMs": 2000,
   "maxAttachmentBytes": 20971520,
   "engineering": {
+    "coordinatorPromptPath": "./prompts/coordinator.md",
     "promptPath": "./prompts/task.md",
     "skillPath": "/Users/developer/.codex/packages/pstack/skills/poteto-mode/SKILL.md",
     "projectRoot": "../projects"

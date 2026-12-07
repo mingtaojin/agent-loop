@@ -3,13 +3,13 @@ import { seedSavedIntake } from './saved-intake.js';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { mkdtemp, mkdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { z } from 'zod';
-import { configSchema } from '../src/config.js';
+import { configSchema, ExecutionConfigWatcher } from '../src/config.js';
 import { sourceCommentSchema, taskSchema, type IncomingMessage, type PendingRequest, type Source } from '../src/domain.js';
 import { AgentLoop } from '../src/loop.js';
 import { CodexProviderMismatchError, FeishuApiError, GroupCreationRejected, type CodexPort, type WorkspacePort } from '../src/ports.js';
@@ -430,7 +430,7 @@ test('bulk cleanup stops its batch on the first permission error and retries onl
   assert.deepEqual(resumed.items.map(item => item.status), ['dissolved', 'dissolved']);
 });
 
-async function fixture(t: TestContext, options: { secondProject?: boolean } = {}) {
+async function fixture(t: TestContext, options: { secondProject?: boolean; coordinatorPromptPath?: string } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'agent-project-runtime-'));
   const directory = await realpath(root);
   const projectConfigs = configSchema.parse({ execution: testExecution, feishu: { userOpenId: 'owner' }, projects: [
@@ -442,6 +442,7 @@ async function fixture(t: TestContext, options: { secondProject?: boolean } = {}
       repositories: [{ name: 'example/docs', labelsAny: ['coordinate'] }] }] : []),
   ] }).projects;
   const config = configSchema.parse({ execution: testExecution, dataDir: root, feishu: { userOpenId: 'owner' },
+    ...(options.coordinatorPromptPath ? { engineering: { coordinatorPromptPath: options.coordinatorPromptPath } } : {}),
     recovery: { maxAttempts: 2, retryDelayMs: 1 },
     repositories: ['example/frontend', 'example/backend'].map(name => ({ name, path: directory, baseBranch: 'main', criteria: { taskTypes: ['bug', 'feature'] } })),
     projects: projectConfigs,
@@ -547,7 +548,9 @@ test('project collection uses label OR assignee across repositories without crea
   assert.equal(f.feishu.groups.size, 1);
   assert.equal(f.workspaces.length, 0);
   assert.equal(f.codex.created[0]?.cwd, f.directory);
-  assert.match(f.codex.created[0]?.instructions ?? '', /Orchestrate/);
+  const builtInCoordinatorPrompt = await readFile(new URL('../prompts/coordinator.md', import.meta.url), 'utf8');
+  assert.ok((f.codex.created[0]?.instructions ?? '').includes(builtInCoordinatorPrompt));
+  assert.doesNotMatch(f.codex.created[0]?.instructions ?? '', /Orchestrate/);
   for (const source of matched) {
     const intake = f.loop.store.taskForSource(source.id); assert.ok(intake);
     assert.equal(intake.purpose, 'intake'); assert.equal(intake.threadId, null);
@@ -2008,4 +2011,120 @@ test('role prompts and runtime instructions discourage routine progress chatter 
   assert.match(coordCreation.instructions, /不要仅回复“收到”或催问无阻塞的常规进展/);
   assert.match(workerCreation.instructions, /not routine progress or bare acknowledgements/);
   assert.match(coordCreation.instructions, /not routine progress or bare acknowledgements/);
+});
+
+test('custom engineering.coordinatorPromptPath applies only to coordinators while workers keep built-in worker.md', async t => {
+  const promptDir = await mkdtemp(join(tmpdir(), 'agent-loop-custom-coord-'));
+  t.after(() => rm(promptDir, { recursive: true, force: true }));
+  const customPromptPath = join(promptDir, 'coordinator-custom.md');
+  await writeFile(customPromptPath, 'CUSTOM_COORDINATOR_GLOBAL_POLICY\nDelegate concrete work to one Worker.');
+
+  const f = await fixture(t, { coordinatorPromptPath: customPromptPath });
+  const coordinator = await f.initialize();
+  const worker = await f.dispatch('custom-coord-worker', 'Fix the isolated bug end to end.');
+
+  const coordCreation = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${coordinator.id}.`));
+  const workerCreation = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${worker.id}.`));
+  assert.ok(coordCreation && workerCreation);
+  const builtInCoordinator = await readFile(new URL('../prompts/coordinator.md', import.meta.url), 'utf8');
+  const builtInWorker = await readFile(new URL('../prompts/worker.md', import.meta.url), 'utf8');
+
+  assert.ok(coordCreation.instructions.includes('CUSTOM_COORDINATOR_GLOBAL_POLICY'));
+  assert.equal(coordCreation.instructions.includes(builtInCoordinator), false);
+  assert.ok(workerCreation.instructions.includes(builtInWorker));
+  assert.equal(workerCreation.instructions.includes('CUSTOM_COORDINATOR_GLOBAL_POLICY'), false);
+});
+
+test('coordinator prompt file edits, hot-switched paths, and fallback to default deliver updated instructions on next wakeup', async t => {
+  const promptDir = await mkdtemp(join(tmpdir(), 'agent-loop-coord-hotreload-'));
+  const canonicalPromptDir = await realpath(promptDir);
+  t.after(() => rm(promptDir, { recursive: true, force: true }));
+  const promptA = join(canonicalPromptDir, 'coord-a.md');
+  const promptB = join(canonicalPromptDir, 'coord-b.md');
+  const configFile = join(canonicalPromptDir, 'config.json');
+  await writeFile(promptA, 'CUSTOM_COORD_PROMPT_A_V1');
+  await writeFile(promptB, 'CUSTOM_COORD_PROMPT_B_V1');
+
+  const f = await fixture(t, { coordinatorPromptPath: promptA });
+  const writeWatchedConfig = (coordinatorPromptPath?: string) => writeFile(configFile, JSON.stringify({
+    execution: testExecution,
+    feishu: { userOpenId: 'owner' },
+    ...(coordinatorPromptPath ? { engineering: { coordinatorPromptPath } } : {}),
+  }));
+  await writeWatchedConfig('./coord-a.md');
+  const watcherErrors: unknown[] = [];
+  const watcher = new ExecutionConfigWatcher(configFile, f.config, error => watcherErrors.push(error));
+  watcher.start(); t.after(() => watcher.close());
+
+  const coordinator = await f.initialize();
+  const coordThread = coordinator.threadId!;
+  const hashKey = `delivered-instructions-hash:${coordinator.id}:${coordThread}`;
+  const hash1 = f.loop.store.meta(hashKey);
+  assert.ok(hash1);
+  assert.ok((f.codex.created[0]?.instructions ?? '').includes('CUSTOM_COORD_PROMPT_A_V1'));
+
+  const wakeCoordinator = async (id: string, text: string) => {
+    await f.idleCoordinator();
+    await f.loop.receive(f.message(id, text, coordinator.chatId!));
+    const started = f.codex.starts.find(entry => entry.deliveryId === id);
+    assert.ok(started);
+    return started;
+  };
+
+  const inputText = (input: { kind: string; text?: string }[]) => input.map(item => item.kind === 'text' ? (item.text ?? '') : '').join('\n');
+
+  await writeFile(promptA, 'CUSTOM_COORD_PROMPT_A_V2');
+  const turnV2 = await wakeCoordinator('wake-v2', 'Check status after in-place prompt edit.');
+  assert.ok(inputText(turnV2.input).includes('CUSTOM_COORD_PROMPT_A_V2'));
+  assert.equal(f.codex.instructionUpdates.at(-1)?.instructions.includes('CUSTOM_COORD_PROMPT_A_V2'), true);
+  const hash2 = f.loop.store.meta(hashKey);
+  assert.ok(hash2 && hash2 !== hash1);
+
+  const turnV2Repeat = await wakeCoordinator('wake-v2-repeat', 'No prompt change this turn.');
+  assert.equal(inputText(turnV2Repeat.input).includes('CUSTOM_COORD_PROMPT_A_V2'), false);
+  assert.equal(f.loop.store.meta(hashKey), hash2);
+
+  await writeWatchedConfig('./coord-b.md');
+  await eventually(() => assert.equal(f.config.engineering?.coordinatorPromptPath, promptB));
+  const turnB = await wakeCoordinator('wake-b', 'Check status after hot-switching path.');
+  assert.ok(inputText(turnB.input).includes('CUSTOM_COORD_PROMPT_B_V1'));
+  assert.equal(f.codex.instructionUpdates.at(-1)?.instructions.includes('CUSTOM_COORD_PROMPT_B_V1'), true);
+  const hash3 = f.loop.store.meta(hashKey);
+  assert.ok(hash3 && hash3 !== hash2);
+
+  await writeWatchedConfig(undefined);
+  await eventually(() => assert.equal(f.config.engineering?.coordinatorPromptPath, undefined));
+  const turnDefault = await wakeCoordinator('wake-default', 'Check status after removing custom path.');
+  const builtInCoordinator = await readFile(new URL('../prompts/coordinator.md', import.meta.url), 'utf8');
+  assert.ok(inputText(turnDefault.input).includes(builtInCoordinator));
+  assert.equal(inputText(turnDefault.input).includes('CUSTOM_COORD_PROMPT_B_V1'), false);
+  assert.equal(f.codex.instructionUpdates.at(-1)?.instructions.includes(builtInCoordinator), true);
+  const hash4 = f.loop.store.meta(hashKey);
+  assert.ok(hash4 && hash4 !== hash3);
+  assert.deepEqual(watcherErrors, []);
+});
+
+test('emptying the configured coordinator prompt file at runtime fails explicitly without falling back', async t => {
+  const promptDir = await mkdtemp(join(tmpdir(), 'agent-loop-coord-empty-runtime-'));
+  t.after(() => rm(promptDir, { recursive: true, force: true }));
+  const customPromptPath = join(promptDir, 'coordinator.md');
+  await writeFile(customPromptPath, 'VALID_COORDINATOR_PROMPT');
+
+  const f = await fixture(t, { coordinatorPromptPath: customPromptPath });
+  const coordinator = await f.initialize();
+  await f.idleCoordinator();
+  const coordThread = coordinator.threadId!;
+  const hashKey = `delivered-instructions-hash:${coordinator.id}:${coordThread}`;
+  const hashBefore = f.loop.store.meta(hashKey);
+  const startsBefore = f.codex.starts.length;
+  const updatesBefore = f.codex.instructionUpdates.length;
+
+  await writeFile(customPromptPath, '   \n\t  ');
+  await f.loop.receive(f.message('wake-empty', 'Wake after prompt was emptied.', coordinator.chatId!));
+
+  assert.equal(f.codex.starts.length, startsBefore);
+  assert.equal(f.codex.instructionUpdates.length, updatesBefore);
+  assert.equal(f.loop.store.meta(hashKey), hashBefore);
+  const diagnostics = f.loop.store.diagnostics();
+  assert.ok(diagnostics.some(entry => entry.message.includes('Coordinator prompt file must be nonempty') && entry.message.includes(customPromptPath)));
 });

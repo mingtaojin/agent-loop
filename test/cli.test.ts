@@ -30,6 +30,7 @@ test('doctor reports discovered projects and source-only collection without requ
   const run = () => execute(process.execPath, [cli, entry, 'doctor', '--config', configPath, '--env-file', join(root, 'fixture.env')], { cwd: root, env });
   const output = JSON.parse((await run()).stdout);
   assert.equal(output.ready, true); assert.equal(output.discovery.readable, true);
+  assert.equal(output.coordinatorPromptPath, null);
   assert.deepEqual(output.execution, { coordinator: execution.coordinator, worker: [execution.worker] });
   assert.equal(output.discovery.projectRoot, join(root, 'projects'));
   assert.deepEqual(output.discovery.projects.map((project: { name: string }) => project.name), ['multi-repo']);
@@ -42,6 +43,48 @@ test('doctor reports discovered projects and source-only collection without requ
     assert.equal(failed.ready, false); assert.equal(failed.discovery.readable, false);
     assert.match(failed.discovery.error, /ENOENT/);
     assert.equal('projects' in failed.discovery, false);
+    return true;
+  });
+});
+
+test('doctor reports resolved coordinatorPromptPath and rejects missing or empty configured prompt files', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-loop-doctor-coord-prompt-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const promptFile = join(root, 'prompts', 'coordinator.md');
+  await mkdir(join(root, 'prompts'), { recursive: true });
+  await writeFile(promptFile, 'Custom coordinator instructions.');
+  await writeFile(join(root, 'fixture.env'), '');
+  const configPath = join(root, 'config.json');
+  const writeConfig = (coordinatorPromptPath?: string) => writeFile(configPath, JSON.stringify({
+    execution,
+    repositories: [],
+    ...(coordinatorPromptPath ? { engineering: { coordinatorPromptPath } } : {}),
+    feishu: { userOpenId: 'owner', appIdEnv: 'FIXTURE_DOCTOR_APP', appSecretEnv: 'FIXTURE_DOCTOR_SECRET' },
+  }));
+  const env = { ...process.env, FIXTURE_DOCTOR_APP: 'fixture', FIXTURE_DOCTOR_SECRET: 'fixture' };
+  const run = () => execute(process.execPath, [cli, entry, 'doctor', '--config', configPath, '--env-file', join(root, 'fixture.env')], { cwd: root, env });
+
+  await writeConfig(undefined);
+  const unset = JSON.parse((await run()).stdout);
+  assert.equal(unset.ready, true);
+  assert.equal(unset.coordinatorPromptPath, null);
+
+  await writeConfig('./prompts/coordinator.md');
+  const configured = JSON.parse((await run()).stdout);
+  assert.equal(configured.ready, true);
+  assert.equal(configured.coordinatorPromptPath, promptFile);
+
+  await writeFile(promptFile, '  \n ');
+  await assert.rejects(run(), error => {
+    assert.ok(error instanceof Error && 'stderr' in error && typeof error.stderr === 'string');
+    assert.match(error.stderr, /nonempty file/);
+    return true;
+  });
+
+  await writeConfig('./prompts/missing.md');
+  await assert.rejects(run(), error => {
+    assert.ok(error instanceof Error && 'stderr' in error && typeof error.stderr === 'string');
+    assert.match(error.stderr, /ENOENT/);
     return true;
   });
 });

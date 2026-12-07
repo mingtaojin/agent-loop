@@ -31,7 +31,12 @@ export const configSchema = z.strictObject({
     repositories => new Set(repositories.map(repository => repository.name.toLowerCase())).size === repositories.length,
     'Repository names must be unique',
   ),
-  engineering: z.strictObject({ projectRoot: z.string().trim().min(1).optional(), promptPath: z.string().min(1).optional(), skillPath: z.string().min(1).optional() }).optional(),
+  engineering: z.strictObject({
+    projectRoot: z.string().trim().min(1).optional(),
+    promptPath: z.string().min(1).optional(),
+    skillPath: z.string().min(1).optional(),
+    coordinatorPromptPath: z.string().trim().min(1).optional(),
+  }).optional(),
   projects: z.array(projectConfigInputSchema).default([]).superRefine((projects, context) => {
     const ids = new Set<string>(), repositories = new Set<string>();
     for (const project of projects) {
@@ -99,13 +104,25 @@ export async function loadConfig(path: string): Promise<Config> {
     if (guidance.projectRoot) guidance.projectRoot = resolve(directory, guidance.projectRoot);
     if (guidance.promptPath) guidance.promptPath = resolve(directory, guidance.promptPath);
     if (guidance.skillPath) guidance.skillPath = resolve(directory, guidance.skillPath);
-    for (const file of [guidance.promptPath, guidance.skillPath]) {
+    if (guidance.coordinatorPromptPath) guidance.coordinatorPromptPath = resolve(directory, guidance.coordinatorPromptPath);
+    for (const file of [guidance.promptPath, guidance.skillPath, guidance.coordinatorPromptPath]) {
       if (!file) continue;
       await access(file, constants.R_OK);
       if (!(await stat(file)).isFile() || !(await readFile(file, 'utf8')).trim()) throw new Error(`Engineering guidance must be a readable, nonempty file: ${file}`);
     }
   }
   return config;
+}
+
+export function applyReloadableConfig(target: Config, next: Config): void {
+  target.execution = next.execution;
+  const nextPromptPath = next.engineering?.coordinatorPromptPath;
+  if (nextPromptPath !== undefined) {
+    target.engineering = { ...target.engineering, coordinatorPromptPath: nextPromptPath };
+  } else if (target.engineering && 'coordinatorPromptPath' in target.engineering) {
+    const { coordinatorPromptPath: _removed, ...rest } = target.engineering;
+    target.engineering = Object.values(rest).some(value => value !== undefined) ? rest : undefined;
+  }
 }
 
 export class ExecutionConfigWatcher {
@@ -139,7 +156,7 @@ export class ExecutionConfigWatcher {
     this.loading = true;
     try {
       const next = await loadConfig(this.path);
-      this.target.execution = next.execution;
+      applyReloadableConfig(this.target, next);
     } catch (error) {
       this.diagnostic(error);
     } finally {
