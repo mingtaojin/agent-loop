@@ -1,6 +1,6 @@
-import type { AgentOutput, AgentInput, ApprovalAction, Attachment, CollectionRepository, ExecutionSnapshot, IncomingMessage, PendingRequest, Repository, Source, SourceComment, TaskResource, WorkspaceRequest } from './domain.js';
+import type { AgentOutput, AgentInput, ApprovalAction, Attachment, CollectionRepository, ExecutionSnapshot, IncomingMessage, PendingRequest, Repository, Source, SourceComment } from './domain.js';
 import type { ExecutionEvent, ExecutionHistory } from './execution-events.js';
-import type { ProjectToolCall } from './project.js';
+import type { ProjectRole, ProjectToolCall } from './project.js';
 import type { ReasoningEffort } from './execution.js';
 
 export type Activity = { kind: 'reconcile' } | RunningActivity;
@@ -74,7 +74,7 @@ export interface CodexPort extends ExecutionHistoryPort {
   summarizeTitle?(input: { taskId: string; cwd: string; text: string; signal?: AbortSignal }): Promise<string>;
   setObservationResetHandler?(handler: () => void): void;
   setEventHandler?(handler: (event: ExecutionEvent) => void): void;
-  createThread(input: { cwd: string; instructions: string; model?: string; reasoningEffort?: ReasoningEffort }): Promise<string>;
+  createThread(input: { cwd: string; instructions: string; role?: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort }): Promise<string>;
   inspect(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort): Promise<ExecutionSnapshot>;
   executionUse?(threadId: string): Promise<'idle' | 'busy' | 'unknown'>;
   assertThreadCompletionAllowed?(threadId: string): void;
@@ -84,7 +84,6 @@ export interface CodexPort extends ExecutionHistoryPort {
   steer(input: { threadId: string; turnId: string; input: AgentInput[]; deliveryId: string; additionalContext?: string }): Promise<void>;
   reply(input: { request: PendingRequest; text: string }): Promise<void>;
   respondApproval(input: { request: PendingRequest; decision: 'approve' | 'reject' }): Promise<'confirmed' | 'uncertain'>;
-  setWorkspaceHandler(handler: (request: WorkspaceRequest) => Promise<TaskResource>): void;
   setProjectHandler?(handler: (request: ProjectRequest) => Promise<unknown>): void;
   recover(): Promise<void>;
   interrupt(input: { threadId: string; turnId: string }): Promise<void>;
@@ -97,7 +96,6 @@ export class CodexProviderMismatchError extends Error {
 }
 export interface WorkspacePort {
   readonly supportsCloseout?: boolean;
-  release?(input: { taskId: string; resourceId: string; workspace: string; repository: Repository; branch: string }): Promise<void>;
   ensure(input: { taskId: string; resourceId: string; workspace?: string; fresh?: boolean } & (
     { kind?: 'git-worktree'; repository: Repository; branch: string } |
     { kind: 'project-directory'; directory: string }

@@ -202,7 +202,7 @@ class ObservedCodex extends CodexAppServer {
         const call = request.call;
         if (call.tool === 'project_action') {
           const action = call.arguments;
-          assert.ok(['status', 'dispatch', 'open_group', 'record', 'schedule_reminder', 'list_reminders'].includes(action.action), `Unauthorized management action ${action.action}`);
+          assert.ok(['status', 'dispatch', 'open_group', 'record', 'schedule_reminder', 'cancel_reminder'].includes(action.action), `Unauthorized management action ${action.action}`);
           if (action.action === 'dispatch') {
             assert.equal(action.requestId, 'probe-dispatch');
             assert.equal(caller.id, project().coordinatorTaskId);
@@ -211,7 +211,7 @@ class ObservedCodex extends CodexAppServer {
           }
           if (action.action === 'open_group') {
             assert.equal(action.requestId, 'probe-worker-group');
-            assert.equal(action.taskId, caller.id, 'The Worker must open its own group');
+            assert.equal(action.taskId ?? caller.id, caller.id, 'The Worker must open its own group');
             assert.notEqual(caller.id, project().coordinatorTaskId);
           }
           if (action.action === 'record') assert.ok(['probe-receipt', 'probe-reminder-record'].includes(action.requestId));
@@ -376,7 +376,7 @@ Your role is coordinator. This acceptance has one coordinator and one Worker. Qu
 ${JSON.stringify(workerPrompt)}
 </worker_prompt_json>
 Do not open the Worker group yourself. Do not read proof.txt yourself. Include ${markers.hidden} in every ordinary final response, including the initial dispatch turn; ordinary coordinator text must stay out of the group.
-When the Worker's message supplies the actual proof marker, query status, record it with requestId probe-receipt, key acceptance.receipt, text containing the actual marker, and the actual current expectedVersion. Then call send_group_message with requestId probe-coordinator-ack and text containing ${markers.acknowledged} plus the actual proof marker. Run node ${duePath} for a future epoch millisecond. Call project_action schedule_reminder exactly once with requestId probe-reminder, dueAt that returned number, and text instructing your future self to record acceptance.reminder and send ${markers.reminder}. Call list_reminders to inspect it, then end the turn.
+When the Worker's message supplies the actual proof marker, query status, record it with requestId probe-receipt, key acceptance.receipt, text containing the actual marker, and the actual current expectedVersion. Then call send_group_message with requestId probe-coordinator-ack and text containing ${markers.acknowledged} plus the actual proof marker. Run node ${duePath} for a future epoch millisecond. Call project_action schedule_reminder exactly once with requestId probe-reminder, dueAt that returned number, and text instructing your future self to record acceptance.reminder and send ${markers.reminder}, then end the turn.
 When the actual reminder input arrives, query status, record with requestId probe-reminder-record, key acceptance.reminder, text ${markers.reminder}, and current expectedVersion. Call send_group_message with requestId probe-reminder-group, text ${markers.reminder}. Do not schedule another reminder or dispatch again. End with ${markers.hidden}.
 If a later input explicitly identifies itself as a synthetic direct user question, answer it using send_group_message requestId probe-direct-reply with text ${markers.direct}, then end ordinary final text with ${markers.hidden}. This synthetic input proves routing only and is not a real human webhook. Existing records mean the corresponding step is already done; do not repeat it.
 </coordinator_only>`;

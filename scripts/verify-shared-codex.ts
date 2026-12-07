@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import type { CodexAppServer as Adapter } from '../src/adapters/codex.js';
 import type { CodexConnector } from '../src/adapters/codex-daemon.js';
-import { repositorySchema, type ExecutionSnapshot } from '../src/domain.js';
+import type { ExecutionSnapshot } from '../src/domain.js';
 
 const built: typeof import('../src/adapters/codex.js') = await import(new URL('../dist/src/adapters/codex.js', import.meta.url).href);
 const transport: typeof import('../src/adapters/codex-daemon.js') = await import(new URL('../dist/src/adapters/codex-daemon.js', import.meta.url).href);
@@ -90,16 +90,18 @@ try {
   await writeFile(join(project, 'README.md'), 'This project is the fixture for QUARTZ_ENGINE_482.\n');
   const token = `CONTEXT_${randomUUID()}`;
   let toolCalls = 0;
-  formal.setWorkspaceHandler(async request => {
-    assert.ok('repository' in request && request.repository === 'fixture/project'); toolCalls++;
-    return { kind: 'project-directory', id: 'fixture/project', repository: { ...repositorySchema.parse({ name: 'fixture/project', path: project, baseBranch: 'main' }), workspace: { kind: 'project-directory', path: project } }, workspace: project };
+  formal.setProjectHandler(async request => {
+    assert.equal(request.call.tool, 'project_action');
+    assert.equal(request.call.arguments.action, 'status');
+    toolCalls++;
+    return { id: 'fixture', directory: project, status: 'ok' };
   });
-  const instructions = `Harmless read-only verification in ${root}. Do not modify files, access network, read credentials, inspect other projects, or delegate. Use only the explicitly requested ensure_workspace dynamic tool. Delivery markers are metadata.`;
+  const instructions = `Harmless read-only verification in ${root}. Do not modify files, access network, read credentials, inspect other projects, or delegate. Use only the explicitly requested project_action dynamic tool. Delivery markers are metadata.`;
   const threadId = await formal.createThread({ cwd: root, instructions });
   const unrelatedId = await unrelated.createThread({ cwd: root, instructions });
   await unrelated.startTurn({ threadId: unrelatedId, deliveryId: 'unrelated-before', input: [{ kind: 'text', text: 'Reply only CLIENT_ALIVE. No tools.' }] });
   assert.match(final(await terminal(unrelated, unrelatedId)), /CLIENT_ALIVE/);
-  await formal.startTurn({ threadId, deliveryId: 'formal-before', input: [{ kind: 'text', text: `Remember ${token}. Call ensure_workspace exactly once with repository="fixture/project". Do not inspect files or call any other tool. Then reply with the remembered token and the returned path.` }] });
+  await formal.startTurn({ threadId, deliveryId: 'formal-before', input: [{ kind: 'text', text: `Remember ${token}. Call project_action exactly once with {"action":"status"}. Do not inspect files or call any other tool. Then reply with the remembered token and the returned directory.` }] });
   const first = await terminal(formal, threadId);
   assert.match(final(first), new RegExp(token)); assert.equal(toolCalls, 1);
   evidence.formal = { threadId, snapshot: first, dynamicToolCalls: toolCalls };

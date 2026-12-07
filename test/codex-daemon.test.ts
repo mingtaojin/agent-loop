@@ -151,10 +151,10 @@ for (const method of ['turn/start', 'turn/steer'] as const) test(`${method} resp
 
 test('foreign native requests and events are ignored before progress or tool handlers', async t => {
   const f = await fixture(t); const server = f.client(); let tools = 0; const events: string[] = [];
-  server.setWorkspaceHandler(async () => { tools++; throw new Error('Foreign request escaped'); });
+  server.setProjectHandler(async () => { tools++; throw new Error('Foreign request escaped'); });
   server.setEventHandler(event => { events.push(event.text); });
   const threadId = await create(server, f.root); await start(server, threadId);
-  f.broadcast({ id: 'foreign-tool', method: 'item/tool/call', params: { threadId: 'foreign', turnId: 'foreign-turn', callId: 'foreign', tool: 'ensure_workspace', arguments: { repository: 'foreign/project' } } });
+  f.broadcast({ id: 'foreign-tool', method: 'item/tool/call', params: { threadId: 'foreign', turnId: 'foreign-turn', callId: 'foreign', tool: 'project_action', arguments: { action: 'status' } } });
   f.broadcast({ id: 'foreign-approval', method: 'item/commandExecution/requestApproval', params: { threadId: 'foreign', turnId: 'foreign-turn' } });
   f.broadcast({ method: 'item/completed', params: { threadId: 'foreign', turnId: 'foreign-turn', item: { id: 'foreign-output', type: 'agentMessage', text: 'FOREIGN_OUTPUT', phase: 'final_answer' } } });
   await delay(30);

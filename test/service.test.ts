@@ -3,12 +3,10 @@ import { recoverSavedIntake } from './saved-intake.js';
 import { tickWithCoordinator, tickWithDirectGroups, workerCalls, workerGroupCount, instructWorker } from './coordinated-runtime.js';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { fileURLToPath } from 'node:url';
-import { setTimeout } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
 import { configSchema, type Config } from '../src/config.js';
@@ -19,7 +17,6 @@ import { type LegacyReport, CodexFake, FeishuFake, GitHubFake, issue } from './f
 
 const execute = promisify(execFile);
 const prompt = 'Continue authorized technical work. Ask about unresolved business decisions.';
-const waiting: LegacyReport = { status: 'waiting_user', summary: 'Reproduced', question: 'May I propose a fix?', prUrl: null, validation: ['Reproduction verified'], limitations: [] };
 const review: LegacyReport = { status: 'awaiting_review', summary: 'Fix ready', question: null, prUrl: 'https://github.com/example/project/pull/90', validation: ['Regression passed'], limitations: ['Hardware check pending'] };
 
 async function git(path: string, ...args: string[]): Promise<string> {
@@ -78,7 +75,6 @@ async function fixture(t: TestContext) {
 }
 
 function thread(task: Task): string { assert.ok(task.threadId); return task.threadId; }
-function workspace(task: Task): string { const resource = task.resources.find(item => item.kind === 'git-worktree') ?? task.resources[0]; assert.ok(resource); return resource.workspace; }
 
 test('collection classifies backlog, records skip reasons, deduplicates, and does not launch', async t => {
   const f = await fixture(t);
@@ -234,7 +230,7 @@ test('manual and GitHub requests execute only with the Worker role and coordinat
   assert.ok(calls.starts.some(turn => JSON.stringify(turn.input).includes('Reproduction 2')));
 });
 
-test('retained Worker roles preserve project tools, workspace bridge and configured skill paths', async t => {
+test('retained Worker roles preserve project tools and configured skill paths', async t => {
   const f = await fixture(t); await f.launch();
   const task = f.task(); f.loop.store.saveTask(task);
   const resumedInstructions: string[] = [];
@@ -248,10 +244,11 @@ test('retained Worker roles preserve project tools, workspace bridge and configu
   assert.ok(resumedInstructions.length > 0);
   for (const instructions of resumedInstructions) {
     assert.ok(instructions.startsWith(role));
-    assert.ok(instructions.includes('Available repositories: ["example/project"]'));
+    assert.ok(instructions.includes('Repositories: example/project.'));
     assert.ok(instructions.includes(JSON.stringify(f.config.engineering!.skillPath)));
     assert.ok(instructions.includes('project-client'));
-    assert.ok(instructions.includes('workspace-client'));
+    assert.ok(!instructions.includes('workspace-client'));
+    assert.ok(!instructions.includes('ensure_workspace'));
   }
 });
 
@@ -286,63 +283,6 @@ test('new criteria scope collection without stopping existing sources after repo
   assert.equal(f.task().threadId, original.threadId); assert.equal(f.task().chatId, original.chatId);
   assert.ok(f.codex.steers.some(input => JSON.stringify(input.input).includes('closed')));
   assert.equal(workerCalls(f.loop, f.codex).steers.length, 0);
-});
-
-test('workspaces are acquired on demand and remain isolated while another task waits', async t => {
-  const f = await fixture(t); await writeFile(join(f.repository, 'tracked.txt'), 'user dirty change\n');
-  await f.launch([1, 2]);
-  assert.ok(f.requests().every(task => task.resources.length === 0));
-  await Promise.all([1, 2].map(number => f.loop.ensureWorkspace(f.task(number).id, 'example/project')));
-  const first = f.task(1), second = f.task(2);
-  assert.notEqual(workspace(first), workspace(second)); assert.notEqual(first.threadId, second.threadId);
-  await writeFile(join(workspace(first), 'tracked.txt'), 'task one change\n');
-  assert.equal(await readFile(join(workspace(second), 'tracked.txt'), 'utf8'), 'original commit\n');
-  assert.equal(await readFile(join(f.repository, 'tracked.txt'), 'utf8'), 'user dirty change\n');
-  f.codex.complete(thread(first), 'Discussion answer without PR'); await tickWithDirectGroups(f.loop);
-  assert.equal(f.task(1).status, 'idle');
-  await f.loop.receive(f.message(2, 'other-input', 'more evidence'));
-  assert.equal(workerCalls(f.loop, f.codex).steers.at(-1)?.threadId, second.threadId);
-  await f.loop.receive(f.message(1, 'followup', 'continue this discussion'));
-  assert.equal(workerCalls(f.loop, f.codex).starts.at(-1)?.threadId, first.threadId);
-  await f.restart(); assert.equal(workspace(f.task(1)), workspace(first));
-});
-
-test('project directory policy returns the whole engineering root and preserves existing Git task workspaces', async t => {
-  const f = await fixture(t);
-  await f.launch([1, 2]);
-  const firstThread = f.task(1).threadId, secondThread = f.task(2).threadId;
-  const root = await realpath(f.root);
-  const previous = await f.loop.ensureWorkspace(f.task(1).id, 'example/project');
-  const repository = f.config.repositories[0]; assert.ok(repository);
-  f.config.repositories = configSchema.parse({ ...f.config, repositories: [{ ...repository,
-    workspace: { kind: 'project-directory', path: f.root },
-  }] }).repositories;
-  const secondTask = f.task(2); assert.ok(secondTask.threadId); assert.ok(secondTask.turnId); assert.ok(f.codex.workspaceHandler);
-  const directory = await f.codex.workspaceHandler({ connectionEpoch: 'fake-epoch', threadId: secondTask.threadId, turnId: secondTask.turnId,
-    callId: 'project-directory', repository: 'example/project' });
-  assert.equal(directory.workspace, root);
-  assert.equal(directory.kind, 'project-directory');
-  assert.equal('branch' in directory, false);
-  assert.equal(await readFile(join(directory.workspace, 'repository', 'tracked.txt'), 'utf8'), 'original commit\n');
-  assert.equal(await git(f.repository, 'branch', '--show-current'), 'main');
-  const client = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../src/workspace-client.ts' : '../src/workspace-client.js', import.meta.url));
-  f.loop.store.saveTask(secondTask); await tickWithDirectGroups(f.loop);
-  const bridged = await execute(process.execPath, [client, join(f.config.dataDir, 'workspace-capabilities', `${secondTask.id}.json`), 'example/project']);
-  assert.equal(JSON.parse(bridged.stdout).workspace, root);
-  assert.equal((await f.loop.ensureWorkspace(f.task(1).id, 'example/project')).workspace, previous.workspace);
-  await f.restart();
-  assert.equal((await f.loop.ensureWorkspace(f.task(2).id, 'example/project')).workspace, root);
-  assert.equal((await f.loop.ensureWorkspace(f.task(1).id, 'example/project')).workspace, previous.workspace);
-  assert.equal(f.task(1).threadId, firstThread);
-  assert.equal(f.task(2).threadId, secondThread);
-  assert.equal(f.task(2).resources.length, 1);
-  const changed = f.config.repositories[0]; assert.ok(changed);
-  f.config.repositories = [{ ...changed, workspace: { kind: 'project-directory', path: f.repository } }];
-  assert.equal((await f.loop.ensureWorkspace(f.task(2).id, 'example/project')).workspace, root);
-  await f.loop.control(f.task(2).id, 'pause');
-  await f.loop.control(f.task(2).id, 'resume');
-  assert.notEqual(f.task(2).status, 'failed');
-  assert.equal(f.task(2).resources.find(resource => resource.id === directory.id)?.workspace, root);
 });
 
 test('plain results wait across restart and source edits wake the original conversation once', async t => {

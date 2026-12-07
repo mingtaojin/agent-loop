@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
-import { RejectedInputError, TurnChangedError, UncertainOperationError, workspaceTargetSchema, type AgentInput, type AgentOutput, type ExecutionSnapshot, type PendingRequest, type WorkspaceRequest } from '../domain.js';
+import { RejectedInputError, TurnChangedError, UncertainOperationError, type AgentInput, type AgentOutput, type ExecutionSnapshot, type PendingRequest } from '../domain.js';
 import { CodexProviderMismatchError, type Activity, type CodexPort, type TurnIdentity } from '../ports.js';
 import { executionEvent, executionKey, type ExecutionHistory, type ExecutionEvent } from '../execution-events.js';
-import { projectToolCallSchema } from '../project.js';
+import { coordinatorToolCallSchema, projectToolCallSchema, workerToolCallSchema, type ProjectRole } from '../project.js';
 import type { ReasoningEffort } from '../execution.js';
 import { normalizeDaemonSettings, sharedDaemonConnector, type CodexConnection, type CodexConnector, type DaemonSettings } from './codex-daemon.js';
 import { taskTitleInput, taskTitleInstructions, taskTitleOutputSchema } from '../task-title.js';
@@ -83,21 +83,25 @@ const approvalSchema = requestBaseSchema.extend({
   cwd: z.string().nullish(), grantRoot: z.string().nullish(), kind: z.enum(['command', 'writeStdin']).optional(),
 });
 const answersSchema = z.object({ answers: z.record(z.string(), z.object({ answers: z.array(z.string()).min(1) }).strict()) }).strict();
-const workspaceTool = {
-  type: 'function', name: 'ensure_workspace',
-  description: 'Get an additional engineering workspace using an exact Runtime-supplied projectId, or a configured or saved legacy repository name. Use the returned absolute path and read its project instructions. This does not grant additional filesystem permissions.',
-  inputSchema: z.toJSONSchema(workspaceTargetSchema),
+const projectActionDescriptions: Record<ProjectRole, string> = {
+  coordinator: 'Query project status, dispatch a Worker with optional business task source, update business task lifecycle, open a Worker group, complete a task, clean task artifact scopes, record project facts, or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
+  worker: 'Query your visible project status, open your own task group, record task facts, or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
 };
-const projectToolDescriptions = {
-  project_action: 'Query project status, register business tasks and their Worker assignments or lifecycle, dispatch a Worker, manage groups and resources, record project facts or rotate the coordinator session. Membership and role determine allowed actions. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
+const messageToolDescriptions = {
   send_agent_message: 'Send concise, actionable text and optional factual references to your own coordinator or one of your Workers for completed deliverables, blockers, decisions, scope changes, or explicit instructions—not routine progress or bare acknowledgements. taskId is the recipient. Delivery is durable and starts promptly, without waiting for your turn to end. Returns the original input ID and its current delivery state. Keep requestId stable for identical retries.',
   send_group_message: 'Send text for people to your currently bound group. This does not deliver an Agent input. Coordinator replies to users require this tool. Worker ordinary replies already appear in its group. Returns the original output ID and its current delivery state. Keep requestId stable for identical retries.',
 };
-const projectTools = projectToolCallSchema.options.map(schema => {
-  const name = schema.shape.tool.value;
-  const { $schema: _schema, ...inputSchema } = z.toJSONSchema(schema.shape.arguments, { io: 'input' });
-  return { type: 'function', name, description: projectToolDescriptions[name], inputSchema };
-});
+function buildRoleTools(role: ProjectRole) {
+  const callSchema = role === 'coordinator' ? coordinatorToolCallSchema : workerToolCallSchema;
+  return callSchema.options.map(schema => {
+    const name = schema.shape.tool.value;
+    const { $schema: _schema, ...inputSchema } = z.toJSONSchema(schema.shape.arguments, { io: 'input' });
+    const description = name === 'project_action' ? projectActionDescriptions[role] : messageToolDescriptions[name];
+    return { type: 'function', name, description, inputSchema };
+  });
+}
+export const coordinatorProjectTools = buildRoleTools('coordinator');
+export const workerProjectTools = buildRoleTools('worker');
 type RpcId = z.infer<typeof rpcIdSchema>;
 type LiveRequest = {
   rpcId: RpcId;
@@ -179,7 +183,6 @@ export class CodexAppServer implements CodexPort {
   private recovery: Promise<void> | undefined;
   private connectionClosed: Promise<void> | undefined;
   private closed = false;
-  private workspaceHandler: Parameters<CodexPort['setWorkspaceHandler']>[0] | undefined;
   private projectHandler: Parameters<NonNullable<CodexPort['setProjectHandler']>>[0] | undefined;
   private readonly outputs = new Map<string, AgentOutput>();
   private sequence = 0;
@@ -370,9 +373,7 @@ export class CodexAppServer implements CodexPort {
     this.seenRequestIds.add(id);
     if (method === 'item/tool/call') {
       const epoch = this.epoch;
-      const { tool } = z.object({ tool: z.string() }).parse(payload);
-      const operation = projectTools.some(definition => definition.name === tool) ? this.projectCall(rpcId, payload, epoch) : this.workspaceCall(rpcId, payload, epoch);
-      void operation.catch(error => {
+      void this.projectCall(rpcId, payload, epoch).catch(error => {
         if (epoch === this.epoch) this.fail(error instanceof Error ? error : new Error(String(error)));
       });
       return;
@@ -446,11 +447,12 @@ export class CodexAppServer implements CodexPort {
     };
   }
 
-  async createThread(input: { cwd: string; instructions: string; model?: string; reasoningEffort?: ReasoningEffort }): Promise<string> {
+  async createThread(input: { cwd: string; instructions: string; role?: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort }): Promise<string> {
     await this.ready();
+    const dynamicTools = !this.projectHandler ? [] : (input.role === 'worker' ? workerProjectTools : coordinatorProjectTools);
     const { thread } = threadResponseSchema.parse(await this.rpc('thread/start', { ...this.config(), ...(input.model ? { model: input.model } : {}),
       ...(input.reasoningEffort ? { config: { model_reasoning_effort: input.reasoningEffort } } : {}),
-      allowProviderModelFallback: false, cwd: input.cwd, developerInstructions: input.instructions, dynamicTools: this.projectHandler ? [workspaceTool, ...projectTools] : [workspaceTool], ephemeral: false }));
+      allowProviderModelFallback: false, cwd: input.cwd, developerInstructions: input.instructions, dynamicTools, ephemeral: false }));
     if (thread.status.type !== 'idle' || thread.turns.length) throw new UncertainOperationError('New Codex thread was not empty and idle');
     this.threads.set(thread.id, { load: { kind: 'ready' }, untouched: true, instructions: input.instructions, model: input.model, reasoningEffort: input.reasoningEffort });
     return thread.id;
@@ -806,15 +808,13 @@ export class CodexAppServer implements CodexPort {
     return taskTitleOutputSchema.parse(JSON.parse(answer.text)).title;
   }
 
-  setWorkspaceHandler(handler: Parameters<CodexPort['setWorkspaceHandler']>[0]): void { this.workspaceHandler = handler; }
-
   setProjectHandler(handler: Parameters<NonNullable<CodexPort['setProjectHandler']>>[0]): void { this.projectHandler = handler; }
 
   private async projectCall(rpcId: RpcId, payload: unknown, epoch: string): Promise<void> {
     const call = z.object({ threadId: z.string(), turnId: z.string(), callId: z.string(), tool: z.string(), namespace: z.string().nullish(), arguments: z.unknown() }).parse(payload);
     let result: { success: boolean; contentItems: { type: 'inputText'; text: string }[] };
     try {
-      if (call.namespace) throw new Error(`Unsupported dynamic tool ${call.tool}`);
+      if (call.namespace || !coordinatorProjectTools.some(definition => definition.name === call.tool)) throw new Error(`Unsupported dynamic tool ${call.tool}`);
       if (!this.threads.has(call.threadId)) throw new Error('Project request belongs to an unknown thread');
       if (!this.projectHandler) throw new Error('Project coordination is unavailable');
       const command = projectToolCallSchema.parse({ tool: call.tool, arguments: call.arguments });
@@ -822,26 +822,6 @@ export class CodexAppServer implements CodexPort {
       if (epoch !== this.epoch || activity.kind !== 'running' || activity.turnId !== call.turnId || !this.isActiveTurn(activity)) throw new Error('Project request belongs to an inactive turn');
       const value = await this.projectHandler({ threadId: call.threadId, turnId: call.turnId, callId: call.callId, call: command, connectionEpoch: epoch });
       result = { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(value) }] };
-    } catch (error) {
-      result = { success: false, contentItems: [{ type: 'inputText', text: error instanceof Error ? error.message : String(error) }] };
-    }
-    if (epoch !== this.epoch || this.failure || this.closed) return;
-    await this.write({ id: rpcId, result });
-  }
-
-  private async workspaceCall(rpcId: RpcId, payload: unknown, epoch: string): Promise<void> {
-    const call = z.object({ threadId: z.string(), turnId: z.string(), callId: z.string(), tool: z.string(), namespace: z.string().nullish(), arguments: z.unknown() }).parse(payload);
-    let result: { success: boolean; contentItems: { type: 'inputText'; text: string }[] };
-    try {
-      if (call.tool !== 'ensure_workspace' || call.namespace) throw new Error(`Unsupported dynamic tool ${call.tool}`);
-      if (!this.threads.has(call.threadId)) throw new Error('Workspace request belongs to an unknown thread');
-      if (!this.workspaceHandler) throw new Error('Workspace provisioning is unavailable');
-      const args = workspaceTargetSchema.parse(call.arguments);
-      const activity = await this.activity(call.threadId);
-      if (epoch !== this.epoch || activity.kind !== 'running' || activity.turnId !== call.turnId || !this.isActiveTurn(activity)) throw new Error('Workspace request belongs to an inactive turn');
-      const request: WorkspaceRequest = { threadId: call.threadId, turnId: call.turnId, callId: call.callId, connectionEpoch: epoch, ...args };
-      const resource = await this.workspaceHandler(request);
-      result = { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(resource) }] };
     } catch (error) {
       result = { success: false, contentItems: [{ type: 'inputText', text: error instanceof Error ? error.message : String(error) }] };
     }

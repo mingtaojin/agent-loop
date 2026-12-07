@@ -20,4 +20,4 @@
 
 任务结束与文件清理分开。保留当前成果和下一步记录，不因发完结果而自行删除现场。后续新消息继续沿用本任务上下文；先核对文件和资源的实际状态，尊重暂停要求。
 
-工具用法由当前定义提供。建群使用 `project_action` 的 `open_group`，携带目标 Worker 的 `taskId`。一次提醒使用 `schedule_reminder`，查询使用 `list_reminders`，取消使用 `cancel_reminder`，均通过 `project_action` 调用。
+工具用法由当前定义提供。建群使用 `project_action` 的 `open_group`（省略 `taskId` 或传入自身 `taskId`）。一次提醒使用 `schedule_reminder`，取消使用 `cancel_reminder`（待触发提醒已随每轮上下文提供），均通过 `project_action` 调用。

@@ -76,30 +76,24 @@ Issue 评论先交协调者判断影响，再按需转给原 Worker。Worker 使
 
 ## 项目工具
 
-新正式 Thread 提供 `project_action`、`send_agent_message` 和 `send_group_message`。工具从当前 Thread 确定调用方，Runtime 检查项目与角色。不能在参数中冒充另一个 Task。
+新正式 Thread 按调用方角色提供 `project_action`、`send_agent_message` 和 `send_group_message`。工具从当前 Thread 确定调用方，Runtime 在边界按角色 Schema 校验权限与参数，不能在参数中冒充另一个 Task。Worker 的 `project_action` 仅暴露其允许的五个动作，不包含协调者专属动作。
 保留的 Thread 缺少工具，或其旧 schema 缺少所需 action 或字段时，按当前 Runtime 指令使用 `project-client` 回退命令；该命令仍检查同一 Task 的活动 turn、连接 epoch 和调用方角色。
 
 | action | 作用 | 允许角色 |
 | --- | --- | --- |
-| `status` | 查询项目、任务和持久记录 | 项目成员 |
-| `claim_intake` | 引用本项目群实际用户消息，原地认领明确的未归属旧请求，不启动执行 | 协调者 |
-| `dispatch` | 接管指定 intakeTaskId，或按请求身份创建 Worker | 协调者 |
-| `open_group` | 打开或复用 Worker 任务群 | 协调者，或目标 Worker 自己 |
-| `plan_group_cleanup` | 冻结既有任务群清单，排除所有项目协调群 | 协调者 |
-| `confirm_group_cleanup` | 核对实际用户对清单的确认消息 | 协调者 |
-| `apply_group_cleanup` | 执行或继续已确认清单，逐群记录结果 | 协调者 |
-| `control` | 暂停或恢复本项目的指定 Worker | 协调者 |
-| `record` | 按 scope 追加带项目版本的记录，返回有界确认 | 项目成员 |
-| `rotate` | 保存恢复说明并在安全结束后更换协调会话 | 协调者 |
-| `allocate_artifacts` | 分配新任务专属产物目录 | 项目成员 |
-| `register_artifact` | 登记唯一交付物保护和交付状态；协调者可指定本项目 taskId | 项目成员 |
-| `complete_task` | 正式结束 Worker 并冻结新归属资源的清理意图 | 协调者 |
-| `cleanup_artifacts` | 冻结自己的指定 scope，不结束协调 Task | 协调者 |
-| `release_workspace` | 释放调用方拥有的 Runtime 工作树 | 项目成员 |
+| `status` | 查询项目、任务、业务任务和持久记录 | 项目成员 |
+| `dispatch` | 携带可选 `source` 或 `businessTaskId` 原子登记/关联业务任务，并接管 `intakeTaskId` 或创建 Worker | 协调者 |
+| `set_business_task_lifecycle` | 显式归档或重开业务任务生命周期 | 协调者 |
+| `open_group` | 打开或复用 Worker 任务群（Worker 可省略 `taskId`） | 协调者，或目标 Worker 自己 |
+| `record` | 按 scope 追加带项目版本的记录（Worker 仅写入自身任务范围） | 项目成员 |
+| `complete_task` | 记录 Worker 当前约定工作的完成或终止结论 | 协调者 |
+| `cleanup_artifacts` | 清理目标任务专属产物空间（`scopeIds` 可选） | 协调者 |
+| `schedule_reminder` | 安排一次性定时自我唤醒提醒 | 项目成员 |
+| `cancel_reminder` | 取消待触发提醒（当前待触发提醒已随上下文提供） | 项目成员 |
 
 修改动作携带稳定的 `requestId`。同一调用方使用相同 ID 和内容重试，返回原操作确认；更换内容会报冲突。历史 record 回执也只返回记录确认，不重新暴露过去保存的整份项目状态。`record` 同时携带 `expectedVersion`，版本不符时先重新读取，再决定如何更新。
 
-默认 `status` 返回有界概览。Worker 只能读取自己的任务详情、关联 Issue 和评论，以及对自己可见的记录。其他任务的输出、资源和原生请求正文不进入其结果。协调者可显式查询本项目任务详情。过滤先于分页，counts 表示调用方可见的数量。完整历史按 `section` 分页，支持 `issues`、`comments`、`records`、`tasks`、`intakes`、`closeout` 和 `messages`。协调者还可查询 `unassigned_intakes`，只发现脱敏标识，不提供其他项目的正文和附件路径。`offset` 从零开始，`limit` 默认 20、最大 100。继续读取 `nextOffset`，不要把概览当作全部历史。
+默认 `status` 返回有界概览。Worker 只能读取自己的任务详情、关联 Issue 和评论，以及对自己可见的记录。其他任务的输出、资源和原生请求正文不进入其结果。协调者可显式查询本项目任务详情。过滤先于分页，counts 表示调用方可见的数量。完整历史按 `section` 分页，支持 `issues`、`comments`、`records`、`tasks`、`intakes`、`closeout`、`messages` 和 `business_tasks`。`offset` 从零开始，`limit` 默认 20、最大 100。继续读取 `nextOffset`，不要把概览当作全部历史。
 
 ```json
 {"action":"status","section":"records","offset":0,"limit":20}
@@ -108,8 +102,6 @@ Issue 评论先交协调者判断影响，再按需转给原 Worker。Worker 使
 消息工具是独立工具名，不是 `project_action` 的 action。
 
 旧 Thread 无法补注册动态工具。Runtime 为项目成员提供任务限定的本机客户端命令，接收动作 JSON 文件，调用相同接口。命令只在该任务活跃执行时有效。能力文件不能读取、复制或在任务间共享。管理调用保留 `project-client <capability-file> <action-json-file>`，具名消息使用 `project-client <capability-file> send_agent_message <arguments-json-file>` 或 `send_group_message`。
-
-未归属的历史请求先在项目群确认实际归属，再调用 `claim_intake`。动作携带 `taskId`、`messageId` 和稳定 `requestId`，其中 `messageId` 必须指向本项目协调群保存的实际所有者消息。认领仅保存路由，不创建 Worker、启动 Thread 或回答原生请求。已有项目归属、正式 Thread、暂停以及其他项目的 GitHub catalog 绑定都会阻止认领。同一请求安全重试，随后仍需显式 `dispatch(intakeTaskId)`。不要自动认领积压请求。
 
 ### 选择记录范围
 
@@ -160,9 +152,7 @@ record 的 scope 与作者分别保存。
 
 ## 事件触发和恢复
 
-项目关系、决定与请求回执通过现有 SQLite 写入者保存。协调者通过 `rotate` 提交恢复说明。当前轮次结束、没有未答原生问题和未确认输入后，Runtime 保留同一项目、Task、群和 Worker 关系，建立新正式 Thread。恢复输入要求读取项目记录并核实当前事实。原会话执行记录仍保留。
-
-升级时，已经存在的正式任务依据保存的工程资源原地纳入协调，保留群、Thread、待处理输入、审批、资源和暂停或失败状态。尚未执行的旧任务作为接单请求交给协调者决定。无法确定项目的历史任务保留现场并等待澄清，不继续无项目归属的执行。`status` 的 `intakes` 分页保存未派发请求入口，协调者更换上下文后仍能找回。
+项目关系、决定与请求回执通过现有 SQLite 写入者保存。协调者会话在累计完成轮次达到上限且处于空闲、无待决原生请求及未投递输入时，由 Runtime 静默归档并解绑旧 Thread，不产生无事件唤醒；下一条真实事件到达时自动建立新代次正式 Thread 并从持久记录续接。升级时，已经存在的正式任务依据保存的工程资源原地纳入协调，保留群、Thread、待处理输入、审批、资源和暂停或失败状态。尚未执行的旧任务作为接单请求交给协调者决定。无法确定项目的历史任务保留现场并等待澄清，不继续无项目归属的执行。`status` 的 `intakes` 分页保存未派发请求入口。
 
 Runtime 不生成定时监督提醒。显式 Agent 消息、项目群用户输入、原生请求、执行异常、GitHub 更新及必要生命周期事件继续进入原协调者 Thread，运行中追加输入，空闲时启动下一轮。没有新事件时协调者持续等待，静默本身不证明任务失败。正常轮询仍负责观察执行状态、投递已有输入和有限恢复，不因时间流逝制造协调任务。具体核查、调整与恢复由协调者按当前提示词与现场事实决定。
 
@@ -178,9 +168,7 @@ Runtime 不生成定时监督提醒。显式 Agent 消息、项目群用户输�
 
 各项目的实际授权决定能否自动合并、关闭 Issue 和清理，公共角色指导本身不授予这些权限。已获项目授权时，约定验证、仓库检查和业务决定满足后，由 PR Owner 执行合并。协调者核对实际合并状态，完整目标满足后按授权关闭 Issue，保留交付说明与证据。GitHub 操作由 Agent 使用可用工具执行。Runtime 不将 PR 阶段编码为固定工作流。部署需要独立授权。
 
-`release_workspace` 只处理调用方登记的 Git 工作树。当前会话工作目录、其他任务引用的目录和共享项目目录不能释放。存在改动、未跟踪文件或 ignored 文件时拒绝清理，先由 Worker 根据 pstack 保全成果、核查临时产物。
-
-自动释放还要求提交已被保全到配置的基线。基线未更新或 squash 合并无法通过提交祖先核对时，保留目录并报告原因，不强制删除。Worker 自建的工作树按 Worktree cleanup 另行核查。
+协调者在确认交付物已妥善保留且现场不再需要后，调用 `cleanup_artifacts` 释放任务专属产物目录；Worker 自建的 Git 工作树按工程规范核查清理。
 
 ## 验证
 
