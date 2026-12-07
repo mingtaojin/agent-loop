@@ -1,6 +1,6 @@
 import { access, readFile, stat } from 'node:fs/promises';
 import { constants, watch, type FSWatcher } from 'node:fs';
-import { basename, dirname, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
 import { collectionRepositorySchema } from './domain.js';
 import { projectConfigInputSchema } from './project.js';
@@ -73,7 +73,19 @@ export const configSchema = z.strictObject({
         try { return { ...value, ...normalizeDaemonSettings(value), command: undefined }; }
         catch (error) { context.addIssue({ code: 'custom', message: error instanceof Error ? error.message : String(error) }); return z.NEVER; }
       }).prefault({}),
-    }).prefault({ codex: {} }),
+      agy: z.strictObject({
+        executable: z.string().min(1).default('agy'),
+        permissionMode: z.enum(['bypass', 'default', 'accept-edits', 'auto']).default('bypass'),
+        sandbox: z.boolean().default(false),
+        includeDefaultCustomizations: z.boolean().default(true),
+        appDataDir: z.string().min(1).refine(
+          value => value.trim().length > 0 && value !== '.' && !isAbsolute(value) && !value.includes('..') && !value.includes('/') && !value.includes('\\'),
+          'execution.backends.agy.appDataDir must be a relative directory name',
+        ).optional(),
+        requestTimeoutMs: positiveMilliseconds.default(120_000),
+        titleTimeoutMs: positiveMilliseconds.default(60_000),
+      }).prefault({}),
+    }).prefault({ codex: {}, agy: {} }),
   }).superRefine((execution, context) => {
     try { assertSupportedExecutionBackends(execution); }
     catch (error) { context.addIssue({ code: 'custom', message: error instanceof Error ? error.message : String(error), path: ['coordinator'] }); }

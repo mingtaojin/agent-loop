@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { isDeepStrictEqual } from 'node:util';
-import { workerExecutionIdentitySchema } from './execution.js';
+import { workerExecutionIdentitySchema, type WorkerExecutionIdentity } from './execution.js';
+import { boundedExecutionText, executionEventSchema, executionKey, type ExecutionEvent, type ExecutionHistory, type VisibleExecution } from './execution-events.js';
 import { approvalActionSchema, feishuCardRecordSchema, inputProvenanceSchema, incomingSchema, reminderSchema, repositorySchema, sourceSchema, taskSchema, type ApprovalAction, type FeishuCardRecord, type IncomingMessage, type InputProvenance, type Reminder, type Source, type Task } from './domain.js';
 
 const payloadRow = z.object({ payload: z.string() });
@@ -36,14 +37,46 @@ export type GroupDelivery = z.infer<typeof groupDeliverySchema>;
 export type Outbox = z.infer<typeof outboxSchema>;
 const workerDeliverySchema = z.object({ chat_id: z.string().nullable(), turn_key: z.string(), kind: z.enum(['body', 'working', 'ended']) });
 type WorkerDelivery = z.infer<typeof workerDeliverySchema>;
+const executionEventRow = z.object({
+  task_id: z.string(),
+  thread_id: z.string(),
+  thread_backend: z.string(),
+  turn_id: z.string().nullable(),
+  item_id: z.string().nullable(),
+  event_key: z.string(),
+  seq: z.number(),
+  kind: executionEventSchema.shape.kind,
+  label: z.string(),
+  text: z.string(),
+  is_final_answer: z.number(),
+  created_at: z.number().nullable(),
+});
+function visibleExecutionFromRow(raw: unknown): VisibleExecution {
+  const row = executionEventRow.parse(raw);
+  return {
+    taskId: row.task_id,
+    threadId: row.thread_id,
+    turnId: row.turn_id,
+    itemId: row.item_id,
+    key: row.event_key,
+    seq: row.seq,
+    kind: row.kind,
+    label: row.label,
+    text: row.text,
+    createdAt: row.created_at,
+    ...(row.is_final_answer ? { isFinalAnswer: true } : {}),
+  };
+}
 
 export const diagnosticRetentionLimit = 1_000;
+export const executionEventRetentionLimit = 2_000;
 const diagnosticReadLimit = 100;
 const diagnosticMessageLimit = 8_192;
 
 export class Store {
   private readonly db: DatabaseSync;
   private readonly lock: DatabaseSync | null;
+  private readonly readOnly: boolean;
   private readonly statements = new Map<string, StatementSync>();
   private readonly taskSnapshots = new Map<string, { payload: string; task: Task }>();
   private readonly documentPayloads = new Map<string, string | null>();
@@ -52,14 +85,16 @@ export class Store {
   private readonly taskThreads = new Map<string, string | null>();
   private readonly taskIdsByThread = new Map<string, string>();
   private lastMetaDataVersion: number | null = null;
+  private executionEventsTablePresent: boolean | null = null;
   constructor(private readonly dataDir: string, options: { readOnly?: boolean } = {}) {
+    this.readOnly = options.readOnly ?? false;
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-    this.lock = options.readOnly ? null : new DatabaseSync(join(dataDir, 'owner.sqlite'));
+    this.lock = this.readOnly ? null : new DatabaseSync(join(dataDir, 'owner.sqlite'));
     try { this.lock?.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE'); }
     catch { this.lock?.close(); throw new Error('已有 Agent Loop 进程使用此数据目录'); }
     try {
-      this.db = new DatabaseSync(join(dataDir, 'tasks.sqlite'), { readOnly: options.readOnly ?? false });
-      if (options.readOnly) return;
+      this.db = new DatabaseSync(join(dataDir, 'tasks.sqlite'), { readOnly: this.readOnly });
+      if (this.readOnly) return;
       this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
         CREATE TABLE IF NOT EXISTS sources(id TEXT PRIMARY KEY,payload TEXT NOT NULL,reason TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS source_revisions(source_id TEXT NOT NULL,hash TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(source_id,hash));
@@ -87,7 +122,25 @@ export class Store {
         CREATE TABLE IF NOT EXISTS feishu_progress(task_id TEXT NOT NULL REFERENCES tasks(id),turn_id TEXT NOT NULL,payload TEXT NOT NULL,active INTEGER NOT NULL,PRIMARY KEY(task_id,turn_id));
         CREATE INDEX IF NOT EXISTS feishu_progress_active ON feishu_progress(active);
         CREATE TABLE IF NOT EXISTS feishu_document_progress(task_id TEXT PRIMARY KEY REFERENCES tasks(id),payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS execution_events(
+          task_id TEXT NOT NULL REFERENCES tasks(id),
+          thread_id TEXT NOT NULL,
+          thread_backend TEXT NOT NULL,
+          turn_id TEXT,
+          item_id TEXT,
+          event_key TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          kind TEXT NOT NULL,
+          label TEXT NOT NULL,
+          text TEXT NOT NULL,
+          is_final_answer INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER,
+          PRIMARY KEY(task_id, thread_id, event_key)
+        );
+        CREATE INDEX IF NOT EXISTS execution_events_task_seq ON execution_events(task_id, seq);
+        CREATE INDEX IF NOT EXISTS execution_events_thread_seq ON execution_events(thread_id, seq);
         `);
+      this.executionEventsTablePresent = true;
       const columns = this.prepare('PRAGMA table_info(inbox)').all().map(row => nameRow.parse(row).name);
       if (!columns.includes('origin')) this.db.exec("ALTER TABLE inbox ADD COLUMN origin TEXT NOT NULL DEFAULT 'user'");
       this.transaction(() => {
@@ -95,7 +148,7 @@ export class Store {
           const task = this.normalizeTask(JSON.parse(payloadRow.parse(raw).payload));
           this.saveTask(task);
         }
-        this.db.exec('PRAGMA user_version=2');
+        this.db.exec('PRAGMA user_version=3');
       });
     } catch (error) { this.lock?.close(); throw error; }
   }
@@ -145,6 +198,41 @@ export class Store {
     this.taskThreads.set(task.id, task.threadId);
     if (task.threadId) this.taskIdsByThread.set(task.threadId, task.id);
   }
+  migrateTaskExecution(task: Task, expectedOriginal: WorkerExecutionIdentity | undefined): void {
+    const saved = this.prepare('SELECT payload FROM tasks WHERE id=?').get(task.id);
+    if (!saved) throw new Error(`Unknown task ${task.id}`);
+    if (task.status !== 'paused') throw new Error('Worker execution migration requires a paused task');
+    if (task.threadId !== null) throw new Error('Worker execution migration requires threadId to be cleared');
+    if (task.threadBackend !== null) throw new Error('Worker execution migration requires threadBackend to be cleared');
+    const original = savedWorkerExecutionSchema.parse(JSON.parse(payloadRow.parse(saved).payload)).workerExecution;
+    if (expectedOriginal !== undefined) {
+      if (!original || !isDeepStrictEqual(original, expectedOriginal)) {
+        throw new Error('Saved worker execution identity does not match expected original');
+      }
+      if (!task.workerExecution) throw new Error('Migrated task must have a worker execution identity');
+      const next = workerExecutionIdentitySchema.parse(task.workerExecution);
+      if (!isDeepStrictEqual(next.source, expectedOriginal.source)) {
+        throw new Error('Worker execution migration must preserve original source');
+      }
+      const previousMigrations = expectedOriginal.migrations ?? [];
+      const nextMigrations = next.migrations ?? [];
+      if (nextMigrations.length !== previousMigrations.length + 1
+        || !isDeepStrictEqual(nextMigrations.slice(0, previousMigrations.length), previousMigrations)) {
+        throw new Error('Worker execution migration must append exactly one migration entry');
+      }
+    } else {
+      if (original !== undefined) {
+        throw new Error('Saved worker execution identity does not match expected original');
+      }
+      if (!task.workerExecution) throw new Error('Migrated task must have a worker execution identity');
+      workerExecutionIdentitySchema.parse(task.workerExecution);
+    }
+    const previousThread = this.taskThreads.get(task.id);
+    this.prepare('INSERT INTO tasks VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET chat_id=excluded.chat_id,thread_id=excluded.thread_id,payload=excluded.payload').run(task.id, task.sourceId, task.chatId, task.threadId, JSON.stringify(task));
+    if (previousThread && previousThread !== task.threadId) this.taskIdsByThread.delete(previousThread);
+    this.taskThreads.set(task.id, task.threadId);
+    if (task.threadId) this.taskIdsByThread.set(task.threadId, task.id);
+  }
   tasks(): Task[] {
     const rows = this.prepare('SELECT id,payload FROM tasks ORDER BY rowid').all().map(row => taskPayloadRow.parse(row));
     const ids = new Set(rows.map(row => row.id));
@@ -172,15 +260,19 @@ export class Store {
   }
   private normalizeTask(raw: unknown): Task {
     const current = taskSchema.safeParse(raw);
-    if (current.success) return current.data;
-    const legacy = legacyTaskSchema.parse(raw);
-    return taskSchema.parse({
-      ...legacy, source: { kind: 'github', issue: legacy.source, repository: legacy.repository, collectionReason: 'legacy' },
-      contextDirectory: legacy.workspace ?? join(this.dataDir, 'tasks', legacy.id),
-      resources: legacy.workspace ? [{ id: 'legacy', repository: legacy.repository, workspace: legacy.workspace, branch: legacy.branch }] : [],
-      status: ['waiting_user', 'awaiting_review'].includes(legacy.status) ? 'idle' : legacy.status,
-      legacy: { status: legacy.status, prUrl: legacy.prUrl },
-    });
+    const task = current.success ? current.data : (() => {
+      const legacy = legacyTaskSchema.parse(raw);
+      return taskSchema.parse({
+        ...legacy, source: { kind: 'github', issue: legacy.source, repository: legacy.repository, collectionReason: 'legacy' },
+        contextDirectory: legacy.workspace ?? join(this.dataDir, 'tasks', legacy.id),
+        resources: legacy.workspace ? [{ id: 'legacy', repository: legacy.repository, workspace: legacy.workspace, branch: legacy.branch }] : [],
+        status: ['waiting_user', 'awaiting_review'].includes(legacy.status) ? 'idle' : legacy.status,
+        legacy: { status: legacy.status, prUrl: legacy.prUrl },
+      });
+    })();
+    if (task.threadId !== null && !task.threadBackend) task.threadBackend = 'codex';
+    else if (task.threadId === null) task.threadBackend = null;
+    return task;
   }
   receive(taskId: string, message: IncomingMessage, origin: Inbox['origin'] = 'user', provenance?: InputProvenance): boolean {
     const task = this.task(taskId);
@@ -449,9 +541,132 @@ export class Store {
   saveProgressRecord(taskId: string, turnId: string, record: unknown, active: boolean): void {
     this.prepare('INSERT INTO feishu_progress VALUES(?,?,?,?) ON CONFLICT(task_id,turn_id) DO UPDATE SET payload=excluded.payload,active=excluded.active').run(taskId, turnId, JSON.stringify(record), Number(active));
   }
+  private hasExecutionEventsTable(): boolean {
+    if (this.executionEventsTablePresent === true) return true;
+    const exists = this.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='execution_events'").get() !== undefined;
+    if (exists) this.executionEventsTablePresent = true;
+    return exists;
+  }
+  private upsertExecutionEvent(input: {
+    taskId: string;
+    threadId: string;
+    threadBackend: string;
+    turnId: string | null;
+    itemId: string | null;
+    key: string;
+    kind: ExecutionEvent['kind'];
+    label: string;
+    text: string;
+    isFinalAnswer?: boolean;
+    createdAt: number | null;
+  }): void {
+    this.prepare(`INSERT INTO execution_events(
+      task_id, thread_id, thread_backend, turn_id, item_id, event_key, seq, kind, label, text, is_final_answer, created_at
+    ) VALUES(
+      ?, ?, ?, ?, ?, ?,
+      (SELECT COALESCE(MAX(seq), 0) + 1 FROM execution_events WHERE task_id=?),
+      ?, ?, ?, ?, ?
+    ) ON CONFLICT(task_id, thread_id, event_key) DO UPDATE SET
+      thread_backend=excluded.thread_backend,
+      turn_id=excluded.turn_id,
+      item_id=excluded.item_id,
+      kind=excluded.kind,
+      label=excluded.label,
+      text=excluded.text,
+      is_final_answer=excluded.is_final_answer,
+      created_at=COALESCE(excluded.created_at, execution_events.created_at)
+    WHERE NOT (
+      (execution_events.kind='agent_message' AND excluded.kind IN ('agent_start', 'agent_delta'))
+      OR (execution_events.kind='tool_end' AND excluded.kind='tool_start')
+      OR (execution_events.kind='turn_end' AND excluded.kind='turn_start')
+    )`).run(
+      input.taskId,
+      input.threadId,
+      input.threadBackend,
+      input.turnId,
+      input.itemId,
+      input.key,
+      input.taskId,
+      input.kind,
+      input.label,
+      boundedExecutionText(input.text),
+      input.isFinalAnswer ? 1 : 0,
+      input.createdAt,
+    );
+  }
+  recordExecutionEvent(taskId: string, threadBackend: string, event: ExecutionEvent): void {
+    if (event.kind === 'tool_output' || event.kind === 'agent_delta') return;
+    this.upsertExecutionEvent({
+      taskId,
+      threadId: event.threadId,
+      threadBackend,
+      turnId: event.turnId,
+      itemId: event.itemId,
+      key: executionKey(event),
+      kind: event.kind,
+      label: event.label,
+      text: event.text,
+      isFinalAnswer: event.isFinalAnswer,
+      createdAt: event.createdAt,
+    });
+    this.pruneExecutionEvents(taskId);
+  }
+  private pruneExecutionEvents(taskId: string): void {
+    this.prepare(
+      'DELETE FROM execution_events WHERE task_id=? AND seq NOT IN (SELECT seq FROM execution_events WHERE task_id=? ORDER BY seq DESC LIMIT ?)',
+    ).run(taskId, taskId, executionEventRetentionLimit);
+  }
+  recordExecutionHistory(taskId: string, threadId: string, threadBackend: string, history: ExecutionHistory): void {
+    if (this.readOnly || !history.length) return;
+    this.db.exec('SAVEPOINT record_execution_history');
+    try {
+      for (const entry of history) {
+        if (entry.kind === 'tool_output') continue;
+        this.upsertExecutionEvent({
+          taskId,
+          threadId,
+          threadBackend,
+          turnId: entry.turnId,
+          itemId: entry.itemId,
+          key: entry.key || executionKey({ ...entry, threadId }),
+          kind: entry.kind,
+          label: entry.label,
+          text: entry.text,
+          isFinalAnswer: entry.isFinalAnswer,
+          createdAt: entry.createdAt,
+        });
+      }
+      this.pruneExecutionEvents(taskId);
+      this.db.exec('RELEASE SAVEPOINT record_execution_history');
+    } catch (error) {
+      try {
+        this.db.exec('ROLLBACK TO SAVEPOINT record_execution_history');
+        this.db.exec('RELEASE SAVEPOINT record_execution_history');
+      } catch {}
+      throw error;
+    }
+  }
+  readExecutionEvents(taskId: string, options?: { threadId?: string | null }): VisibleExecution[] {
+    if (!this.hasExecutionEventsTable()) return [];
+    if (options?.threadId === null) return [];
+    const rows = options?.threadId !== undefined
+      ? this.prepare('SELECT * FROM execution_events WHERE task_id=? AND thread_id=? ORDER BY seq ASC').all(taskId, options.threadId)
+      : this.prepare('SELECT * FROM execution_events WHERE task_id=? ORDER BY seq ASC').all(taskId);
+    return rows.map(visibleExecutionFromRow);
+  }
+  hasExecutionEvents(taskId: string, threadId: string): boolean {
+    if (!this.hasExecutionEventsTable()) return false;
+    return this.prepare('SELECT 1 FROM execution_events WHERE task_id=? AND thread_id=? LIMIT 1').get(taskId, threadId) !== undefined;
+  }
+  latestExecutionEvent(taskId: string, threadId: string | null): VisibleExecution | null {
+    if (threadId === null || !this.hasExecutionEventsTable()) return null;
+    const row = this.prepare('SELECT * FROM execution_events WHERE task_id=? AND thread_id=? ORDER BY seq DESC LIMIT 1').get(taskId, threadId);
+    return row ? visibleExecutionFromRow(row) : null;
+  }
   close(): void {
     this.db.close(); this.lock?.close();
     this.statements.clear(); this.taskSnapshots.clear(); this.documentPayloads.clear();
+    this.executionEventsTablePresent = null;
   }
   documentProgressPayload(taskId: string): string | null {
     const dataVersion = this.dataVersion();

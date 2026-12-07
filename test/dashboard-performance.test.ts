@@ -126,7 +126,7 @@ test('Dashboard v1 API remains under the 500 ms interface budget with a retained
   assert.ok(p95 < 500, `dashboard p95 ${p95.toFixed(3)}ms exceeded 500ms`);
 });
 
-test('execution is process local and fresh databases contain only business and delivery records', async t => {
+test('in-memory live execution publish does not mutate sqlite while normalized event projections remain bounded', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-no-trace-'));
   const store = new Store(root); store.saveTask(task(root));
   const source = new ExecutionFixture();
@@ -135,7 +135,10 @@ test('execution is process local and fresh databases contain only business and d
   const version = db.prepare('PRAGMA data_version').get();
   source.publish('task', event('agent_message', 'TRACE_SENTINEL'));
   assert.deepEqual(db.prepare('PRAGMA data_version').get(), version);
-  assert.equal(db.prepare("SELECT name FROM sqlite_master WHERE name='execution_events'").get(), undefined);
+  assert.equal(store.readExecutionEvents('task').length, 0);
+  store.recordExecutionEvent('task', 'agy', event('agent_delta', 'DELTA_SKIPPED'));
+  store.recordExecutionEvent('task', 'agy', event('tool_output', 'PRIVATE_TOOL_OUTPUT'));
+  assert.equal(store.readExecutionEvents('task').length, 0);
   source.restart();
   assert.deepEqual(source.execution.current('task'), []);
   assert.equal((await source.execution.read('task', 'thread')).entries[0]?.text, 'TRACE_SENTINEL');

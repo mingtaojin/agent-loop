@@ -1,7 +1,13 @@
 import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { executionKey, type ExecutionEvent, type VisibleExecution } from './execution-events.js';
 import type { ExecutionHistoryPort } from './ports.js';
+import type { Store } from './store.js';
 
+export interface ExecutionReadOptions {
+  backend?: string;
+  store?: Store;
+  includeArchived?: boolean;
+}
 export interface ExecutionObservation {
   cursor: string;
   canonicalTurnIds: string[];
@@ -13,6 +19,9 @@ type GapCoverage = { kind: 'prefix'; length: number; hash: Hash } | { kind: 'unk
 const prefixCoverage = (text: string): GapCoverage => ({ kind: 'prefix', length: text.length, hash: createHash('sha256').update(text, 'utf16le') });
 type LiveItem = { kind: 'snapshot'; event: VisibleExecution; streamText: string | null } | { kind: 'gap'; taskId: string; threadId: string; seq: number; after: number; coverage: GapCoverage; terminal: boolean };
 const terminal = (kind: ExecutionEvent['kind']) => kind === 'agent_message' || kind === 'tool_end' || kind === 'turn_end';
+const normalizeProjected = (event: VisibleExecution): VisibleExecution => (
+  event.kind === 'agent_start' ? { ...event, kind: 'agent_delta' } : event
+);
 
 export class LiveExecution {
   private epoch = randomUUID();
@@ -22,7 +31,8 @@ export class LiveExecution {
   private readonly items = new Map<string, LiveItem>();
   private readonly changes: ExecutionChange[] = [];
   private readonly listeners = new Set<(change: ExecutionChange | { cursor: string; event: null }) => void>();
-  constructor(private readonly history?: ExecutionHistoryPort, private readonly capacity = 4096) {}
+  constructor(private readonly history?: ExecutionHistoryPort, private readonly capacity = 4096, private store?: Store) {}
+  setStore(store?: Store): void { this.store = store; }
   get cursor(): string { return `${this.epoch}:${this.sequence}`; }
   private notify(change: ExecutionChange | { cursor: string; event: null }): void {
     for (const listener of this.listeners) {
@@ -79,20 +89,32 @@ export class LiveExecution {
   current(taskId: string, threadId?: string | null): VisibleExecution[] {
     return [...this.items.values()].flatMap(item => item.kind === 'snapshot' && item.event.taskId === taskId && (threadId === undefined || item.event.threadId === threadId) ? [item.event] : []);
   }
-  latestPublished(taskId: string, threadId: string | null): VisibleExecution | null {
-    return this.changes.findLast(change => change.event.taskId === taskId && change.event.threadId === threadId)?.event ?? null;
+  latestPublished(taskId: string, threadId: string | null, store?: Store): VisibleExecution | null {
+    const live = this.changes.findLast(change => change.event.taskId === taskId && change.event.threadId === threadId)?.event;
+    if (live) return live;
+    const persisted = (store ?? this.store)?.latestExecutionEvent(taskId, threadId) ?? null;
+    return persisted ? normalizeProjected(persisted) : null;
   }
   revision(taskId: string, threadId?: string | null): number {
     return Math.max(0, ...[...this.items.values()].map(item => item.kind === 'snapshot' ? item.event : item).filter(item => item.taskId === taskId && (threadId === undefined || item.threadId === threadId)).map(item => item.seq));
   }
-  async read(taskId: string, threadId: string): Promise<ExecutionObservation> {
+  async read(taskId: string, threadId: string, options?: ExecutionReadOptions): Promise<ExecutionObservation> {
     const startedAtSequence = this.sequence, startedAtCursor = this.cursor, epoch = this.epoch;
     let entries: VisibleExecution[] = [], history: ExecutionObservation['history'];
+    const projectionStore = options?.store ?? this.store;
     try {
-      if (!this.history) throw new Error('Codex history is unavailable');
-      entries = (await this.history.readHistory(threadId)).map(event => ({ ...event, taskId, seq: startedAtSequence }));
-      history = { kind: 'available' };
-    } catch { history = { kind: 'unavailable', reason: 'Codex 历史暂不可用' }; }
+      const useProjection = Boolean(projectionStore && (projectionStore.hasExecutionEvents(taskId, threadId) || options?.backend === 'agy'));
+      if (useProjection && projectionStore) {
+        entries = projectionStore.readExecutionEvents(taskId, { threadId })
+          .map(event => ({ ...normalizeProjected(event), taskId, seq: startedAtSequence }));
+        history = { kind: 'available' };
+      } else {
+        if (!this.history) throw new Error('Execution history is unavailable');
+        entries = (await this.history.readHistory(threadId, { taskId, backend: options?.backend }))
+          .map(event => ({ ...event, taskId, seq: startedAtSequence }));
+        history = { kind: 'available' };
+      }
+    } catch { history = { kind: 'unavailable', reason: '执行历史暂不可用' }; }
     const canonicalTurnIds = [...new Set(entries.flatMap(event => event.turnId === null ? [] : [event.turnId]))];
     const merged = new Map(entries.map(event => [event.key, event]));
     let gap = epoch !== this.epoch || startedAtSequence < this.floor, acknowledged = startedAtSequence;
@@ -139,7 +161,16 @@ export class LiveExecution {
     if (this.evictedGap && (entries.some(item => item.kind === 'agent_delta') || entries.at(-1)?.kind !== 'turn_end' || entries.at(-1)?.text !== 'completed')) {
       gap = true; acknowledged = Math.min(acknowledged, this.floor - 1);
     }
-    if (gap) history = { kind: 'unavailable', reason: '实时记录存在缺口，正在重新读取 Codex 历史' };
-    return { cursor: gap ? epoch === this.epoch ? `${epoch}:${acknowledged}` : startedAtCursor : this.cursor, canonicalTurnIds, history, entries: [...merged.values()].map((event, index) => ({ ...event, seq: index + 1 })) };
+    if (gap) history = { kind: 'unavailable', reason: '实时记录存在缺口，正在重新读取执行历史' };
+    let archived: VisibleExecution[] = [];
+    if (options?.includeArchived && projectionStore) {
+      try {
+        archived = projectionStore.readExecutionEvents(taskId)
+          .filter(event => event.threadId !== threadId)
+          .map(normalizeProjected);
+      } catch {}
+    }
+    const combined = archived.length ? [...archived, ...merged.values()] : [...merged.values()];
+    return { cursor: gap ? epoch === this.epoch ? `${epoch}:${acknowledged}` : startedAtCursor : this.cursor, canonicalTurnIds, history, entries: combined.map((event, index) => ({ ...event, seq: index + 1 })) };
   }
 }

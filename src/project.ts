@@ -65,6 +65,13 @@ export const projectActionSchema = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('rotate'), requestId: idSchema, checkpoint: textSchema }),
   z.strictObject({ action: z.literal('release_workspace'), requestId: idSchema, resourceId: idSchema }),
   z.strictObject({ action: z.literal('control'), requestId: idSchema, taskId: idSchema, operation: z.enum(['pause', 'resume']) }),
+  z.strictObject({
+    action: z.literal('migrate_execution'),
+    requestId: idSchema,
+    taskId: idSchema,
+    execution: executionProfileSchema,
+    reason: textSchema.optional(),
+  }),
 ]);
 export type ProjectAction = z.infer<typeof projectActionSchema>;
 export const agentMessageSchema = z.strictObject({ requestId: idSchema, taskId: idSchema, text: textSchema,

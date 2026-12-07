@@ -8,6 +8,14 @@ export const executionEventSchema = z.object({
 export type ExecutionEvent = z.infer<typeof executionEventSchema>;
 export type VisibleExecution = Omit<ExecutionEvent, 'createdAt'> & { key: string; seq: number; taskId: string; createdAt: number | null };
 export type ExecutionHistory = Omit<VisibleExecution, 'taskId' | 'seq'>[];
+export const executionTextLimit = 32_768;
+export function boundedExecutionText(text: string): string {
+  if (text.length <= executionTextLimit) return text;
+  let end = executionTextLimit;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return `${text.slice(0, end)}\n…`;
+}
 export function executionKey(event: Pick<ExecutionEvent, 'threadId' | 'turnId' | 'itemId' | 'kind'>): string {
   const category = event.kind.startsWith('agent_') ? 'agent' : event.kind.startsWith('tool_') ? 'tool' : event.kind.startsWith('turn_') ? 'turn' : event.kind;
   return JSON.stringify([event.threadId, event.turnId, event.itemId, category]);
@@ -68,3 +76,4 @@ export function executionEvent(method: string, params: unknown): ExecutionEvent 
     case 'webSearch': return { ...scope, kind, label: '搜索', text: item.query };
   }
 }
+export const codexExecutionEvent = executionEvent;

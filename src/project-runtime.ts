@@ -33,6 +33,7 @@ interface ProjectHost {
   openGroup(taskId: string): Promise<string>;
   verifyGroup(taskId: string): Promise<void>;
   groupCleanup(callerId: string, action: Extract<ProjectAction, { action: 'plan_group_cleanup' | 'confirm_group_cleanup' | 'apply_group_cleanup' }>): Promise<unknown>;
+  migrateExecution?(input: { taskId: string; targetProfile: ExecutionProfile; requestId: string; actor: string; reason?: string }): Promise<unknown>;
 }
 
 export class IntakeOwnershipChanged extends Error {}
@@ -448,7 +449,7 @@ Project policy: ${config.instructions}`;
       this.ledger.saveReceipt(member.projectId, callerId, action.requestId, fingerprint, result);
       return result;
     };
-    return action.action === 'open_group' || action.action === 'control'
+    return action.action === 'open_group' || action.action === 'control' || action.action === 'migrate_execution'
       ? this.serial(JSON.stringify([member.projectId, callerId, action.requestId]), perform, this.taskActions)
       : this.serial(member.projectId, perform);
   }
@@ -844,6 +845,20 @@ Project policy: ${config.instructions}`;
         await this.host.control(action.taskId, action.operation);
         return { accepted: true, taskId: action.taskId, operation: action.operation };
       }
+      case 'migrate_execution': {
+        if (member.role !== 'coordinator') throw new Error('Only the coordinator can migrate worker execution');
+        const target = this.ledger.membership(action.taskId);
+        if (!target || target.projectId !== state.id || target.role !== 'worker') throw new Error('Target is not a worker in this project');
+        const execution = this.workerExecutionProfile(action.execution);
+        if (!this.host.migrateExecution) throw new Error('Execution migration is unavailable');
+        return this.host.migrateExecution({
+          taskId: action.taskId,
+          targetProfile: execution,
+          requestId: action.requestId,
+          actor: callerId,
+          ...(action.reason !== undefined ? { reason: action.reason } : {}),
+        });
+      }
       default: { const exhaustive: never = action; return exhaustive; }
     }
   }
@@ -855,10 +870,13 @@ Project policy: ${config.instructions}`;
     if (action.action !== 'rotate') throw new Error('Invalid rotation record');
     this.store.transaction(() => {
       const generation = Number(this.store.meta(`project-generation:${task.id}`) ?? 0) + 1;
-      this.store.setMeta(`project-archived-thread:${task.threadId}`, task.id);
+      if (task.threadId) {
+        this.store.setMeta(`project-archived-thread:${task.threadId}`, task.id);
+        this.store.setMeta(`project-archived-thread-backend:${task.threadId}`, task.threadBackend ?? 'codex');
+      }
       this.store.setMeta(`project-generation:${task.id}`, String(generation));
       this.store.setMeta(`project-rotation:${task.id}`, '');
-      task.threadId = null; task.turnId = null; task.lastHandledTurnId = null;
+      task.threadId = null; task.threadBackend = null; task.turnId = null; task.lastHandledTurnId = null;
       task.executionStatus = 'unbound'; task.status = 'pending';
       this.store.saveTask(task);
       const member = this.ledger.membership(task.id);

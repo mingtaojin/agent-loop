@@ -1,0 +1,1291 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import {
+  AgyAppServer,
+  type AgyOptions,
+  type AgyTitleRunInput,
+  type AgyTransport,
+  type AgyTransportFactory,
+  type AgyTransportHandlers,
+} from '../src/adapters/agy.js';
+import { AgyMcpBridge, type AgyMcpServerConfig } from '../src/adapters/agy-mcp.js';
+import { RejectedInputError, UncertainOperationError } from '../src/domain.js';
+import { InvalidExecutionProfileError } from '../src/execution.js';
+import type { ExecutionEvent } from '../src/execution-events.js';
+
+interface RecordedRpc {
+  connection: number;
+  id?: string | number;
+  method?: string;
+  params?: Record<string, unknown>;
+  result?: unknown;
+}
+
+interface FakeConfigOption {
+  id: string;
+  currentValue: string;
+  options: { value: string; name?: string }[];
+}
+
+interface FakeSession {
+  sessionId: string;
+  cwd: string;
+  systemPromptAppend: string;
+  mcpServers: AgyMcpServerConfig[];
+  currentModel: string;
+  currentThoughtLevel: string | null;
+  currentMode: string;
+  historyUpdates: Record<string, unknown>[];
+  closed: boolean;
+}
+
+interface ActivePromptControl {
+  rpcId: string | number;
+  sessionId: string;
+  prompt: unknown;
+  sendUpdate(update: Record<string, unknown>): void;
+  sendServerRequest(id: string | number, method: string, params: Record<string, unknown>): void;
+  complete(stopReason?: string): void;
+  fail(code: number, message: string): void;
+}
+
+interface FakeAcpHooks {
+  availableModels?: Record<string, string[] | null>;
+  initialModel?: string;
+  initialThoughtLevel?: string | null;
+  initialMode?: string;
+  rejectModelSet?: boolean;
+  silentIgnoreThoughtSet?: boolean;
+  resetOnAttach?: boolean;
+  onPrompt?: (control: ActivePromptControl, session: FakeSession, harness: FakeAcpHarness) => void | Promise<void>;
+  onClientResponse?: (
+    response: { id: string | number; result: unknown },
+    harness: FakeAcpHarness,
+  ) => void | Promise<void>;
+}
+
+const defaultModels: Record<string, string[] | null> = {
+  'gemini-4-carbon': ['low', 'medium', 'high'],
+  'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+  'claude-opus-5-5': ['low', 'medium', 'high'],
+  'gemini-pro-orchestrator': null,
+};
+
+class FakeAcpHarness {
+  readonly calls: RecordedRpc[] = [];
+  readonly clientResponses: { connection: number; id: string | number; result: unknown }[] = [];
+  readonly sessions = new Map<string, FakeSession>();
+  readonly activePrompts = new Map<string, ActivePromptControl>();
+  connections = 0;
+  private nextSessionSeq = 0;
+  private currentHandlers: AgyTransportHandlers | null = null;
+  private currentConnection = 0;
+  private hooks: FakeAcpHooks;
+
+  constructor(hooks: FakeAcpHooks = {}) {
+    this.hooks = hooks;
+  }
+
+  updateHooks(patch: Partial<FakeAcpHooks>): void {
+    this.hooks = { ...this.hooks, ...patch };
+  }
+
+  readonly transportFactory: AgyTransportFactory = async (handlers: AgyTransportHandlers): Promise<AgyTransport> => {
+    const connection = ++this.connections;
+    this.currentConnection = connection;
+    this.currentHandlers = handlers;
+    let closed = false;
+
+    return {
+      send: async line => {
+        if (closed) throw new Error('transport closed');
+        const message = JSON.parse(line) as {
+          id?: string | number;
+          method?: string;
+          params?: Record<string, unknown>;
+          result?: unknown;
+        };
+        this.calls.push({
+          connection,
+          ...(message.id !== undefined ? { id: message.id } : {}),
+          ...(message.method !== undefined ? { method: message.method } : {}),
+          ...(message.params !== undefined ? { params: message.params } : {}),
+          ...(message.result !== undefined ? { result: message.result } : {}),
+        });
+
+        if (message.method === undefined && message.id !== undefined) {
+          this.clientResponses.push({ connection, id: message.id, result: message.result });
+          await this.hooks.onClientResponse?.({ id: message.id, result: message.result }, this);
+          return;
+        }
+
+        if (message.method === undefined) return;
+        queueMicrotask(() => {
+          if (closed || this.currentConnection !== connection) return;
+          void this.handleClientMessage(connection, handlers, message.id, message.method!, message.params ?? {});
+        });
+      },
+      close: async () => {
+        closed = true;
+        if (this.currentConnection === connection) {
+          this.currentHandlers = null;
+        }
+      },
+    };
+  };
+
+  disconnect(reason = 'simulated ACP connection drop'): void {
+    const handlers = this.currentHandlers;
+    this.currentHandlers = null;
+    handlers?.error(new Error(reason));
+  }
+
+  emitSessionUpdate(sessionId: string, update: Record<string, unknown>): void {
+    this.currentHandlers?.message(JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId, update },
+    }));
+  }
+
+  emitServerRequest(id: string | number, method: string, params: Record<string, unknown>): void {
+    this.currentHandlers?.message(JSON.stringify({
+      jsonrpc: '2.0',
+      id,
+      method,
+      params,
+    }));
+  }
+
+  private buildConfigOptions(session: FakeSession): FakeConfigOption[] {
+    const catalog = this.hooks.availableModels ?? defaultModels;
+    const options: FakeConfigOption[] = [
+      {
+        id: 'model',
+        currentValue: session.currentModel,
+        options: Object.keys(catalog).map(value => ({ value })),
+      },
+    ];
+    const efforts = catalog[session.currentModel];
+    if (efforts && efforts.length > 0) {
+      const currentThought = session.currentThoughtLevel && efforts.includes(session.currentThoughtLevel)
+        ? session.currentThoughtLevel
+        : efforts[0]!;
+      options.push({
+        id: 'thought_level',
+        currentValue: currentThought,
+        options: efforts.map(value => ({ value })),
+      });
+    }
+    return options;
+  }
+
+  private async handleClientMessage(
+    connection: number,
+    handlers: AgyTransportHandlers,
+    id: string | number | undefined,
+    method: string,
+    params: Record<string, unknown>,
+  ): Promise<void> {
+    const reply = (result: unknown) => {
+      if (this.currentConnection !== connection || id === undefined) return;
+      handlers.message(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    };
+    const fail = (code: number, message: string) => {
+      if (this.currentConnection !== connection || id === undefined) return;
+      handlers.message(JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } }));
+    };
+
+    switch (method) {
+      case 'initialize': {
+        reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
+        return;
+      }
+      case 'session/new': {
+        const sessionId = `agy-session-${++this.nextSessionSeq}`;
+        const meta = params._meta as { antigravity?: { systemPrompt?: { append?: string } } } | undefined;
+        const session: FakeSession = {
+          sessionId,
+          cwd: String(params.cwd ?? ''),
+          systemPromptAppend: meta?.antigravity?.systemPrompt?.append ?? '',
+          mcpServers: (params.mcpServers as AgyMcpServerConfig[] | undefined) ?? [],
+          currentModel: this.hooks.initialModel ?? 'gemini-4-carbon',
+          currentThoughtLevel: this.hooks.initialThoughtLevel === undefined ? 'low' : this.hooks.initialThoughtLevel,
+          currentMode: this.hooks.initialMode ?? 'default',
+          historyUpdates: [],
+          closed: false,
+        };
+        this.sessions.set(sessionId, session);
+        reply({ sessionId, configOptions: this.buildConfigOptions(session) });
+        return;
+      }
+      case 'session/load':
+      case 'session/resume': {
+        const sessionId = String(params.sessionId ?? '');
+        const meta = params._meta as { antigravity?: { systemPrompt?: { append?: string } } } | undefined;
+        let session = this.sessions.get(sessionId);
+        if (!session) {
+          session = {
+            sessionId,
+            cwd: String(params.cwd ?? ''),
+            systemPromptAppend: '',
+            mcpServers: [],
+            currentModel: this.hooks.initialModel ?? 'gemini-4-carbon',
+            currentThoughtLevel: this.hooks.initialThoughtLevel === undefined ? 'low' : this.hooks.initialThoughtLevel,
+            currentMode: this.hooks.initialMode ?? 'default',
+            historyUpdates: [],
+            closed: false,
+          };
+          this.sessions.set(sessionId, session);
+        }
+        session.cwd = String(params.cwd ?? session.cwd);
+        session.systemPromptAppend = meta?.antigravity?.systemPrompt?.append ?? '';
+        session.mcpServers = (params.mcpServers as AgyMcpServerConfig[] | undefined) ?? [];
+        session.closed = false;
+
+        if (this.hooks.resetOnAttach !== false) {
+          session.currentModel = this.hooks.initialModel ?? 'gemini-4-carbon';
+          session.currentThoughtLevel = this.hooks.initialThoughtLevel === undefined ? 'low' : this.hooks.initialThoughtLevel;
+          session.currentMode = this.hooks.initialMode ?? 'default';
+        }
+
+        if (method === 'session/load') {
+          for (const update of session.historyUpdates) {
+            handlers.message(JSON.stringify({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: { sessionId, update },
+            }));
+          }
+        }
+        reply({ configOptions: this.buildConfigOptions(session) });
+        return;
+      }
+      case 'session/set_config_option': {
+        const sessionId = String(params.sessionId ?? '');
+        const session = this.sessions.get(sessionId);
+        if (!session) {
+          fail(-32002, 'Session not found');
+          return;
+        }
+        const configId = String(params.configId ?? '');
+        const value = String(params.value ?? '');
+        if (configId === 'model') {
+          if (this.hooks.rejectModelSet) {
+            fail(-32602, `Model ${value} rejected`);
+            return;
+          }
+          session.currentModel = value;
+          const catalog = this.hooks.availableModels ?? defaultModels;
+          const efforts = catalog[value];
+          session.currentThoughtLevel = efforts && efforts.length > 0 ? efforts[0]! : null;
+        } else if (configId === 'thought_level') {
+          if (!this.hooks.silentIgnoreThoughtSet) {
+            session.currentThoughtLevel = value;
+          }
+        }
+        reply({ configOptions: this.buildConfigOptions(session) });
+        return;
+      }
+      case 'session/set_mode': {
+        const sessionId = String(params.sessionId ?? '');
+        const session = this.sessions.get(sessionId);
+        if (!session) {
+          fail(-32002, 'Session not found');
+          return;
+        }
+        session.currentMode = String(params.modeId ?? '');
+        reply({});
+        return;
+      }
+      case 'session/close': {
+        const sessionId = String(params.sessionId ?? '');
+        const session = this.sessions.get(sessionId);
+        if (session) session.closed = true;
+        reply({});
+        return;
+      }
+      case 'session/cancel': {
+        const sessionId = String(params.sessionId ?? '');
+        const active = this.activePrompts.get(sessionId);
+        if (active) active.complete('cancelled');
+        return;
+      }
+      case 'session/prompt': {
+        const sessionId = String(params.sessionId ?? '');
+        const session = this.sessions.get(sessionId);
+        if (!session || session.closed) {
+          fail(-32002, 'Session not found');
+          return;
+        }
+        if (id === undefined) return;
+        const control: ActivePromptControl = {
+          rpcId: id,
+          sessionId,
+          prompt: params.prompt,
+          sendUpdate: update => {
+            if (this.currentConnection !== connection) return;
+            handlers.message(JSON.stringify({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: { sessionId, update },
+            }));
+          },
+          sendServerRequest: (reqId, reqMethod, reqParams) => {
+            if (this.currentConnection !== connection) return;
+            handlers.message(JSON.stringify({
+              jsonrpc: '2.0',
+              id: reqId,
+              method: reqMethod,
+              params: reqParams,
+            }));
+          },
+          complete: (stopReason = 'end_turn') => {
+            if (this.activePrompts.get(sessionId) === control) {
+              this.activePrompts.delete(sessionId);
+            }
+            reply({ stopReason });
+          },
+          fail: (code, message) => {
+            if (this.activePrompts.get(sessionId) === control) {
+              this.activePrompts.delete(sessionId);
+            }
+            fail(code, message);
+          },
+        };
+        this.activePrompts.set(sessionId, control);
+        if (this.hooks.onPrompt) {
+          await this.hooks.onPrompt(control, session, this);
+        } else {
+          control.sendUpdate({
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'OK' },
+          });
+          control.complete('end_turn');
+        }
+        return;
+      }
+      default: {
+        fail(-32601, `Method not found: ${method}`);
+      }
+    }
+  }
+}
+
+async function createServer(
+  t: TestContext,
+  harness: FakeAcpHarness,
+  overrides: Partial<AgyOptions> = {},
+  deps: { titleRunner?: (input: AgyTitleRunInput) => Promise<string>; mcpBridge?: AgyMcpBridge } = {},
+) {
+  const anchorCwd = await mkdtemp(join(tmpdir(), 'agent-loop-agy-adapter-'));
+  const server = new AgyAppServer(
+    {
+      anchorCwd,
+      requestTimeoutMs: 500,
+      promptAckDelayMs: 5,
+      permissionMode: 'default',
+      ...overrides,
+    },
+    {
+      transportFactory: harness.transportFactory,
+      titleRunner: deps.titleRunner ?? (async ({ text }) => text.slice(0, 24)),
+      ...(deps.mcpBridge ? { mcpBridge: deps.mcpBridge } : {}),
+    },
+  );
+  t.after(async () => {
+    await server.close();
+    await rm(anchorCwd, { recursive: true, force: true });
+  });
+  return { server, anchorCwd };
+}
+
+async function postMcp(
+  url: string,
+  body: unknown,
+  headers: Record<string, string> = {},
+): Promise<{ status: number; json: Record<string, unknown> }> {
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: JSON.stringify(body),
+  });
+  const text = await response.text();
+  return { status: response.status, json: text ? (JSON.parse(text) as Record<string, unknown>) : {} };
+}
+
+async function waitFor(check: () => boolean, timeoutMs = 1500): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return;
+    await delay(5);
+  }
+  assert.fail(`Condition not satisfied within ${timeoutMs}ms`);
+}
+
+test('ACP handshake, session/new metadata & MCP config, ordered config application, and live profile rejection cleanup', async t => {
+  const harness = new FakeAcpHarness({
+    availableModels: {
+      'gemini-4-carbon': ['low', 'medium'],
+      'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+      'gemini-pro-orchestrator': null,
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness, { permissionMode: 'accept-edits' });
+
+  const sessionId = await server.createThread({
+    taskId: 'task-1',
+    cwd: anchorCwd,
+    instructions: 'Follow strict coordinator contract.',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'xhigh',
+  });
+
+  const initCall = harness.calls.find(call => call.method === 'initialize');
+  assert.ok(initCall);
+  assert.equal(initCall.params?.protocolVersion, 1);
+  const capabilities = initCall.params?.clientCapabilities as Record<string, unknown>;
+  assert.deepEqual(capabilities.elicitation, { form: {} });
+
+  const newCall = harness.calls.find(call => call.method === 'session/new');
+  assert.ok(newCall);
+  const meta = newCall.params?._meta as { antigravity?: { systemPrompt?: { append?: string } } };
+  assert.equal(meta?.antigravity?.systemPrompt?.append, 'Follow strict coordinator contract.');
+  const mcpServers = newCall.params?.mcpServers as AgyMcpServerConfig[];
+  assert.equal(mcpServers.length, 1);
+  assert.equal(mcpServers[0]?.name, server.mcpBridge.serverName);
+  assert.match(mcpServers[0]?.url ?? '', /^http:\/\/127\.0\.0\.1:\d+\/mcp\/[a-f0-9]+$/);
+  assert.match(mcpServers[0]?.headers[0]?.value ?? '', /^Bearer [a-f0-9]+$/);
+
+  const methodOrder = harness.calls
+    .filter(call => ['session/new', 'session/set_config_option', 'session/set_mode'].includes(call.method ?? ''))
+    .map(call => call.method === 'session/set_config_option' ? `${call.method}:${call.params?.configId}=${call.params?.value}` : `${call.method}:${call.params?.modeId ?? ''}`);
+  assert.deepEqual(methodOrder, [
+    'session/new:',
+    'session/set_config_option:model=gemini-4-neon',
+    'session/set_config_option:thought_level=xhigh',
+    'session/set_mode:accept-edits',
+  ]);
+
+  const created = harness.sessions.get(sessionId);
+  assert.equal(created?.currentModel, 'gemini-4-neon');
+  assert.equal(created?.currentThoughtLevel, 'xhigh');
+  assert.equal(created?.currentMode, 'accept-edits');
+
+  await assert.rejects(
+    server.createThread({
+      taskId: 'task-bad-model',
+      cwd: anchorCwd,
+      instructions: 'invalid',
+      model: 'claude-opus-5-5',
+      reasoningEffort: 'high',
+    }),
+    InvalidExecutionProfileError,
+  );
+  const badModelSession = harness.sessions.get('agy-session-2');
+  assert.equal(badModelSession?.closed, true, 'rejected model session must be closed');
+  const revokedModelMcp = badModelSession?.mcpServers[0];
+  assert.ok(revokedModelMcp);
+  const revokedRes = await postMcp(
+    revokedModelMcp.url,
+    { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+    { Authorization: revokedModelMcp.headers[0]!.value },
+  );
+  assert.equal(revokedRes.status, 403, 'rejected session MCP token must be revoked');
+
+  await assert.rejects(
+    server.createThread({
+      taskId: 'task-bad-effort',
+      cwd: anchorCwd,
+      instructions: 'invalid effort',
+      model: 'gemini-4-carbon',
+      reasoningEffort: 'high',
+    }),
+    InvalidExecutionProfileError,
+  );
+  assert.equal(harness.sessions.get('agy-session-3')?.closed, true, 'rejected effort session must be closed');
+
+  harness.updateHooks({ silentIgnoreThoughtSet: true });
+  await assert.rejects(
+    server.createThread({
+      taskId: 'task-silent-ignore',
+      cwd: anchorCwd,
+      instructions: 'silent fail',
+      model: 'gemini-4-neon',
+      reasoningEffort: 'xhigh',
+    }),
+    InvalidExecutionProfileError,
+  );
+  assert.equal(harness.sessions.get('agy-session-4')?.closed, true);
+});
+
+test('session/load and session/resume reset trap guard re-applies systemPrompt, fresh MCP, model, thought_level, and mode before prompt', async t => {
+  const promptObservedStates: {
+    model: string;
+    thought: string | null;
+    mode: string;
+    promptAppend: string;
+    mcpUrl: string;
+  }[] = [];
+
+  const harness = new FakeAcpHarness({
+    resetOnAttach: true,
+    initialModel: 'gemini-4-carbon',
+    initialThoughtLevel: 'low',
+    initialMode: 'default',
+    onPrompt: (control, session) => {
+      promptObservedStates.push({
+        model: session.currentModel,
+        thought: session.currentThoughtLevel,
+        mode: session.currentMode,
+        promptAppend: session.systemPromptAppend,
+        mcpUrl: session.mcpServers[0]?.url ?? '',
+      });
+      control.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } });
+      control.complete('end_turn');
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness, { permissionMode: 'accept-edits' });
+
+  const sessionId = await server.createThread({
+    taskId: 'task-reset-guard',
+    cwd: anchorCwd,
+    instructions: 'Locked worker contract v1',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'xhigh',
+  });
+  const initialMcpUrl = harness.sessions.get(sessionId)?.mcpServers[0]?.url;
+  assert.ok(initialMcpUrl);
+
+  harness.disconnect('connection dropped before load');
+  await server.recover();
+  const callsBeforeLoad = harness.calls.length;
+  await server.inspect(sessionId, 'Locked worker contract v1', 'gemini-4-neon', 'xhigh', 'task-reset-guard');
+
+  const loadCalls = harness.calls.slice(callsBeforeLoad);
+  const loadSeq = loadCalls
+    .filter(call => ['session/load', 'session/set_config_option', 'session/set_mode'].includes(call.method ?? ''))
+    .map(call => call.method === 'session/set_config_option' ? `${call.method}:${call.params?.configId}=${call.params?.value}` : `${call.method}:${call.params?.modeId ?? ''}`);
+  assert.deepEqual(loadSeq, [
+    'session/load:',
+    'session/set_config_option:model=gemini-4-neon',
+    'session/set_config_option:thought_level=xhigh',
+    'session/set_mode:accept-edits',
+  ]);
+  const afterLoadSession = harness.sessions.get(sessionId)!;
+  assert.equal(afterLoadSession.systemPromptAppend, 'Locked worker contract v1');
+  assert.notEqual(afterLoadSession.mcpServers[0]?.url, initialMcpUrl, 'session/load must issue a fresh MCP session token');
+
+  await server.startTurn({
+    threadId: sessionId,
+    deliveryId: 'after-load-turn',
+    input: [{ kind: 'text', text: 'Verify after load' }],
+  });
+  await waitFor(() => promptObservedStates.length === 1);
+  assert.equal(promptObservedStates[0]?.model, 'gemini-4-neon');
+  assert.equal(promptObservedStates[0]?.thought, 'xhigh');
+  assert.equal(promptObservedStates[0]?.mode, 'accept-edits');
+  assert.equal(promptObservedStates[0]?.promptAppend, 'Locked worker contract v1');
+  assert.equal(promptObservedStates[0]?.mcpUrl, afterLoadSession.mcpServers[0]?.url);
+
+  harness.disconnect('connection dropped before resume');
+  await server.recover();
+  const callsBeforeResume = harness.calls.length;
+  await server.startTurn({
+    threadId: sessionId,
+    deliveryId: 'after-resume-turn',
+    input: [{ kind: 'text', text: 'Verify after resume' }],
+  });
+  await waitFor(() => promptObservedStates.length === 2);
+
+  const resumeCalls = harness.calls.slice(callsBeforeResume);
+  const resumeSeq = resumeCalls
+    .filter(call => ['session/resume', 'session/set_config_option', 'session/set_mode', 'session/prompt'].includes(call.method ?? ''))
+    .map(call => call.method === 'session/set_config_option' ? `${call.method}:${call.params?.configId}=${call.params?.value}` : `${call.method}:${call.params?.modeId ?? ''}`);
+  assert.deepEqual(resumeSeq, [
+    'session/resume:',
+    'session/set_config_option:model=gemini-4-neon',
+    'session/set_config_option:thought_level=xhigh',
+    'session/set_mode:accept-edits',
+    'session/prompt:',
+  ]);
+  assert.equal(promptObservedStates[1]?.model, 'gemini-4-neon');
+  assert.equal(promptObservedStates[1]?.thought, 'xhigh');
+  assert.equal(promptObservedStates[1]?.mode, 'accept-edits');
+  assert.equal(promptObservedStates[1]?.promptAppend, 'Locked worker contract v1');
+  assert.notEqual(promptObservedStates[1]?.mcpUrl, promptObservedStates[0]?.mcpUrl, 'session/resume must issue fresh MCP token');
+});
+
+test('per-session worker crash (-32002 Session not found) isolates S1 without disturbing sibling S2 and reloads S1 cleanly', async t => {
+  const pending = new Map<string, ActivePromptControl>();
+  const harness = new FakeAcpHarness({
+    onPrompt: control => {
+      pending.set(control.sessionId, control);
+      control.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `started ${control.sessionId}` } });
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness);
+  const events: ExecutionEvent[] = [];
+  server.setEventHandler(event => events.push(event));
+  server.setProjectHandler(async req => ({ ok: true, threadId: req.threadId }));
+
+  const s1 = await server.createThread({ taskId: 'task-s1', cwd: anchorCwd, instructions: 'S1', model: 'gemini-4-neon', reasoningEffort: 'high' });
+  const s2 = await server.createThread({ taskId: 'task-s2', cwd: anchorCwd, instructions: 'S2', model: 'claude-opus-5-5', reasoningEffort: 'medium' });
+  const s1McpBefore = harness.sessions.get(s1)!.mcpServers[0]!;
+  const s2Mcp = harness.sessions.get(s2)!.mcpServers[0]!;
+  const connectionsBeforeCrash = harness.connections;
+
+  const s1Turn = await server.startTurn({ threadId: s1, deliveryId: 's1-turn-1', input: [{ kind: 'text', text: 'Work S1' }] });
+  const s2Turn = await server.startTurn({ threadId: s2, deliveryId: 's2-turn-1', input: [{ kind: 'text', text: 'Work S2' }] });
+  await waitFor(() => pending.has(s1) && pending.has(s2));
+
+  pending.get(s1)!.fail(-32002, 'Session not found');
+  await waitFor(() => events.some(event => event.threadId === s1 && event.kind === 'turn_end'));
+
+  assert.equal(harness.connections, connectionsBeforeCrash, 'router connection must stay alive');
+  assert.ok(events.some(event => event.threadId === s1 && event.kind === 'error' && event.text.includes('Session not found')));
+  assert.equal(await server.executionUse(s1), 'unknown', 'crashed S1 must be unloaded');
+  assert.equal(await server.executionUse(s2), 'busy', 'sibling S2 must remain active');
+
+  const s1OldMcpRes = await postMcp(
+    s1McpBefore.url,
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'send_group_message', arguments: { requestId: 'r1', text: 'hi' } } },
+    { Authorization: s1McpBefore.headers[0]!.value },
+  );
+  assert.equal(s1OldMcpRes.status, 403);
+
+  const s2McpRes = await postMcp(
+    s2Mcp.url,
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'send_group_message', arguments: { requestId: 'r2', text: 'still alive' } } },
+    { Authorization: s2Mcp.headers[0]!.value },
+  );
+  assert.equal(s2McpRes.status, 200);
+  const s2McpResult = s2McpRes.json.result as { isError: boolean };
+  assert.equal(s2McpResult.isError, false);
+
+  pending.get(s2)!.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' complete' } });
+  pending.get(s2)!.complete('end_turn');
+  await waitFor(() => events.some(event => event.threadId === s2 && event.turnId === s2Turn && event.kind === 'turn_end'));
+  const s2Snap = await server.inspect(s2);
+  assert.equal(s2Snap.status, 'completed');
+  assert.ok(s2Snap.outputs.some(out => out.text.includes('started agy-session-2 complete')));
+
+  harness.sessions.get(s1)!.historyUpdates = [
+    { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '[agent-loop-delivery:s1-turn-1]\nWork S1' } },
+    { sessionUpdate: 'tool_call', toolCallId: 'crashed-tool', kind: 'execute', status: 'failed', title: 'bash' },
+  ];
+  const reloadedS1 = await server.inspect(s1);
+  assert.equal(reloadedS1.status, 'interrupted');
+  assert.ok(reloadedS1.seenInputIds.includes('s1-turn-1'));
+  assert.equal(harness.sessions.get(s1)!.currentModel, 'gemini-4-neon');
+  assert.equal(harness.sessions.get(s1)!.currentThoughtLevel, 'high');
+  assert.notEqual(s1Turn, '');
+
+  pending.delete(s1);
+  const s1Turn2 = await server.startTurn({ threadId: s1, deliveryId: 's1-turn-2', input: [{ kind: 'text', text: 'Retry S1' }] });
+  await waitFor(() => pending.has(s1));
+  pending.get(s1)!.complete('end_turn');
+  await waitFor(() => events.some(event => event.threadId === s1 && event.turnId === s1Turn2 && event.kind === 'turn_end'));
+  assert.equal((await server.inspect(s1)).status, 'completed');
+});
+
+test('native permission approval lifecycle: own nonce MCP auto-approved, impersonated MCP & run_command gated, confirm/reject/duplicate/uncertain boundaries', async t => {
+  let activeControl: ActivePromptControl | null = null;
+  let responseMode: 'confirm' | 'timeout' | 'disconnect' = 'confirm';
+
+  const harness = new FakeAcpHarness({
+    onPrompt: control => {
+      activeControl = control;
+      control.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'planning' } });
+    },
+    onClientResponse: async (response, h) => {
+      if (response.id === 'perm-own-mcp') return;
+      if (responseMode === 'confirm' && activeControl) {
+        activeControl.sendUpdate({
+          sessionUpdate: 'tool_call_update',
+          toolCallId: `tool-${String(response.id)}`,
+          status: 'completed',
+          title: 'done',
+        });
+      } else if (responseMode === 'disconnect') {
+        h.disconnect('connection dropped waiting for approval confirmation');
+      }
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness, { requestTimeoutMs: 80 });
+
+  const sessionId = await server.createThread({
+    taskId: 'task-approval',
+    cwd: anchorCwd,
+    instructions: 'Approval test',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'low',
+  });
+  await server.startTurn({ threadId: sessionId, deliveryId: 'appr-1', input: [{ kind: 'text', text: 'Run tools' }] });
+  await waitFor(() => activeControl !== null);
+
+  const ownToolName = `mcp_${server.mcpBridge.serverName}_send_group_message`;
+  activeControl!.sendServerRequest('perm-own-mcp', 'session/request_permission', {
+    sessionId,
+    toolCall: { toolCallId: 'tc-own', name: ownToolName, kind: 'other', title: ownToolName },
+    options: [
+      { optionId: 'allow-1', kind: 'allow_once', name: 'Allow once' },
+      { optionId: 'reject-1', kind: 'reject_once', name: 'Reject once' },
+    ],
+  });
+  await waitFor(() => harness.clientResponses.some(r => r.id === 'perm-own-mcp'));
+  assert.deepEqual(
+    harness.clientResponses.find(r => r.id === 'perm-own-mcp')?.result,
+    { outcome: { outcome: 'selected', optionId: 'allow-1' } },
+  );
+  assert.equal((await server.inspect(sessionId)).requests.length, 0);
+
+  activeControl!.sendServerRequest('perm-fake-mcp', 'session/request_permission', {
+    sessionId,
+    toolCall: { toolCallId: 'tc-fake', name: 'mcp_agent_loop_send_group_message', kind: 'other', title: 'impersonator' },
+    options: [
+      { optionId: 'allow-fake', kind: 'allow_once' },
+      { optionId: 'reject-fake', kind: 'reject_once' },
+    ],
+  });
+  const fakeReq = (await server.inspect(sessionId)).requests.find(r => r.prompt.includes('mcp_agent_loop_send_group_message'));
+  assert.ok(fakeReq);
+  assert.equal(fakeReq.kind, 'approval');
+  assert.equal(harness.clientResponses.some(r => r.id === 'perm-fake-mcp'), false);
+
+  responseMode = 'confirm';
+  assert.equal(await server.respondApproval({ request: fakeReq, decision: 'reject' }), 'confirmed');
+  assert.deepEqual(
+    harness.clientResponses.find(r => r.id === 'perm-fake-mcp')?.result,
+    { outcome: { outcome: 'selected', optionId: 'reject-fake' } },
+  );
+  await assert.rejects(server.respondApproval({ request: fakeReq, decision: 'reject' }), RejectedInputError);
+
+  activeControl!.sendServerRequest('perm-cmd-1', 'session/request_permission', {
+    sessionId,
+    toolCall: { toolCallId: 'tc-cmd-1', name: 'run_command', kind: 'execute', title: 'echo hello' },
+    options: [
+      { optionId: 'allow-cmd', kind: 'allow_once' },
+      { optionId: 'reject-cmd', kind: 'reject_once' },
+    ],
+  });
+  const cmdReq = (await server.inspect(sessionId)).requests.find(r => r.prompt.includes('run_command'));
+  assert.ok(cmdReq);
+  assert.equal(cmdReq.kind, 'approval');
+  assert.equal(await server.respondApproval({ request: cmdReq, decision: 'approve' }), 'confirmed');
+  assert.deepEqual(
+    harness.clientResponses.find(r => r.id === 'perm-cmd-1')?.result,
+    { outcome: { outcome: 'selected', optionId: 'allow-cmd' } },
+  );
+
+  responseMode = 'timeout';
+  activeControl!.sendServerRequest('perm-timeout', 'session/request_permission', {
+    sessionId,
+    toolCall: { toolCallId: 'tc-timeout', name: 'run_command', kind: 'execute', title: 'sleep 1' },
+    options: [
+      { optionId: 'allow-t', kind: 'allow_once' },
+      { optionId: 'reject-t', kind: 'reject_once' },
+    ],
+  });
+  const timeoutReq = (await server.inspect(sessionId)).requests.find(r => r.prompt.includes('sleep 1'));
+  assert.ok(timeoutReq);
+  const pendingApproval = server.respondApproval({ request: timeoutReq, decision: 'approve' });
+  await assert.rejects(server.respondApproval({ request: timeoutReq, decision: 'approve' }), RejectedInputError);
+  assert.equal(await pendingApproval, 'uncertain');
+
+  responseMode = 'disconnect';
+  activeControl!.sendServerRequest('perm-drop', 'session/request_permission', {
+    sessionId,
+    toolCall: { toolCallId: 'tc-drop', name: 'run_command', kind: 'execute', title: 'echo drop' },
+    options: [
+      { optionId: 'allow-d', kind: 'allow_once' },
+      { optionId: 'reject-d', kind: 'reject_once' },
+    ],
+  });
+  const dropReq = (await server.inspect(sessionId)).requests.find(r => r.prompt.includes('echo drop'));
+  assert.ok(dropReq);
+  assert.equal(await server.respondApproval({ request: dropReq, decision: 'approve' }), 'uncertain');
+});
+
+test('interactive multi-question (elicitation/create): single-select, multi-select, write-in, Codex answers format, and malformed input rejection', async t => {
+  let activeControl: ActivePromptControl | null = null;
+  const harness = new FakeAcpHarness({
+    onPrompt: control => {
+      activeControl = control;
+      control.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'asking' } });
+    },
+    onClientResponse: () => {
+      activeControl?.sendUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: ' received answers' },
+      });
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness);
+  const sessionId = await server.createThread({
+    taskId: 'task-elic',
+    cwd: anchorCwd,
+    instructions: 'Questions',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'low',
+  });
+  await server.startTurn({ threadId: sessionId, deliveryId: 'q-turn-1', input: [{ kind: 'text', text: 'Ask me' }] });
+  await waitFor(() => activeControl !== null);
+
+  const multiSchema = {
+    type: 'object',
+    properties: {
+      env: {
+        type: 'string',
+        title: 'Target environment',
+        oneOf: [
+          { const: 'staging', title: 'Staging' },
+          { const: 'prod', title: 'Production' },
+        ],
+      },
+      env_other: { type: 'string', title: 'Other environment' },
+      checks: {
+        type: 'array',
+        title: 'Verification checks',
+        items: {
+          type: 'string',
+          anyOf: [
+            { const: 'unit', title: 'Unit Tests' },
+            { const: 'e2e', title: 'E2E Suite' },
+          ],
+        },
+      },
+      checks_other: { type: 'string', title: 'Other checks' },
+      notes: { type: 'string', title: 'Additional notes' },
+    },
+    required: ['env', 'checks', 'notes'],
+  };
+
+  activeControl!.sendServerRequest('elic-1', 'elicitation/create', {
+    sessionId,
+    toolCallId: 'tc-elic-1',
+    mode: 'form',
+    message: 'Confirm rollout plan',
+    requestedSchema: multiSchema,
+  });
+  const req1 = (await server.inspect(sessionId)).requests[0];
+  assert.ok(req1);
+  assert.equal(req1.kind, 'question');
+  assert.match(req1.prompt, /Target environment/);
+  assert.match(req1.prompt, /Verification checks \(multi-select\)/);
+
+  await assert.rejects(server.reply({ request: req1, text: '   ' }), RejectedInputError);
+  await assert.rejects(server.reply({ request: req1, text: 'not-json' }), RejectedInputError);
+  await assert.rejects(server.reply({ request: req1, text: JSON.stringify({ env: 'staging' }) }), RejectedInputError);
+  await assert.rejects(
+    server.reply({ request: req1, text: JSON.stringify({ env: 'staging', checks: ['unit'], notes: 'ok', forged: 'x' }) }),
+    RejectedInputError,
+  );
+  await assert.rejects(
+    server.reply({ request: req1, text: JSON.stringify({ env: ['staging', 'prod'], checks: ['unit'], notes: 'ok' }) }),
+    RejectedInputError,
+  );
+
+  await server.reply({
+    request: req1,
+    text: JSON.stringify({
+      env: 'Staging',
+      checks: ['Unit Tests', 'canary-smoke'],
+      notes: 'Ship after smoke pass',
+    }),
+  });
+  assert.deepEqual(harness.clientResponses.find(r => r.id === 'elic-1')?.result, {
+    action: 'accept',
+    content: {
+      env: 'staging',
+      env_other: '',
+      checks: ['unit'],
+      checks_other: 'canary-smoke',
+      notes: 'Ship after smoke pass',
+    },
+  });
+
+  activeControl!.sendServerRequest('elic-2', 'elicitation/create', {
+    sessionId,
+    toolCallId: 'tc-elic-2',
+    mode: 'form',
+    message: 'Second prompt',
+    requestedSchema: multiSchema,
+  });
+  const req2 = (await server.inspect(sessionId)).requests[0];
+  assert.ok(req2);
+
+  await assert.rejects(
+    server.reply({ request: req2, text: JSON.stringify({ answers: { env: { answers: ['staging'] } } }) }),
+    RejectedInputError,
+  );
+  await server.reply({
+    request: req2,
+    text: JSON.stringify({
+      answers: {
+        env: { answers: ['preview-cluster'] },
+        checks: { answers: ['unit', 'e2e'] },
+        notes: { answers: ['Looks good'] },
+      },
+    }),
+  });
+  assert.deepEqual(harness.clientResponses.find(r => r.id === 'elic-2')?.result, {
+    action: 'accept',
+    content: {
+      env_other: 'preview-cluster',
+      checks: ['unit', 'e2e'],
+      checks_other: '',
+      notes: 'Looks good',
+    },
+  });
+
+  activeControl!.sendServerRequest('elic-3', 'elicitation/create', {
+    sessionId,
+    toolCallId: 'tc-elic-3',
+    mode: 'form',
+    requestedSchema: {
+      type: 'object',
+      properties: {
+        color: { type: 'string', title: 'Color', enum: ['red', 'blue'] },
+      },
+    },
+  });
+  const req3 = (await server.inspect(sessionId)).requests[0];
+  assert.ok(req3);
+  await assert.rejects(server.reply({ request: req3, text: 'green' }), RejectedInputError);
+  await server.reply({ request: req3, text: 'blue' });
+  assert.deepEqual(harness.clientResponses.find(r => r.id === 'elic-3')?.result, {
+    action: 'accept',
+    content: { color: 'blue' },
+  });
+  activeControl!.complete('end_turn');
+});
+
+test('loopback AgyMcpBridge security fencing: token-derived identity, active/ended turn, stale epoch, and HTTP 403 auth checks', async t => {
+  const pending = new Map<string, ActivePromptControl>();
+  const harness = new FakeAcpHarness({
+    onPrompt: control => {
+      pending.set(control.sessionId, control);
+      control.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'running' } });
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness);
+
+  const projectCalls: { threadId: string; turnId: string; connectionEpoch: string; tool: string; args: unknown }[] = [];
+  server.setProjectHandler(async req => {
+    projectCalls.push({
+      threadId: req.threadId,
+      turnId: req.turnId,
+      connectionEpoch: req.connectionEpoch,
+      tool: req.call.tool,
+      args: req.call.arguments,
+    });
+    return { accepted: true, callerThreadId: req.threadId, turnId: req.turnId };
+  });
+  server.setWorkspaceHandler(async req => ({
+    kind: 'project',
+    id: 'ws-1',
+    workspace: anchorCwd,
+    project: {
+      kind: 'project',
+      id: 'projectId' in req ? req.projectId : 'repo-proj',
+      name: 'Demo',
+      entryPath: anchorCwd,
+      canonicalPath: anchorCwd,
+    },
+  }));
+
+  const s1 = await server.createThread({ taskId: 'task-alpha', cwd: anchorCwd, instructions: 'A', model: 'gemini-4-carbon', reasoningEffort: 'low' });
+  const s2 = await server.createThread({ taskId: 'task-beta', cwd: anchorCwd, instructions: 'B', model: 'gemini-4-carbon', reasoningEffort: 'low' });
+  const mcp1 = harness.sessions.get(s1)!.mcpServers[0]!;
+  const mcp2 = harness.sessions.get(s2)!.mcpServers[0]!;
+  const token1 = mcp1.url.split('/mcp/')[1]!;
+  const token2 = mcp2.url.split('/mcp/')[1]!;
+  const baseUrl = mcp1.url.slice(0, mcp1.url.indexOf('/mcp/'));
+
+  const turn1 = await server.startTurn({ threadId: s1, deliveryId: 'mcp-turn-1', input: [{ kind: 'text', text: 'Run' }] });
+  await waitFor(() => pending.has(s1));
+
+  assert.equal((await postMcp(`${baseUrl}/mcp/`, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status, 403);
+  assert.equal(
+    (await postMcp(`${baseUrl}/mcp/forged-token`, { jsonrpc: '2.0', id: 2, method: 'tools/list' }, { Authorization: 'Bearer forged-token' })).status,
+    403,
+  );
+  assert.equal(
+    (await postMcp(mcp1.url, { jsonrpc: '2.0', id: 3, method: 'tools/list' }, { Authorization: `Bearer ${token2}` })).status,
+    403,
+    'mismatched Bearer vs path token must return HTTP 403',
+  );
+  assert.equal(
+    (await postMcp(`${baseUrl}/mcp/${token2}`, { jsonrpc: '2.0', id: 4, method: 'tools/list' }, { Authorization: `Bearer ${token1}` })).status,
+    403,
+  );
+
+  const okRes = await postMcp(
+    mcp1.url,
+    {
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'send_group_message', arguments: { requestId: 'msg-1', text: 'Hello from S1' } },
+    },
+    { Authorization: `Bearer ${token1}` },
+  );
+  assert.equal(okRes.status, 200);
+  const okPayload = okRes.json.result as { isError: boolean; content: { text: string }[] };
+  assert.equal(okPayload.isError, false);
+  const parsedValue = JSON.parse(okPayload.content[0]!.text) as { accepted: boolean; callerThreadId: string; turnId: string };
+  assert.equal(parsedValue.accepted, true);
+  assert.equal(parsedValue.callerThreadId, s1);
+  assert.equal(parsedValue.turnId, turn1);
+
+  const forgedRes = await postMcp(
+    mcp1.url,
+    {
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: {
+        name: 'send_group_message',
+        arguments: { requestId: 'msg-forged', text: 'Spoof', taskId: 'task-beta', threadId: s2 },
+      },
+    },
+    { Authorization: `Bearer ${token1}` },
+  );
+  assert.equal(forgedRes.status, 200);
+  assert.equal((forgedRes.json.result as { isError: boolean }).isError, true);
+  assert.equal(projectCalls.length, 1, 'forged extra identity arguments must not invoke handler');
+
+  const observedBridgeCalls: { taskId: string | null; threadId: string | null; args: unknown }[] = [];
+  const standaloneBridge = new AgyMcpBridge(async call => {
+    observedBridgeCalls.push({ taskId: call.taskId, threadId: call.threadId, args: call.arguments });
+    return { ok: true };
+  });
+  t.after(() => standaloneBridge.close());
+  const issued = await standaloneBridge.issueSessionServer({
+    threadId: 'thread-owner',
+    taskId: 'task-owner',
+    connectionEpoch: 'epoch-1',
+  });
+  const bridgeCall = await postMcp(
+    issued.config.url,
+    {
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: { name: 'send_agent_message', arguments: { requestId: 'r-agent', taskId: 'task-victim', text: 'Note' } },
+    },
+    { Authorization: issued.config.headers[0]!.value },
+  );
+  assert.equal(bridgeCall.status, 200);
+  assert.equal(observedBridgeCalls[0]?.taskId, 'task-owner');
+  assert.equal(observedBridgeCalls[0]?.threadId, 'thread-owner');
+
+  pending.get(s1)!.complete('end_turn');
+  await waitFor(() => !server.isActiveTurn({ threadId: s1, turnId: turn1, connectionEpoch: projectCalls[0]!.connectionEpoch }));
+  const endedRes = await postMcp(
+    mcp1.url,
+    {
+      jsonrpc: '2.0',
+      id: 8,
+      method: 'tools/call',
+      params: { name: 'send_group_message', arguments: { requestId: 'msg-after', text: 'Late call' } },
+    },
+    { Authorization: `Bearer ${token1}` },
+  );
+  assert.equal(endedRes.status, 200);
+  const endedResult = endedRes.json.result as { isError: boolean; content: { text: string }[] };
+  assert.equal(endedResult.isError, true);
+  assert.match(endedResult.content[0]!.text, /inactive turn/i);
+
+  const oldEpoch = projectCalls[0]!.connectionEpoch;
+  harness.disconnect('rotate epoch');
+  await server.recover();
+  const afterReconnectOldToken = await postMcp(
+    mcp1.url,
+    {
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'tools/call',
+      params: { name: 'send_group_message', arguments: { requestId: 'msg-old-tok', text: 'Old token' } },
+    },
+    { Authorization: `Bearer ${token1}` },
+  );
+  assert.equal(afterReconnectOldToken.status, 403);
+
+  pending.delete(s1);
+  await server.startTurn({ threadId: s1, deliveryId: 'mcp-turn-2', input: [{ kind: 'text', text: 'Run again' }] });
+  await waitFor(() => pending.has(s1));
+  const staleEpochServer = await server.mcpBridge.issueSessionServer({
+    threadId: s1,
+    taskId: 'task-alpha',
+    connectionEpoch: oldEpoch,
+  });
+  const staleRes = await postMcp(
+    staleEpochServer.config.url,
+    {
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'tools/call',
+      params: { name: 'send_group_message', arguments: { requestId: 'msg-stale-epoch', text: 'Stale epoch' } },
+    },
+    { Authorization: staleEpochServer.config.headers[0]!.value },
+  );
+  assert.equal(staleRes.status, 200);
+  const staleResult = staleRes.json.result as { isError: boolean; content: { text: string }[] };
+  assert.equal(staleResult.isError, true);
+  assert.match(staleResult.content[0]!.text, /stale or closed connection epoch/i);
+  pending.get(s1)!.complete('end_turn');
+});
+
+test('mid-turn crash session/load replay reconciliation recovers delivery & batch IDs, detects interrupted tail, and readHistory spawns no worker', async t => {
+  const harness = new FakeAcpHarness();
+  const { server, anchorCwd } = await createServer(t, harness);
+
+  const emptyHistory = await server.readHistory('persisted-session-1');
+  assert.deepEqual(emptyHistory, []);
+  assert.equal(harness.connections, 0, 'readHistory must not connect or spawn agy workers');
+  assert.equal(harness.calls.length, 0);
+
+  const batchMarker = encodeURIComponent(JSON.stringify(['batch-id-1', 'batch-id-2']));
+  harness.sessions.set('persisted-session-1', {
+    sessionId: 'persisted-session-1',
+    cwd: anchorCwd,
+    systemPromptAppend: '',
+    mcpServers: [],
+    currentModel: 'gemini-4-carbon',
+    currentThoughtLevel: 'low',
+    currentMode: 'default',
+    closed: false,
+    historyUpdates: [
+      {
+        sessionUpdate: 'user_message_chunk',
+        content: { type: 'text', text: `[agent-loop-delivery:delivery-turn-1]\n[agent-loop-batch:${batchMarker}]\nInitial work` },
+      },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'First turn completed.' } },
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '[agent-loop-delivery:' } },
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'delivery-turn-2]\nRun command' } },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Starting command...' } },
+      { sessionUpdate: 'tool_call', toolCallId: 'tc-crash', kind: 'execute', name: 'run_command', status: 'failed', title: 'sleep 30' },
+    ],
+  });
+
+  const snapshot = await server.inspect('persisted-session-1', 'System instructions', 'gemini-4-neon', 'xhigh', 'task-reconcile');
+  assert.equal(snapshot.status, 'interrupted');
+  assert.deepEqual(snapshot.seenInputIds, ['delivery-turn-1', 'batch-id-1', 'batch-id-2', 'delivery-turn-2']);
+  assert.equal(snapshot.outputs.length, 1);
+  assert.equal(snapshot.outputs[0]?.phase, 'progress');
+  assert.equal(snapshot.outputs[0]?.text, 'Starting command...');
+  assert.match(snapshot.error ?? '', /failed or was interrupted/i);
+
+  const callsBeforeReadHistory = harness.calls.length;
+  assert.deepEqual(await server.readHistory('persisted-session-1'), []);
+  assert.equal(harness.calls.length, callsBeforeReadHistory);
+});
+
+test('steer rejects explicitly with RejectedInputError and summarizeTitle delegates to headless runner with AbortSignal cancellation', async t => {
+  const harness = new FakeAcpHarness();
+  const capturedTitleInputs: AgyTitleRunInput[] = [];
+  const { server, anchorCwd } = await createServer(
+    t,
+    harness,
+    { titleModel: 'gemini-4-carbon-low', titleTimeoutMs: 5_000 },
+    {
+      titleRunner: async input => {
+        capturedTitleInputs.push(input);
+        if (input.signal?.aborted) throw new Error('aborted');
+        if (input.text.includes('WAIT_FOR_ABORT')) {
+          await new Promise<void>((_, reject) => {
+            input.signal?.addEventListener('abort', () => reject(new Error('title aborted')), { once: true });
+          });
+        }
+        return 'Concise task title';
+      },
+    },
+  );
+
+  await assert.rejects(
+    server.steer({
+      threadId: 'agy-session-1',
+      turnId: 'turn-1',
+      deliveryId: 'd-steer',
+      input: [{ kind: 'text', text: 'Interrupt me' }],
+    }),
+    RejectedInputError,
+  );
+  assert.equal(harness.connections, 0);
+
+  const title = await server.summarizeTitle({
+    taskId: 'task-title-1',
+    cwd: anchorCwd,
+    text: 'Investigate intermittent login timeout in staging cluster',
+  });
+  assert.equal(title, 'Concise task title');
+  assert.equal(capturedTitleInputs[0]?.model, 'gemini-4-carbon-low');
+  assert.equal(capturedTitleInputs[0]?.effort, 'low');
+
+  const preAborted = new AbortController();
+  preAborted.abort(new Error('already cancelled'));
+  await assert.rejects(
+    server.summarizeTitle({ taskId: 'task-title-2', cwd: anchorCwd, text: 'Anything', signal: preAborted.signal }),
+  );
+
+  const inFlight = new AbortController();
+  const pendingTitle = server.summarizeTitle({
+    taskId: 'task-title-3',
+    cwd: anchorCwd,
+    text: 'WAIT_FOR_ABORT',
+    signal: inFlight.signal,
+  });
+  await waitFor(() => capturedTitleInputs.length === 2);
+  inFlight.abort();
+  await assert.rejects(pendingTitle, /aborted/i);
+
+  const slowServer = new AgyAppServer({
+    anchorCwd,
+    executable: process.execPath,
+    requestTimeoutMs: 1_000,
+    titleTimeoutMs: 10_000,
+    env: { ...process.env },
+  });
+  t.after(() => slowServer.close());
+  const childAbort = new AbortController();
+  childAbort.abort();
+  await assert.rejects(
+    slowServer.summarizeTitle({ taskId: 'task-child', cwd: anchorCwd, text: 'Slow task', signal: childAbort.signal }),
+  );
+
+  await server.close();
+  await assert.rejects(
+    server.summarizeTitle({ taskId: 'task-after-close', cwd: anchorCwd, text: 'Closed' }),
+    /closed/i,
+  );
+});
+
+test('transport crash during session/prompt dispatch rejects startTurn with UncertainOperationError instead of falsely acknowledging delivery', async t => {
+  const harness = new FakeAcpHarness({
+    onPrompt: (_control, _session, h) => {
+      h.disconnect('process crashed mid-prompt dispatch');
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness, { promptAckDelayMs: 50 });
+  const sessionId = await server.createThread({
+    taskId: 'task-crash-prompt',
+    cwd: anchorCwd,
+    instructions: 'Crash test',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'low',
+  });
+  await assert.rejects(
+    server.startTurn({
+      threadId: sessionId,
+      deliveryId: 'lost-dispatch-1',
+      input: [{ kind: 'text', text: 'Crash before ack' }],
+    }),
+    UncertainOperationError,
+  );
+});

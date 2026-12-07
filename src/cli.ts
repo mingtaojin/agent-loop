@@ -1,4 +1,5 @@
 import { parseArgs } from 'node:util';
+import { randomUUID } from 'node:crypto';
 import { access, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { ExecutionConfigWatcher, loadConfig, type Config } from './config.js';
@@ -7,6 +8,8 @@ import { WorkspaceProvider } from './workspace.js';
 import { GitHubAdapter } from './adapters/github.js';
 import { FeishuAdapter } from './adapters/feishu.js';
 import { CodexAppServer } from './adapters/codex.js';
+import { AgyAppServer } from './adapters/agy.js';
+import { executionProfileSchema } from './execution.js';
 import { Store } from './store.js';
 import { errorMessage, intakeRouteSchema, submissionReceipt, submissionRequestIdSchema, submissionSourceId } from './domain.js';
 import { startDashboard } from './dashboard.js';
@@ -23,11 +26,13 @@ const usage = `Agent Loop
   npm start -- collect --config config.json
   npm start -- status --config config.json [--request-id <uuid>]
   npm start -- run --config config.json
+  npm start -- migrate-execution --config config.json --task-id <id> --backend <codex|agy> --model <model> --effort <effort> [--request-id <id>] [--force-offline-abandon]
 
 doctor validates local configuration without starting execution.
 collect persists matching sources for project coordination.
 status reads saved request, routing and execution information.
 run starts the resident service and debug page.
+migrate-execution explicitly migrates a paused or offline failed task to a target execution profile.
 Every project uses a coordinator. Unknown projects require clarification.
 Send new work only in the project group. Only coordinators dispatch Workers.
 `;
@@ -56,13 +61,29 @@ async function doctor(config: Config): Promise<void> {
   if (!ready) process.exitCode = 1;
 }
 async function main(): Promise<void> {
-  const args = parseArgs({ options: { config: { type: 'string', default: 'config.json' }, 'env-file': { type: 'string', default: '.env' }, help: { type: 'boolean', short: 'h' },
-    'request-id': { type: 'string' } }, allowPositionals: true });
+  const args = parseArgs({
+    options: {
+      config: { type: 'string', default: 'config.json' },
+      'env-file': { type: 'string', default: '.env' },
+      help: { type: 'boolean', short: 'h' },
+      'request-id': { type: 'string' },
+      'task-id': { type: 'string' },
+      backend: { type: 'string' },
+      model: { type: 'string' },
+      effort: { type: 'string' },
+      reason: { type: 'string' },
+      'force-offline-abandon': { type: 'boolean', default: false },
+    },
+    allowPositionals: true,
+  });
   const command = args.positionals[0];
   if (args.values.help || !command) { process.stdout.write(usage); return; }
-  if (!['doctor', 'collect', 'status', 'run'].includes(command)) throw new Error(`未知命令 ${command}`);
+  if (!['doctor', 'collect', 'status', 'run', 'migrate-execution'].includes(command)) throw new Error(`未知命令 ${command}`);
   if (args.positionals.length !== 1) throw new Error('多余的位置参数');
-  if (args.values['request-id'] && command !== 'status') throw new Error('--request-id 只适用于 status');
+  if (args.values['request-id'] && command !== 'status' && command !== 'migrate-execution') throw new Error('--request-id 只适用于 status 或 migrate-execution');
+  if (command !== 'migrate-execution' && (args.values['task-id'] || args.values.backend || args.values.model || args.values.effort || args.values.reason || args.values['force-offline-abandon'])) {
+    throw new Error('--task-id/--backend/--model/--effort/--reason/--force-offline-abandon 只适用于 migrate-execution');
+  }
   const configPath = resolve(args.values.config);
   const config = await loadConfig(configPath);
   if (command === 'status') {
@@ -95,7 +116,24 @@ async function main(): Promise<void> {
   try { await access(envFile); process.loadEnvFile(envFile); }
   catch (error) { if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT' && args.values['env-file'] === '.env')) throw error; }
   if (command === 'doctor') { await doctor(config); return; }
-  const token = config.repositories.length ? secret(config.github.tokenEnv) : '';
+  let migrationRequest: { taskId: string; targetProfile: ReturnType<typeof executionProfileSchema.parse>; requestId: string; reason?: string; forceOfflineAbandon: boolean } | null = null;
+  if (command === 'migrate-execution') {
+    const taskId = args.values['task-id']?.trim();
+    const backend = args.values.backend?.trim();
+    const model = args.values.model?.trim();
+    const effort = args.values.effort?.trim();
+    if (!taskId || !backend || !model || !effort) {
+      throw new Error('migrate-execution 需要提供 --task-id、--backend、--model 与 --effort');
+    }
+    migrationRequest = {
+      taskId,
+      targetProfile: executionProfileSchema.parse({ backend, model, reasoningEffort: effort }),
+      requestId: args.values['request-id']?.trim() || `cli-migrate:${randomUUID()}`,
+      ...(args.values.reason?.trim() ? { reason: args.values.reason.trim() } : {}),
+      forceOfflineAbandon: args.values['force-offline-abandon'],
+    };
+  }
+  const token = command === 'migrate-execution' ? '' : (config.repositories.length ? secret(config.github.tokenEnv) : '');
   if (command === 'run' && config.feishu.userOpenId.startsWith('REPLACE_')) throw new Error('请先配置飞书用户 open_id');
   const appId = command === 'run' ? secret(config.feishu.appIdEnv) : '';
   const appSecret = command === 'run' ? secret(config.feishu.appSecretEnv) : '';
@@ -108,8 +146,25 @@ async function main(): Promise<void> {
   const loop = new AgentLoop(config, {
     github: new GitHubAdapter({ token, apiUrl: config.github.apiUrl, requestTimeoutMs: config.github.requestTimeoutMs }),
     feishu: new FeishuAdapter({ appId, appSecret, userOpenId: config.feishu.userOpenId }), feishuArtifacts,
-    codex: new CodexAppServer({ ...config.execution.backends.codex, env: Object.fromEntries(Object.entries(process.env).filter(([name]) => ![config.feishu.appIdEnv, config.feishu.appSecretEnv].includes(name))) }), workspace: new WorkspaceProvider(config.dataDir),
+    codex: new CodexAppServer(config.execution.backends.codex),
+    agy: new AgyAppServer({ ...config.execution.backends.agy, anchorCwd: join(config.dataDir, 'agy-runtime-cwd') }),
+    workspace: new WorkspaceProvider(config.dataDir),
   }, store);
+  if (migrationRequest) {
+    try {
+      await loop.projects.ensure();
+      const receipt = await loop.migrateExecution({
+        taskId: migrationRequest.taskId,
+        targetProfile: migrationRequest.targetProfile,
+        requestId: migrationRequest.requestId,
+        actor: 'operator:cli',
+        ...(migrationRequest.reason !== undefined ? { reason: migrationRequest.reason } : {}),
+        forceOfflineAbandon: migrationRequest.forceOfflineAbandon,
+      });
+      output(receipt);
+    } finally { await loop.close(); }
+    return;
+  }
   if (command === 'collect') {
     try { await loop.collect(); output({ collectedTasks: loop.tasks().filter(task => loop.projects.ledger.membership(task.id)?.role !== 'coordinator').length, diagnostics: loop.store.diagnostics() }); if (loop.store.diagnostics().length) process.exitCode = 1; }
     finally { await loop.close(); }
