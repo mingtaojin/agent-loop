@@ -1,7 +1,7 @@
 import type { AgentOutput, AgentInput, ApprovalAction, Attachment, CollectionRepository, ExecutionSnapshot, IncomingMessage, PendingRequest, Repository, Source, SourceComment } from './domain.js';
 import type { ExecutionEvent, ExecutionHistory } from './execution-events.js';
 import type { ProjectRole, ProjectToolCall } from './project.js';
-import type { ReasoningEffort } from './execution.js';
+import type { ExecutionBackend, ExecutionCapabilities, ReasoningEffort } from './execution.js';
 
 export type Activity = { kind: 'reconcile' } | RunningActivity;
 export interface RunningActivity {
@@ -68,17 +68,22 @@ export interface FeishuProgressPort {
   updateProgressContent(input: { cardId: string; content: string; sequence: number; uuid: string }, guard?: ProgressWriteGuard): Promise<void>;
   setProgressStreaming(input: { cardId: string; enabled: boolean; sequence: number; uuid: string }, guard?: ProgressWriteGuard): Promise<void>;
 }
-export interface ExecutionHistoryPort { readHistory(threadId: string): Promise<ExecutionHistory>; }
-export interface CodexPort extends ExecutionHistoryPort {
+export interface ExecutionHistoryPort {
+  readHistory(threadId: string, options?: { taskId?: string; backend?: string }): Promise<ExecutionHistory>;
+}
+export interface ExecutionPort extends ExecutionHistoryPort {
+  readonly backend?: ExecutionBackend;
+  readonly capabilities?: ExecutionCapabilities;
   // Returns raw model output. Callers normalize it and fall back when it is unusable.
   summarizeTitle?(input: { taskId: string; cwd: string; text: string; signal?: AbortSignal }): Promise<string>;
   setObservationResetHandler?(handler: () => void): void;
   setEventHandler?(handler: (event: ExecutionEvent) => void): void;
-  createThread(input: { cwd: string; instructions: string; role?: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort }): Promise<string>;
-  inspect(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort): Promise<ExecutionSnapshot>;
+  createThread(input: { taskId?: string; cwd: string; instructions: string; role?: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort }): Promise<string>;
+  inspect(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort, taskId?: string, role?: ProjectRole): Promise<ExecutionSnapshot>;
   executionUse?(threadId: string): Promise<'idle' | 'busy' | 'unknown'>;
   assertThreadCompletionAllowed?(threadId: string): void;
-  activity(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort): Promise<Activity>;
+  activity(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort, taskId?: string, role?: ProjectRole): Promise<Activity>;
+  releaseThread?(threadId: string): Promise<void>;
   isActiveTurn(identity: TurnIdentity): boolean;
   startTurn(input: { threadId: string; input: AgentInput[]; deliveryId: string; additionalDeliveryIds?: string[]; additionalContext?: string }): Promise<string>;
   steer(input: { threadId: string; turnId: string; input: AgentInput[]; deliveryId: string; additionalContext?: string }): Promise<void>;
@@ -89,6 +94,7 @@ export interface CodexPort extends ExecutionHistoryPort {
   interrupt(input: { threadId: string; turnId: string }): Promise<void>;
   close(): Promise<void>;
 }
+export type CodexPort = ExecutionPort;
 export class CodexProviderMismatchError extends Error {
   constructor(readonly threadProvider: string, readonly currentProvider: string) {
     super(`Codex Thread provider ${threadProvider} does not match current provider ${currentProvider}`);

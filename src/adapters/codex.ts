@@ -5,7 +5,7 @@ import { RejectedInputError, TurnChangedError, UncertainOperationError, type Age
 import { CodexProviderMismatchError, type Activity, type CodexPort, type TurnIdentity } from '../ports.js';
 import { executionEvent, executionKey, type ExecutionHistory, type ExecutionEvent } from '../execution-events.js';
 import { coordinatorToolCallSchema, projectToolCallSchema, workerToolCallSchema, type ProjectRole } from '../project.js';
-import type { ReasoningEffort } from '../execution.js';
+import { InvalidExecutionProfileError, type ExecutionCapabilities, type ReasoningEffort } from '../execution.js';
 import { normalizeDaemonSettings, sharedDaemonConnector, type CodexConnection, type CodexConnector, type DaemonSettings } from './codex-daemon.js';
 import { taskTitleInput, taskTitleInstructions, taskTitleOutputSchema } from '../task-title.js';
 
@@ -162,6 +162,15 @@ function wireInput(input: AgentInput[], deliveryId: string, additionalDeliveryId
 }
 
 export class CodexAppServer implements CodexPort {
+  readonly backend = 'codex' as const;
+  readonly capabilities: ExecutionCapabilities = {
+    backend: 'codex',
+    supportsMidTurnSteer: true,
+    supportsNativeApprovals: true,
+    supportsNativeQuestions: true,
+    supportsStatelessTitle: true,
+    ownsCanonicalHistory: true,
+  };
   private epoch = randomUUID();
   private readonly calls = new Map<RpcId, PendingCall>();
   private readonly requests = new Map<string, LiveRequest>();
@@ -225,6 +234,7 @@ export class CodexAppServer implements CodexPort {
 
   constructor(private readonly options: CodexOptions, connector?: CodexConnector) {
     if (!Number.isFinite(options.requestTimeoutMs) || options.requestTimeoutMs <= 0) throw new Error('Positive Codex requestTimeoutMs is required');
+    if (options.reasoningEffort === 'default') throw new InvalidExecutionProfileError('Codex backend does not support reasoningEffort "default"');
     this.settings = normalizeDaemonSettings(options);
     this.connector = connector ?? sharedDaemonConnector(this.settings, options.requestTimeoutMs, options.env);
   }
@@ -447,7 +457,8 @@ export class CodexAppServer implements CodexPort {
     };
   }
 
-  async createThread(input: { cwd: string; instructions: string; role?: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort }): Promise<string> {
+  async createThread(input: { taskId?: string; cwd: string; instructions: string; role?: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort }): Promise<string> {
+    if (input.reasoningEffort === 'default') throw new InvalidExecutionProfileError('Codex backend does not support reasoningEffort "default"');
     await this.ready();
     const dynamicTools = !this.projectHandler ? [] : (input.role === 'worker' ? workerProjectTools : coordinatorProjectTools);
     const { thread } = threadResponseSchema.parse(await this.rpc('thread/start', { ...this.config(), ...(input.model ? { model: input.model } : {}),
@@ -459,6 +470,7 @@ export class CodexAppServer implements CodexPort {
   }
 
   private async resume(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort): Promise<void> {
+    if (reasoningEffort === 'default') throw new InvalidExecutionProfileError('Codex backend does not support reasoningEffort "default"');
     await this.ready();
     const entry = this.threads.get(threadId);
     if (entry?.load.kind === 'pending') await entry.load.request;

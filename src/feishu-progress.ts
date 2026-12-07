@@ -161,7 +161,7 @@ export class FeishuProgressPublisher {
       const pending = this.store.activeProgressRecords().map(raw => progressPublicationSchema.parse(raw)).filter(record => record.taskId === task.id && record.threadId === task.threadId && record.chatId === task.chatId);
       if (this.observed.get(task.id) === signature && pending.every(record => !this.needsProjection(record) || this.hydrated.has(key(record)))) continue;
       if (!this.historyRetries.ready(task.id, signature, this.now())) continue;
-      const observation = await this.options.execution.read(task.id, task.threadId);
+      const observation = await this.options.execution.read(task.id, task.threadId, { backend: task.threadBackend ?? undefined, store: this.store });
       if (this.stopped) return;
       const current = this.store.task(task.id);
       if (current.threadId !== task.threadId || current.turnId !== task.turnId || current.chatId !== task.chatId || taskProgressStatus(current) !== taskProgressStatus(task)) continue;

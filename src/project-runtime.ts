@@ -785,12 +785,14 @@ Project policy: ${config.instructions}`;
     const completedTurns = Number(this.store.meta(`project-coordinator-turn-count:${JSON.stringify([task.id, generation])}`) ?? 0);
     if (completedTurns < this.coordinatorTurnLimit) return false;
     const archivedThreadId = task.threadId;
+    const archivedThreadBackend = task.threadBackend ?? 'codex';
     this.store.transaction(() => {
       const nextGeneration = generation + 1;
       this.store.setMeta(`project-archived-thread:${archivedThreadId}`, task.id);
+      this.store.setMeta(`project-archived-thread-backend:${archivedThreadId}`, archivedThreadBackend);
       this.store.setMeta(`project-generation:${task.id}`, String(nextGeneration));
       this.store.setMeta(`project-rotated-generation:${task.id}`, String(nextGeneration));
-      task.threadId = null; task.turnId = null; task.lastHandledTurnId = null;
+      task.threadId = null; task.threadBackend = null; task.turnId = null; task.lastHandledTurnId = null;
       task.executionStatus = 'completed'; task.updatedAt = Date.now();
       this.store.saveTask(task);
     });

@@ -93,6 +93,7 @@ export interface ProjectTaskCard {
   lifecycle: ReturnType<typeof readTaskCloseout>['lifecycle'];
   workSummary: DashboardWorkSummary;
   threadId: string | null;
+  threadBackend: string | null;
   turnId: string | null;
   chatId: string | null;
   resources: DashboardResource[];
@@ -197,7 +198,7 @@ function reportFromInput(input: Inbox): DashboardReport | null {
 }
 
 function eventType(event: Pick<VisibleExecution, 'kind' | 'label' | 'text'>): DashboardEventType {
-  if (event.kind === 'agent_delta') return 'NARRATIVE';
+  if (event.kind === 'agent_delta' || event.kind === 'agent_start') return 'NARRATIVE';
   if (event.kind === 'agent_message') return event.label === '最终回答' ? 'OUTPUT' : 'NARRATIVE';
   if (event.kind === 'tool_start' || event.kind === 'tool_end') return 'TOOL_CALL';
   if (event.kind === 'error') return event.label.includes('重试') ? 'RETRY' : 'BLOCKER';
@@ -209,9 +210,11 @@ function dashboardEvent(event: VisibleExecution): DashboardExecutionEvent | null
   if (event.kind === 'tool_output') return null;
   let text = event.text;
   if (event.kind === 'tool_start' || event.kind === 'tool_end') {
-    if (event.label.startsWith('命令 · ')) text = text.split('\n', 1)[0] ?? '';
-    else if (event.label.startsWith('文件变更 · ')) text = text.split('\n', 1)[0] ?? '';
-    else text = '';
+    if (event.label.startsWith('命令 · ') || event.label.startsWith('文件变更 · ')) {
+      text = text.split(/\r?\n/, 1)[0] ?? '';
+    } else {
+      text = (text.split(/\r?\n/, 1)[0] ?? '').trim();
+    }
   }
   return { ...event, type: eventType(event), text: boundedDashboardText(text) } as DashboardExecutionEvent;
 }
@@ -287,7 +290,7 @@ export class ProjectDashboardReader {
 
   private card(task: Task, context: DashboardContext, issueId: string | null = null): ProjectTaskCard {
     const ownership = context.ownership.get(task.id);
-    const latestActivity = this.execution.latestPublished(task.id, task.threadId);
+    const latestActivity = this.execution.latestPublished(task.id, task.threadId, this.store);
     const visibleActivity = latestActivity ? dashboardEvent(latestActivity) : null;
     const reports = this.reportsForTask(task.id, context);
     const waiting = task.requests.map(request => `${request.kind}: ${boundedDashboardText(request.prompt)}`);
@@ -307,7 +310,7 @@ export class ProjectDashboardReader {
       issueId: issueId ?? (task.source.kind === 'github' ? task.source.issue.id : null),
       status: task.status, executionStatus: task.executionStatus, currentTurn: task.turnId,
       reason: task.reason ? boundedDashboardText(task.reason) : null, lifecycle: closeout.lifecycle, workSummary,
-      threadId: task.threadId, turnId: task.turnId, chatId: task.chatId, resources: dashboardResources(task.resources),
+      threadId: task.threadId, threadBackend: task.threadBackend ?? (task.threadId ? 'codex' : null), turnId: task.turnId, chatId: task.chatId, resources: dashboardResources(task.resources),
       latestActivity: visibleActivity, waitingReason, requests: task.requests.map(request => ({ kind: request.kind, prompt: boundedDashboardText(request.prompt) })),
       recovery: task.recovery, createdAt: task.createdAt, updatedAt: task.updatedAt, latestReport,
     };
@@ -382,10 +385,20 @@ export class ProjectDashboardReader {
   async taskDetail(taskId: string, tasks = this.store.tasks()): Promise<DashboardTaskDetail | null> {
     const task = tasks.find(candidate => candidate.id === taskId);
     if (!task) return null;
-    const observation: ExecutionObservation = task.threadId ? await this.execution.read(taskId, task.threadId) : { cursor: this.execution.cursor, canonicalTurnIds: [], history: { kind: 'available' }, entries: [] };
+    const threadBackend = task.threadBackend ?? (task.threadId ? 'codex' : null);
+    const observation: ExecutionObservation = task.threadId
+      ? await this.execution.read(taskId, task.threadId, { backend: threadBackend ?? undefined, store: this.store })
+      : { cursor: this.execution.cursor, canonicalTurnIds: [], history: { kind: 'available' }, entries: [] };
     const current = this.store.tasks().find(candidate => candidate.id === taskId);
     if (!current) return null;
-    if (current.threadId !== task.threadId) return this.taskDetail(taskId);
+    const currentBackend = current.threadBackend ?? (current.threadId ? 'codex' : null);
+    if (current.threadId !== task.threadId || currentBackend !== threadBackend) return this.taskDetail(taskId);
+    const archived = this.store.readExecutionEvents(taskId)
+      .filter(event => event.threadId !== task.threadId)
+      .map(event => event.kind === 'agent_start' ? { ...event, kind: 'agent_delta' as const } : event);
+    const entries = archived.length
+      ? [...archived, ...observation.entries].map((event, index) => ({ ...event, seq: index + 1 }))
+      : observation.entries;
     const context = this.context(tasks);
     const ownership = context.ownership.get(taskId);
     const project = ownership ? context.states.get(ownership.projectId) : null;
@@ -393,7 +406,7 @@ export class ProjectDashboardReader {
     return {
       task: this.card(task, context, project?.members.find(member => member.taskId === taskId)?.issueId ?? null),
       threadId: task.threadId, projectId: ownership?.projectId ?? null,
-      inputs: this.store.inputs(taskId), outputs: this.store.outputs(taskId), cursor: observation.cursor, history: observation.history, events: observation.entries.flatMap(event => { const visible = dashboardEvent(event); return visible ? [visible] : []; }), timeline: this.timeline(taskId, observation.entries), reports,
+      inputs: this.store.inputs(taskId), outputs: this.store.outputs(taskId), cursor: observation.cursor, history: observation.history, events: entries.flatMap(event => { const visible = dashboardEvent(event); return visible ? [visible] : []; }), timeline: this.timeline(taskId, entries), reports,
       diagnostics: this.store.diagnostics().filter(row => row.scope === taskId || row.scope.endsWith(':' + taskId)),
     };
   }

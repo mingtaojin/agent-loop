@@ -227,7 +227,7 @@ async function loadDetail(id, generation) {
   entries = (detail.history?.kind === 'unavailable' ? [...new Map([...entries, ...timeline].map(entry => [entry.id, entry])).values()] : timeline).slice(-500);
   lastSeq = detail.cursor;
   if (detail.history?.kind === 'unavailable') retryDetail(); else { needsDetail = false; detailRetryDelay = 1000; }
-  showError(detail.history?.kind === 'unavailable' ? (detail.history.reason || 'Codex 历史暂不可用') + '；业务记录仍可查看' : '');
+  showError(detail.history?.kind === 'unavailable' ? (detail.history.reason || '执行历史暂不可用') + '；业务记录仍可查看' : '');
   renderTaskHeader(); renderTimeline(); renderHistory(); renderDiagnostics(); return true;
 }
 function renderHistory() { const target = $('history'); if (!detail) { target.replaceChildren(); return; } const fragment = document.createDocumentFragment(); for (const input of detail.inputs || []) fragment.append(node('article','history-message',input.text)); for (const output of detail.outputs || []) fragment.append(node('article','history-message',output.text)); if (!fragment.childNodes.length) fragment.append(node('div','sidebar-empty','还没有消息')); target.replaceChildren(fragment); }
@@ -238,10 +238,10 @@ async function selectTask(id, recovering = false) {
   selectedId = id; detailLoading = true;
   if (!recovering) { detail = null; entries = []; lastSeq = 0; stageDisclosure.clear(); needsDetail = false; detailRetryDelay = 1000; }
   else if (detail?.threadId !== currentTask()?.threadId) {
-    detail = detail ? { ...detail, threadId: currentTask()?.threadId, history: { kind: 'unavailable', reason: 'Thread 已变更，正在重新读取 Codex 历史' }, timeline: [], events: [] } : null;
+    detail = detail ? { ...detail, threadId: currentTask()?.threadId, history: { kind: 'unavailable', reason: 'Thread 已变更，正在重新读取执行历史' }, timeline: [], events: [] } : null;
     entries = []; lastSeq = 0; stageDisclosure.clear();
     renderConnection(); $('stream-status').textContent = 'RECONNECTING · 重新读取执行记录';
-    showError('Thread 已变更，正在重新读取 Codex 历史；业务记录仍可查看');
+    showError('Thread 已变更，正在重新读取执行历史；业务记录仍可查看');
   }
   renderTimeline(); renderHistory(); renderDiagnostics();
   renderWorkers(); renderTaskHeader(); renderConnection();
@@ -259,7 +259,7 @@ async function selectTask(id, recovering = false) {
     if (generation !== selectionGeneration || selectedId !== id) return;
     ++selectionGeneration;
     stream.close(); stream = null;
-    detail = { ...detail, history: { kind: 'unavailable', reason: '执行记录已重置，正在重新读取 Codex 历史' }, timeline: [], events: [] };
+    detail = { ...detail, history: { kind: 'unavailable', reason: '执行记录已重置，正在重新读取执行历史' }, timeline: [], events: [] };
     entries = []; stageDisclosure.clear(); renderTimeline(); renderHistory();
     renderConnection(); $('stream-status').textContent = 'RECONNECTING · 重新读取执行记录';
     showError(detail.history.reason + '；业务记录仍可查看');
@@ -272,7 +272,7 @@ async function refresh() {
   try {
     const response = await fetch('/api/snapshot'); if (!response.ok) throw new Error('读取看板失败 · HTTP ' + response.status);
     snapshot = await response.json(); snapshotStale = false; snapshotReceivedAt = Date.now();
-    showError(detail?.history?.kind === 'unavailable' ? (detail.history.reason || 'Codex 历史暂不可用') + '；业务记录仍可查看' : ''); renderRuntime(); renderWorkers();
+    showError(detail?.history?.kind === 'unavailable' ? (detail.history.reason || '执行历史暂不可用') + '；业务记录仍可查看' : ''); renderRuntime(); renderWorkers();
     if (selectedId && !allTasks().some(task => task.id === selectedId)) { if (stream) stream.close(); stream = null; selectedId = null; detail = null; entries = []; needsDetail = false; ++selectionGeneration; detailLoading = false; }
     if (selectedId && detail && allTasks().find(task => task.id === selectedId)?.threadId !== detail.threadId) await selectTask(selectedId, true);
     else if (selectedId && !detailLoading && needsDetail && Date.now() >= detailRetryAt) await selectTask(selectedId, true);

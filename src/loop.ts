@@ -10,14 +10,15 @@ import { WorkspaceBridge } from './workspace-bridge.js';
 import { z } from 'zod';
 import { criteriaSchema, requestSchema } from './domain.js';
 import type { Config } from './config.js';
-import { errorMessage, presentTaskSource, matchSource, RejectedInputError, TurnChangedError, type AgentInput, type ApprovalAction, type ExecutionSnapshot, type IncomingMessage, type Source, type SourceComment, type Task, type TaskResource, type TaskSource } from './domain.js';
+import { errorMessage, ExecutionBackendMismatchError, presentTaskSource, matchSource, RejectedInputError, TurnChangedError, type AgentInput, type ApprovalAction, type ExecutionSnapshot, type IncomingMessage, type Repository, type Source, type SourceComment, type Task, type TaskResource, type TaskSource } from './domain.js';
 import { fitsTaskTitle, parseTaskTitle } from './task-title.js';
-import { CodexProviderMismatchError, FeishuApiError, TaskGroupUnavailable, type FeishuReconnectEvent, type RunningActivity, type TurnIdentity, type CodexPort, type FeishuPort, type GitHubPort, type WorkspacePort } from './ports.js';
+import { CodexProviderMismatchError, FeishuApiError, TaskGroupUnavailable, type ExecutionPort, type FeishuReconnectEvent, type RunningActivity, type TurnIdentity, type FeishuPort, type GitHubPort, type WorkspacePort } from './ports.js';
+import { ExecutionRouter } from './adapters/execution-router.js';
 import { TaskGroups, assertGroupBinding, groupGeneration, retireTaskGroup } from './task-groups.js';
 import { CleanupAdmissionBusy, isContinuationInput, TaskCloseout } from './task-closeout.js';
 import { Store, type Inbox } from './store.js';
 import { FeishuProgressPublisher } from './feishu-progress.js';
-import { HistoricalExecutionIdentityError } from './execution.js';
+import { executionProfileSchema, HistoricalExecutionIdentityError, sameExecutionProfile, supportedExecutionBackends, validateExecutionProfileForBackend, type ExecutionBackend, type ExecutionProfile, type WorkerExecutionMigration } from './execution.js';
 import { IntakeOwnershipChanged, intakeMaterialVersion, ProjectRuntime } from './project-runtime.js';
 import type { ProjectAction, ProjectToolCall, ProjectConfig } from './project.js';
 import { matchesProjectIssue } from './project.js';
@@ -50,12 +51,24 @@ function parseHistoryFailure(taskId: string, raw: string | null): z.infer<typeof
   return { episodeId: `legacy:${taskId}:${startedAt}`, startedAt, failures: Math.max(failures, 1), recoveredCount: 0 };
 }
 type ProviderMigrationResult = 'not-needed' | 'migrated' | 'deferred';
+const executionMigrationReceiptSchema = z.strictObject({
+  fingerprint: z.string().min(1),
+  receipt: z.strictObject({
+    taskId: z.string(),
+    previousThreadId: z.string().nullable(),
+    previousThreadBackend: z.string().nullable(),
+    fromProfile: executionProfileSchema.nullable(),
+    toProfile: executionProfileSchema,
+    generation: z.number().int().positive(),
+  }),
+});
 const recoveryState = () => ({ attempts: 0, nextAttemptAt: null, lastError: null, interruptedTurnId: null, lastUserInputSeq: null });
 function sourceRevision(source: Source): string {
   return digest(JSON.stringify({ ...source, assignees: [...source.assignees].sort(), labels: [...source.labels].sort(), updatedAt: undefined }));
 }
 export class AgentLoop {
   readonly store: Store;
+  readonly executionRouter: ExecutionRouter;
   readonly execution: LiveExecution;
   readonly feishuArtifacts: FeishuArtifactPort | undefined;
   private readonly workspaceBridge: WorkspaceBridge;
@@ -78,15 +91,46 @@ export class AgentLoop {
   readonly projects: ProjectRuntime;
   readonly closeout: TaskCloseout;
   private readonly groups: TaskGroups;
-  constructor(readonly config: Config, readonly ports: { github: GitHubPort; feishu: FeishuPort; feishuArtifacts?: FeishuArtifactPort; codex: CodexPort; workspace: WorkspacePort }, store?: Store) {
+  constructor(
+    readonly config: Config,
+    readonly ports: {
+      github: GitHubPort;
+      feishu: FeishuPort;
+      feishuArtifacts?: FeishuArtifactPort;
+      workspace: WorkspacePort;
+      codex?: ExecutionPort;
+      agy?: ExecutionPort;
+      execution?: ExecutionRouter;
+      backends?: Partial<Record<ExecutionBackend, ExecutionPort>>;
+    },
+    store?: Store,
+  ) {
     this.store = store ?? new Store(config.dataDir);
-    this.execution = new LiveExecution(ports.codex);
+    if (ports.execution) {
+      this.executionRouter = ports.execution;
+    } else {
+      const backends: Partial<Record<ExecutionBackend, ExecutionPort>> = {
+        ...(ports.codex ? { codex: ports.codex } : {}),
+        ...(ports.agy ? { agy: ports.agy } : {}),
+        ...(ports.backends ?? {}),
+      };
+      this.executionRouter = new ExecutionRouter({
+        backends,
+        resolveBackend: threadId => this.resolveThreadBackend(threadId),
+        defaultBackend: () => this.resolveDefaultBackend(),
+        titleBackend: () => this.resolveTitleBackend(),
+      });
+    }
+    if (!supportedExecutionBackends.some(backend => this.executionRouter.hasBackend(backend))) {
+      throw new Error('At least one execution backend must be registered');
+    }
+    this.execution = new LiveExecution(this.executionRouter, 4096, this.store);
     this.feishuArtifacts = ports.feishuArtifacts;
     this.closeout = new TaskCloseout(this.store, {
       usage: async task => {
         if (this.hasUnknownInput(task) || this.store.approvals(task.id).some(item => ['processing', 'uncertain', 'pending'].includes(item.status))) return 'Input or approval delivery is unresolved';
         if (!task.threadId) return null;
-        const use = await ports.codex.executionUse?.(task.threadId);
+        const use = await this.executionRouter.executionUse(task.threadId);
         return use === 'idle' ? null : `Execution use is ${use ?? 'unknown'}`;
       },
       protectedPaths: () => [config.dataDir, join(config.dataDir, 'attachments'), ...this.store.tasks().map(task => task.contextDirectory),
@@ -111,13 +155,23 @@ export class AgentLoop {
       store: this.store, execution: this.execution, transport: ports.feishu.progress,
       intervalMs: progress.intervalMs, dashboardUrl: progress.dashboardUrl,
     });
-    ports.codex.setObservationResetHandler?.(() => this.execution.reset());
-    ports.codex.setEventHandler?.(event => {
+    this.executionRouter.setObservationResetHandler(() => this.execution.reset());
+    this.executionRouter.setEventHandler(event => {
       try {
         const taskId = this.store.taskIdForThread(event.threadId);
-        if (taskId) {
-          this.execution.publish(taskId, event);
-          this.onWorkerEvent(taskId, event);
+        if (!taskId) return;
+        const task = this.store.task(taskId);
+        const backend = task.threadBackend ?? this.resolveThreadBackend(event.threadId);
+        try {
+          this.store.recordExecutionEvent(taskId, backend, event);
+        } catch (error) {
+          this.problem('execution-event:' + taskId, error);
+        }
+        this.execution.publish(taskId, event);
+        this.onWorkerEvent(taskId, event);
+        if (event.kind === 'turn_end' && !this.stopping && (this.running || !this.started)
+          && this.store.hasActiveInputs(taskId, { statuses: ['pending'] })) {
+          void this.serial(taskId, () => this.advance(taskId)).catch(error => this.problem(taskId, error));
         }
       } catch (error) { this.problem('debug:' + event.threadId, error); }
     });
@@ -125,17 +179,63 @@ export class AgentLoop {
       const activity = await this.capabilityActivity(taskId);
       return this.projectCall(taskId, call, () => this.assertActiveTask(taskId, activity), activity);
     });
-    ports.codex.setProjectHandler?.(async request => {
+    this.executionRouter.setProjectHandler(async request => {
       const task = this.store.taskForThread(request.threadId);
       if (!task) throw new Error('Project action requires an active task');
       return this.projectCall(task.id, request.call, () => this.assertActiveTask(task.id, request), request);
     });
   }
+  private resolveDefaultBackend(): ExecutionBackend {
+    const configured = this.config.execution.coordinator.backend as ExecutionBackend;
+    if (this.executionRouter.hasBackend(configured)) return configured;
+    if (this.executionRouter.hasBackend('codex')) return 'codex';
+    const first = supportedExecutionBackends.find(backend => this.executionRouter.hasBackend(backend));
+    if (!first) throw new Error('No execution backends are registered');
+    return first;
+  }
+  private resolveTitleBackend(): ExecutionBackend {
+    const configured = this.config.execution.coordinator.backend as ExecutionBackend;
+    if (this.executionRouter.hasBackend(configured)
+      && typeof this.executionRouter.backendFor(configured).summarizeTitle === 'function') {
+      return configured;
+    }
+    for (const backend of supportedExecutionBackends) {
+      if (this.executionRouter.hasBackend(backend)
+        && typeof this.executionRouter.backendFor(backend).summarizeTitle === 'function') {
+        return backend;
+      }
+    }
+    return this.resolveDefaultBackend();
+  }
+  private resolveThreadBackend(threadId: string): ExecutionBackend {
+    const taskBackend = this.store.taskForThread(threadId)?.threadBackend;
+    if (taskBackend && (supportedExecutionBackends as readonly string[]).includes(taskBackend)) {
+      return taskBackend as ExecutionBackend;
+    }
+    const archived = this.store.meta(`project-archived-thread-backend:${threadId}`);
+    if (archived && (supportedExecutionBackends as readonly string[]).includes(archived)) {
+      return archived as ExecutionBackend;
+    }
+    if (this.executionRouter.hasBackend('codex')) return 'codex';
+    const first = supportedExecutionBackends.find(backend => this.executionRouter.hasBackend(backend));
+    if (!first) throw new Error('No execution backends are registered');
+    return first;
+  }
+  private threadBackend(task: Task): ExecutionBackend {
+    return (task.threadBackend ?? (task.threadId ? 'codex' : this.executionProfile(task).backend)) as ExecutionBackend;
+  }
+  private assertThreadBackendMatches(task: Task, profile: ExecutionProfile): void {
+    if (!task.threadId) return;
+    const bound = task.threadBackend ?? 'codex';
+    if (bound !== profile.backend) {
+      throw new ExecutionBackendMismatchError(task.id, task.threadId, bound, profile.backend);
+    }
+  }
   private assertActiveTask(taskId: string, identity: TurnIdentity): void {
     const task = this.store.task(taskId);
     this.requireMember(task);
     if (this.stopping || ['paused', 'failed'].includes(task.status) || task.threadId !== identity.threadId
-      || !this.ports.codex.isActiveTurn(identity)) throw new Error('Capability requires the original active task turn');
+      || !this.executionRouter.isActiveTurn(identity)) throw new Error('Capability requires the original active task turn');
   }
   private async capabilityActivity(taskId: string): Promise<RunningActivity> {
     const task = this.store.task(taskId);
@@ -143,7 +243,8 @@ export class AgentLoop {
     if (this.stopping || ['paused', 'failed'].includes(task.status) || !task.threadId) throw new Error('Capability requires an active conversation');
     if (!this.projects.restoreWorkerExecution(task)) throw new HistoricalExecutionIdentityError(task.id);
     const profile = this.executionProfile(task);
-    const activity = await this.ports.codex.activity(task.threadId, undefined, profile.model, profile.reasoningEffort);
+    this.assertThreadBackendMatches(task, profile);
+    const activity = await this.executionRouter.activity(task.threadId, undefined, profile.model, profile.reasoningEffort, task.id);
     if (activity.kind !== 'running') throw new Error('Capability requires a proven active turn');
     return activity;
   }
@@ -301,12 +402,17 @@ export class AgentLoop {
     const fallback = presentTaskSource(task.source, 100).title;
     const text = task.source.kind === 'manual' ? task.source.message.text.trim().replace(/^\/new(?:\s|$)/, '').trim()
       : task.source.kind === 'cli' ? task.source.prompt.trim() : '';
-    const titleTimeoutMs = this.config.execution.backends.codex.titleTimeoutMs;
-    if (!text || fitsTaskTitle(text) || !this.ports.codex.summarizeTitle) return fallback;
+    const hasTitleBackend = supportedExecutionBackends.some(backend =>
+      this.executionRouter.hasBackend(backend) && typeof this.executionRouter.backendFor(backend).summarizeTitle === 'function');
+    const titleBackend = this.resolveTitleBackend();
+    const titleTimeoutMs = titleBackend === 'agy'
+      ? this.config.execution.backends.agy.titleTimeoutMs
+      : this.config.execution.backends.codex.titleTimeoutMs;
+    if (!text || fitsTaskTitle(text) || !hasTitleBackend) return fallback;
     try {
       await mkdir(task.contextDirectory, { recursive: true, mode: 0o700 });
       const signal = AbortSignal.any([this.titleAbort.signal, AbortSignal.timeout(titleTimeoutMs)]);
-      return parseTaskTitle(await this.ports.codex.summarizeTitle({ taskId: task.id, cwd: task.contextDirectory, text, signal })) ?? fallback;
+      return parseTaskTitle(await this.executionRouter.summarizeTitle({ taskId: task.id, cwd: task.contextDirectory, text, signal })) ?? fallback;
     } catch (error) {
       if (this.stopping || this.titleAbort.signal.aborted) return fallback;
       this.problem(`title:${task.id}`, `Group title summary failed; using the task text: ${errorMessage(error)}`);
@@ -349,8 +455,11 @@ export class AgentLoop {
   private async instructions(task: Task): Promise<string> {
     const membership = this.requireMember(task);
     const rolePrompt = await this.rolePrompt(membership.role);
+    const backend = this.executionProfile(task).backend;
     let projectFallback = '';
-    if (membership) {
+    if (membership && backend === 'agy') {
+      projectFallback = '\nThe orchestrator provides project_action, send_agent_message, and send_group_message directly as MCP tools; invoke them directly rather than shell fallback scripts. Do not create background daemon schedules that outlive the current turn.';
+    } else if (membership) {
       const capability = await this.workspaceBridge.grant(task.id);
       const client = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? './project-client.ts' : './project-client.js', import.meta.url));
       const quote = (text: string) => `'${text.replaceAll("'", "'\"'\"'")}'`;
@@ -381,7 +490,10 @@ export class AgentLoop {
     const instructions = await this.instructions(task);
 
     const profile = this.executionProfile(task);
-    const snapshot = await this.admitted(task.id, () => this.ports.codex.inspect(threadId, instructions, profile.model, profile.reasoningEffort));
+    this.assertThreadBackendMatches(task, profile);
+    const role = this.projects.ledger.membership(task.id)?.role;
+    const snapshot = await this.admitted(task.id, () =>
+      this.executionRouter.inspect(threadId, instructions, profile.model, profile.reasoningEffort, task.id, role));
     return snapshot;
   }
   private async observation(task: Task, reconcile = false): Promise<ExecutionSnapshot | RunningActivity> {
@@ -389,7 +501,9 @@ export class AgentLoop {
     if (!reconcile && task.executionStatus === 'running' && !this.hasUnknownInput(task)
       && !this.store.approvals(task.id).some(approval => approval.status === 'processing' || approval.status === 'uncertain')) {
       const profile = this.executionProfile(task);
-      const activity = await this.ports.codex.activity(task.threadId, await this.instructions(task), profile.model, profile.reasoningEffort);
+      this.assertThreadBackendMatches(task, profile);
+      const role = this.projects.ledger.membership(task.id)?.role;
+      const activity = await this.executionRouter.activity(task.threadId, await this.instructions(task), profile.model, profile.reasoningEffort, task.id, role);
       if (activity.kind === 'running') {
         return activity;
       }
@@ -401,7 +515,7 @@ export class AgentLoop {
     const prompt = await this.currentPrompt();
     const task: Task = { id, sourceId, source, purpose, contextDirectory: join(this.config.dataDir, 'tasks', id), resources: [],
       status: 'pending', reason: null, prompt, promptHash: digest(prompt), skillPath: this.config.engineering?.skillPath ?? null,
-      chatId: null, threadId: null, turnId: null, executionStatus: 'unbound', lastHandledTurnId: null, requests: [],
+      chatId: null, threadId: null, threadBackend: null, turnId: null, executionStatus: 'unbound', lastHandledTurnId: null, requests: [],
       recovery: recoveryState(), createdAt: Date.now(), updatedAt: Date.now() };
     await this.closeout.initialize(task, allocationId);
     return task;
@@ -621,14 +735,24 @@ export class AgentLoop {
       const generation = this.store.meta(`project-generation:${task.id}`);
 
       const profile = this.executionProfile(task);
+      const backend = profile.backend as ExecutionBackend;
       const releaseAdmission = this.closeout.reserve(task.id);
       let createdThread = false;
       try {
         task.threadId = await this.effect(task, generation ? `thread:${generation}` : 'thread', false, async () => {
           createdThread = true;
-          return this.ports.codex.createThread({ cwd: this.executionDirectory(task), instructions, role: member.role,
-            model: profile.model, reasoningEffort: profile.reasoningEffort });
+          return this.executionRouter.createThread({
+            backend,
+            taskId: task.id,
+            cwd: this.executionDirectory(task),
+            instructions,
+            role: member.role,
+            model: profile.model,
+            reasoningEffort: profile.reasoningEffort,
+          });
         });
+        task.threadBackend = backend;
+        this.executionRouter.registerThreadBackend(task.threadId, backend);
         this.store.transaction(() => {
           this.persist(task);
           if (createdThread && task.threadId) this.store.setMeta(this.deliveredInstructionsKey(task.id, task.threadId), digest(instructions));
@@ -672,6 +796,7 @@ export class AgentLoop {
   }
   private async migratePausedProvider(task: Task, forceProbe = false): Promise<ProviderMigrationResult> {
     if (task.status !== 'paused' || !task.threadId) return 'not-needed';
+    if ((task.threadBackend ?? 'codex') !== 'codex') return 'not-needed';
     if (!this.projects.restoreWorkerExecution(task)) return 'deferred';
     const probeKey = `provider-migration-probed:${task.id}`;
     if (!forceProbe && this.store.meta(probeKey)) return 'not-needed';
@@ -712,10 +837,12 @@ export class AgentLoop {
       };
       this.store.transaction(() => {
         this.store.setMeta(`project-archived-thread:${oldThreadId}`, task.id);
+        this.store.setMeta(`project-archived-thread-backend:${oldThreadId}`, 'codex');
         this.store.setMeta(`provider-migration:${task.id}`, JSON.stringify(migration));
         const generation = Number(this.store.meta(`project-generation:${task.id}`) ?? 0) + 1;
         this.store.setMeta(`project-generation:${task.id}`, String(generation));
         task.threadId = null;
+        task.threadBackend = null;
         task.turnId = null;
         task.lastHandledTurnId = null;
         task.executionStatus = 'unbound';
@@ -729,6 +856,247 @@ export class AgentLoop {
       this.store.setMeta(`provider-migration-deferred:${task.id}`, '');
       return 'migrated';
     }
+  }
+  async migrateExecution(input: {
+    taskId: string;
+    targetProfile: ExecutionProfile;
+    requestId: string;
+    actor: string;
+    reason?: string;
+    forceOfflineAbandon?: boolean;
+  }): Promise<{
+    taskId: string;
+    previousThreadId: string | null;
+    previousThreadBackend: string | null;
+    fromProfile: ExecutionProfile | null;
+    toProfile: ExecutionProfile;
+    generation: number;
+  }> {
+    if (this.stopping) throw new Error('Runtime is stopping');
+    const targetProfile = executionProfileSchema.parse(input.targetProfile);
+    const requestId = input.requestId.trim();
+    if (!requestId) throw new Error('Migration requestId must not be blank');
+    const receiptKey = `execution-migration:${input.taskId}:${requestId}`;
+    const fingerprint = digest(JSON.stringify({
+      taskId: input.taskId,
+      targetProfile,
+      forceOfflineAbandon: Boolean(input.forceOfflineAbandon),
+    }));
+
+    let migrationResult!: {
+      taskId: string;
+      previousThreadId: string | null;
+      previousThreadBackend: string | null;
+      fromProfile: ExecutionProfile | null;
+      toProfile: ExecutionProfile;
+      generation: number;
+    };
+    await this.serial(input.taskId, async () => {
+      const savedRaw = this.store.meta(receiptKey);
+      if (savedRaw !== null) {
+        const saved = executionMigrationReceiptSchema.parse(JSON.parse(savedRaw));
+        if (saved.fingerprint !== fingerprint) {
+          throw new Error('Migration request ID already used with different parameters');
+        }
+        migrationResult = saved.receipt;
+        return;
+      }
+
+      let task = this.store.task(input.taskId);
+      const member = this.projects.ledger.membership(task.id);
+      if (!member || (member.role !== 'coordinator' && member.role !== 'worker')) {
+        throw new Error('Execution migration requires a project coordinator or worker task');
+      }
+      if (!this.projects.config(task.id)) {
+        throw new Error('The execution project is unavailable');
+      }
+
+      if (member.role === 'worker' && !task.workerExecution) {
+        this.projects.restoreWorkerExecution(task);
+        task = this.store.task(input.taskId);
+      }
+
+      validateExecutionProfileForBackend(member.role, targetProfile);
+      if (member.role === 'worker') {
+        if (!this.config.execution.worker.some(candidate => sameExecutionProfile(candidate, targetProfile))) {
+          throw new Error('Target execution profile is outside the configured worker allowlist');
+        }
+      } else if (!sameExecutionProfile(this.config.execution.coordinator, targetProfile)) {
+        throw new Error('Target execution profile must match the configured coordinator profile');
+      }
+
+      const targetBackend = targetProfile.backend as ExecutionBackend;
+      if (!this.executionRouter.hasBackend(targetBackend)) {
+        throw new Error(`Execution backend "${targetBackend}" is not registered`);
+      }
+
+      const allowedStatus = task.status === 'paused'
+        || (input.forceOfflineAbandon === true && task.status === 'failed');
+      if (!allowedStatus) {
+        throw new Error(`Execution migration requires a paused task (or failed task with forceOfflineAbandon); current status is ${task.status}`);
+      }
+
+      if (task.requests.length > 0) {
+        throw new Error('Execution migration blocked: task has unresolved native requests');
+      }
+      if (this.store.approvals(task.id).some(approval => ['pending', 'processing', 'uncertain'].includes(approval.status))) {
+        throw new Error('Execution migration blocked: task has unresolved approvals');
+      }
+      if (this.hasUnknownInput(task)) {
+        throw new Error('Execution migration blocked: task has unresolved in-flight inputs');
+      }
+      if (this.closeout.isCleaning(task.id)) {
+        throw new Error('Execution migration blocked: task resource cleanup is in progress');
+      }
+
+      if (task.threadId !== null) {
+        const oldBackend = (task.threadBackend ?? 'codex') as ExecutionBackend;
+        if (this.executionRouter.hasBackend(oldBackend)) {
+          try {
+            const use = await this.executionRouter.executionUse(task.threadId);
+            if (use === 'busy') {
+              throw new Error('Execution migration blocked: existing execution thread is still busy');
+            }
+          } catch (error) {
+            if (!input.forceOfflineAbandon || (error instanceof Error && error.message.includes('still busy'))) {
+              throw error;
+            }
+          }
+        }
+      }
+
+      const now = Date.now();
+      migrationResult = this.store.transaction(() => {
+        const existingReceipt = this.store.meta(receiptKey);
+        if (existingReceipt !== null) {
+          const parsed = executionMigrationReceiptSchema.parse(JSON.parse(existingReceipt));
+          if (parsed.fingerprint !== fingerprint) {
+            throw new Error('Migration request ID already used with different parameters');
+          }
+          return parsed.receipt;
+        }
+
+        const latest = this.store.task(input.taskId);
+        const latestAllowed = latest.status === 'paused'
+          || (input.forceOfflineAbandon === true && latest.status === 'failed');
+        if (!latestAllowed) {
+          throw new Error(`Execution migration requires a paused task (or failed task with forceOfflineAbandon); current status is ${latest.status}`);
+        }
+        if (latest.requests.length > 0
+          || this.store.approvals(latest.id).some(approval => ['pending', 'processing', 'uncertain'].includes(approval.status))
+          || this.hasUnknownInput(latest)
+          || this.closeout.isCleaning(latest.id)) {
+          throw new Error('Execution migration blocked: unresolved task boundary state');
+        }
+
+        const oldThreadId = latest.threadId;
+        const oldThreadBackend = oldThreadId ? (latest.threadBackend ?? 'codex') : null;
+        if (oldThreadId) {
+          this.store.setMeta(`project-archived-thread:${oldThreadId}`, latest.id);
+          this.store.setMeta(`project-archived-thread-backend:${oldThreadId}`, oldThreadBackend!);
+        }
+        const generation = Number(this.store.meta(`project-generation:${latest.id}`) ?? 0) + 1;
+        this.store.setMeta(`project-generation:${latest.id}`, String(generation));
+
+        const fromProfile = member.role === 'worker' ? (latest.workerExecution?.profile ?? null) : null;
+        const migrationText = [
+          `Execution backend migrated by ${input.actor}.`,
+          `Previous thread: ${oldThreadId ?? 'none'} (${oldThreadBackend ?? 'unbound'}).`,
+          `Target profile: ${targetProfile.backend}/${targetProfile.model} (${targetProfile.reasoningEffort}).`,
+          ...(input.reason ? [`Reason: ${input.reason}`] : []),
+          ...(input.forceOfflineAbandon ? ['Mode: forceOfflineAbandon'] : []),
+        ].join('\n');
+
+        this.store.recordExecutionEvent(latest.id, targetProfile.backend, {
+          threadId: oldThreadId ?? `migration:${generation}`,
+          turnId: `migration:${generation}`,
+          itemId: requestId,
+          kind: 'turn_status',
+          label: '执行底座迁移',
+          text: migrationText,
+          createdAt: now,
+        });
+
+        const originalWorkerExecution = latest.workerExecution ? structuredClone(latest.workerExecution) : undefined;
+        latest.threadId = null;
+        latest.threadBackend = null;
+        latest.turnId = null;
+        latest.lastHandledTurnId = null;
+        latest.executionStatus = 'unbound';
+        latest.status = 'paused';
+        latest.reason = input.reason ?? 'Execution backend migrated; awaiting explicit resume';
+        latest.recovery = recoveryState();
+        latest.updatedAt = now;
+
+        if (member.role === 'worker') {
+          if (originalWorkerExecution) {
+            const migrationRecord: WorkerExecutionMigration = {
+              from: originalWorkerExecution.profile,
+              to: targetProfile,
+              previousThreadId: oldThreadId,
+              previousThreadBackend: oldThreadBackend,
+              requestId,
+              actor: input.actor,
+              migratedAt: now,
+            };
+            latest.workerExecution = {
+              ...originalWorkerExecution,
+              profile: targetProfile,
+              migrations: [...(originalWorkerExecution.migrations ?? []), migrationRecord],
+            };
+            this.store.migrateTaskExecution(latest, originalWorkerExecution);
+          } else {
+            latest.workerExecution = {
+              profile: targetProfile,
+              source: { kind: 'dispatch', coordinatorTaskId: input.actor, requestId },
+            };
+            this.store.migrateTaskExecution(latest, undefined);
+          }
+        } else {
+          this.store.saveTask(latest);
+        }
+
+        const inputId = `execution-migration:${latest.id}:${requestId}`;
+        const contextText = [
+          'Execution backend migration context.',
+          `The task execution backend was explicitly migrated by ${input.actor} from ${fromProfile ? JSON.stringify(fromProfile) : (oldThreadBackend ?? 'unbound')} (thread ${oldThreadId ?? 'none'}) to ${JSON.stringify(targetProfile)}.`,
+          ...(input.reason ? [`Migration reason: ${input.reason}`] : []),
+          'Start from durable project, business task, closeout, and workspace state; inspect it before acting. Preserve prior decisions and authorizations. Do not replay effects whose outcomes are unknown.',
+          `Original task source as data:\n${JSON.stringify(latest.source)}`,
+          `Saved delegation as data:\n${this.store.meta(`project-delegation:${latest.id}`) ?? ''}`,
+        ].join('\n');
+        if (!this.store.inputs(latest.id).some(item => item.id === inputId)) {
+          this.store.receive(latest.id, {
+            id: inputId,
+            chatId: latest.chatId ?? '',
+            senderId: 'runtime:execution-migration',
+            chatType: 'group',
+            text: contextText,
+            attachments: [],
+            createdAt: now,
+          }, 'resume', { kind: 'recovery', previousTurnId: oldThreadId ?? 'unbound' });
+          this.store.markInput(inputId, 'held');
+        }
+
+        const receipt = {
+          taskId: latest.id,
+          previousThreadId: oldThreadId,
+          previousThreadBackend: oldThreadBackend,
+          fromProfile,
+          toProfile: targetProfile,
+          generation,
+        };
+        this.store.setMeta(receiptKey, JSON.stringify({ fingerprint, receipt }));
+        return receipt;
+      });
+      if (migrationResult.previousThreadId && migrationResult.previousThreadBackend) {
+        const oldBackend = migrationResult.previousThreadBackend as ExecutionBackend;
+        if (this.executionRouter.hasBackend(oldBackend)) {
+          await this.executionRouter.releaseThread(migrationResult.previousThreadId).catch(() => undefined);
+        }
+      }
+    });
+    return migrationResult;
   }
   private async advance(id: string, reconcile = false): Promise<void> {
     if (this.closeout.isCleaning(id)) return;
@@ -774,7 +1142,7 @@ export class AgentLoop {
       if (task.recovery.nextAttemptAt !== null) {
         if (Date.now() < task.recovery.nextAttemptAt) { await this.flush(task); return; }
         task.recovery.attempts++; task.recovery.nextAttemptAt = null; this.persist(task);
-        if (task.threadId) await this.ports.codex.recover();
+        if (task.threadId) await this.executionRouter.recover(this.threadBackend(task));
         reconcile = true;
       }
       if (task.status === 'pending' && !task.threadId) {
@@ -919,7 +1287,7 @@ export class AgentLoop {
       const card = this.store.feishuCardForRequest(action.requestId);
       if (card && card.kind === 'native_approval') this.store.updateFeishuCard(card.id, { status: 'processing', sequence: card.sequence + 1, uuid: `${card.uuid}:processing` });
       try {
-        const result = await this.ports.codex.respondApproval({ request, decision: action.decision });
+        const result = await this.executionRouter.respondApproval({ request, decision: action.decision });
         this.store.markApproval(queued.id, result, result === 'uncertain' ? 'Native approval resolution is unconfirmed' : null);
         if (card && card.kind === 'native_approval') {
           const current = this.store.feishuCard(card.id);
@@ -976,7 +1344,7 @@ export class AgentLoop {
         const releaseAdmission = this.closeout.reserve(task.id);
         this.store.transaction(() => { for (const input of initial) this.store.markInput(input.id, 'delivering'); });
         try {
-          task.turnId = await this.ports.codex.startTurn({ threadId: threadId, input: deliveryInput, deliveryId: first.id, additionalContext: this.projects.context(task.id), additionalDeliveryIds: initial.slice(1).map(input => input.id) });
+          task.turnId = await this.executionRouter.startTurn({ threadId: threadId, input: deliveryInput, deliveryId: first.id, additionalContext: this.projects.context(task.id), additionalDeliveryIds: initial.slice(1).map(input => input.id) });
           this.store.transaction(() => {
             this.workerChatTurn(task, threadId, task.turnId)?.start();
             for (const input of initial) this.store.markInput(input.id, 'delivered');
@@ -1011,14 +1379,18 @@ export class AgentLoop {
       if (task.status === 'paused' || task.status === 'failed') { this.store.markInput(input.id, 'held'); continue; }
       const snapshot = await this.observation(task);
       this.publishWorkerSnapshot(task, snapshot);
-      let prepared: AgentInput[];
-      try { prepared = await this.prepare(task, input); }
-      catch (error) { this.store.markInput(input.id, 'failed', errorMessage(error)); this.notify(task, `附件准备失败，文字与原文件仍保留，消息尚未投递。\n${errorMessage(error)}`, `attachment:${input.id}`); break; }
       const agentSender = input.provenance.kind === 'agent_message' ? input.provenance.fromTaskId
         : input.provenance.kind === 'agent' && input.provenance.category === 'instruction' ? input.provenance.taskId : null;
       const agentQuestion = agentSender !== null && this.projects.ledger.membership(agentSender)?.role === 'coordinator';
       const userQuestion = input.provenance.kind === 'user' && input.provenance.message.chatId === task.chatId;
       const questions = userQuestion || agentQuestion ? snapshot.requests.filter(request => request.kind === 'question') : [];
+      const isRunning = ('kind' in snapshot ? snapshot.kind : snapshot.status) === 'running' && Boolean(snapshot.turnId);
+      if (questions.length === 0 && isRunning && !this.executionRouter.capabilitiesForThread(threadId).supportsMidTurnSteer) {
+        break;
+      }
+      let prepared: AgentInput[];
+      try { prepared = await this.prepare(task, input); }
+      catch (error) { this.store.markInput(input.id, 'failed', errorMessage(error)); this.notify(task, `附件准备失败，文字与原文件仍保留，消息尚未投递。\n${errorMessage(error)}`, `attachment:${input.id}`); break; }
       if (questions.length > 1) { this.store.markInput(input.id, 'failed', '存在多个原生问题，无法唯一关联'); this.notify(task, '存在多个原生问题，回复已保存，需要明确关联后再投递。', `question-ambiguous:${input.id}`); break; }
       const question = questions[0];
       const instructionsUpdate = question ? null : await this.pendingInstructionsUpdate(task, threadId);
@@ -1031,11 +1403,11 @@ export class AgentLoop {
         if (question) {
           this.store.associateRequest(input.id, task.id, question.id);
           if (input.message.attachments.length) throw new RejectedInputError('请先用文字回答当前原生问题，附件与文字已保留，可在问题结束后重试。');
-          await this.ports.codex.reply({ request: question, text: input.message.text });
+          await this.executionRouter.reply({ request: question, text: input.message.text });
         } else {
           let current = snapshot;
           if (('kind' in current ? current.kind : current.status) === 'running' && current.turnId) {
-            try { await this.ports.codex.steer({ threadId: threadId, turnId: current.turnId, input: deliveryInput, deliveryId: input.id, additionalContext: this.projects.context(task.id) }); }
+            try { await this.executionRouter.steer({ threadId: threadId, turnId: current.turnId, input: deliveryInput, deliveryId: input.id, additionalContext: this.projects.context(task.id) }); }
             catch (error) {
               if (!(error instanceof TurnChangedError)) throw error;
               current = await this.inspect(threadId);
@@ -1048,10 +1420,10 @@ export class AgentLoop {
                 });
                 continue;
               }
-              if (current.status === 'running' && current.turnId) await this.ports.codex.steer({ threadId: threadId, turnId: current.turnId, input: deliveryInput, deliveryId: input.id, additionalContext: this.projects.context(task.id) });
-              else task.turnId = await this.ports.codex.startTurn({ threadId: threadId, input: deliveryInput, deliveryId: input.id, additionalContext: this.projects.context(task.id) });
+              if (current.status === 'running' && current.turnId) await this.executionRouter.steer({ threadId: threadId, turnId: current.turnId, input: deliveryInput, deliveryId: input.id, additionalContext: this.projects.context(task.id) });
+              else task.turnId = await this.executionRouter.startTurn({ threadId: threadId, input: deliveryInput, deliveryId: input.id, additionalContext: this.projects.context(task.id) });
             }
-          } else task.turnId = await this.ports.codex.startTurn({ threadId: threadId, input: deliveryInput, deliveryId: input.id, additionalContext: this.projects.context(task.id) });
+          } else task.turnId = await this.executionRouter.startTurn({ threadId: threadId, input: deliveryInput, deliveryId: input.id, additionalContext: this.projects.context(task.id) });
         }
         this.store.transaction(() => {
           this.workerChatTurn(task, threadId, task.turnId)?.start();
@@ -1101,9 +1473,9 @@ export class AgentLoop {
     if (task.threadId) {
       if (!this.projects.restoreWorkerExecution(task)) return;
       const snapshot = this.projects.ledger.membership(task.id)
-        ? await this.inspect(task.threadId) : await this.ports.codex.inspect(task.threadId);
+        ? await this.inspect(task.threadId) : await this.executionRouter.inspect(task.threadId, undefined, undefined, undefined, task.id);
       if (snapshot.status === 'running' && snapshot.turnId) {
-        await this.ports.codex.interrupt({ threadId: task.threadId, turnId: snapshot.turnId });
+        await this.executionRouter.interrupt({ threadId: task.threadId, turnId: snapshot.turnId });
         if (this.workerChatTurn(task, task.threadId, snapshot.turnId)) this.publishWorkerSnapshot(task, await this.inspect(task.threadId));
       } else this.publishWorkerSnapshot(task, snapshot);
     }
@@ -1332,7 +1704,7 @@ export class AgentLoop {
     await this.workspaceBridge.close();
     await this.projects.close();
     await this.closeout.settle();
-    await this.ports.codex.close();
+    await this.executionRouter.close();
     if (this.started) this.heartbeat('stopped');
     this.store.close();
   }

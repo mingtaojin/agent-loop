@@ -154,13 +154,13 @@ export const recoverySchema = z.object({
   lastError: z.string().nullable(), interruptedTurnId: z.string().nullable(),
   lastUserInputSeq: z.number().int().nonnegative().nullable().default(null),
 });
-export const taskSchema = z.object({
+const taskObjectSchema = z.object({
   id: z.string(), sourceId: z.string(), source: taskSourceSchema,
   purpose: z.enum(['intake', 'execution', 'legacy']).default('legacy'),
   contextDirectory: z.string(), resources: z.array(taskResourceSchema),
   status: z.enum(['pending', 'running', 'idle', 'paused', 'failed']),
   reason: z.string().nullable(), prompt: z.string(), promptHash: z.string(), skillPath: z.string().nullable(),
-  chatId: z.string().nullable(), threadId: z.string().nullable(), turnId: z.string().nullable(),
+  chatId: z.string().nullable(), threadId: z.string().nullable(), threadBackend: z.string().nullable().optional(), turnId: z.string().nullable(),
   workerExecution: workerExecutionIdentitySchema.optional(),
   executionStatus: z.enum(['unbound', 'idle', 'running', 'completed', 'interrupted', 'failed', 'unknown']).default('unbound'),
   lastHandledTurnId: z.string().nullable(), requests: z.array(requestSchema),
@@ -168,7 +168,17 @@ export const taskSchema = z.object({
   legacy: z.object({ status: z.string(), prUrl: z.string().nullable() }).optional(),
   createdAt: z.number(), updatedAt: z.number(),
 });
-export type Task = z.infer<typeof taskSchema>;
+export type Task = z.infer<typeof taskObjectSchema>;
+export const taskSchema = Object.assign(
+  taskObjectSchema.transform((task): Task => ({
+    ...task,
+    threadBackend: task.threadId !== null ? (task.threadBackend || 'codex') : null,
+  })),
+  {
+    shape: taskObjectSchema.shape,
+    pick: taskObjectSchema.pick.bind(taskObjectSchema),
+  },
+);
 export const intakeRouteSchema = z.strictObject({ projectId: z.string(), coordinatorTaskId: z.string() });
 export const submissionReceiptSchema = taskSchema.pick({ status: true, reason: true, chatId: true, threadId: true })
   .extend({ requestId: submissionRequestIdSchema, taskId: z.string(), purpose: taskSchema.shape.purpose,
@@ -250,6 +260,16 @@ export const feishuCardRecordSchema = z.strictObject({
   receipt: z.string().nullable(), updatedAt: z.number().int().nonnegative(),
 });
 export type FeishuCardRecord = z.infer<typeof feishuCardRecordSchema>;
+export class ExecutionBackendMismatchError extends Error {
+  constructor(
+    readonly taskId: string,
+    readonly threadId: string,
+    readonly threadBackend: string,
+    readonly expectedBackend: string,
+  ) {
+    super(`Task ${taskId} thread ${threadId} belongs to backend ${threadBackend}, expected ${expectedBackend}`);
+  }
+}
 export class UncertainOperationError extends Error {}
 export class TurnChangedError extends Error {}
 export class RejectedInputError extends Error {}
