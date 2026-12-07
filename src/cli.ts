@@ -51,7 +51,7 @@ async function doctor(config: Config): Promise<void> {
   ) : null;
   const userConfigured = !config.feishu.userOpenId.startsWith('REPLACE_');
   const ready = credentials.every(item => item.present) && repositories.every(item => item.exists) && userConfigured && discovery?.readable !== false;
-  output({ ready, node: process.version, dataDir: config.dataDir, repositories, discovery, credentials, feishuUserConfigured: userConfigured,
+  output({ ready, node: process.version, dataDir: config.dataDir, coordinatorPromptPath: config.engineering?.coordinatorPromptPath ?? null, repositories, discovery, credentials, feishuUserConfigured: userConfigured,
     execution: { coordinator: config.execution.coordinator, worker: config.execution.worker }, note: '此检查未验证远端权限，也未创建群或启动执行任务。' });
   if (!ready) process.exitCode = 1;
 }
