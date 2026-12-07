@@ -781,13 +781,16 @@ export class AgentLoop {
         const filter = { statuses: ['pending', 'held', 'failed', 'delivering', 'uncertain'] } satisfies Parameters<Store['hasInputs']>[1];
         if (this.store.hasInputs(task.id, filter) && !this.store.hasActiveInputs(task.id, filter)) { await this.flush(task); return; }
       }
-      if (task.status === 'pending' && !await this.setup(task)) { await this.flush(this.store.task(id)); return; }
+      const needsSetup = task.status === 'pending'
+        || (task.status === 'idle' && !task.threadId && this.closeout.pendingInputs(task.id).some(input => input.status === 'pending'));
+      if (needsSetup && !await this.setup(task)) { await this.flush(this.store.task(id)); return; }
       task = this.store.task(id);
       if (task.threadId) {
         const snapshot = await this.observation(task, reconcile);
         const status = 'kind' in snapshot ? snapshot.kind : snapshot.status;
         await this.processApprovals(task, snapshot);
         await this.observe(task, snapshot); task = this.store.task(id);
+        if (this.projects.rotateIfThresholdReached(task)) { await this.flush(this.store.task(id)); return; }
         if (!completed && ['interrupted', 'failed'].includes(status) && task.status === 'running' && snapshot.turnId && !this.hasUnknownInput(task)
           && !this.closeout.pendingInputs(task.id).some(input => input.status === 'pending' && isContinuationInput(input))) {
           if (task.recovery.interruptedTurnId !== snapshot.turnId) this.fault(task, new Error('已确认原执行中断，等待有限恢复'), snapshot.turnId);
@@ -858,6 +861,7 @@ export class AgentLoop {
     if (status === 'running') { if (task.status !== 'failed') task.status = 'running'; }
     else if (status === 'completed' || status === 'idle') {
       if (task.status !== 'failed') task.status = 'idle';
+      if (snapshot.turnId && snapshot.turnId !== previousTurnId) this.projects.recordCompletedTurn(task.id, snapshot.turnId);
       task.lastHandledTurnId = snapshot.turnId; task.reason = null; task.recovery = recoveryState();
     } else if (status === 'interrupted' && waitingForRequest) {
       task.status = 'idle'; task.lastHandledTurnId = snapshot.turnId; task.recovery = recoveryState();

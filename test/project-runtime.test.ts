@@ -1869,3 +1869,35 @@ test('emptying the configured coordinator prompt file at runtime fails explicitl
   const diagnostics = f.loop.store.diagnostics();
   assert.ok(diagnostics.some(entry => entry.message.includes('Coordinator prompt file must be nonempty') && entry.message.includes(customPromptPath)));
 });
+
+test('coordinator automatically unbinds and archives its session when idle at turn threshold without waking until a real event arrives', async t => {
+  const f = await fixture(t);
+  f.loop.projects.coordinatorTurnLimit = 2;
+  const coordinator = await f.initialize();
+  const firstThread = coordinator.threadId!;
+  assert.ok(firstThread);
+
+  await f.idleCoordinator();
+  assert.equal(f.loop.store.task(coordinator.id).threadId, firstThread);
+  assert.equal(f.codex.created.length, 1);
+
+  await f.loop.receive(f.message('second-turn', 'Complete a second turn to hit threshold.', coordinator.chatId!));
+  await f.idleCoordinator();
+
+  const rotatedIdle = f.loop.store.task(coordinator.id);
+  assert.equal(rotatedIdle.status, 'idle');
+  assert.equal(rotatedIdle.threadId, null);
+  assert.equal(f.loop.store.meta(`project-archived-thread:${firstThread}`), coordinator.id);
+  assert.equal(f.loop.store.meta(`project-generation:${coordinator.id}`), '1');
+  const startsWhileIdle = f.codex.starts.length;
+  assert.equal(f.codex.created.length, 1);
+
+  await f.loop.receive(f.message('post-rotate-event', 'Handle fresh user request in rotated session.', coordinator.chatId!));
+  const reloaded = f.loop.store.task(coordinator.id);
+  assert.ok(reloaded.threadId && reloaded.threadId !== firstThread);
+  assert.equal(f.codex.created.length, 2);
+  assert.equal(f.codex.starts.length, startsWhileIdle + 1);
+  const latestStart = f.codex.starts.at(-1);
+  assert.equal(latestStart?.deliveryId, 'post-rotate-event');
+  assert.ok((latestStart?.additionalContext ?? '').includes('Coordinator session generation: 1'));
+});

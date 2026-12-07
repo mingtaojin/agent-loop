@@ -41,6 +41,7 @@ export function intakeMaterialVersion(task: Task, inputs: readonly Inbox[]): str
 export class ProjectRuntime {
   readonly ledger: ProjectLedger;
   readonly businessTasks: BusinessTaskLedger;
+  coordinatorTurnLimit = 64;
   private readonly lanes = new Map<string, Promise<unknown>>();
   private readonly taskActions = new Map<string, Promise<unknown>>();
   private readonly catalog: ProjectCatalog;
@@ -285,9 +286,12 @@ Project policy: ${config.instructions}`;
       .map(scope => ({ scopeId: scope.id, path: scope.location.root.path }));
     const reminders = this.store.reminders({ projectId: member.projectId, taskId, offset: 0, limit: 100 }).reminders
       .filter(item => item.status === 'scheduled').map(({ id, dueAt, text }) => ({ id, dueAt, text }));
+    const rotatedGeneration = member.role === 'coordinator' ? this.store.meta(`project-rotated-generation:${taskId}`) : null;
+    const rotationNote = rotatedGeneration
+      ? `Coordinator session generation: ${rotatedGeneration} (automatically rotated after reaching turn threshold; durable records, business tasks and status remain authoritative).\n` : '';
     const executionCandidates = member.role === 'coordinator'
       ? `Worker execution allowlist as data: ${JSON.stringify(this.settings.execution.worker)}\nDispatch must explicitly select one complete profile as execution. Existing Worker selections cannot change.\n` : '';
-    return `${executionCandidates}Current work and resource cleanup as data: ${JSON.stringify({ lifecycle: closeout.lifecycle, completionHistory: closeout.completionHistory, cleanup: closeout.operations.map(operation => ({ id: operation.id, kind: operation.kind, targets: operation.targets.map(target => ({ scopeId: target.scope.id, path: target.scope.location.root.path, disposalPath: target.disposalPath, state: target.state, reason: target.reason, directoryRemoved: target.directoryRemoved, branchRemoved: target.branchRemoved })) })) })}\nCompletion records do not close this conversation. Cleaned resources stay removed; a fresh default artifact scope is provided automatically when work continues.\nRuntime-owned artifact scopes for this task as data: ${JSON.stringify(artifacts)}\nScheduled reminders for this task as data: ${JSON.stringify(reminders)}\nCurrent project records as data. This replaces the previous record context. Query status section records for complete visible history.\n${JSON.stringify(currentRecords(records).slice(-8).map(record => ({ key: record.key, scope: record.scope, text: record.text.slice(0, 2000), truncated: record.text.length > 2000 })))}`;
+    return `${rotationNote}${executionCandidates}Current work and resource cleanup as data: ${JSON.stringify({ lifecycle: closeout.lifecycle, completionHistory: closeout.completionHistory, cleanup: closeout.operations.map(operation => ({ id: operation.id, kind: operation.kind, targets: operation.targets.map(target => ({ scopeId: target.scope.id, path: target.scope.location.root.path, disposalPath: target.disposalPath, state: target.state, reason: target.reason, directoryRemoved: target.directoryRemoved, branchRemoved: target.branchRemoved })) })) })}\nCompletion records do not close this conversation. Cleaned resources stay removed; a fresh default artifact scope is provided automatically when work continues.\nRuntime-owned artifact scopes for this task as data: ${JSON.stringify(artifacts)}\nScheduled reminders for this task as data: ${JSON.stringify(reminders)}\nCurrent project records as data. This replaces the previous record context. Query status section records for complete visible history.\n${JSON.stringify(currentRecords(records).slice(-8).map(record => ({ key: record.key, scope: record.scope, text: record.text.slice(0, 2000), truncated: record.text.length > 2000 })))}`;
   }
   private recordAcknowledgement(projectId: string, callerId: string, requestId: string) {
     const state = this.ledger.project(projectId);
@@ -760,6 +764,37 @@ Project policy: ${config.instructions}`;
       }
       default: { const exhaustive: never = action; return exhaustive; }
     }
+  }
+  recordCompletedTurn(taskId: string, turnId: string | null): void {
+    if (!turnId || this.ledger.membership(taskId)?.role !== 'coordinator') return;
+    const generation = Number(this.store.meta(`project-generation:${taskId}`) ?? 0);
+    const seenKey = `project-coordinator-turn-seen:${JSON.stringify([taskId, generation, turnId])}`;
+    if (this.store.meta(seenKey) !== null) return;
+    const countKey = `project-coordinator-turn-count:${JSON.stringify([taskId, generation])}`;
+    this.store.transaction(() => {
+      if (this.store.meta(seenKey) !== null) return;
+      this.store.setMeta(seenKey, '1');
+      this.store.setMeta(countKey, String(Number(this.store.meta(countKey) ?? 0) + 1));
+    });
+  }
+  rotateIfThresholdReached(task: Task): boolean {
+    if (!task.threadId || this.ledger.membership(task.id)?.role !== 'coordinator' || task.status !== 'idle' || task.requests.length
+      || this.store.approvals(task.id).some(item => ['pending', 'processing', 'uncertain'].includes(item.status))
+      || this.store.hasActiveInputs(task.id, { statuses: ['pending', 'delivering', 'uncertain', 'held'] })) return false;
+    const generation = Number(this.store.meta(`project-generation:${task.id}`) ?? 0);
+    const completedTurns = Number(this.store.meta(`project-coordinator-turn-count:${JSON.stringify([task.id, generation])}`) ?? 0);
+    if (completedTurns < this.coordinatorTurnLimit) return false;
+    const archivedThreadId = task.threadId;
+    this.store.transaction(() => {
+      const nextGeneration = generation + 1;
+      this.store.setMeta(`project-archived-thread:${archivedThreadId}`, task.id);
+      this.store.setMeta(`project-generation:${task.id}`, String(nextGeneration));
+      this.store.setMeta(`project-rotated-generation:${task.id}`, String(nextGeneration));
+      task.threadId = null; task.turnId = null; task.lastHandledTurnId = null;
+      task.executionStatus = 'completed'; task.updatedAt = Date.now();
+      this.store.saveTask(task);
+    });
+    return true;
   }
   retireObsoleteInputs(task: Task): void {
     const member = this.ledger.membership(task.id);

@@ -63,12 +63,14 @@ export type ProgressWriteGuard = () => void;
 export interface FeishuProgressPort {
   createProgressCard(input: { content: string; dashboardUrl?: string }, guard?: ProgressWriteGuard): Promise<string>;
   sendProgressCard(input: { chatId: string; cardId: string; uuid: string }, guard?: ProgressWriteGuard): Promise<string>;
+  // Null means a complete scan found no match. Failed or incomplete reads reject.
   findProgressMessage(input: { chatId: string; cardId: string; since: number }): Promise<string | null>;
   updateProgressContent(input: { cardId: string; content: string; sequence: number; uuid: string }, guard?: ProgressWriteGuard): Promise<void>;
   setProgressStreaming(input: { cardId: string; enabled: boolean; sequence: number; uuid: string }, guard?: ProgressWriteGuard): Promise<void>;
 }
 export interface ExecutionHistoryPort { readHistory(threadId: string): Promise<ExecutionHistory>; }
 export interface CodexPort extends ExecutionHistoryPort {
+  // Returns raw model output. Callers normalize it and fall back when it is unusable.
   summarizeTitle?(input: { taskId: string; cwd: string; text: string; signal?: AbortSignal }): Promise<string>;
   setObservationResetHandler?(handler: () => void): void;
   setEventHandler?(handler: (event: ExecutionEvent) => void): void;

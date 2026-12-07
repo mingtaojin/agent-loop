@@ -3,8 +3,13 @@ import { readFile } from 'node:fs/promises';
 import { coordinatorProjectTools, workerProjectTools } from '../src/adapters/codex.js';
 import { coordinatorActionSchema, workerActionSchema, projectActionSchema } from '../src/project.js';
 
-const baselineTotalSchemaChars = 11_091;
-const baselineProjectActionChars = 9_553;
+const baseline = {
+  tools: 4,
+  actions: 21,
+  projectActionInputSchemaChars: 9_496,
+  inputSchemasOnlyChars: 10_678,
+  fullDynamicToolsChars: 12_333,
+};
 
 const deletedActions = [
   'list_reminders',
@@ -52,14 +57,16 @@ assert.deepEqual(allActions, expectedCoordinatorActions);
 assert.deepEqual(coordinatorProjectTools.map(tool => tool.name), ['project_action', 'send_agent_message', 'send_group_message']);
 assert.deepEqual(workerProjectTools.map(tool => tool.name), ['project_action', 'send_agent_message', 'send_group_message']);
 
-const coordinatorJson = JSON.stringify(coordinatorProjectTools);
-const workerJson = JSON.stringify(workerProjectTools);
-const workerActionSchemaJson = JSON.stringify(workerProjectTools[0]?.inputSchema);
+const coordinatorFullJson = JSON.stringify(coordinatorProjectTools);
+const workerFullJson = JSON.stringify(workerProjectTools);
+const coordinatorSchemasOnlyJson = JSON.stringify(coordinatorProjectTools.map(tool => tool.inputSchema));
+const workerSchemasOnlyJson = JSON.stringify(workerProjectTools.map(tool => tool.inputSchema));
 const coordinatorActionSchemaJson = JSON.stringify(coordinatorProjectTools[0]?.inputSchema);
+const workerActionSchemaJson = JSON.stringify(workerProjectTools[0]?.inputSchema);
 
 for (const deleted of [...deletedActions, 'ensure_workspace', 'unassigned_intakes']) {
-  assert.ok(!coordinatorJson.includes(`"${deleted}"`), `Coordinator schema still exposes ${deleted}`);
-  assert.ok(!workerJson.includes(`"${deleted}"`), `Worker schema still exposes ${deleted}`);
+  assert.ok(!coordinatorFullJson.includes(`"${deleted}"`), `Coordinator schema still exposes ${deleted}`);
+  assert.ok(!workerFullJson.includes(`"${deleted}"`), `Worker schema still exposes ${deleted}`);
 }
 
 for (const coordinatorOnly of ['dispatch', 'set_business_task_lifecycle', 'complete_task', 'cleanup_artifacts']) {
@@ -75,20 +82,28 @@ for (const promptPath of ['prompts/coordinator.md', 'prompts/worker.md']) {
   }
 }
 
+const reductionPct = (next: number, prior: number) => Number(((1 - next / prior) * 100).toFixed(1));
+
 process.stdout.write(JSON.stringify({
-  baseline: { tools: 4, actions: 21, projectActionSchemaChars: baselineProjectActionChars, totalToolsChars: baselineTotalSchemaChars },
+  baseline,
   coordinator: {
     tools: coordinatorProjectTools.length,
     actions: coordinatorActions.length,
-    projectActionSchemaChars: coordinatorActionSchemaJson.length,
-    totalToolsChars: coordinatorJson.length,
+    projectActionInputSchemaChars: coordinatorActionSchemaJson.length,
+    inputSchemasOnlyChars: coordinatorSchemasOnlyJson.length,
+    fullDynamicToolsChars: coordinatorFullJson.length,
+    projectActionReductionPct: reductionPct(coordinatorActionSchemaJson.length, baseline.projectActionInputSchemaChars),
+    inputSchemasReductionPct: reductionPct(coordinatorSchemasOnlyJson.length, baseline.inputSchemasOnlyChars),
+    fullDynamicToolsReductionPct: reductionPct(coordinatorFullJson.length, baseline.fullDynamicToolsChars),
   },
   worker: {
     tools: workerProjectTools.length,
     actions: workerActions.length,
-    projectActionSchemaChars: workerActionSchemaJson.length,
-    totalToolsChars: workerJson.length,
-    projectActionReductionPct: Number(((1 - workerActionSchemaJson.length / baselineProjectActionChars) * 100).toFixed(1)),
-    totalReductionPct: Number(((1 - workerJson.length / baselineTotalSchemaChars) * 100).toFixed(1)),
+    projectActionInputSchemaChars: workerActionSchemaJson.length,
+    inputSchemasOnlyChars: workerSchemasOnlyJson.length,
+    fullDynamicToolsChars: workerFullJson.length,
+    projectActionReductionPct: reductionPct(workerActionSchemaJson.length, baseline.projectActionInputSchemaChars),
+    inputSchemasReductionPct: reductionPct(workerSchemasOnlyJson.length, baseline.inputSchemasOnlyChars),
+    fullDynamicToolsReductionPct: reductionPct(workerFullJson.length, baseline.fullDynamicToolsChars),
   },
 }, null, 2) + '\n');
