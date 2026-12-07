@@ -31,50 +31,74 @@ export const projectConfigInputSchema = projectConfigSchema.safeExtend({
   supervisionIntervalMs: z.number().int().positive().max(2_147_483_647).optional(),
 }).transform(({ supervisionIntervalMs: _retired, ...config }) => config);
 
-const artifactDispositionSchema = z.enum(['temporary', 'undelivered', 'delivered', 'superseded', 'abandoned']);
 export const recordScopeSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('project') }),
   z.strictObject({ kind: z.literal('task'), taskId: idSchema }),
   z.strictObject({ kind: z.literal('coordinator') }),
 ]);
 export type RecordScope = z.infer<typeof recordScopeSchema>;
+const workerRecordScopeSchema = z.strictObject({ kind: z.literal('task'), taskId: idSchema });
 const recordRequestSchema = z.strictObject({ requestId: idSchema, key: idSchema, text: textSchema, expectedVersion: versionSchema,
   scope: recordScopeSchema.optional() });
-export const projectActionSchema = z.discriminatedUnion('action', [
-  z.strictObject({ action: z.literal('status'), section: z.enum(['overview', 'issues', 'comments', 'records', 'tasks', 'intakes', 'unassigned_intakes', 'closeout', 'messages', 'business_tasks']).optional(),
+const statusSectionSchema = z.enum(['overview', 'issues', 'comments', 'records', 'tasks', 'intakes', 'closeout', 'messages', 'business_tasks']);
+const sharedActionSchemas = [
+  z.strictObject({ action: z.literal('status'), section: statusSectionSchema.optional(),
     offset: versionSchema.optional(), limit: z.number().int().min(1).max(100).optional() }),
   z.strictObject({ action: z.literal('schedule_reminder'), requestId: idSchema, dueAt: epochMillisecondsSchema, text: textSchema }),
-  z.strictObject({ action: z.literal('list_reminders'), offset: versionSchema.optional(), limit: z.number().int().min(1).max(100).optional() }),
   z.strictObject({ action: z.literal('cancel_reminder'), requestId: idSchema, reminderId: idSchema }),
-  z.strictObject({ action: z.literal('dispatch'), requestId: idSchema, prompt: textSchema,
-    businessTaskId: businessTaskIdSchema.optional(), predecessorTaskId: idSchema.optional(), issueId: idSchema.optional(), intakeTaskId: idSchema.optional(), role: z.literal('worker').default('worker'),
-    execution: executionProfileSchema }),
-  z.strictObject({ action: z.literal('create_business_task'), requestId: idSchema, source: businessSourceSelectorSchema }),
-  z.strictObject({ action: z.literal('assign_business_task'), requestId: idSchema, businessTaskId: businessTaskIdSchema, taskId: idSchema }),
-  z.strictObject({ action: z.literal('set_business_task_lifecycle'), requestId: idSchema, businessTaskId: businessTaskIdSchema, expectedVersion: versionSchema, lifecycle: businessLifecycleChangeSchema }),
-  z.strictObject({ action: z.literal('allocate_artifacts'), requestId: idSchema, label: textSchema, parent: z.string().min(1).optional() }),
-  z.strictObject({ action: z.literal('register_artifact'), requestId: idSchema, taskId: idSchema.optional(), scopeId: idSchema, path: z.string().min(1), disposition: artifactDispositionSchema, reference: textSchema.optional() }),
-  z.strictObject({ action: z.literal('complete_task'), requestId: idSchema, taskId: idSchema, outcome: z.enum(['delivered', 'terminated']), summary: textSchema, deliveryReferences: z.array(textSchema) }),
-  z.strictObject({ action: z.literal('cleanup_artifacts'), requestId: idSchema, taskId: idSchema, scopeIds: z.array(idSchema).min(1) }),
-  z.strictObject({ action: z.literal('claim_intake'), requestId: idSchema, taskId: idSchema, messageId: idSchema }),
-  z.strictObject({ action: z.literal('open_group'), requestId: idSchema, taskId: idSchema }),
-  z.strictObject({ action: z.literal('plan_group_cleanup'), requestId: idSchema }),
-  z.strictObject({ action: z.literal('confirm_group_cleanup'), requestId: idSchema, planId: idSchema, messageId: idSchema }),
-  z.strictObject({ action: z.literal('apply_group_cleanup'), requestId: idSchema, planId: idSchema }),
-  recordRequestSchema.extend({ action: z.literal('record') }),
-  z.strictObject({ action: z.literal('rotate'), requestId: idSchema, checkpoint: textSchema }),
-  z.strictObject({ action: z.literal('release_workspace'), requestId: idSchema, resourceId: idSchema }),
-  z.strictObject({ action: z.literal('control'), requestId: idSchema, taskId: idSchema, operation: z.enum(['pause', 'resume']) }),
+] as const;
+export const workerActionSchema = z.discriminatedUnion('action', [
+  ...sharedActionSchemas,
+  z.strictObject({ action: z.literal('open_group'), requestId: idSchema, taskId: idSchema.optional() }),
+  z.strictObject({ action: z.literal('record'), requestId: idSchema, key: idSchema, text: textSchema, expectedVersion: versionSchema,
+    scope: workerRecordScopeSchema.optional() }),
 ]);
+export const coordinatorActionSchema = z.discriminatedUnion('action', [
+  ...sharedActionSchemas,
+  z.strictObject({ action: z.literal('dispatch'), requestId: idSchema, prompt: textSchema,
+    source: businessSourceSelectorSchema.optional(), businessTaskId: businessTaskIdSchema.optional(),
+    predecessorTaskId: idSchema.optional(), issueId: idSchema.optional(), intakeTaskId: idSchema.optional(),
+    role: z.literal('worker').default('worker'), execution: executionProfileSchema }),
+  z.strictObject({ action: z.literal('set_business_task_lifecycle'), requestId: idSchema, businessTaskId: businessTaskIdSchema, expectedVersion: versionSchema, lifecycle: businessLifecycleChangeSchema }),
+  z.strictObject({ action: z.literal('complete_task'), requestId: idSchema, taskId: idSchema, outcome: z.enum(['delivered', 'terminated']), summary: textSchema, deliveryReferences: z.array(textSchema) }),
+  z.strictObject({ action: z.literal('cleanup_artifacts'), requestId: idSchema, taskId: idSchema, scopeIds: z.array(idSchema).min(1).optional() }),
+  z.strictObject({ action: z.literal('open_group'), requestId: idSchema, taskId: idSchema }),
+  recordRequestSchema.extend({ action: z.literal('record') }),
+]);
+export const projectActionSchema = z.discriminatedUnion('action', [
+  ...sharedActionSchemas,
+  z.strictObject({ action: z.literal('dispatch'), requestId: idSchema, prompt: textSchema,
+    source: businessSourceSelectorSchema.optional(), businessTaskId: businessTaskIdSchema.optional(),
+    predecessorTaskId: idSchema.optional(), issueId: idSchema.optional(), intakeTaskId: idSchema.optional(),
+    role: z.literal('worker').default('worker'), execution: executionProfileSchema }),
+  z.strictObject({ action: z.literal('set_business_task_lifecycle'), requestId: idSchema, businessTaskId: businessTaskIdSchema, expectedVersion: versionSchema, lifecycle: businessLifecycleChangeSchema }),
+  z.strictObject({ action: z.literal('complete_task'), requestId: idSchema, taskId: idSchema, outcome: z.enum(['delivered', 'terminated']), summary: textSchema, deliveryReferences: z.array(textSchema) }),
+  z.strictObject({ action: z.literal('cleanup_artifacts'), requestId: idSchema, taskId: idSchema, scopeIds: z.array(idSchema).min(1).optional() }),
+  z.strictObject({ action: z.literal('open_group'), requestId: idSchema, taskId: idSchema.optional() }),
+  recordRequestSchema.extend({ action: z.literal('record') }),
+]);
+export type WorkerAction = z.infer<typeof workerActionSchema>;
+export type CoordinatorAction = z.infer<typeof coordinatorActionSchema>;
 export type ProjectAction = z.infer<typeof projectActionSchema>;
 export const agentMessageSchema = z.strictObject({ requestId: idSchema, taskId: idSchema, text: textSchema,
   references: z.array(z.union([textSchema, z.strictObject({ messageId: idSchema, chatId: idSchema, senderId: idSchema })])).max(100).optional() });
 export const groupMessageSchema = z.strictObject({ requestId: idSchema, text: textSchema });
+export const workerToolCallSchema = z.discriminatedUnion('tool', [
+  z.strictObject({ tool: z.literal('project_action'), arguments: workerActionSchema }),
+  z.strictObject({ tool: z.literal('send_agent_message'), arguments: agentMessageSchema }),
+  z.strictObject({ tool: z.literal('send_group_message'), arguments: groupMessageSchema }),
+]);
+export const coordinatorToolCallSchema = z.discriminatedUnion('tool', [
+  z.strictObject({ tool: z.literal('project_action'), arguments: coordinatorActionSchema }),
+  z.strictObject({ tool: z.literal('send_agent_message'), arguments: agentMessageSchema }),
+  z.strictObject({ tool: z.literal('send_group_message'), arguments: groupMessageSchema }),
+]);
 export const projectToolCallSchema = z.discriminatedUnion('tool', [
   z.strictObject({ tool: z.literal('project_action'), arguments: projectActionSchema }),
   z.strictObject({ tool: z.literal('send_agent_message'), arguments: agentMessageSchema }),
   z.strictObject({ tool: z.literal('send_group_message'), arguments: groupMessageSchema }),
 ]);
+export type ProjectRole = 'coordinator' | 'worker';
 export type ProjectToolCall = z.infer<typeof projectToolCallSchema>;
 export type AgentMessageArgs = z.infer<typeof agentMessageSchema>;
 export type GroupMessageArgs = z.infer<typeof groupMessageSchema>;

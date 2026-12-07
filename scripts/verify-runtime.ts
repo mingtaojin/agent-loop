@@ -68,30 +68,45 @@ async function settle(taskId: string) {
   }
   throw new Error('Live Runtime fixture exceeded verification deadline');
 }
-function engineering(taskId: string, label: string): string {
-  const commands = config.repositories.map(repository => {
+async function engineering(taskId: string, label: string): Promise<{ prompt: string; worktrees: string[] }> {
+  const worktrees: string[] = [];
+  const commands: string[] = [];
+  for (const repository of config.repositories) {
+    assert.ok('path' in repository, 'Expected local fixture repository');
     const id = createHash('sha256').update(repository.name).digest('hex').slice(0, 16);
-    const path = join(config.dataDir, 'workspaces', `${taskId}--${id}`, 'runtime-result.txt');
+    const worktree = await loop.ports.workspace.ensure({
+      taskId, resourceId: id, kind: 'git-worktree', repository, branch: `task/${taskId}/${id}`,
+    });
+    worktrees.push(worktree);
+    const path = join(worktree, 'runtime-result.txt');
     const command = `printf ${label}_${repository.name.endsWith('one') ? 'ONE' : 'TWO'} > ${quote(path)}`;
     allowed.add(command);
-    return `${repository.name}: ${command}`;
-  });
+    commands.push(`${repository.name} (${worktree}): ${command}`);
+  }
   const capability = join(config.dataDir, 'workspace-capabilities', `${taskId}.json`);
-  for (const repository of config.repositories) allowed.add(`${quote(process.execPath)} ${quote(resolve('src/workspace-client.ts'))} ${quote(capability)} ${quote(repository.name)}`);
-  return `Use the configured poteto-mode skill for this tiny authorized engineering task. No delegates, external network, credentials, or real repositories. Obtain fixture/one and fixture/two through ensure_workspace, or the current Runtime shell fallback if native tool is unavailable. Do not create worktrees yourself. Read each returned AGENTS.md. In each returned workspace execute its exact command below using the shell tool, requesting native command permission if the sandbox blocks access. Do not use apply_patch or change other files. Give one progress update and a plain final answer including the project instruction markers and our earlier memory word.\n${commands.join('\n')}`;
+  const statusFile = join(config.dataDir, 'tasks', taskId, 'status-action.json');
+  await mkdir(join(config.dataDir, 'tasks', taskId), { recursive: true, mode: 0o700 });
+  await writeFile(statusFile, JSON.stringify({ action: 'status' }));
+  const tsxPath = new URL('../node_modules/tsx/dist/loader.mjs', import.meta.url).pathname;
+  for (const args of [
+    `${quote(process.execPath)} '--import' ${quote(tsxPath)} ${quote(resolve('src/project-client.ts'))} ${quote(capability)} 'project_action' ${quote(statusFile)}`,
+    `${quote(process.execPath)} '--import' ${quote(tsxPath)} ${quote(resolve('src/project-client.ts'))} ${quote(capability)} ${quote(statusFile)}`,
+  ]) allowed.add(args);
+  const prompt = `Use the configured poteto-mode skill for this tiny authorized engineering task. No delegates, external network, credentials, or real repositories. Call project_action with {"action":"status"}, or if the native tool is absent on this retained Thread run the Runtime project-client fallback with ${quote(statusFile)}. Read AGENTS.md in each prepared worktree below. In each worktree execute its exact command below using the shell tool, requesting native command permission if the sandbox blocks access. Do not use apply_patch or change other files. Give one progress update and a plain final answer including the project instruction markers and our earlier memory word.\n${commands.join('\n')}`;
+  return { prompt, worktrees };
 }
 try {
   await recoverSavedIntake(loop, message('new', 'This request belongs to the supplied Fixture project. Remember RUNTIME_NEW_MEMORY. Reply briefly without tools.'));
   await tickWithCoordinator(loop);
   for (const saved of loop.tasks()) if (loop.projects.ledger.membership(saved.id)?.role === 'worker') await openDirectGroup(loop, saved.id);
-  const task = loop.tasks().find(task => !task.sourceId.startsWith('project:'));  assert.ok(task);
-  await settle(task.id); assert.equal(loop.store.task(task.id).resources.length, 1);
-  await loop.receive(message('engineering', engineering(task.id, 'RUNTIME_NEW'), task.chatId!, 'group'));
+  const task = loop.tasks().find(task => !task.sourceId.startsWith('project:')); assert.ok(task);
+  await settle(task.id); assert.ok(loop.closeout.read(task.id).scopes.length >= 1);
+  const newSpec = await engineering(task.id, 'RUNTIME_NEW');
+  await loop.receive(message('engineering', newSpec.prompt, task.chatId!, 'group'));
   await settle(task.id);
-  let current = loop.store.task(task.id); assert.equal(current.resources.filter(resource => resource.kind !== 'project').length, 2);
-  for (const resource of current.resources.filter(resource => resource.kind !== 'project')) {
-    assert.equal(resource.kind, 'git-worktree', 'This fixture requests configured repository worktrees');
-    assert.equal(await readFile(join(resource.workspace, 'runtime-result.txt'), 'utf8'), `RUNTIME_NEW_${resource.repository.name.endsWith('one') ? 'ONE' : 'TWO'}`);
+  let current = loop.store.task(task.id);
+  for (const [index, worktree] of newSpec.worktrees.entries()) {
+    assert.equal(await readFile(join(worktree, 'runtime-result.txt'), 'utf8'), `RUNTIME_NEW_${index === 0 ? 'ONE' : 'TWO'}`);
   }
   evidence.newThread = { task: current, outputs: loop.store.outputs(task.id), approvals: loop.store.approvals(task.id) };
   await loop.close();
@@ -104,17 +119,17 @@ try {
   const before = await legacy.inspect(legacyThread); assert.equal(before.status, 'completed'); await legacy.close();
   const store = new Store(config.dataDir);
   const legacyId = 'legacy-fixture'; const oldMessage = message('legacy-source', '/new legacy discussion');
-  store.saveTask(taskSchema.parse({ id: legacyId, sourceId: 'manual-legacy', source: { kind: 'manual', message: oldMessage }, contextDirectory: legacyCwd, resources: [], status: 'idle', reason: null, prompt: 'legacy', promptHash: 'legacy', skillPath: config.engineering?.skillPath ?? null, chatId: 'chat-legacy', threadId: legacyThread, turnId: before.turnId, executionStatus: 'completed', lastHandledTurnId: before.turnId, requests: [], createdAt: Date.now(), updatedAt: Date.now(), legacy: { status: 'waiting_user', prUrl: null } }));
+  store.saveTask(taskSchema.parse({ id: legacyId, sourceId: 'manual-legacy', source: { kind: 'manual', message: oldMessage }, contextDirectory: legacyCwd, resources: [], status: 'idle', reason: null, prompt: 'legacy', promptHash: 'legacy', skillPath: config.engineering?.skillPath ?? null, chatId: 'chat-legacy', threadId: legacyThread, turnId: before.turnId, workerExecution: { profile: testExecution.worker, source: { kind: 'dispatch', coordinatorTaskId: 'fixture-coordinator', requestId: 'legacy' } }, executionStatus: 'completed', lastHandledTurnId: before.turnId, requests: [], createdAt: Date.now(), updatedAt: Date.now(), legacy: { status: 'waiting_user', prUrl: null } }));
   feishu.groups.set(legacyId, 'chat-legacy');
   codex = new CodexAppServer({ ...config.execution.backends.codex, env: process.env }, observedCodexConnection({ recordPath: protocol }).connector); servers.push(codex); loop = new AgentLoop(config, { codex, feishu, github, workspace: new WorkspaceProvider(config.dataDir) }, store);
   await loop.projects.adopt(legacyId, 'fixture');
   await loop.recover();
-  await loop.receive(message('legacy-engineering', engineering(legacyId, 'RUNTIME_LEGACY'), 'chat-legacy', 'group'));
+  const legacySpec = await engineering(legacyId, 'RUNTIME_LEGACY');
+  await loop.receive(message('legacy-engineering', legacySpec.prompt, 'chat-legacy', 'group'));
   await settle(legacyId);
-  current = loop.store.task(legacyId); assert.equal(current.threadId, legacyThread); assert.equal(current.resources.filter(resource => resource.kind !== 'project').length, 2);
-  for (const resource of current.resources.filter(resource => resource.kind !== 'project')) {
-    assert.equal(resource.kind, 'git-worktree', 'This fixture requests configured repository worktrees');
-    assert.equal(await readFile(join(resource.workspace, 'runtime-result.txt'), 'utf8'), `RUNTIME_LEGACY_${resource.repository.name.endsWith('one') ? 'ONE' : 'TWO'}`);
+  current = loop.store.task(legacyId); assert.equal(current.threadId, legacyThread);
+  for (const [index, worktree] of legacySpec.worktrees.entries()) {
+    assert.equal(await readFile(join(worktree, 'runtime-result.txt'), 'utf8'), `RUNTIME_LEGACY_${index === 0 ? 'ONE' : 'TWO'}`);
   }
   const legacyText = loop.store.outputs(legacyId).map(value => value.text).join('\n');
   assert.match(legacyText, /RUNTIME_LEGACY_MEMORY/); assert.match(legacyText, /FIXTURE_ONE_RULE/); assert.match(legacyText, /FIXTURE_TWO_RULE/);

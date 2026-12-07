@@ -3,11 +3,9 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import fs from 'node:fs/promises';
-import { access, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
-import { syncBuiltinESMExports } from 'node:module';
+import { access, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +13,7 @@ import type { CodexPort } from '../src/ports.js';
 import { z } from 'zod';
 import { configSchema } from '../src/config.js';
 import { AgentLoop } from '../src/loop.js';
-import { taskCloseoutSchema } from '../src/task-closeout.js';
+import { CleanupAdmissionBusy, taskCloseoutSchema } from '../src/task-closeout.js';
 import { ProjectDashboardReader } from '../src/dashboard-reader.js';
 import { WorkspaceProvider } from '../src/workspace.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
@@ -35,8 +33,9 @@ async function fixture(t: TestContext, maxAttempts?: number) {
   await mkdir(project);
   await git(project, 'init', '-b', 'main'); await git(project, 'config', 'user.email', 'fixture@example.test'); await git(project, 'config', 'user.name', 'Fixture');
   await writeFile(join(project, 'source.txt'), 'original source'); await git(project, 'add', '.'); await git(project, 'commit', '-m', 'initial');
+  const repository = repositorySchema.parse({ name: 'example/app', path: project, baseBranch: 'main', criteria: { labelsAny: ['work'] } });
   const config = configSchema.parse({ execution: testExecution, dataDir: data, feishu: { userOpenId: 'owner' }, recovery: maxAttempts === undefined ? undefined : { maxAttempts },
-    repositories: [{ name: 'example/app', path: project, baseBranch: 'main', criteria: { labelsAny: ['work'] } }],
+    repositories: [repository],
     projects: [{ id: 'app', name: 'App', directory: project, repositories: [{ name: 'example/app', labelsAny: ['work'] }] }],
   });
   const codex = new CloseoutCodexFake(), feishu = new FeishuFake(), workspace = new WorkspaceProvider(data), github = new GitHubFake();
@@ -44,7 +43,7 @@ async function fixture(t: TestContext, maxAttempts?: number) {
   let loop = new AgentLoop(config, ports);
   await loop.collect(); await loop.tick();
   const coordinatorId = loop.projects.ledger.project('app')!.coordinatorTaskId;
-  let request = 0;
+  let request = 0, worktreeSeq = 0;
   const action = (input: ProjectAction, caller = coordinatorId) => loop.projectAction(caller, input);
   const state = async (taskId: string) => {
     const page = z.object({ items: z.array(taskCloseoutSchema) }).parse(await action({ action: 'status', section: 'closeout', limit: 100 }));
@@ -53,17 +52,38 @@ async function fixture(t: TestContext, maxAttempts?: number) {
   const completeAction = (taskId: string, requestId = `complete-${taskId}`): Extract<ProjectAction, { action: 'complete_task' }> => ({ action: 'complete_task', taskId, requestId, outcome: 'delivered', summary: 'Delivered result', deliveryReferences: ['https://example.test/result'] });
   const finish = async (taskId: string) => { const threadId = loop.store.task(taskId).threadId; assert.ok(threadId); codex.complete(threadId, 'Finished work'); await loop.tick(); };
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
-  return { root, project, data, codex, feishu, workspace, action, state, finish, completeAction, coordinatorId,
+  return { root, project, data, repository, codex, feishu, workspace, action, state, finish, completeAction, coordinatorId,
     get loop() { return loop; },
     async worker() { const result = z.object({ taskId: z.string() }).parse(await action({ action: 'dispatch', execution: testExecution.worker, requestId: `dispatch-${++request}`, prompt: 'Do fixture work', role: 'worker' })); await loop.tick(); return loop.store.task(result.taskId); },
-    async scope(taskId: string) { const value = (await state(taskId)).scopes.find(scope => scope.resource.kind === 'artifacts'); assert.ok(value); return value; },
+    async scope(taskId: string) {
+      const scopes = (await state(taskId)).scopes;
+      const value = scopes.find(scope => !scope.sealed && scope.resource.kind === 'artifacts') ?? scopes.find(scope => scope.resource.kind === 'artifacts');
+      assert.ok(value); return value;
+    },
+    async enrollWorktree(taskId: string, resourceId = `worktree-${++worktreeSeq}`) {
+      const branch = `historical/${taskId}/${resourceId}`;
+      const workspacePath = await workspace.ensure({ kind: 'git-worktree', taskId, resourceId, repository, branch });
+      const resource = { id: resourceId, kind: 'git-worktree' as const, workspace: workspacePath, repository, branch };
+      const task = loop.store.task(taskId); task.resources.push(resource); loop.store.saveTask(task);
+      await loop.closeout.enrollWorktree(taskId, resource);
+      return resource;
+    },
+    async persistArtifact(taskId: string, scopeId: string, path: string, disposition: 'temporary' | 'undelivered' | 'delivered' | 'superseded' | 'abandoned', reference: string | null = null) {
+      const info = await lstat(path);
+      const ledger = loop.closeout.read(taskId);
+      const targetScope = ledger.scopes.find(item => item.id === scopeId); assert.ok(targetScope);
+      const entry = { path, dev: info.dev, ino: info.ino, disposition, reference };
+      const index = targetScope.artifacts.findIndex(item => item.path === path);
+      if (index >= 0) targetScope.artifacts[index] = entry; else targetScope.artifacts.push(entry);
+      loop.store.setMeta(`task-closeout:${taskId}`, JSON.stringify(taskCloseoutSchema.parse(ledger)));
+    },
     async complete(taskId: string) { return receipt.parse(await action(completeAction(taskId))); },
     async cleanup(taskId: string, scopeIds?: string[], requestId = `cleanup-${taskId}`) {
-      return receipt.parse(await action({ action: 'cleanup_artifacts', taskId, scopeIds: scopeIds ?? (await state(taskId)).scopes.map(scope => scope.id), requestId }));
+      return receipt.parse(await action({ action: 'cleanup_artifacts', taskId, ...(scopeIds === undefined ? {} : { scopeIds }), requestId }));
     },
     async close(taskId: string) {
       await action(completeAction(taskId));
-      return receipt.parse(await action({ action: 'cleanup_artifacts', taskId, scopeIds: (await state(taskId)).scopes.map(scope => scope.id), requestId: `cleanup-${taskId}` }));
+      return receipt.parse(await action({ action: 'cleanup_artifacts', taskId, requestId: `cleanup-${taskId}` }));
     },
     async restart() { await loop.close(); loop = new AgentLoop(config, ports); await loop.recover(); },
   };
@@ -71,6 +91,8 @@ async function fixture(t: TestContext, maxAttempts?: number) {
 
 test('closeout removes actual default artifacts, retains records and originals, and replays one stable operation', async t => {
   const f = await fixture(t), worker = await f.worker(), scope = await f.scope(worker.id);
+  assert.equal(dirname(scope.location.root.path), await realpath(worker.contextDirectory));
+  assert.ok(basename(scope.location.root.path).startsWith('artifacts-'));
   await writeFile(join(scope.location.root.path, 'evidence.mp4'), 'large generated evidence');
   const attachment = join(f.data, 'attachments', worker.id, 'original.txt'); await mkdir(join(f.data, 'attachments', worker.id), { recursive: true }); await writeFile(attachment, 'user original');
   await f.finish(worker.id);
@@ -112,68 +134,20 @@ test('completion records the conclusion without consuming or denying native requ
   }
 });
 
-test('unique delivery holds survive completion and only matching authorized delivery releases them', async t => {
+test('legacy persisted undelivered artifact holds protect scopes across restart until marked delivered', async t => {
   const f = await fixture(t), worker = await f.worker(), scope = await f.scope(worker.id), file = join(scope.location.root.path, 'only.zip');
   await writeFile(file, 'only deliverable');
-  await f.action({ action: 'register_artifact', requestId: 'hold', scopeId: scope.id, path: file, disposition: 'undelivered' }, worker.id);
+  await f.persistArtifact(worker.id, scope.id, file, 'undelivered');
   await f.finish(worker.id); await f.close(worker.id);
-  assert.equal((await f.state(worker.id)).operations[0]?.targets[0]?.state, 'protected'); assert.equal(await exists(file), true);
-  await f.action({ action: 'register_artifact', requestId: 'delivered', taskId: worker.id, scopeId: scope.id, path: file, disposition: 'delivered', reference: 'https://example.test/download' });
-  await f.loop.tick(); assert.equal(await exists(file), false);
-});
-
-test('concurrent worktree enrollment preserves a successful delivery hold and its cached registration receipt', async t => {
-  const f = await fixture(t), worker = await f.worker(), scope = await f.scope(worker.id), file = join(scope.location.root.path, 'only.zip');
-  await writeFile(file, 'only deliverable');
-  let enter!: () => void, resume!: () => void;
-  const entered = new Promise<void>(resolve => { enter = resolve; }), gate = new Promise<void>(resolve => { resume = resolve; });
-  const ensure = f.workspace.ensure.bind(f.workspace);
-  let branchLog: string | undefined;
-  f.workspace.ensure = async input => {
-    const path = await ensure(input);
-    if (input.kind === 'git-worktree') branchLog = join(f.project, '.git', 'logs', 'refs', 'heads', input.branch);
-    return path;
-  };
-  const reader = t.mock.method(fs, 'readFile', new Proxy(fs.readFile, {
-    apply(target, receiver, args) {
-      if (args[0] !== branchLog) return Reflect.apply(target, receiver, args);
-      enter();
-      return gate.then(() => Reflect.apply(target, receiver, args));
-    },
-  }));
-  syncBuiltinESMExports();
-  const acquisition = f.loop.ensureWorkspace(worker.id, 'example/app');
-  const registration: ProjectAction = { action: 'register_artifact', requestId: 'concurrent-hold', scopeId: scope.id, path: file, disposition: 'undelivered' };
-  try {
-    await entered;
-    const receipt = await f.action(registration, worker.id);
-    assert.equal((await f.scope(worker.id)).artifacts[0]?.disposition, 'undelivered');
-    resume();
-    await acquisition;
-    assert.deepEqual(await f.action(registration, worker.id), receipt);
-  } finally {
-    resume();
-    try { await acquisition; }
-    finally { reader.mock.restore(); syncBuiltinESMExports(); }
-  }
-  const afterEnrollment = (await f.scope(worker.id)).artifacts;
-  await f.finish(worker.id); await f.close(worker.id);
-  const target = (await f.state(worker.id)).operations[0]?.targets.find(target => target.scope.id === scope.id);
-  assert.deepEqual({ disposition: afterEnrollment[0]?.disposition, cleanup: target?.state, retained: await exists(file) },
-    { disposition: 'undelivered', cleanup: 'protected', retained: true });
+  assert.equal((await f.state(worker.id)).operations[0]?.targets[0]?.state, 'protected');
+  assert.match((await f.state(worker.id)).operations[0]?.targets[0]?.reason ?? '', /not been delivered/);
+  assert.equal(await exists(file), true);
   await f.restart();
   assert.equal(await readFile(file, 'utf8'), 'only deliverable');
-  assert.equal((await f.scope(worker.id)).artifacts[0]?.disposition, 'undelivered');
-});
-
-test('delivery status cannot release a replacement file and arbitrary external paths cannot be adopted', async t => {
-  const f = await fixture(t), worker = await f.worker(), scope = await f.scope(worker.id), file = join(scope.location.root.path, 'only.zip');
-  await writeFile(file, 'original'); await f.action({ action: 'register_artifact', requestId: 'hold', scopeId: scope.id, path: file, disposition: 'undelivered' }, worker.id);
-  await rename(file, `${file}.old`); await writeFile(file, 'replacement');
-  await assert.rejects(f.action({ action: 'register_artifact', requestId: 'replacement', scopeId: scope.id, path: file, disposition: 'delivered', reference: 'https://example.test/new' }, worker.id), /identity changed/);
-  await assert.rejects(f.action({ action: 'register_artifact', requestId: 'claim-source', scopeId: scope.id, path: join(f.project, 'source.txt'), disposition: 'temporary' }, worker.id), /outside/);
-  await assert.rejects(f.action({ action: 'allocate_artifacts', requestId: 'bad-parent', parent: f.root, label: 'claim external' }, worker.id), /parent/);
-  await f.finish(worker.id); await f.close(worker.id); assert.equal(await readFile(file, 'utf8'), 'replacement');
+  assert.equal((await f.state(worker.id)).operations[0]?.targets[0]?.state, 'protected');
+  await f.persistArtifact(worker.id, scope.id, file, 'delivered', 'https://example.test/download');
+  await f.loop.tick(); assert.equal(await exists(file), false);
+  assert.equal((await f.state(worker.id)).operations[0]?.targets[0]?.state, 'removed');
 });
 
 test('root replacement, symlink retargeting and ancestor replacement never inherit deletion authority', async t => {
@@ -188,21 +162,20 @@ test('root replacement, symlink retargeting and ancestor replacement never inher
   }
 });
 
-test('formal closeout discards dirty unmerged worktree and branch while ordinary release remains conservative', async t => {
+test('formal closeout discards dirty unmerged historical worktree and branch without touching the main repository', async t => {
   const f = await fixture(t), worker = await f.worker();
-  const tree = await f.loop.ensureWorkspace(worker.id, 'example/app'); assert.equal(tree.kind, 'git-worktree'); if (tree.kind !== 'git-worktree') return;
+  const tree = await f.enrollWorktree(worker.id);
   await writeFile(join(tree.workspace, 'unique.txt'), 'unmerged'); await git(tree.workspace, 'add', '.'); await git(tree.workspace, 'commit', '-m', 'unique');
   await writeFile(join(tree.workspace, '.gitignore'), 'ignored.bin'); await writeFile(join(tree.workspace, 'ignored.bin'), 'build'); await writeFile(join(tree.workspace, 'untracked.txt'), 'dirty');
-  await assert.rejects(f.action({ action: 'release_workspace', requestId: 'ordinary', resourceId: tree.id }, worker.id), /uncommitted|untracked|ignored/);
   await f.finish(worker.id); await f.close(worker.id);
   assert.equal(await exists(tree.workspace), false); assert.equal(await git(f.project, 'for-each-ref', '--format=%(refname)', `refs/heads/${tree.branch}`), '');
   assert.equal((await f.state(worker.id)).operations[0]?.targets.find(target => target.scope.resource.kind === 'worktree')?.branchRemoved, true);
+  assert.equal(f.loop.store.task(worker.id).resources.some(resource => resource.id === tree.id), false);
   assert.equal(await readFile(join(f.project, 'source.txt'), 'utf8'), 'original source');
 });
 
 test('completion reconciles a previously removed owned worktree and branch with one durable receipt', async t => {
-  const f = await fixture(t), worker = await f.worker(), tree = await f.loop.ensureWorkspace(worker.id, 'example/app');
-  if (tree.kind !== 'git-worktree') throw new Error('Expected real worktree');
+  const f = await fixture(t), worker = await f.worker(), tree = await f.enrollWorktree(worker.id);
   await f.finish(worker.id);
   await git(f.project, 'worktree', 'remove', '--force', tree.workspace); await git(f.project, 'branch', '-D', tree.branch);
   const completed = await f.close(worker.id), state = await f.state(worker.id);
@@ -221,8 +194,7 @@ test('completion reconciles a previously removed owned worktree and branch with 
 
 test('a missing branch does not authorize removal of remaining or replaced worktree resources', async t => {
   for (const mode of ['worktree', 'replacement', 'registration', 'elsewhere', 'descendant-branch']) {
-    const f = await fixture(t), worker = await f.worker(), tree = await f.loop.ensureWorkspace(worker.id, 'example/app');
-    if (tree.kind !== 'git-worktree') throw new Error('Expected real worktree');
+    const f = await fixture(t), worker = await f.worker(), tree = await f.enrollWorktree(worker.id);
     const before = (await f.state(worker.id)).scopes.find(scope => scope.resource.kind === 'worktree');
     assert.ok(before); if (before.resource.kind !== 'worktree') throw new Error('Expected owned worktree');
     await f.finish(worker.id);
@@ -252,8 +224,7 @@ test('a missing branch does not authorize removal of remaining or replaced workt
 });
 
 test('a recreated branch at the frozen commit cannot inherit cleanup authority', async t => {
-  const f = await fixture(t), worker = await f.worker(), tree = await f.loop.ensureWorkspace(worker.id, 'example/app');
-  if (tree.kind !== 'git-worktree') throw new Error('Expected real worktree');
+  const f = await fixture(t), worker = await f.worker(), tree = await f.enrollWorktree(worker.id);
   const head = await git(f.project, 'rev-parse', `refs/heads/${tree.branch}`);
   await f.close(worker.id);
   await git(f.project, 'worktree', 'remove', '--force', tree.workspace); await git(f.project, 'branch', '-D', tree.branch);
@@ -265,12 +236,12 @@ test('a recreated branch at the frozen commit cannot inherit cleanup authority',
 });
 
 test('registered delivery identity is rechecked before deleting artifact scopes or worktrees', async t => {
-  for (const kind of ['artifacts', 'worktree']) {
+  for (const kind of ['artifacts', 'worktree'] as const) {
     const f = await fixture(t), worker = await f.worker();
-    if (kind === 'worktree') await f.loop.ensureWorkspace(worker.id, 'example/app');
+    if (kind === 'worktree') await f.enrollWorktree(worker.id);
     const scope = (await f.state(worker.id)).scopes.find(scope => scope.resource.kind === kind); assert.ok(scope);
     const file = join(scope.location.root.path, 'delivered.log'); await writeFile(file, 'delivered original');
-    await f.action({ action: 'register_artifact', requestId: 'delivered', scopeId: scope.id, path: file, disposition: 'delivered', reference: 'fixture://delivery' }, worker.id);
+    await f.persistArtifact(worker.id, scope.id, file, 'delivered', 'fixture://delivery');
     await f.close(worker.id);
     await rename(file, `${file}.old`); await writeFile(file, 'replacement not delivered');
     await f.finish(worker.id); await f.restart();
@@ -282,7 +253,7 @@ test('registered delivery identity is rechecked before deleting artifact scopes 
 });
 
 test('branch deletion resumes after worktree removal fails to update its locked local ref', async t => {
-  const f = await fixture(t), worker = await f.worker(), tree = await f.loop.ensureWorkspace(worker.id, 'example/app'); if (tree.kind !== 'git-worktree') throw new Error('Expected real worktree');
+  const f = await fixture(t), worker = await f.worker(), tree = await f.enrollWorktree(worker.id);
   const lock = join(f.project, '.git', `${`refs/heads/${tree.branch}`}.lock`); await writeFile(lock, 'controlled ref lock');
   await f.finish(worker.id); await f.close(worker.id); assert.equal(await exists(tree.workspace), false);
   assert.notEqual(await git(f.project, 'for-each-ref', '--format=%(refname)', `refs/heads/${tree.branch}`), '');
@@ -291,7 +262,7 @@ test('branch deletion resumes after worktree removal fails to update its locked 
 });
 
 test('shared associations and another task scope protect their actual contents', async t => {
-  const f = await fixture(t), first = await f.worker(), second = await f.worker(), tree = await f.loop.ensureWorkspace(first.id, 'example/app');
+  const f = await fixture(t), first = await f.worker(), second = await f.worker(), tree = await f.enrollWorktree(first.id);
   const saved = f.loop.store.task(second.id); saved.resources.push(tree); f.loop.store.saveTask(saved);
   await writeFile(join(tree.workspace, 'shared.txt'), 'still used'); await f.finish(first.id); await f.close(first.id);
   assert.equal(await readFile(join(tree.workspace, 'shared.txt'), 'utf8'), 'still used');
@@ -377,25 +348,47 @@ test('lost cleanup acknowledgement and immutable action receipt converge against
   assert.equal((await f.state(worker.id)).operations[0]?.targets[0]?.state, 'removed');
 });
 
-test('allocation reservation prevents incomplete closeout snapshots and later scopes do not inherit old cleanup', async t => {
-  const f = await fixture(t), worker = await f.worker(); await f.finish(worker.id);
-  const original = f.workspace.ensure.bind(f.workspace); let release!: () => void; let entered!: () => void;
+test('execution admission reservation prevents concurrent cleanup and later tasks do not inherit old cleanup', async t => {
+  const f = await fixture(t), worker = await f.worker(), scope = await f.scope(worker.id);
+  await f.finish(worker.id);
+  const startTurn = f.codex.startTurn.bind(f.codex);
+  let release!: () => void, entered!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; }), started = new Promise<void>(resolve => { entered = resolve; });
-  f.workspace.ensure = async input => { if (input.kind === 'git-worktree') { entered(); await gate; } return original(input); };
-  const acquire = f.loop.ensureWorkspace(worker.id, 'example/app'); await started;
-  try { await f.complete(worker.id); await assert.rejects(f.cleanup(worker.id, undefined, 'during-allocation'), /in flight/); assert.equal((await f.state(worker.id)).lifecycle.kind, 'completed'); } finally { release(); await acquire; }
-  await f.close(worker.id); assert.ok((await f.state(worker.id)).operations[0]?.targets.some(target => target.scope.resource.kind === 'worktree'));
-  const next = await f.worker(), nextScope = await f.scope(next.id); await writeFile(join(nextScope.location.root.path, 'new.txt'), 'new task');
-  await f.close(worker.id); assert.equal(await readFile(join(nextScope.location.root.path, 'new.txt'), 'utf8'), 'new task');
+  f.codex.startTurn = async input => {
+    if (input.threadId === worker.threadId) { entered(); await gate; }
+    return startTurn(input);
+  };
+  const deliver = f.loop.projectCall(f.coordinatorId, { tool: 'send_agent_message', arguments: { requestId: 'admitted-work', taskId: worker.id, text: 'Run admitted work' } });
+  await started;
+  try {
+    await f.complete(worker.id);
+    await assert.rejects(f.cleanup(worker.id, undefined, 'during-admission'), CleanupAdmissionBusy);
+    assert.equal((await f.state(worker.id)).lifecycle.kind, 'completed');
+  } finally {
+    release();
+    await deliver;
+  }
+  await eventually(() => assert.equal(f.loop.store.inputs(worker.id).find(input => input.provenance.kind === 'agent_message')?.status, 'delivered'));
+  await f.finish(worker.id);
+  await f.cleanup(worker.id, undefined, 'after-admission');
+  assert.equal(await exists(scope.location.root.path), false);
+  assert.equal((await f.state(worker.id)).operations[0]?.targets[0]?.state, 'removed');
+  const next = await f.worker(), nextScope = await f.scope(next.id);
+  await writeFile(join(nextScope.location.root.path, 'new.txt'), 'new task');
+  await f.cleanup(worker.id, undefined, 'after-admission');
+  assert.equal(await readFile(join(nextScope.location.root.path, 'new.txt'), 'utf8'), 'new task');
 });
 
 test('coordinator scopes close after its turn without closing the coordinator or touching later work and project records', async t => {
-  const f = await fixture(t), scope = await f.scope(f.coordinatorId);
+  const f = await fixture(t), scope = await f.scope(f.coordinatorId), coordinator = f.loop.store.task(f.coordinatorId);
+  assert.ok(coordinator.chatId);
   await writeFile(join(scope.location.root.path, 'temporary.txt'), 'inspection');
   await f.action({ action: 'record', requestId: 'record', key: 'decision', text: 'Durable decision', expectedVersion: 0 });
   const clean: ProjectAction = { action: 'cleanup_artifacts', taskId: f.coordinatorId, requestId: 'batch-one', scopeIds: [scope.id] };
   const handle = await f.action(clean); assert.equal(await exists(scope.location.root.path), true);
-  const next = z.object({ id: z.string(), location: z.object({ root: z.object({ path: z.string() }) }) }).parse(await f.action({ action: 'allocate_artifacts', requestId: 'batch-two', label: 'Next dispatch', parent: f.project }));
+  await f.loop.receive({ id: 'coordinator-next-batch', chatId: coordinator.chatId, senderId: 'owner', chatType: 'group', text: 'Start next batch', attachments: [], createdAt: Date.now() });
+  const next = await f.scope(f.coordinatorId);
+  assert.notEqual(next.id, scope.id);
   await writeFile(join(next.location.root.path, 'next.txt'), 'active next work');
   await f.finish(f.coordinatorId); await f.loop.tick(); assert.equal(await exists(scope.location.root.path), false);
   assert.equal(await readFile(join(next.location.root.path, 'next.txt'), 'utf8'), 'active next work'); assert.equal((await f.state(f.coordinatorId)).lifecycle.kind, 'open');
@@ -404,10 +397,10 @@ test('coordinator scopes close after its turn without closing the coordinator or
 
 test('role boundaries reject workers and cross-project targets without deleting; uncertain input prevents sealing', async t => {
   const f = await fixture(t), worker = await f.worker(), scope = await f.scope(worker.id);
-  await assert.rejects(f.action(f.completeAction(worker.id), worker.id), /Only the coordinator/);
+  await assert.rejects(f.action(f.completeAction(worker.id), worker.id), z.ZodError);
   await assert.rejects(f.action(f.completeAction(f.coordinatorId)), /not a worker/);
   await assert.rejects(f.action(f.completeAction('other-project-task')), /not a worker/);
-  await assert.rejects(f.action({ action: 'cleanup_artifacts', taskId: worker.id, scopeIds: [scope.id], requestId: 'forbidden-cleanup' }, worker.id), /Only the coordinator/);
+  await assert.rejects(f.action({ action: 'cleanup_artifacts', taskId: worker.id, scopeIds: [scope.id], requestId: 'forbidden-cleanup' }, worker.id), z.ZodError);
   await assert.rejects(f.action({ action: 'cleanup_artifacts', taskId: 'other-project-task', scopeIds: [scope.id], requestId: 'foreign-cleanup' }), /not owned/);
   f.loop.store.receive(worker.id, { id: 'uncertain', chatId: '', senderId: 'owner', chatType: 'group', text: 'new work', attachments: [], createdAt: Date.now() }); f.loop.store.markInput('uncertain', 'uncertain');
   await f.close(worker.id); assert.equal((await f.state(worker.id)).lifecycle.kind, 'completed'); assert.equal(await exists(scope.location.root.path), true);
@@ -416,8 +409,8 @@ test('role boundaries reject workers and cross-project targets without deleting;
 
 test('historical resource associations are not enrolled by restart or idle checks', async t => {
   const f = await fixture(t), worker = await f.worker(); await f.finish(worker.id);
-  const association = { id: 'historical', kind: 'git-worktree' as const, branch: `historical/${worker.id}`, repository: repositorySchema.parse({ name: 'example/app', path: f.project, baseBranch: 'main', criteria: { labelsAny: ['work'] } }) };
-  const workspace = await f.workspace.ensure({ taskId: worker.id, resourceId: association.id, repository: association.repository, branch: association.branch });
+  const association = { id: 'historical', kind: 'git-worktree' as const, branch: `historical/${worker.id}`, repository: f.repository };
+  const workspace = await f.workspace.ensure({ kind: 'git-worktree', taskId: worker.id, resourceId: association.id, repository: association.repository, branch: association.branch });
   const task = f.loop.store.task(worker.id); task.resources.push({ ...association, workspace }); f.loop.store.saveTask(task);
   await writeFile(join(workspace, 'historical.bin'), 'old evidence'); await f.restart(); await f.loop.tick(); await f.close(worker.id);
   assert.equal(await readFile(join(workspace, 'historical.bin'), 'utf8'), 'old evidence'); assert.equal((await f.state(worker.id)).scopes.some(scope => scope.resource.kind === 'worktree'), false);
@@ -482,34 +475,47 @@ test('a slow cleanup does not delay another task reply across successive sweeps'
   } finally { releaseUsage(); await Promise.allSettled(sweeps); }
 });
 
-test('lost generic receipts do not allocate a second scope or lose the atomic completion intent', async t => {
-  const f = await fixture(t), worker = await f.worker();
-  const setMeta = f.loop.store.setMeta.bind(f.loop.store); let failRequest = 'allocation-ack';
-  f.loop.store.setMeta = (key, value) => { if (key.includes('receipt') && key.includes(failRequest)) { failRequest = 'none'; throw new Error('Lost generic receipt'); } setMeta(key, value); };
-  const allocate: ProjectAction = { action: 'allocate_artifacts', requestId: 'allocation-ack', label: 'External batch', parent: f.project };
-  await assert.rejects(f.action(allocate, worker.id), /Lost generic receipt/);
-  const allocated = await f.action(allocate, worker.id); assert.deepEqual(await f.action(allocate, worker.id), allocated);
-  assert.equal((await f.state(worker.id)).scopes.length, 2);
-  await f.finish(worker.id); failRequest = `complete-${worker.id}`;
-  await assert.rejects(f.close(worker.id), /Lost generic receipt/);
-  assert.equal((await f.state(worker.id)).lifecycle.kind, 'completed'); assert.equal((await f.state(worker.id)).operations.length, 0);
-  await f.restart(); await f.close(worker.id); assert.ok((await f.state(worker.id)).operations[0]?.targets.every(target => target.state === 'removed'));
+test('lost generic receipts preserve idempotent completion and cleanup operations on retry', async t => {
+  const f = await fixture(t), worker = await f.worker(), scope = await f.scope(worker.id);
+  await writeFile(join(scope.location.root.path, 'evidence.txt'), 'temp');
+  await f.finish(worker.id);
+  const setMeta = f.loop.store.setMeta.bind(f.loop.store);
+  let failRequest = `complete-${worker.id}`;
+  f.loop.store.setMeta = (key, value) => {
+    if (key.includes('receipt') && key.includes(failRequest)) { failRequest = 'none'; throw new Error('Lost generic receipt'); }
+    setMeta(key, value);
+  };
+  await assert.rejects(f.complete(worker.id), /Lost generic receipt/);
+  assert.equal((await f.state(worker.id)).lifecycle.kind, 'completed');
+  assert.equal((await f.state(worker.id)).completionHistory.length, 1);
+  const completed = await f.complete(worker.id);
+  assert.deepEqual(await f.complete(worker.id), completed);
+  assert.equal((await f.state(worker.id)).completionHistory.length, 1);
+  failRequest = `cleanup-${worker.id}`;
+  await assert.rejects(f.cleanup(worker.id), /Lost generic receipt/);
+  assert.equal((await f.state(worker.id)).operations.length, 1);
+  await f.restart();
+  const cleaned = await f.cleanup(worker.id);
+  assert.equal(cleaned.operationId, (await f.state(worker.id)).operations[0]?.id);
+  assert.equal((await f.state(worker.id)).operations.length, 1);
+  assert.ok((await f.state(worker.id)).operations[0]?.targets.every(target => target.state === 'removed'));
+  assert.equal(await exists(scope.location.root.path), false);
 });
 
 test('external worktree scopes respect nested delivery holds and changed branch identity', async t => {
-  const f = await fixture(t), worker = await f.worker(), tree = await f.loop.ensureWorkspace(worker.id, 'example/app'); if (tree.kind !== 'git-worktree') throw new Error('Expected worktree');
-  const scope = z.object({ id: z.string(), location: z.object({ root: z.object({ path: z.string() }) }) }).parse(await f.action({ action: 'allocate_artifacts', requestId: 'tree-output', parent: tree.workspace, label: 'Build output' }, worker.id));
+  const f = await fixture(t), worker = await f.worker(), tree = await f.enrollWorktree(worker.id);
+  const scope = await f.loop.closeout.allocate(worker.id, tree.workspace, 'Build output');
   const file = join(scope.location.root.path, 'only.bin'); await writeFile(file, 'unique binary');
-  await f.action({ action: 'register_artifact', requestId: 'tree-hold', scopeId: scope.id, path: file, disposition: 'undelivered' }, worker.id);
+  await f.persistArtifact(worker.id, scope.id, file, 'undelivered');
   await f.finish(worker.id); await f.close(worker.id); assert.equal(await exists(file), true); assert.equal(await exists(tree.workspace), true);
   await writeFile(join(tree.workspace, 'later.txt'), 'changed after frozen intent'); await git(tree.workspace, 'add', '.'); await git(tree.workspace, 'commit', '-m', 'later external change');
-  await f.action({ action: 'register_artifact', requestId: 'tree-delivery', taskId: worker.id, scopeId: scope.id, path: file, disposition: 'delivered', reference: 'https://example.test/build' });
+  await f.persistArtifact(worker.id, scope.id, file, 'delivered', 'https://example.test/build');
   await f.loop.tick(); assert.equal(await exists(file), false); assert.equal(await exists(tree.workspace), true);
   assert.match((await f.state(worker.id)).operations[0]?.targets.find(target => target.scope.resource.kind === 'worktree')?.reason ?? '', /branch changed/);
 });
 
 test('interrupted worktree directory removal reconciles its saved Git registration on restart', async t => {
-  const f = await fixture(t), worker = await f.worker(), tree = await f.loop.ensureWorkspace(worker.id, 'example/app'); if (tree.kind !== 'git-worktree') throw new Error('Expected worktree');
+  const f = await fixture(t), worker = await f.worker(), tree = await f.enrollWorktree(worker.id);
   await f.close(worker.id);
   await rm(tree.workspace, { recursive: true });
   assert.match(await git(f.project, 'worktree', 'list', '--porcelain'), new RegExp(tree.branch));
@@ -517,7 +523,6 @@ test('interrupted worktree directory removal reconciles its saved Git registrati
   await f.restart(); assert.equal(await git(f.project, 'for-each-ref', '--format=%(refname)', `refs/heads/${tree.branch}`), '');
   assert.ok((await f.state(worker.id)).operations[0]?.targets.every(target => target.state === 'removed'));
 });
-
 
 test('closeout status and overview preserve task record visibility', async t => {
   const f = await fixture(t), first = await f.worker(), second = await f.worker();
@@ -537,24 +542,29 @@ test('closeout status and overview preserve task record visibility', async t => 
   assert.ok(!records.includes('SECOND_TASK_PRIVATE_RECORD'));
 });
 
-test('artifact inventory changes use input context without changing stable thread instructions', async t => {
+test('artifact inventory and automatic default scope renewal use input context without changing stable thread instructions', async t => {
   const f = await fixture(t), worker = await f.worker();
   const coordinator = f.loop.store.task(f.coordinatorId); assert.ok(coordinator.threadId && coordinator.chatId);
   const before = f.codex.created[0]?.instructions; assert.ok(before);
   const updates: string[] = [];
   const inspect = f.codex.inspect.bind(f.codex);
   f.codex.inspect = async (...args) => { if (args[0] === coordinator.threadId && args[1]) updates.push(args[1]); return inspect(...args); };
-  const scope = z.object({ id: z.string(), location: z.object({ root: z.object({ path: z.string() }) }) }).parse(await f.action({ action: 'allocate_artifacts', requestId: 'dynamic-scope', label: 'Current work' }));
+  const initialScope = await f.scope(f.coordinatorId);
   await f.loop.tick();
-  assert.ok(updates.length > 0); assert.ok(updates.every(instructions => instructions === before));
-  assert.ok(!f.loop.projects.context(worker.id).includes(scope.location.root.path));
+  assert.ok(!f.loop.projects.context(worker.id).includes(initialScope.location.root.path));
   await f.loop.receive({ id: 'scope-context-input', chatId: coordinator.chatId, senderId: 'owner', chatType: 'group', text: 'Continue this review', attachments: [], createdAt: Date.now() });
-  assert.ok(f.codex.steers.find(input => input.deliveryId === 'scope-context-input')?.additionalContext?.includes(scope.location.root.path));
-  await f.action({ action: 'cleanup_artifacts', taskId: f.coordinatorId, requestId: 'clean-dynamic-scope', scopeIds: [scope.id] });
+  assert.ok(f.codex.steers.find(input => input.deliveryId === 'scope-context-input')?.additionalContext?.includes(initialScope.location.root.path));
+  await f.action({ action: 'cleanup_artifacts', taskId: f.coordinatorId, requestId: 'clean-initial-scope', scopeIds: [initialScope.id] });
   await f.loop.tick();
+  assert.equal(await exists(initialScope.location.root.path), true);
+  await f.loop.receive({ id: 'renewed-scope-input', chatId: coordinator.chatId, senderId: 'owner', chatType: 'group', text: 'Continue with fresh default scope', attachments: [], createdAt: Date.now() });
+  const renewedScope = await f.scope(f.coordinatorId);
+  assert.notEqual(renewedScope.id, initialScope.id);
+  assert.ok(basename(renewedScope.location.root.path).startsWith('artifacts-'));
+  const steeredContext = f.codex.steers.find(input => input.deliveryId === 'renewed-scope-input')?.additionalContext ?? '';
+  assert.ok(steeredContext.includes(renewedScope.location.root.path));
+  assert.ok(updates.length > 0);
   assert.ok(updates.every(instructions => instructions === before));
-  assert.ok(f.loop.projects.context(f.coordinatorId).includes(scope.location.root.path));
-  assert.equal(await exists(scope.location.root.path), true);
 });
 
 for (const entry of ['native', 'capability'] as const) test(`${entry} project action preserves original turn authorization and immediately progresses accepted closeout`, async t => {
@@ -586,17 +596,14 @@ for (const entry of ['native', 'capability'] as const) test(`${entry} project ac
 });
 
 for (const mode of ['disposal-file', 'root', 'removed-recreated'] as const) test(`nested ownership protects ${mode} from recursive parent cleanup`, async t => {
-  const f = await fixture(t), worker = await f.worker(), tree = await f.loop.ensureWorkspace(worker.id, 'example/app');
-  if (tree.kind !== 'git-worktree') throw new Error('Expected worktree');
-  const allocated = z.object({ id: z.string() }).parse(await f.action({ action: 'allocate_artifacts', requestId: 'nested', parent: tree.workspace, label: 'Nested output' }, worker.id));
-  const scope = (await f.state(worker.id)).scopes.find(scope => scope.id === allocated.id); assert.ok(scope);
+  const f = await fixture(t), worker = await f.worker(), tree = await f.enrollWorktree(worker.id);
+  const scope = await f.loop.closeout.allocate(worker.id, tree.workspace, 'Nested output');
   const file = join(scope.location.root.path, 'result.txt'); await writeFile(file, 'original output');
-  if (mode === 'disposal-file') await f.action({ action: 'register_artifact', requestId: 'delivery', scopeId: scope.id, path: file, disposition: 'delivered', reference: 'fixture://delivered' }, worker.id);
+  if (mode === 'disposal-file') await f.persistArtifact(worker.id, scope.id, file, 'delivered', 'fixture://delivered');
   await f.close(worker.id);
   const child = (await f.state(worker.id)).operations[0]?.targets.find(target => target.scope.id === scope.id); assert.ok(child);
   let retained = file;
   if (mode === 'disposal-file') {
-    t.diagnostic('Constructed interrupted cleanup by moving the owned child directory to its persisted disposal path.');
     await rename(scope.location.root.path, child.disposalPath);
     retained = join(child.disposalPath, 'result.txt'); await rename(retained, `${retained}.old`); await writeFile(retained, 'replacement');
   } else if (mode === 'root') {
@@ -622,8 +629,7 @@ for (const mode of ['disposal-file', 'root', 'removed-recreated'] as const) test
 });
 
 test('allocation branch generation rejects same-name same-OID recreation before completion', async t => {
-  const f = await fixture(t), worker = await f.worker(), tree = await f.loop.ensureWorkspace(worker.id, 'example/app');
-  if (tree.kind !== 'git-worktree') throw new Error('Expected worktree');
+  const f = await fixture(t), worker = await f.worker(), tree = await f.enrollWorktree(worker.id);
   const head = await git(f.project, 'rev-parse', `refs/heads/${tree.branch}`);
   await f.finish(worker.id);
   await git(f.project, 'worktree', 'remove', '--force', tree.workspace); await git(f.project, 'branch', '-D', tree.branch);
@@ -635,8 +641,7 @@ test('allocation branch generation rejects same-name same-OID recreation before 
 });
 
 test('allocation branch generation permits normal Worker commits and packed refs before completion', async t => {
-  const f = await fixture(t), worker = await f.worker(), tree = await f.loop.ensureWorkspace(worker.id, 'example/app');
-  if (tree.kind !== 'git-worktree') throw new Error('Expected worktree');
+  const f = await fixture(t), worker = await f.worker(), tree = await f.enrollWorktree(worker.id);
   for (let i = 0; i < 2; i++) {
     await writeFile(join(tree.workspace, 'source.txt'), `Worker commit ${i}`); await git(tree.workspace, 'add', '.'); await git(tree.workspace, 'commit', '-m', `Worker ${i}`);
   }
@@ -648,11 +653,9 @@ test('allocation branch generation permits normal Worker commits and packed refs
 });
 
 for (const mode of ['absent', 'replacement', 'symlink', 'missing-ref'] as const) test(`nested absence reconciles ${mode} with verified ancestors`, async t => {
-  const f = await fixture(t), worker = await f.worker(), tree = await f.loop.ensureWorkspace(worker.id, 'example/app');
-  if (tree.kind !== 'git-worktree') throw new Error('Expected worktree');
+  const f = await fixture(t), worker = await f.worker(), tree = await f.enrollWorktree(worker.id);
   const parent = join(tree.workspace, 'build', 'outputs'); await mkdir(parent, { recursive: true });
-  const allocated = z.object({ id: z.string() }).parse(await f.action({ action: 'allocate_artifacts', requestId: 'nested', parent, label: 'Nested output' }, worker.id));
-  const scope = (await f.state(worker.id)).scopes.find(scope => scope.id === allocated.id); assert.ok(scope);
+  const scope = await f.loop.closeout.allocate(worker.id, parent, 'Nested output');
   await writeFile(join(scope.location.root.path, 'retained.txt'), 'nested');
   await f.finish(worker.id);
   if (mode !== 'missing-ref') await git(f.project, 'worktree', 'remove', '--force', tree.workspace);
@@ -675,11 +678,10 @@ for (const mode of ['absent', 'replacement', 'symlink', 'missing-ref'] as const)
 });
 
 for (const childLocation of ['original', 'disposal'] as const) test(`constructed interrupted parent disposal protects recreated nested ${childLocation} path`, async t => {
-  const f = await fixture(t), worker = await f.worker(), tree = await f.loop.ensureWorkspace(worker.id, 'example/app');
-  if (tree.kind !== 'git-worktree') throw new Error('Expected worktree');
-  const outer = z.object({ id: z.string(), location: z.object({ root: z.object({ path: z.string() }) }) }).parse(await f.action({ action: 'allocate_artifacts', requestId: 'outer', parent: tree.workspace, label: 'Outer build' }, worker.id));
+  const f = await fixture(t), worker = await f.worker(), tree = await f.enrollWorktree(worker.id);
+  const outer = await f.loop.closeout.allocate(worker.id, tree.workspace, 'Outer build');
   const innerParent = join(outer.location.root.path, 'deep', 'output'); await mkdir(innerParent, { recursive: true });
-  const inner = z.object({ id: z.string(), location: z.object({ root: z.object({ path: z.string() }) }) }).parse(await f.action({ action: 'allocate_artifacts', requestId: 'inner', parent: innerParent, label: 'Inner output' }, worker.id));
+  const inner = await f.loop.closeout.allocate(worker.id, innerParent, 'Inner output');
   await f.close(worker.id);
   const state = await f.state(worker.id), child = state.operations[0]?.targets.find(target => target.scope.id === inner.id), parent = state.operations[0]?.targets.find(target => target.scope.id === outer.id);
   assert.ok(child); assert.ok(parent);
@@ -700,8 +702,7 @@ for (const childLocation of ['original', 'disposal'] as const) test(`constructed
 test('unproven allocation branch generation retains worktree when reflogs were disabled', async t => {
   const f = await fixture(t), worker = await f.worker();
   await git(f.project, 'config', 'core.logAllRefUpdates', 'false');
-  const tree = await f.loop.ensureWorkspace(worker.id, 'example/app');
-  if (tree.kind !== 'git-worktree') throw new Error('Expected worktree');
+  const tree = await f.enrollWorktree(worker.id);
   await writeFile(join(tree.workspace, 'retained.txt'), 'unproven ownership');
   await f.finish(worker.id); await f.close(worker.id); await f.restart();
   assert.equal(await readFile(join(tree.workspace, 'retained.txt'), 'utf8'), 'unproven ownership');
@@ -710,13 +711,12 @@ test('unproven allocation branch generation retains worktree when reflogs were d
 });
 
 test('constructed interrupted disposal preserves a new coordinator scope allocated at its actual location', async t => {
-  const f = await fixture(t), tree = await f.loop.ensureWorkspace(f.coordinatorId, 'example/app');
-  if (tree.kind !== 'git-worktree') throw new Error('Expected worktree');
-  const outer = z.object({ id: z.string(), location: z.object({ root: z.object({ path: z.string() }) }) }).parse(await f.action({ action: 'allocate_artifacts', requestId: 'outer-batch', parent: tree.workspace, label: 'Completed batch' }));
+  const f = await fixture(t), tree = await f.enrollWorktree(f.coordinatorId);
+  const outer = await f.loop.closeout.allocate(f.coordinatorId, tree.workspace, 'Completed batch');
   await f.action({ action: 'cleanup_artifacts', taskId: f.coordinatorId, requestId: 'close-batch', scopeIds: [outer.id] });
   const target = (await f.state(f.coordinatorId)).operations[0]?.targets.find(target => target.scope.id === outer.id); assert.ok(target);
   await rename(outer.location.root.path, target.disposalPath);
-  const next = z.object({ location: z.object({ root: z.object({ path: z.string() }) }) }).parse(await f.action({ action: 'allocate_artifacts', requestId: 'next-batch', parent: target.disposalPath, label: 'New work' }));
+  const next = await f.loop.closeout.allocate(f.coordinatorId, target.disposalPath, 'New work');
   const file = join(next.location.root.path, 'retained.txt'); await writeFile(file, 'next coordinator work');
   await f.finish(f.coordinatorId); await f.restart();
   assert.equal(await readFile(file, 'utf8'), 'next coordinator work');
@@ -789,7 +789,7 @@ test('an Agent instruction continues a completed Worker and preserves historical
   await f.complete(worker.id); assert.equal((await f.state(worker.id)).lifecycle.kind, 'open');
 });
 
-test('input accepted during cleanup waits, then continues the same Worker with actual removed resource state', { timeout: 10_000 }, async t => {
+test('input accepted during cleanup waits, then continues the same Worker with actual removed resource state and a fresh default scope', { timeout: 10_000 }, async t => {
   const f = await fixture(t), worker = await f.worker(), scope = await f.scope(worker.id);
   await f.action({ action: 'open_group', taskId: worker.id, requestId: 'open-cleaning' });
   await f.finish(worker.id); await f.complete(worker.id);
@@ -807,28 +807,51 @@ test('input accepted during cleanup waits, then continues the same Worker with a
   } finally { release(); await cleanup; }
   await f.loop.tick();
   const delivered = f.codex.starts.find(input => input.deliveryId === message.id); assert.ok(delivered);
-  assert.equal(delivered.threadId, before.threadId); assert.match(delivered.additionalContext ?? '', /"state":"removed"/);
+  const fresh = await f.scope(worker.id);
+  assert.notEqual(fresh.id, scope.id);
+  assert.equal(fresh.sealed, false);
+  assert.equal(await exists(fresh.location.root.path), true);
+  assert.equal(delivered.threadId, before.threadId);
+  assert.match(delivered.additionalContext ?? '', /"state":"removed"/);
+  assert.ok((delivered.additionalContext ?? '').includes(fresh.location.root.path));
   assert.equal(await exists(scope.location.root.path), false); assert.equal((await f.state(worker.id)).completionHistory.length, 1);
 });
 
-test('blocked cleanup permits new work; a cleaned worktree gets a new persisted generation immune to old cleanup', async t => {
-  const f = await fixture(t), worker = await f.worker();
-  const original = await f.loop.ensureWorkspace(worker.id, 'example/app'); assert.equal(original.kind, 'git-worktree');
-  const scopes = (await f.state(worker.id)).scopes.map(scope => scope.id);
-  await f.complete(worker.id); await f.cleanup(worker.id, scopes);
+test('blocked cleanup permits active turn steering, and follow-up work after cleanup receives a fresh default artifact scope', async t => {
+  const f = await fixture(t), worker = await f.worker(), original = await f.scope(worker.id);
+  await writeFile(join(original.location.root.path, 'active.txt'), 'active turn bytes');
+  await f.complete(worker.id);
+  await f.cleanup(worker.id, [original.id], 'clean-original');
   await f.loop.projectCall(f.coordinatorId, { tool: 'send_agent_message', arguments: { taskId: worker.id, requestId: 'while-cleanup-blocked', text: 'Continue while your active turn protects its files' } });
   await f.loop.tick();
   await eventually(() => assert.ok(f.codex.steers.some(input => input.threadId === worker.threadId && input.input.some(part => part.kind === 'text' && part.text.includes('active turn protects')))));
-  await f.finish(worker.id); await f.loop.tick(); assert.equal(await exists(original.workspace), false);
-  const replacement = await f.loop.ensureWorkspace(worker.id, 'example/app'); assert.equal(replacement.kind, 'git-worktree');
-  assert.notEqual(replacement.id, original.id); assert.notEqual(replacement.workspace, original.workspace);
-  if (replacement.kind !== 'git-worktree' || original.kind !== 'git-worktree') throw new Error('Expected worktrees');
-  assert.notEqual(replacement.branch, original.branch);
-  await writeFile(join(replacement.workspace, 'preserve.txt'), 'new generation');
-  await f.cleanup(worker.id, scopes); await f.loop.closeout.progress(worker.id); await f.restart();
-  assert.equal(await readFile(join(replacement.workspace, 'preserve.txt'), 'utf8'), 'new generation');
-  assert.equal((await f.loop.ensureWorkspace(worker.id, 'example/app')).id, replacement.id);
-  assert.equal(f.loop.store.task(worker.id).resources.some(resource => resource.id === original.id), false);
+  assert.equal(await readFile(join(original.location.root.path, 'active.txt'), 'utf8'), 'active turn bytes');
+  await f.finish(worker.id); await f.loop.tick();
+  assert.equal(await exists(original.location.root.path), false);
+  await f.cleanup(worker.id, undefined, 'clean-steered');
+  assert.ok((await f.state(worker.id)).scopes.every(scope => scope.sealed));
+  assert.ok((await f.state(worker.id)).operations.every(op => op.targets.every(target => target.state === 'removed')));
+
+  await f.loop.projectCall(f.coordinatorId, { tool: 'send_agent_message', arguments: { taskId: worker.id, requestId: 'followup-after-cleanup', text: 'Continue in a fresh default scope' } });
+  await f.loop.tick();
+  await eventually(() => assert.ok(f.codex.starts.some(input => input.threadId === worker.threadId && input.input.some(part => part.kind === 'text' && part.text.includes('fresh default scope')))));
+  const replacement = await f.scope(worker.id);
+  assert.notEqual(replacement.id, original.id);
+  assert.equal(replacement.sealed, false);
+  assert.equal(dirname(replacement.location.root.path), await realpath(worker.contextDirectory));
+  assert.ok(basename(replacement.location.root.path).startsWith('artifacts-'));
+  const followupTurn = f.codex.starts.findLast(input => input.threadId === worker.threadId);
+  assert.ok(followupTurn?.additionalContext?.includes(replacement.location.root.path));
+  await writeFile(join(replacement.location.root.path, 'preserve.txt'), 'new generation');
+  await f.cleanup(worker.id, [original.id], 'clean-original');
+  await f.cleanup(worker.id, undefined, 'clean-steered');
+  await f.loop.closeout.progress(worker.id); await f.restart();
+  assert.equal(await readFile(join(replacement.location.root.path, 'preserve.txt'), 'utf8'), 'new generation');
+  await assert.rejects(f.cleanup(worker.id, [original.id], 'reclean-original'), /already requested/);
+  await assert.rejects(f.cleanup(worker.id, [replacement.id, replacement.id], 'duplicate-scope-ids'), /distinct/);
+  await f.finish(worker.id);
+  await f.cleanup(worker.id, undefined, 'clean-replacement');
+  assert.equal(await exists(replacement.location.root.path), false);
 });
 
 for (const interrupted of [false, true]) test(`legacy implicit cleanup migration retains ${interrupted ? 'renamed' : 'untouched'} resources without waking history`, async t => {
@@ -870,7 +893,7 @@ for (const interrupted of [false, true]) test(`legacy implicit cleanup migration
 
 test('legacy partial worktree cleanup preserves its branch until a new explicit cleanup and cannot affect its replacement', async t => {
   const f = await fixture(t), worker = await f.worker();
-  const tree = await f.loop.ensureWorkspace(worker.id, 'example/app'); if (tree.kind !== 'git-worktree') throw new Error('Expected worktree');
+  const tree = await f.enrollWorktree(worker.id, 'legacy-tree');
   await f.close(worker.id);
   const state = await f.state(worker.id), operation = state.operations[0]; assert.ok(operation);
   const target = operation.targets.find(item => item.scope.resource.kind === 'worktree'); assert.ok(target);
@@ -885,7 +908,7 @@ test('legacy partial worktree cleanup preserves its branch until a new explicit 
   await f.restart();
   assert.notEqual(await git(f.project, 'for-each-ref', '--format=%(refname)', `refs/heads/${tree.branch}`), '');
   assert.equal(f.loop.store.task(worker.id).resources.some(resource => resource.id === tree.id), false);
-  const replacement = await f.loop.ensureWorkspace(worker.id, 'example/app');
+  const replacement = await f.enrollWorktree(worker.id, 'replacement-tree');
   await writeFile(join(replacement.workspace, 'keep.txt'), 'replacement bytes');
   await f.cleanup(worker.id, [target.scope.id], 'explicit-partial-worktree');
   assert.equal(await git(f.project, 'for-each-ref', '--format=%(refname)', `refs/heads/${tree.branch}`), '');
@@ -914,16 +937,6 @@ test('shutdown waits for an explicit cleanup tool still holding the resource adm
   try { await new Promise<void>(resolve => setImmediate(resolve)); assert.equal(closed, false); }
   finally { release(); await cleanup; await closing; }
   assert.equal(await exists(scope.location.root.path), false);
-});
-
-test('ensure_workspace replaces a resource whose interrupted release finishes during acquisition', async t => {
-  const f = await fixture(t), worker = await f.worker();
-  const original = await f.loop.ensureWorkspace(worker.id, 'example/app');
-  f.loop.store.setMeta(`released-resource:${worker.id}:${original.id}`, 'releasing');
-  const replacement = await f.loop.ensureWorkspace(worker.id, 'example/app');
-  assert.notEqual(replacement.id, original.id); assert.equal(await exists(original.workspace), false);
-  assert.equal(await exists(replacement.workspace), true);
-  assert.deepEqual(f.loop.store.task(worker.id).resources.map(resource => resource.id), [replacement.id]);
 });
 
 async function eventually(assertion: () => void) {

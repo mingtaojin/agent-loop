@@ -18,8 +18,7 @@
     "verify:inputs": "tsx scripts/verify-inputs.ts",
     "pair:feishu": "tsx scripts/pair-feishu.ts",
     "verify:feishu": "tsx scripts/verify-feishu.ts",
-    "verify:runtime": "tsx scripts/verify-runtime.ts",
-    "verify:workspace-selection": "tsx scripts/verify-workspace-selection.ts"
+    "verify:runtime": "tsx scripts/verify-runtime.ts"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "1.76.0",

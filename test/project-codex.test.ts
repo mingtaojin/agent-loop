@@ -1,14 +1,18 @@
 import { testExecution } from './test-config.js';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
 import { CodexAppServer } from './helpers/codex.js';
+import { configSchema } from '../src/config.js';
 import { UncertainOperationError } from '../src/domain.js';
+import { AgentLoop } from '../src/loop.js';
 import type { ProjectRequest } from '../src/ports.js';
-import { projectActionSchema } from '../src/project.js';
+import { coordinatorActionSchema, projectActionSchema, workerActionSchema, type ProjectRole } from '../src/project.js';
+import { Store } from '../src/store.js';
+import { FeishuFake, GitHubFake } from './fakes.js';
 
 const fixture = String.raw`
 const { createInterface } = require('node:readline');
@@ -31,7 +35,8 @@ createInterface({ input: process.stdin }).on('line', line => {
   const message = JSON.parse(line);
   fs.appendFileSync(logFile, JSON.stringify(message) + '\n');
   if (!message.method) {
-    if (++replies === (settings.expectedReplies ?? 1)) complete();
+    const expected = settings.expectedRepliesByThread?.[current?.id] ?? settings.expectedReplies ?? 1;
+    if (++replies === expected) complete();
     return;
   }
   const p = message.params;
@@ -69,9 +74,10 @@ createInterface({ input: process.stdin }).on('line', line => {
       current.turns.push(turn);
       current.status = { type: settings.completed ? 'idle' : 'active' };
       persist();
+      const plannedCalls = settings.callsByThread?.[current.id] ?? settings.calls ?? [];
       if (!settings.callsBeforeResponse) send({ id: message.id, result: { turn } });
-      for (const [index, call] of (settings.calls ?? []).entries()) {
-        const request = { id: call.rpcId ?? 'wire-' + index, method: 'item/tool/call', params: {
+      for (const [index, call] of plannedCalls.entries()) {
+        const request = { id: call.rpcId ?? (current.id + '-wire-' + index), method: 'item/tool/call', params: {
           threadId: current.id, turnId: turn.id, callId: 'call-' + index,
           tool: 'project_action', arguments: { action: 'status' }, ...call,
         } };
@@ -122,7 +128,7 @@ async function adapter(t: TestContext, settings: object = {}) {
     }
     throw new Error('Project fixture did not receive the expected tool replies');
   };
-  const create = () => server.createThread({ cwd: root, instructions: 'Use poteto-mode for the assigned work.' });
+  const create = (role?: ProjectRole) => server.createThread({ cwd: root, instructions: 'Use poteto-mode for the assigned work.', ...(role ? { role } : {}) });
   const start = async (existingThreadId?: string) => {
     const threadId = existingThreadId ?? await create();
     const turnId = await server.startTurn({ threadId, input: [{ kind: 'text', text: 'Project coordination' }], deliveryId: 'delivery' });
@@ -134,27 +140,170 @@ async function adapter(t: TestContext, settings: object = {}) {
 test('project tools register only on new formal threads after a handler is installed', async t => {
   const f = await adapter(t);
   const original = await f.create();
+  await f.create('worker');
   f.server.setProjectHandler(async () => ({ ok: true }));
   await f.server.inspect(original, 'Updated coordinator instructions');
   await f.create();
+  await f.create('worker');
   const rows = await f.records();
   const registrations = rows.filter(row => row.method === 'thread/start').map(row => toolsSchema.parse(row.params));
-  assert.deepEqual(registrations.map(row => row.dynamicTools.map(tool => tool.name)), [['ensure_workspace'], ['ensure_workspace', 'project_action', 'send_agent_message', 'send_group_message']]);
+  assert.deepEqual(registrations.map(row => row.dynamicTools.map(tool => tool.name)), [
+    [],
+    [],
+    ['project_action', 'send_agent_message', 'send_group_message'],
+    ['project_action', 'send_agent_message', 'send_group_message'],
+  ]);
   const resumed = rows.find(row => row.method === 'thread/resume');
   assert.ok(resumed);
   assert.equal(z.object({ dynamicTools: z.unknown().optional() }).parse(resumed.params).dynamicTools, undefined);
 });
 
-test('registered project JSON schema agrees with the authoritative action input schema', async t => {
+const schemaBranchSchema = z.object({
+  properties: z.object({ action: z.object({ const: z.string().optional(), enum: z.array(z.string()).optional() }) }).passthrough(),
+  required: z.array(z.string()).optional(),
+}).passthrough();
+
+function actionBranches(inputSchema: Record<string, unknown>) {
+  const raw = inputSchema.oneOf ?? inputSchema.anyOf;
+  const branches = z.array(schemaBranchSchema).parse(raw);
+  return branches.map(branch => {
+    const name = branch.properties.action.const ?? branch.properties.action.enum?.[0];
+    assert.ok(name, 'Expected action literal in project_action schema branch');
+    return { name, branch };
+  });
+}
+
+test('coordinator and worker threads receive distinct role-scoped dynamic tool schemas with smaller worker payloads', async t => {
   const f = await adapter(t);
   f.server.setProjectHandler(async () => null);
   await f.create();
-  const start = (await f.records()).find(row => row.method === 'thread/start');
-  assert.ok(start);
-  const tool = toolsSchema.parse(start.params).dynamicTools.find(tool => tool.name === 'project_action');
-  assert.ok(tool);
-  const { $schema: _schema, ...expected } = z.toJSONSchema(projectActionSchema, { io: 'input' });
-  assert.deepEqual(tool.inputSchema, expected);
+  await f.create('coordinator');
+  await f.create('worker');
+  const starts = (await f.records()).filter(row => row.method === 'thread/start').map(row => toolsSchema.parse(row.params).dynamicTools);
+  assert.equal(starts.length, 3);
+  const [defaultTools, coordinatorTools, workerTools] = starts;
+  assert.ok(defaultTools && coordinatorTools && workerTools);
+  assert.deepEqual(defaultTools, coordinatorTools);
+
+  const coordinatorProjectTool = coordinatorTools.find(tool => tool.name === 'project_action');
+  const workerProjectTool = workerTools.find(tool => tool.name === 'project_action');
+  assert.ok(coordinatorProjectTool && workerProjectTool);
+
+  const { $schema: _coordSchema, ...expectedCoordinator } = z.toJSONSchema(coordinatorActionSchema, { io: 'input' });
+  const { $schema: _workerSchema, ...expectedWorker } = z.toJSONSchema(workerActionSchema, { io: 'input' });
+  assert.deepEqual(coordinatorProjectTool.inputSchema, expectedCoordinator);
+  assert.deepEqual(workerProjectTool.inputSchema, expectedWorker);
+  assert.notDeepEqual(workerProjectTool.inputSchema, coordinatorProjectTool.inputSchema);
+
+  const coordinatorActions = actionBranches(coordinatorProjectTool.inputSchema);
+  const workerActions = actionBranches(workerProjectTool.inputSchema);
+  assert.deepEqual(coordinatorActions.map(item => item.name).sort(), [
+    'cancel_reminder', 'cleanup_artifacts', 'complete_task', 'dispatch',
+    'open_group', 'record', 'schedule_reminder', 'set_business_task_lifecycle', 'status',
+  ]);
+  assert.deepEqual(workerActions.map(item => item.name).sort(), [
+    'cancel_reminder', 'open_group', 'record', 'schedule_reminder', 'status',
+  ]);
+
+  const coordinatorOpenGroup = coordinatorActions.find(item => item.name === 'open_group')?.branch;
+  const workerOpenGroup = workerActions.find(item => item.name === 'open_group')?.branch;
+  assert.equal(coordinatorOpenGroup?.required?.includes('taskId'), true);
+  assert.equal(Boolean(workerOpenGroup?.required?.includes('taskId')), false);
+
+  const workerSerialized = JSON.stringify(workerTools);
+  const coordinatorSerialized = JSON.stringify(coordinatorTools);
+  for (const coordinatorOnly of ['dispatch', 'set_business_task_lifecycle', 'complete_task', 'cleanup_artifacts']) {
+    assert.equal(workerSerialized.includes(`"${coordinatorOnly}"`), false, `Worker schema leaked coordinator action ${coordinatorOnly}`);
+  }
+  for (const retired of [
+    'ensure_workspace', 'release_workspace', 'rotate', 'control', 'list_reminders',
+    'claim_intake', 'unassigned_intakes', 'allocate_artifacts', 'register_artifact',
+    'create_business_task', 'assign_business_task', 'plan_group_cleanup', 'confirm_group_cleanup', 'apply_group_cleanup',
+  ]) {
+    assert.equal(coordinatorSerialized.includes(`"${retired}"`), false, `Coordinator schema retained retired ${retired}`);
+    assert.equal(workerSerialized.includes(`"${retired}"`), false, `Worker schema retained retired ${retired}`);
+  }
+  assert.ok(JSON.stringify(workerProjectTool).length < JSON.stringify(coordinatorProjectTool).length * 0.5,
+    `Expected worker project_action schema (${JSON.stringify(workerProjectTool).length}B) to be <50% of coordinator (${JSON.stringify(coordinatorProjectTool).length}B)`);
+  assert.ok(workerSerialized.length < coordinatorSerialized.length * 0.7,
+    `Expected worker dynamicTools payload (${workerSerialized.length}B) to be much smaller than coordinator (${coordinatorSerialized.length}B)`);
+});
+
+test('worker thread opens its own group without taskId and rejects every coordinator-only action', async t => {
+  const f = await adapter(t, {
+    callsByThread: {
+      'thread-1': [
+        { rpcId: 'coord-dispatch', arguments: { action: 'dispatch', requestId: 'spawn-worker', prompt: 'Handle worker task.', execution: testExecution.worker } },
+      ],
+      'thread-2': [
+        { rpcId: 'worker-open-group', arguments: { action: 'open_group', requestId: 'open-own-group' } },
+        { rpcId: 'worker-dispatch', arguments: { action: 'dispatch', requestId: 'forbid-dispatch', prompt: 'Nested worker', execution: testExecution.worker } },
+        { rpcId: 'worker-complete', arguments: { action: 'complete_task', requestId: 'forbid-complete', taskId: 'target-task', outcome: 'delivered', summary: 'Done', deliveryReferences: [] } },
+        { rpcId: 'worker-cleanup', arguments: { action: 'cleanup_artifacts', requestId: 'forbid-cleanup', taskId: 'target-task' } },
+        { rpcId: 'worker-lifecycle', arguments: { action: 'set_business_task_lifecycle', requestId: 'forbid-lifecycle', businessTaskId: 'bt-1', expectedVersion: 1, lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Done' } } },
+      ],
+    },
+    expectedRepliesByThread: { 'thread-1': 1, 'thread-2': 5 },
+  });
+  const directory = await realpath(f.root);
+  const dataDir = join(directory, 'runtime-data');
+  const config = configSchema.parse({
+    execution: testExecution,
+    dataDir,
+    feishu: { userOpenId: 'owner' },
+    projects: [{ id: 'app', name: 'Application', directory, repositories: [] }],
+  });
+  const feishu = new FeishuFake();
+  const loop = new AgentLoop(config, {
+    codex: f.server,
+    feishu,
+    github: new GitHubFake(),
+    workspace: { async ensure() { throw new Error('Workspace allocation unused'); }, async head() { return 'fixture-head'; } },
+  }, new Store(dataDir));
+  t.after(() => loop.close());
+
+  await loop.projects.ensure();
+  await loop.tick();
+  await f.results(1);
+  await loop.tick();
+  await f.results(6);
+
+  const wire = await f.records();
+  const starts = wire.filter(row => row.method === 'thread/start').map(row => toolsSchema.parse(row.params).dynamicTools);
+  assert.equal(starts.length, 2);
+  const coordTool = starts[0]?.find(tool => tool.name === 'project_action');
+  const workerTool = starts[1]?.find(tool => tool.name === 'project_action');
+  assert.ok(coordTool && workerTool);
+  assert.equal(actionBranches(coordTool.inputSchema).length, 9);
+  assert.equal(actionBranches(workerTool.inputSchema).length, 5);
+
+  const project = loop.projects.ledger.project('app');
+  assert.ok(project);
+  assert.equal(project.members.length, 2);
+  const workerMember = project.members.find(member => member.role === 'worker');
+  assert.ok(workerMember);
+  const workerTask = loop.store.task(workerMember.taskId);
+  assert.ok(workerTask.chatId);
+
+  const replyFor = (rpcId: string) => {
+    const row = wire.find(entry => !entry.method && entry.id === rpcId);
+    assert.ok(row, `Missing tool response for ${rpcId}`);
+    return toolResultSchema.parse(row.result);
+  };
+
+  const openGroupReply = replyFor('worker-open-group');
+  assert.equal(openGroupReply.success, true);
+  assert.deepEqual(JSON.parse(openGroupReply.contentItems[0]?.text ?? 'null'), {
+    taskId: workerMember.taskId,
+    chatId: workerTask.chatId,
+  });
+
+  for (const forbiddenId of ['worker-dispatch', 'worker-complete', 'worker-cleanup', 'worker-lifecycle']) {
+    const rejected = replyFor(forbiddenId);
+    assert.equal(rejected.success, false, `Expected ${forbiddenId} to be rejected for worker`);
+  }
+  assert.equal(loop.projects.ledger.project('app')?.members.length, 2);
+  assert.equal(loop.closeout.read(workerMember.taskId).lifecycle.kind, 'open');
 });
 
 test('project role model remains attached when guidance updates resume its Thread', async t => {
@@ -182,21 +331,23 @@ test('role reasoning is sent on Thread creation, resume and every new Turn', asy
 });
 
 const validActions = [
-  { action: 'control', requestId: 'pause-worker', taskId: 'task-1', operation: 'pause' },
-  { action: 'control', requestId: 'resume-worker', taskId: 'task-1', operation: 'resume' },
   { action: 'status' },
-  ...['overview', 'issues', 'comments', 'records', 'tasks'].map(section => ({ action: 'status', section, offset: 2, limit: 10 })),
+  ...['overview', 'issues', 'comments', 'records', 'tasks', 'intakes', 'closeout', 'messages', 'business_tasks'].map(section => ({ action: 'status', section, offset: 2, limit: 10 })),
+  { action: 'schedule_reminder', requestId: 'rem-1', dueAt: 1_700_000_000_000, text: 'Follow up on review.' },
+  { action: 'cancel_reminder', requestId: 'rem-cancel', reminderId: 'reminder-1' },
   { action: 'dispatch', execution: testExecution.worker, requestId: 'dispatch-default', prompt: 'Investigate within the assigned scope.' },
-  { action: 'dispatch', execution: testExecution.worker, requestId: 'dispatch-worker', prompt: 'Verify the fixed artifact.', issueId: 'issue-1', role: 'worker' },
+  { action: 'dispatch', execution: testExecution.worker, requestId: 'dispatch-worker', prompt: 'Verify the fixed artifact.', source: { kind: 'issue', issueId: 'issue-1' }, issueId: 'issue-1', role: 'worker' },
+  { action: 'set_business_task_lifecycle', requestId: 'biz-archive', businessTaskId: 'bt-1', expectedVersion: 1, lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Shipped.' } },
+  { action: 'complete_task', requestId: 'complete-1', taskId: 'task-1', outcome: 'delivered', summary: 'Completed.', deliveryReferences: ['commit:abc'] },
+  { action: 'cleanup_artifacts', requestId: 'cleanup-1', taskId: 'task-1', scopeIds: ['scope-1'] },
+  { action: 'open_group', requestId: 'open-worker', taskId: 'task-1' },
+  { action: 'open_group', requestId: 'open-self' },
   { action: 'record', requestId: 'record-1', key: 'decision', text: 'Confirmed scope', expectedVersion: 0 },
-  { action: 'rotate', requestId: 'rotate-1', checkpoint: 'Pending tasks and evidence' },
-  { action: 'release_workspace', requestId: 'release-1', resourceId: 'resource-1' },
 ];
 
 test('every project action reaches only its handler with validated caller scope and returns its result', async t => {
   const f = await adapter(t, { calls: validActions.map(arguments_ => ({ arguments: arguments_ })), expectedReplies: validActions.length });
   const requests: ProjectRequest[] = [];
-  f.server.setWorkspaceHandler(async () => { throw new Error('Project actions reached workspace provisioning'); });
   f.server.setProjectHandler(async request => {
     requests.push(request);
     assert.equal((await f.server.inspect(request.threadId)).status, 'running');
@@ -239,7 +390,6 @@ for (const invalid of invalidCalls) test(`project tool rejects ${invalid.name} b
   const f = await adapter(t, { calls: [invalid.call] });
   let calls = 0;
   f.server.setProjectHandler(async () => { calls++; return null; });
-  f.server.setWorkspaceHandler(async () => { calls++; throw new Error('Unknown tool reached workspace handler'); });
   await f.start();
   if (invalid.name === 'unknown thread') {
     await delay(50);
@@ -272,22 +422,16 @@ test('an unsolicited project call fails when project coordination is unavailable
   assert.match(reply.contentItems[0]?.text ?? '', /coordination is unavailable/);
 });
 
-test('workspace calls keep their handler when project coordination is enabled', async t => {
-  const f = await adapter(t, { calls: [{ tool: 'ensure_workspace', arguments: { projectId: 'workspace-project' } }] });
-  const requests: unknown[] = [];
-  f.server.setProjectHandler(async () => { throw new Error('Workspace request reached project coordination'); });
-  f.server.setWorkspaceHandler(async request => {
-    requests.push(request);
-    return { kind: 'project', id: 'resource-1', workspace: '/tmp/project', project: {
-      kind: 'project', id: 'workspace-project', name: 'project', entryPath: '/tmp/project', canonicalPath: '/tmp/project',
-    } };
-  });
-  const active = await f.start();
+test('retired ensure_workspace dynamic tool calls are rejected when project coordination is enabled', async t => {
+  const f = await adapter(t, { calls: [{ tool: 'ensure_workspace', arguments: { repository: 'example/one' } }] });
+  let calls = 0;
+  f.server.setProjectHandler(async () => { calls++; return null; });
+  await f.start();
   const reply = (await f.results())[0];
   assert.ok(reply);
-  assert.equal(reply.success, true);
-  assert.equal(JSON.parse(reply.contentItems[0]?.text ?? 'null').workspace, '/tmp/project');
-  assert.deepEqual(requests, [{ ...active, connectionEpoch: z.object({ connectionEpoch: z.string().min(1) }).parse(requests[0]).connectionEpoch, callId: 'call-0', projectId: 'workspace-project' }]);
+  assert.equal(reply.success, false);
+  assert.match(reply.contentItems[0]?.text ?? '', /Unsupported dynamic tool ensure_workspace/);
+  assert.equal(calls, 0);
 });
 
 test('a project handler rejection becomes a failed tool result without breaking the transport', async t => {
@@ -441,7 +585,13 @@ for (const [tool, args] of [
   await f.start(); assert.equal((await f.results())[0]?.success, false); assert.equal(called, false);
 });
 
-for (const action of ['send', 'report', 'deliver_result', 'announce']) test(`retired action ${action} is rejected by native ingress`, async t => {
+for (const action of [
+  'send', 'report', 'deliver_result', 'announce',
+  'release_workspace', 'rotate', 'control', 'list_reminders',
+  'claim_intake', 'unassigned_intakes', 'allocate_artifacts', 'register_artifact',
+  'create_business_task', 'assign_business_task',
+  'plan_group_cleanup', 'confirm_group_cleanup', 'apply_group_cleanup',
+]) test(`retired action ${action} is rejected by native ingress`, async t => {
   const f = await adapter(t, { calls: [{ arguments: { action, requestId: 'old', taskId: 'worker', text: 'Old command' } }] });
   let called = false; f.server.setProjectHandler(async () => { called = true; });
   await f.start(); assert.equal((await f.results())[0]?.success, false); assert.equal(called, false);

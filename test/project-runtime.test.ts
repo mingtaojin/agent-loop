@@ -3,7 +3,7 @@ import { seedSavedIntake } from './saved-intake.js';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -13,7 +13,6 @@ import { configSchema, ExecutionConfigWatcher } from '../src/config.js';
 import { sourceCommentSchema, taskSchema, type IncomingMessage, type PendingRequest, type Source } from '../src/domain.js';
 import { AgentLoop } from '../src/loop.js';
 import { CodexProviderMismatchError, FeishuApiError, GroupCreationRejected, type CodexPort, type WorkspacePort } from '../src/ports.js';
-import { GroupCleanup } from '../src/group-cleanup.js';
 import { groupGeneration, retireTaskGroup, TaskGroups } from '../src/task-groups.js';
 import { ProjectLedger, projectStateSchema, type ProjectAction, type ProjectToolCall } from '../src/project.js';
 import { ProjectRuntime } from '../src/project-runtime.js';
@@ -259,66 +258,6 @@ test('an interrupted retry after a rejected group create must reconcile before a
   } finally { recovered.close(); }
 });
 
-test('cleanup reconciles a frozen uncertain deletion after another publisher retires its binding', async t => {
-  const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('cleanup-retired', 'Keep the task.');
-  const opened = await f.openGroup(worker.id); assert.ok(opened.chatId);
-  const cleanup = new GroupCleanup(f.loop.store, f.feishu, 'owner');
-  const plan = cleanup.plan(f.coordinator().id, 'cleanup-retired-plan');
-  await f.loop.receive(f.message('cleanup-retired-confirm', plan.confirmationText, f.coordinator().chatId!));
-  cleanup.confirm(f.coordinator().id, plan.id, 'cleanup-retired-confirm');
-  const dissolve = f.feishu.dissolveGroup.bind(f.feishu);
-  let deletes = 0, verifies = 0;
-  f.feishu.dissolveGroup = async chatId => { deletes++; await dissolve(chatId); throw new Error('delete ack lost'); };
-  assert.equal((await cleanup.apply(f.coordinator().id, plan.id)).items[0]?.status, 'uncertain');
-  retireTaskGroup(f.loop.store, worker.id, opened.chatId);
-  const verify = f.feishu.verifyGroup.bind(f.feishu);
-  f.feishu.verifyGroup = async chatId => { verifies++; return verify(chatId); };
-  assert.equal((await cleanup.apply(f.coordinator().id, plan.id)).items[0]?.status, 'already_gone');
-  assert.equal(verifies, 1); assert.equal(deletes, 1);
-  assert.equal(f.loop.store.task(worker.id).chatId, null);
-});
-
-test('cleanup finishes its frozen old group without retiring a newly opened replacement', async t => {
-  const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('cleanup-replacement', 'Keep new groups.');
-  const opened = await f.openGroup(worker.id); assert.ok(opened.chatId);
-  const cleanup = new GroupCleanup(f.loop.store, f.feishu, 'owner');
-  const plan = cleanup.plan(f.coordinator().id, 'replacement-plan');
-  await f.loop.receive(f.message('replacement-confirm', plan.confirmationText, f.coordinator().chatId!));
-  cleanup.confirm(f.coordinator().id, plan.id, 'replacement-confirm');
-  const dissolve = f.feishu.dissolveGroup.bind(f.feishu);
-  f.feishu.dissolveGroup = async () => { throw new Error('delete outcome unknown'); };
-  await cleanup.apply(f.coordinator().id, plan.id);
-  retireTaskGroup(f.loop.store, worker.id, opened.chatId);
-  const replacement = await f.openGroup(worker.id, 'open-replacement'); assert.ok(replacement.chatId);
-  f.feishu.dissolveGroup = dissolve;
-  assert.equal((await cleanup.apply(f.coordinator().id, plan.id)).items[0]?.status, 'dissolved');
-  assert.equal(f.loop.store.task(worker.id).chatId, replacement.chatId);
-  assert.ok([...f.feishu.groups.values()].includes(replacement.chatId));
-  assert.ok(![...f.feishu.groups.values()].includes(opened.chatId));
-});
-
-test('an asynchronous workspace release preserves concurrently retired group state and task updates', async t => {
-  const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('release-retired-binding', 'Use the project.');
-  const opened = await f.openGroup(worker.id); assert.ok(opened.chatId);
-  const resource = await f.loop.ensureWorkspace(worker.id, 'example/frontend');
-  let signalEntered = () => {}, unblock = () => {};
-  const entered = new Promise<void>(resolve => { signalEntered = resolve; });
-  const held = new Promise<void>(resolve => { unblock = resolve; });
-  f.loop.ports.workspace.release = async () => { signalEntered(); await held; };
-  const releasing = f.loop.projectAction(worker.id, { action: 'release_workspace', requestId: 'release-retired', resourceId: resource.id });
-  await entered;
-  retireTaskGroup(f.loop.store, worker.id, opened.chatId);
-  const current = f.loop.store.task(worker.id); current.reason = 'Newer task update'; f.loop.store.saveTask(current);
-  unblock(); await releasing;
-  const after = f.loop.store.task(worker.id);
-  assert.equal(after.chatId, null); assert.equal(groupGeneration(f.loop.store, worker.id), 1);
-  assert.equal(after.reason, 'Newer task update');
-  assert.ok(!after.resources.some(item => item.id === resource.id));
-});
-
 test('approval cards rejected before delivery remain pending and native requests survive no-group recovery', async t => {
   const f = await fixture(t); await f.initialize();
   const worker = await f.dispatch('approval-card-retry', 'Ask for approval.'); assert.ok(worker.threadId);
@@ -377,57 +316,6 @@ test('group creation records its history window before verification so early off
   assert.equal(Number(f.loop.store.meta(`history:${worker.id}`)), started);
   await f.restart();
   assert.ok(f.loop.store.inputs(worker.id).some(input => input.id === 'early-owner'));
-});
-
-test('bulk cleanup freezes its list, requires owner confirmation, protects both coordinators and resumes after unknown deletion', async t => {
-  const f = await fixture(t, { secondProject: true }); await f.initialize();
-  const worker = await f.dispatch('cleanup-one', 'First task.');
-  const second = await f.dispatch('cleanup-two', 'Second task.');
-  await f.openGroup(worker.id); await f.openGroup(second.id);
-  const cleanup = new GroupCleanup(f.loop.store, f.feishu, 'owner');
-  const plan = cleanup.plan(f.coordinator().id, 'cleanup');
-  assert.equal(plan.excluded.length, 2); assert.equal(plan.items.length, 2);
-  assert.deepEqual(cleanup.plan(f.coordinator().id, 'cleanup'), plan);
-  await assert.rejects(cleanup.apply(f.coordinator().id, plan.id), /not been confirmed/);
-  const newer = await f.dispatch('cleanup-new', 'A later task.'); await f.openGroup(newer.id);
-  await f.loop.projectCall(f.coordinator().id, { tool: 'send_agent_message', arguments: { requestId: 'fake-confirm', taskId: worker.id, text: plan.confirmationText } });
-  assert.throws(() => cleanup.confirm(f.coordinator().id, plan.id, 'fake-confirm'), /actual owner/);
-  const confirmation = f.message('cleanup-confirm', plan.confirmationText, f.coordinator().chatId!);
-  confirmation.createdAt = Math.max(Date.now(), plan.createdAt);
-  await f.loop.receive(confirmation);
-  cleanup.confirm(f.coordinator().id, plan.id, confirmation.id);
-  const dissolve = f.feishu.dissolveGroup.bind(f.feishu);
-  let calls = 0;
-  f.feishu.dissolveGroup = async chatId => { calls++; await dissolve(chatId); throw new Error('acknowledgement lost'); };
-  const interrupted = await cleanup.apply(f.coordinator().id, plan.id);
-  assert.equal(calls, 1); assert.equal(interrupted.items[0]?.status, 'uncertain');
-  f.feishu.dissolveGroup = dissolve;
-  const resumed = await cleanup.apply(f.coordinator().id, plan.id);
-  assert.deepEqual(resumed.items.map(item => item.status), ['already_gone', 'dissolved']);
-  assert.ok(f.coordinator().chatId && f.coordinator('docs').chatId);
-  assert.ok(f.loop.store.task(newer.id).chatId);
-  assert.equal(f.loop.store.task(worker.id).chatId, null);
-  assert.equal(f.loop.store.task(second.id).chatId, null);
-  assert.deepEqual(await cleanup.apply(f.coordinator().id, plan.id), resumed);
-});
-
-test('bulk cleanup stops its batch on the first permission error and retries only remaining entries', async t => {
-  const f = await fixture(t); await f.initialize();
-  const one = await f.dispatch('permission-one', 'First.'); await f.openGroup(one.id);
-  const two = await f.dispatch('permission-two', 'Second.'); await f.openGroup(two.id);
-  const cleanup = new GroupCleanup(f.loop.store, f.feishu, 'owner');
-  const plan = cleanup.plan(f.coordinator().id, 'permission-plan');
-  await f.loop.receive(f.message('permission-confirm', plan.confirmationText, f.coordinator().chatId!));
-  cleanup.confirm(f.coordinator().id, plan.id, 'permission-confirm');
-  const dissolve = f.feishu.dissolveGroup.bind(f.feishu);
-  let calls = 0;
-  f.feishu.dissolveGroup = async () => { calls++; throw new FeishuApiError(232017, 'permission denied'); };
-  const stopped = await cleanup.apply(f.coordinator().id, plan.id);
-  assert.equal(calls, 1);
-  assert.equal(stopped.items[1]?.status, 'pending');
-  f.feishu.dissolveGroup = dissolve;
-  const resumed = await cleanup.apply(f.coordinator().id, plan.id);
-  assert.deepEqual(resumed.items.map(item => item.status), ['dissolved', 'dissolved']);
 });
 
 async function fixture(t: TestContext, options: { secondProject?: boolean; coordinatorPromptPath?: string } = {}) {
@@ -815,39 +703,6 @@ test('status bounds its overview while paginated Issue and record history retain
   assert.equal(records.items[1]?.text, text);
 });
 
-test('rotation waits for coordinator idleness and retains its group, members, pending Worker questions and records', async t => {
-  const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('rotation-worker', 'Clarify export scope and preserve the findings.');
-  const snapshot = f.codex.snapshot(worker.threadId!); assert.ok(snapshot.turnId);
-  snapshot.requests = [{ id: 'pending-scope', threadId: snapshot.threadId, turnId: snapshot.turnId, kind: 'question',
-    prompt: 'Which export scope?', method: 'item/tool/requestUserInput', payload: {}, isBlocking: true, connectionEpoch: 'rotation-test' }];
-  await f.loop.tick(); await f.loop.tick();
-  await f.loop.projectAction(f.coordinator().id, { action: 'record', requestId: 'rotation-record', key: 'pending-decision',
-    text: 'Worker is waiting for export scope; user has not answered.', expectedVersion: 0 });
-  const before = f.coordinator(), state = f.state(); assert.ok(before.threadId && before.chatId);
-  const groups = f.feishu.groups.size;
-  const rotation: ProjectAction = { action: 'rotate', requestId: 'rotate-1', checkpoint: 'Keep the current Worker and its pending scope question. Do not redispatch or invent an answer.' };
-  await f.loop.projectAction(before.id, rotation); await f.loop.projectAction(before.id, rotation); await f.loop.tick();
-  assert.equal(f.coordinator().threadId, before.threadId);
-  f.codex.complete(before.threadId, null);
-  await f.loop.tick(); await f.loop.tick();
-  const after = f.coordinator();
-  assert.ok(after.threadId); assert.notEqual(after.threadId, before.threadId);
-  assert.equal(after.id, before.id); assert.equal(after.chatId, before.chatId);
-  assert.equal(f.feishu.groups.size, groups);
-  assert.deepEqual(f.state().members, state.members); assert.deepEqual(f.state().records, state.records);
-  assert.equal(f.loop.store.task(worker.id).threadId, worker.threadId);
-  assert.equal(f.loop.store.task(worker.id).requests[0]?.id, 'pending-scope');
-  assert.equal(f.events(after.id, 'session_rotation').length, 1);
-  assert.ok(f.codex.starts.some(input => input.threadId === after.threadId && JSON.stringify(input.input).includes(rotation.checkpoint)));
-  assert.ok(!f.codex.created.at(-1)?.instructions.includes(state.records[0]!.text));
-  assert.ok(f.loop.projects.context(after.id).includes(state.records[0]!.text));
-  await f.restart(); await f.loop.projectAction(after.id, rotation); await f.loop.tick();
-  assert.equal(f.coordinator().threadId, after.threadId);
-  assert.equal(f.events(after.id, 'session_rotation').length, 1);
-  assert.equal(f.loop.tasks().length, 2);
-});
-
 test('Worker identity stays fixed while coordinator hot reload applies to existing tasks', async t => {
   const f = await fixture(t);
   const coordinator = await f.initialize(); assert.ok(coordinator.threadId);
@@ -864,10 +719,6 @@ test('Worker identity stays fixed while coordinator hot reload applies to existi
   assert.ok(f.codex.instructionUpdates.slice(inspected).some(input => input.threadId === worker.threadId
     && input.model === 'test-worker' && input.reasoningEffort === 'xhigh'));
   assert.ok(!f.codex.instructionUpdates.slice(inspected).some(input => input.threadId === worker.threadId && input.model === 'reloaded-worker'));
-  await f.loop.projectAction(coordinator.id, { action: 'rotate', requestId: 'rotate-model', checkpoint: 'Use the current role profiles.' });
-  f.codex.complete(coordinator.threadId, null);
-  await f.loop.tick(); await f.loop.tick();
-  assert.equal(f.codex.created.at(-1)?.model, 'reloaded-coordinator');
 });
 
 test('configured coordinator and Worker use the shared role profiles', async t => {
@@ -894,7 +745,7 @@ test('dispatch persisted before launch is recovered once and an uncertain accept
   assert.equal(f.loop.tasks().length, 2); assert.equal(f.feishu.groups.size, 1);
 });
 
-test('project and role permissions reject cross-project messages, foreign Issues and Worker dispatch or rotation', async t => {
+test('project and role permissions reject cross-project messages, foreign Issues and Worker dispatch or closeout', async t => {
   const f = await fixture(t, { secondProject: true });
   const appIssue = projectIssue(21), docsIssue = projectIssue(22, 'example/docs'); f.github.sources = [appIssue, docsIssue];
   await f.initialize();
@@ -905,7 +756,7 @@ test('project and role permissions reject cross-project messages, foreign Issues
   const forbidden: { caller: string; action: ProjectAction }[] = [
     { caller: app.id, action: { action: 'dispatch', execution: testExecution.worker, requestId: 'foreign-issue', issueId: docsIssue.id, role: 'worker', prompt: 'Take over another project.' } },
     { caller: worker.id, action: { action: 'dispatch', execution: testExecution.worker, requestId: 'worker-dispatch', role: 'worker', prompt: 'Spawn a peer.' } },
-    { caller: worker.id, action: { action: 'rotate', requestId: 'worker-rotate', checkpoint: 'Rotate the coordinator.' } },
+    { caller: worker.id, action: { action: 'complete_task', requestId: 'worker-complete', taskId: worker.id, outcome: 'delivered', summary: 'Self close.', deliveryReferences: [] } },
   ];
   for (const attempt of forbidden) await assert.rejects(f.loop.projectAction(attempt.caller, attempt.action));
   const appStatus = await f.status(worker.id);
@@ -918,65 +769,11 @@ test('project and role permissions reject cross-project messages, foreign Issues
   await assert.rejects(f.loop.projectAction(ordinary.id, { action: 'status' }), /project|bound/i);
 });
 
-test('only the coordinator can pause and resume its project Worker while other tasks remain isolated', async t => {
-  const f = await fixture(t, { secondProject: true }); await f.initialize();
-  const app = f.coordinator(), docs = f.coordinator('docs');
-  const worker = await f.dispatch('controlled-worker', 'Investigate the export contract.');
-  const sibling = await f.dispatch('independent-worker', 'Investigate an unrelated backend issue.');
-  const foreign = await f.dispatch('foreign-secondWorker', 'Independently verify documentation.', { callerId: docs.id, role: 'worker' });
-  const forbidden = [
-    { caller: worker.id, target: sibling.id },
-    { caller: foreign.id, target: foreign.id },
-    { caller: app.id, target: foreign.id },
-    { caller: docs.id, target: worker.id },
-    { caller: app.id, target: app.id },
-    { caller: app.id, target: docs.id },
-    { caller: app.id, target: 'unbound-task' },
-  ];
-  for (const operation of ['pause', 'resume'] as const) {
-    for (const [index, attempt] of forbidden.entries()) {
-      await assert.rejects(f.loop.projectAction(attempt.caller, { action: 'control', requestId: `forbidden-${operation}-${index}`,
-        taskId: attempt.target, operation }));
-    }
-  }
-  assert.equal(f.codex.interrupts.length, 0);
-  for (const task of [app, docs, worker, sibling, foreign]) assert.equal(f.loop.store.task(task.id).status, 'running');
-  const pause: ProjectAction = { action: 'control', requestId: 'pause-worker', taskId: worker.id, operation: 'pause' };
-  const paused = await f.loop.projectAction(app.id, pause);
-  assert.deepEqual(paused, { accepted: true, taskId: worker.id, operation: 'pause' });
-  assert.deepEqual(await f.loop.projectAction(app.id, pause), paused);
-  assert.equal(f.loop.store.task(worker.id).status, 'paused');
-  assert.equal(f.codex.interrupts.length, 1);
-  assert.equal(f.codex.interrupts[0]?.threadId, worker.threadId);
-  const text = 'Continue investigating the original contract when resumed. Do not expand the scope.';
-  await f.loop.projectCall(app.id, { tool: 'send_agent_message', arguments: { requestId: 'held-instruction', taskId: worker.id, text } });
-  await f.loop.tick();
-  assert.equal(f.messages(worker.id)[0]?.status, 'held');
-  assert.equal(f.codex.starts.filter(input => input.threadId === worker.threadId).length, 1);
-  const resume: ProjectAction = { action: 'control', requestId: 'resume-worker', taskId: worker.id, operation: 'resume' };
-  const resumed = await f.loop.projectAction(app.id, resume);
-  assert.deepEqual(resumed, { accepted: true, taskId: worker.id, operation: 'resume' });
-  assert.deepEqual(await f.loop.projectAction(app.id, resume), resumed);
-  const after = f.loop.store.task(worker.id);
-  assert.equal(after.status, 'running'); assert.equal(after.threadId, worker.threadId); assert.equal(after.chatId, worker.chatId);
-  assert.equal(f.messages(worker.id)[0]?.status, 'delivered');
-  assert.equal(f.codex.starts.filter(input => input.threadId === worker.threadId).length, 2);
-  assert.ok(f.codex.starts.some(input => input.threadId === worker.threadId && JSON.stringify(input.input).includes(text)));
-  assert.equal(f.codex.interrupts.length, 1);
-  for (const task of [app, docs, sibling, foreign]) {
-    assert.equal(f.loop.store.task(task.id).status, 'running');
-    assert.equal(f.loop.store.task(task.id).threadId, task.threadId);
-    assert.equal(f.codex.starts.filter(input => input.threadId === task.threadId).length, 1);
-  }
-  assert.equal(f.loop.tasks().length, 5); assert.equal(f.feishu.groups.size, 2);
-});
-
 test('paused provider-mismatched tasks migrate once and create a current-provider Thread only on explicit resume', async t => {
   const f = await fixture(t); await f.initialize();
-  const app = f.coordinator();
   const worker = await f.dispatch('provider-migration', 'Inspect the saved project state.');
   const oldThreadId = worker.threadId; assert.ok(oldThreadId);
-  await f.loop.projectAction(app.id, { action: 'control', requestId: 'pause-provider', taskId: worker.id, operation: 'pause' });
+  await f.loop.control(worker.id, 'pause');
   const before = f.loop.store.task(worker.id);
   f.loop.store.setMeta(`provider-migration-probed:${worker.id}`, '');
   f.codex.inspectErrors.set(oldThreadId, new CodexProviderMismatchError('magpie', 'openai'));
@@ -997,7 +794,7 @@ test('paused provider-mismatched tasks migrate once and create a current-provide
   assert.equal(migration?.status, 'held');
   assert.match(migration?.message.text ?? '', /Original task source as data/);
   f.codex.inspectErrors.delete(oldThreadId);
-  await f.loop.projectAction(app.id, { action: 'control', requestId: 'resume-provider', taskId: worker.id, operation: 'resume' });
+  await f.loop.control(worker.id, 'resume');
   const resumed = f.loop.store.task(worker.id);
   assert.equal(resumed.status, 'running');
   assert.ok(resumed.threadId);
@@ -1010,16 +807,15 @@ test('paused provider-mismatched tasks migrate once and create a current-provide
 
 test('provider migration defers resume while paused input or native requests are unresolved', async t => {
   const f = await fixture(t); await f.initialize();
-  const app = f.coordinator();
   const worker = await f.dispatch('provider-migration-blocked', 'Preserve unresolved work.');
   const oldThreadId = worker.threadId; assert.ok(oldThreadId);
-  await f.loop.projectAction(app.id, { action: 'control', requestId: 'pause-provider-blocked', taskId: worker.id, operation: 'pause' });
+  await f.loop.control(worker.id, 'pause');
   f.loop.store.setMeta(`provider-migration-probed:${worker.id}`, '');
   const paused = f.loop.store.task(worker.id);
   paused.requests = [{ id: 'request', threadId: oldThreadId, turnId: paused.turnId ?? 'turn', kind: 'question', prompt: 'Need input', method: 'item/tool/requestUserInput', payload: {}, isBlocking: true, connectionEpoch: 'epoch' }];
   f.loop.store.saveTask(paused);
   f.codex.inspectErrors.set(oldThreadId, new CodexProviderMismatchError('magpie', 'openai'));
-  await f.loop.projectAction(app.id, { action: 'control', requestId: 'resume-provider-blocked', taskId: worker.id, operation: 'resume' });
+  await f.loop.control(worker.id, 'resume');
   const deferred = f.loop.store.task(worker.id);
   assert.equal(deferred.status, 'paused');
   assert.equal(deferred.reason, 'Operator paused');
@@ -1029,10 +825,9 @@ test('provider migration defers resume while paused input or native requests are
 
 test('paused provider probes stop after one transient failure until explicit resume', async t => {
   const f = await fixture(t); await f.initialize();
-  const app = f.coordinator();
   const worker = await f.dispatch('provider-migration-probe', 'Keep the paused task stable.');
   const oldThreadId = worker.threadId; assert.ok(oldThreadId);
-  await f.loop.projectAction(app.id, { action: 'control', requestId: 'pause-provider-probe', taskId: worker.id, operation: 'pause' });
+  await f.loop.control(worker.id, 'pause');
   f.loop.store.setMeta(`provider-migration-probed:${worker.id}`, '');
   f.codex.inspectErrors.set(oldThreadId, new Error('temporary transport failure'));
   let probes = 0;
@@ -1042,7 +837,7 @@ test('paused provider probes stop after one transient failure until explicit res
   assert.equal(probes, 1);
   assert.equal(f.loop.store.task(worker.id).status, 'paused');
   f.codex.inspectErrors.delete(oldThreadId);
-  await f.loop.projectAction(app.id, { action: 'control', requestId: 'resume-provider-probe', taskId: worker.id, operation: 'resume' });
+  await f.loop.control(worker.id, 'resume');
   assert.equal(f.loop.store.task(worker.id).status, 'idle');
   assert.equal(f.loop.store.task(worker.id).threadId, oldThreadId);
   assert.ok(probes > 1);
@@ -1176,34 +971,15 @@ test('Worker group input is delivered once without writing any coordinator notif
   assert.equal(f.events(f.coordinator().id, 'owner_input').length, 0);
 });
 
-test('recovery reconciles a removed workspace when its release acknowledgement was lost', async t => {
-  const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('release-recovery', 'Inspect a repository in an additional worktree.');
-  const resource = await f.loop.ensureWorkspace(worker.id, 'example/frontend'); assert.equal(resource.kind, 'git-worktree');
-  let calls = 0;
-  f.loop.ports.workspace.release = async input => {
-    calls++;
-    await rm(input.workspace, { recursive: true, force: true });
-    if (calls === 1) throw new Error('Lost release acknowledgement after deletion');
-  };
-  const action: ProjectAction = { action: 'release_workspace', requestId: 'release-once', resourceId: resource.id };
-  await assert.rejects(f.loop.projectAction(worker.id, action), /Lost release/);
-  assert.equal(f.loop.store.meta(`released-resource:${worker.id}:${resource.id}`), 'releasing');
-  await f.restart();
-  assert.equal(calls, 2);
-  assert.equal(f.loop.store.meta(`released-resource:${worker.id}:${resource.id}`), 'released');
-  assert.ok(!f.loop.store.task(worker.id).resources.some(item => item.id === resource.id));
-  await assert.rejects(stat(resource.workspace), /ENOENT/);
-  assert.deepEqual(await f.loop.projectAction(worker.id, action), { released: true, resourceId: resource.id });
-});
-
-
 test('independent startup race: recovery must validate saved resources before input can start the retained Thread', async t => {
   const f = await fixture(t); await f.initialize();
   const worker = await f.dispatch('startup-order', 'Retain saved resources.'); await f.openGroup(worker.id);
-  await f.loop.ensureWorkspace(worker.id, 'example/frontend'); assert.ok(worker.threadId);
+  assert.ok(worker.threadId);
   f.codex.complete(worker.threadId, null); await f.loop.tick();
   const saved = f.loop.store.task(worker.id); assert.equal(saved.status, 'idle'); assert.ok(saved.chatId);
+  const repository = f.config.repositories[0]; assert.ok(repository && 'path' in repository);
+  saved.resources = [{ id: 'saved-worktree', kind: 'git-worktree', repository, workspace: join(f.root, `${worker.id}--saved-worktree`), branch: `agent-loop/${worker.id}` }];
+  f.loop.store.saveTask(saved);
   const ports = f.loop.ports; await f.loop.close();
   const entered = { resolve: () => {} }, held = { resolve: () => {} };
   const blocked = new Promise<void>(done => { entered.resolve = done; });
@@ -1304,8 +1080,9 @@ test('scoped records retain same-key identities, caller defaults and explicit co
   await record(f.coordinator().id, 'coord', 'COORDINATOR_ONLY');
   await record(f.coordinator().id, 'shared', 'PROJECT_SHARED', { kind: 'project' });
   await record(f.coordinator().id, 'routed', 'SELECTED_A_EVIDENCE', { kind: 'task', taskId: secondWorker.id });
-  for (const scope of [{ kind: 'project' }, { kind: 'coordinator' }, { kind: 'task', taskId: a.id }] as const)
-    await assert.rejects(record(b.id, `forbidden-${scope.kind}`, 'FORBIDDEN', scope), /Only the coordinator/);
+  for (const scope of [{ kind: 'project' }, { kind: 'coordinator' }] as const)
+    await assert.rejects(record(b.id, `forbidden-${scope.kind}`, 'FORBIDDEN', scope), z.ZodError);
+  await assert.rejects(record(b.id, 'forbidden-task', 'FORBIDDEN', { kind: 'task', taskId: a.id }), /Only the coordinator/);
   await assert.rejects(record(f.coordinator().id, 'foreign', 'FORBIDDEN', { kind: 'task', taskId: f.coordinator('docs').id }), /does not belong/);
   await assert.rejects(record(f.coordinator().id, 'missing', 'FORBIDDEN', { kind: 'task', taskId: 'missing' }), /does not belong/);
   const all = await f.status();
@@ -1326,7 +1103,8 @@ test('scoped records retain same-key identities, caller defaults and explicit co
   const before = f.state(); const context = f.loop.projects.context(a.id);
   await f.restart();
   assert.deepEqual(f.state(), before); assert.equal(f.loop.projects.context(a.id), context);
-  await assert.rejects(f.loop.projectAction(a.id, { action: 'record', requestId: 'a', key: 'same-key', text: 'A_ONLY', expectedVersion: 0, scope: { kind: 'project' } }), /different content/);
+  await assert.rejects(f.loop.projectAction(a.id, { action: 'record', requestId: 'a', key: 'same-key', text: 'A_ONLY', expectedVersion: 0, scope: { kind: 'task', taskId: a.id } }), /different content/);
+  await assert.rejects(f.loop.projectAction(f.coordinator().id, { action: 'record', requestId: 'coord', key: 'same-key', text: 'COORDINATOR_ONLY', expectedVersion: 3, scope: { kind: 'project' } }), /different content/);
 });
 
 test('legacy unscoped records remain query-only for coordinators without rewriting stored originals', async t => {
@@ -1623,41 +1401,6 @@ test('retirement checks project, author, category, envelope and generated identi
   assert.deepEqual(f.loop.store.inputs(coordinator.id).find(input => input.id === user.id)?.provenance, { kind: 'user', message: user });
   await f.loop.control(coordinator.id, 'resume');
   for (const input of before) assert.equal(f.loop.store.inputs(coordinator.id).find(candidate => candidate.id === input.id)?.status, 'delivered');
-});
-
-test('retained project-card history does not block coordinator rotation or enter the new Thread', async t => {
-  const f = await fixture(t); await f.initialize();
-  const coordinator = f.coordinator(); assert.ok(coordinator.threadId);
-  for (const status of ['pending', 'held', 'uncertain', 'failed'] as const) {
-    const message = f.message(`retired-${status}`, `Historical card choice ${status}`, coordinator.chatId!);
-    f.loop.store.receive(coordinator.id, message, 'user', { kind: 'project_decision_card', projectId: 'app', cardId: `card-${status}`,
-      requestId: status, ownerId: 'owner', value: message.text });
-    f.loop.store.markInput(message.id, status, `Original ${status} outcome`);
-  }
-  const retained = f.loop.store.inputs(coordinator.id).filter(input => input.provenance.kind === 'project_decision_card');
-  await f.loop.projectAction(coordinator.id, { action: 'rotate', requestId: 'rotate-retired', checkpoint: 'Preserve history while continuing ordinary coordination.' });
-  f.codex.complete(coordinator.threadId, null);
-  await f.loop.tick(); await f.loop.tick();
-  const rotated = f.coordinator(); assert.ok(rotated.threadId); assert.notEqual(rotated.threadId, coordinator.threadId);
-  const starts = f.codex.starts.filter(input => input.threadId === rotated.threadId); assert.equal(starts.length, 1);
-  assert.ok(!JSON.stringify(starts).includes('Historical card choice'));
-  assert.deepEqual(f.loop.store.inputs(coordinator.id).filter(input => input.provenance.kind === 'project_decision_card'), retained);
-});
-
-test('dropped historical inputs neither enter initial batches nor block coordinator rotation', async t => {
-  const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('rotation-dropped', 'Investigate.'); await f.idleCoordinator();
-  const coordinator = f.coordinator();
-  const eventId = `${worker.id}:output:retired-before-rotation`;
-  f.loop.projects.event('app', eventId, 'Obsolete reply must stay out of the new Thread.', worker.id, 'final_answer');
-  await f.loop.projectAction(coordinator.id, { action: 'rotate', requestId: 'rotate-dropped', checkpoint: 'Continue waiting for explicit evidence.' });
-  await f.loop.tick(); await f.loop.tick();
-  const rotated = f.coordinator(); assert.ok(rotated.threadId); assert.notEqual(rotated.threadId, coordinator.threadId);
-  const retiredId = `project:${coordinator.id}:${eventId}`;
-  assert.equal(f.loop.store.inputs(coordinator.id).find(input => input.id === retiredId)?.status, 'dropped');
-  const starts = f.codex.starts.filter(input => input.threadId === rotated.threadId); assert.equal(starts.length, 1);
-  assert.ok(!starts[0]?.input.some(input => input.kind === 'text' && input.text.includes('Obsolete reply')));
-  assert.ok(!starts[0]?.additionalDeliveryIds?.includes(retiredId));
 });
 
 for (const status of ['failed', 'interrupted'] as const) test(`Worker ${status} remains a coordinator event while operator pause stays local`, async t => {
@@ -1969,7 +1712,6 @@ test('agent-message deliveries omit unchanged runtime instructions and inject up
   assert.equal(hasFullInstructions(deliveredFirst.input), false);
   assert.equal(hasFullInstructions(deliveredSecond.input), false);
 
-  // Simulate an existing retained thread whose instructions changed after upgrade or policy update.
   f.loop.store.deleteMeta(`delivered-instructions-hash:${coordinator.id}:${coordThread}`);
   const failOnce = f.codex.steer.bind(f.codex);
   let failed = false;
@@ -1982,7 +1724,6 @@ test('agent-message deliveries omit unchanged runtime instructions and inject up
   await eventually(() => assert.equal(f.loop.store.input(coordinator.id, uncertainMsg.inputId)?.status, 'uncertain'));
   assert.equal(f.loop.store.meta(`delivered-instructions-hash:${coordinator.id}:${coordThread}`), null);
 
-  // Resolve the uncertain input and verify the next successful delivery injects updated instructions exactly once.
   f.loop.store.markInput(uncertainMsg.inputId, 'dropped', 'discarded for retry test');
   await f.idleCoordinator();
   const third = agentReceipt.parse(await nativeMessage(f, worker.id,

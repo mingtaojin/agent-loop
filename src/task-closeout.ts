@@ -236,6 +236,16 @@ export class TaskCloseout {
       sealed: false, resource: { kind: 'artifacts', label: 'Default artifacts' }, artifacts: [] });
     this.save(state);
   }
+  async ensureDefault(task: Task): Promise<void> {
+    if (this.read(task.id).scopes.some(scope => !scope.sealed && scope.resource.kind === 'artifacts')) return;
+    await mkdir(task.contextDirectory, { recursive: true, mode: 0o700 });
+    await this.allocate(task.id, await realpath(task.contextDirectory), 'Default artifacts');
+  }
+  cleanableScopeIds(taskId: string): string[] {
+    const initial = this.read(taskId);
+    return initial.scopes.filter(scope => !initial.operations.some(operation => operation.kind === 'scopes'
+      && operation.targets.some(target => target.scope.id === scope.id))).map(scope => scope.id);
+  }
   async allocate(taskId: string, parent: string, label: string, allocationRequestId: string | null = null): Promise<Scope> {
     const release = this.reserve(taskId);
     try {
@@ -245,18 +255,6 @@ export class TaskCloseout {
       const scope: Scope = { id: randomUUID(), allocationRequestId, location: await location(path), createdAt: Date.now(), sealed: false, resource: { kind: 'artifacts', label }, artifacts: [] };
       const state = this.read(taskId); state.scopes.push(scope); this.save(state); return scope;
     } finally { release(); }
-  }
-  async allocateExternal(taskId: string, parent: string | undefined, projectId: string, projectDirectory: string, label: string, requestId: string) {
-    this.bind(taskId, projectId);
-    const state = this.read(taskId);
-    const existing = state.scopes.find(scope => scope.allocationRequestId === requestId);
-    if (existing) return existing;
-    const candidate = parent ?? await realpath(this.store.task(taskId).contextDirectory);
-    const canonical = await realpath(candidate);
-    if (resolve(candidate) !== canonical) throw new Error('Artifact parent must be canonical');
-    if (parent && canonical !== projectDirectory && !state.scopes.some(scope => !scope.sealed && scope.resource.kind === 'worktree' && within(scope.location.root.path, canonical)))
-      throw new Error('External artifacts require the project directory or a newly owned worktree parent');
-    return this.allocate(taskId, canonical, label, requestId);
   }
   bind(taskId: string, projectId: string) {
     const value = this.read(taskId);
@@ -272,23 +270,6 @@ export class TaskCloseout {
     const scope: Scope = { id: randomUUID(), allocationRequestId: null, location: await location(association.workspace), createdAt: Date.now(), sealed: false,
       resource: { kind: 'worktree', association, common: await location(common), gitDirectory: await location(gitDirectory), branchGeneration: await branchGeneration(common, `refs/heads/${association.branch}`) }, artifacts: [] };
     const state = this.read(taskId); state.scopes.push(scope); this.save(state);
-  }
-  async register(taskId: string, scopeId: string, path: string, disposition: Scope['artifacts'][number]['disposition'], reference?: string) {
-    const state = this.read(taskId), scope = state.scopes.find(scope => scope.id === scopeId);
-    if (!scope) throw new Error('Unknown owned artifact scope');
-    if (scope.sealed && disposition === 'undelivered') throw new Error('Sealed scopes cannot accept new delivery holds');
-    if (disposition === 'delivered' && !reference?.trim()) throw new Error('Delivered artifacts require a delivery reference');
-    const canonical = await realpath(path);
-    if (resolve(path) !== canonical || !within(scope.location.root.path, canonical)) throw new Error('Artifact is outside its owned scope');
-    await checkLocation(scope.location);
-    const info = await lstat(canonical);
-    const current = this.read(taskId), latest = current.scopes.find(item => item.id === scopeId);
-    if (!latest || (latest.sealed && disposition === 'undelivered')) throw new Error('Artifact scope was sealed');
-    const previous = latest.artifacts.find(item => item.path === canonical);
-    if (previous && (previous.dev !== info.dev || previous.ino !== info.ino)) throw new Error('Registered artifact identity changed');
-    if (latest.sealed && !previous) throw new Error('Sealed scopes cannot register new artifacts');
-    latest.artifacts = [...latest.artifacts.filter(item => item.path !== canonical), { path: canonical, dev: info.dev, ino: info.ino, disposition, reference: reference ?? null }];
-    this.save(current); return { scopeId, path: canonical, disposition };
   }
   complete(input: { taskId: string; callerId: string; projectId: string; requestId: string; fingerprint: string;
     outcome: 'delivered' | 'terminated'; summary: string; deliveryReferences: string[] }): { operationId: string; taskId: string } {
@@ -310,14 +291,15 @@ export class TaskCloseout {
       return { operationId: completion.operationId, taskId: input.taskId };
     });
   }
-  async requestCleanup(input: { taskId: string; callerId: string; projectId: string; requestId: string; fingerprint: string; scopeIds: string[] }): Promise<{ operationId: string; taskId: string }> {
+  async requestCleanup(input: { taskId: string; callerId: string; projectId: string; requestId: string; fingerprint: string; scopeIds?: string[] }): Promise<{ operationId: string; taskId: string }> {
     const old = this.read(input.taskId).operations.find(op => op.callerId === input.callerId && op.requestId === input.requestId);
     if (old) { if (old.fingerprint !== input.fingerprint) throw new Error('Cleanup request has different content'); return { operationId: old.id, taskId: input.taskId }; }
     if (this.reservations.has(input.taskId) || this.isCleaning(input.taskId)) throw new CleanupAdmissionBusy('Resource allocation or execution admission is in flight; retry cleanup');
     this.bind(input.taskId, input.projectId);
     const initial = this.read(input.taskId);
-    if (!input.scopeIds.length || new Set(input.scopeIds).size !== input.scopeIds.length) throw new Error('Supply distinct owned scope IDs');
-    const scopes = input.scopeIds.map(id => {
+    if (input.scopeIds !== undefined && (!input.scopeIds.length || new Set(input.scopeIds).size !== input.scopeIds.length)) throw new Error('Supply distinct owned scope IDs');
+    const requestedIds = input.scopeIds ?? this.cleanableScopeIds(input.taskId);
+    const scopes = requestedIds.map(id => {
       const scope = initial.scopes.find(item => item.id === id);
       if (!scope || initial.operations.some(operation => operation.kind === 'scopes' && operation.targets.some(target => target.scope.id === id))) throw new Error('Unknown scope or cleanup already requested');
       return scope;
@@ -344,7 +326,7 @@ export class TaskCloseout {
       const state = this.read(input.taskId);
       if (JSON.stringify(state.scopes) !== JSON.stringify(initial.scopes) || JSON.stringify(state.operations) !== JSON.stringify(initial.operations)) throw new Error('Owned resources changed; retry cleanup');
       state.operations.push({ id, requestId: input.requestId, callerId: input.callerId, projectId: input.projectId, fingerprint: input.fingerprint, kind: 'scopes', createdAt: Date.now(), targets });
-      for (const scope of state.scopes) if (input.scopeIds.includes(scope.id)) scope.sealed = true;
+      for (const scope of state.scopes) if (requestedIds.includes(scope.id)) scope.sealed = true;
       this.save(state);
       return { operationId: id, taskId: input.taskId };
     });

@@ -1,11 +1,8 @@
 import { testExecution } from './test-config.js';
 import { recoverSavedIntake, openDirectGroup } from './saved-intake.js';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
@@ -545,7 +542,12 @@ test('persisted owner follow-ups wake an older failed task after restart', async
 
 test('owner follow-up revalidates resources and failed validation cannot loop on the same message', async t => {
   const f = await fixture(t); await f.githubTask();
-  await f.loop.ensureWorkspace(f.task().id, 'example/project');
+  const repository = f.config.repositories[0]; assert.ok(repository && 'path' in repository);
+  const saved = f.task();
+  const workspacePath = join(f.root, `${saved.id}--saved-worktree`);
+  await mkdir(workspacePath, { recursive: true });
+  saved.resources = [{ id: 'saved-worktree', kind: 'git-worktree', repository, workspace: workspacePath, branch: `agent-loop/${saved.id}` }];
+  f.loop.store.saveTask(saved);
   f.config.recovery.maxAttempts = 0; f.snapshot().status = 'failed'; await f.loop.tick();
   f.ports.workspace.ensure = async () => { throw new Error('Wrong branch'); };
   const followUp = f.message('retry-wrong-branch', 'Continue', f.task().chatId!, 'group');
@@ -592,27 +594,16 @@ test('undelivered owner follow-up cannot reset the recovery budget repeatedly', 
 
 test('resource identity failure remains a barrier after recovery retries', async t => {
   const f = await fixture(t); await f.githubTask();
-  await f.loop.ensureWorkspace(f.task().id, 'example/project');
+  const repository = f.config.repositories[0]; assert.ok(repository && 'path' in repository);
+  const saved = f.task();
+  const workspacePath = join(f.root, `${saved.id}--saved-worktree`);
+  await mkdir(workspacePath, { recursive: true });
+  saved.resources = [{ id: 'saved-worktree', kind: 'git-worktree', repository, workspace: workspacePath, branch: `agent-loop/${saved.id}` }];
+  f.loop.store.saveTask(saved);
   f.ports.workspace.ensure = async () => { throw new Error('Wrong branch'); };
   await f.restart(); await setTimeout(5); await f.loop.tick();
   assert.equal(f.task().status, 'failed'); assert.equal(f.codex.recoveries, 0); assert.equal(f.starts().length, 1);
   assert.match(f.task().reason ?? '', /Wrong branch/);
-});
-
-test('dynamic workspace request completes while startTurn holds the task lane and retains its project plus two worktrees', async t => {
-  const f = await fixture(t);
-  const repository = { name: 'example/one', path: f.root, baseBranch: 'main', criteria: configSchema.parse({ execution: testExecution, feishu: { userOpenId: 'owner' }, repositories: [{ name: 'example/one', path: f.root, baseBranch: 'main' }] }).repositories[0]!.criteria };
-  f.config.repositories = [repository, { ...repository, name: 'example/two' }];
-  const start = f.codex.startTurn.bind(f.codex);
-  f.codex.startTurn = async input => {
-    const turnId = await start(input); if (!f.workers().some(task => task.threadId === input.threadId)) return turnId; assert.ok(f.codex.workspaceHandler);
-    await Promise.all(['example/one', 'example/two', 'example/one'].map((name, index) => f.codex.workspaceHandler!({ connectionEpoch: 'fake-epoch', threadId: input.threadId, turnId, callId: String(index), repository: name })));
-    return turnId;
-  };
-  await f.manual();
-  assert.equal(f.task().resources.length, 2); assert.equal(f.workspaces.length, 2);
-  assert.equal(f.created().length, 1); await f.restart(); assert.equal(f.task().resources.length, 2);
-  await assert.rejects(f.loop.ensureWorkspace(f.task().id, 'unconfigured/repo'), /configured/);
 });
 
 test('legacy SQLite migration preserves conversation, workspace, pending input and uncertain effects', async t => {
@@ -637,28 +628,6 @@ test('legacy SQLite migration preserves conversation, workspace, pending input a
   store.beginOperation('unknown-thread', 'old', 'thread'); store.uncertainOperation('unknown-thread', 'lost acknowledgement');
   store.close(); store = new Store(root);
   assert.deepEqual(store.task('old'), migrated); assert.equal(store.operation('unknown-thread')?.status, 'uncertain'); store.close();
-});
-
-
-test('legacy shell bridge acquires task-bound resources through the live Runtime owner', async t => {
-  const f = await fixture(t); await f.githubTask();
-  const retained = f.task(); f.loop.store.saveTask(retained); await f.loop.tick();
-  const execute = promisify(execFile);
-  const capability = join(f.root, 'workspace-capabilities', `${f.task().id}.json`);
-  const client = resolve('src/workspace-client.ts');
-  const original = f.task();
-  const result = await execute(process.execPath, [client, capability, 'example/project']);
-  const resource = JSON.parse(result.stdout);
-  assert.ok(f.task().resources.some(item => item.id === resource.id && item.workspace === resource.workspace));
-  assert.equal(f.task().threadId, original.threadId); assert.equal(f.created().length, 1);
-  await assert.rejects(execute(process.execPath, [client, capability, 'unconfigured/repo']), /configured/);
-  const copied = join(f.root, 'old-capability.json'); await writeFile(copied, await readFile(capability));
-  await f.restart();
-  await assert.rejects(execute(process.execPath, [client, copied, 'example/project']));
-  await execute(process.execPath, [client, capability, 'example/project']);
-  assert.equal(f.task().resources.length, 1);
-  await f.loop.control(f.task().id, 'pause');
-  await assert.rejects(execute(process.execPath, [client, capability, 'example/project']), /active/);
 });
 
 test('legacy pause holds fresh human input until explicit resume of the same conversation', async t => {
@@ -699,23 +668,4 @@ test('GitHub outage during recovery preserves the original conversation for new 
   assert.equal(f.task().threadId, original.threadId); assert.equal(f.task().status, 'running');
   assert.equal(f.workerSteers().at(-1)?.deliveryId, 'offline-source-user');
   assert.ok(f.loop.store.diagnostics().some(item => item.message.includes('GitHub unavailable')));
-});
-
-
-test('shell capabilities reject a changed turn or epoch before provisioning a resource', async t => {
-  const f = await fixture(t); await f.githubTask();
-  const capability = join(f.root, 'workspace-capabilities', `${f.task().id}.json`);
-  const activity = f.codex.activity.bind(f.codex);
-  const workspaces = f.workspaces.length;
-  for (const change of ['turn', 'epoch'] as const) {
-    f.codex.activity = async (...args) => {
-      const result = await activity(...args);
-      assert.equal(result.kind, 'running');
-      if (result.kind !== 'running') return result;
-      if (change === 'turn') f.snapshot().turnId = 'replacement-turn';
-      return change === 'epoch' ? { ...result, connectionEpoch: 'expired-epoch' } : result;
-    };
-    await assert.rejects(promisify(execFile)(process.execPath, [resolve('src/workspace-client.ts'), capability, 'example/project']), /original active task turn/);
-    assert.equal(f.workspaces.length, workspaces);
-  }
 });
