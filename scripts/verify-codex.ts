@@ -7,7 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { crc32, deflateSync } from 'node:zlib';
 import { observedCodexConnection } from './codex-connection.js';
 import { CodexAppServer } from '../src/adapters/codex.js';
-import { repositorySchema, type ExecutionSnapshot, type PendingRequest, type TaskResource, type WorkspaceRequest } from '../src/domain.js';
+import { repositorySchema, type ExecutionSnapshot, type PendingRequest, type TaskResource } from '../src/domain.js';
+import type { ProjectRequest } from '../src/ports.js';
 
 const workspace = await mkdtemp('/tmp/agent-loop-codex-');
 const context = join(workspace, 'context');
@@ -50,11 +51,12 @@ async function terminal(instance: CodexAppServer, threadId: string, onSnapshot?:
 function final(snapshot: ExecutionSnapshot) {
   return snapshot.outputs.filter(item => item.turnId === snapshot.turnId && item.phase === 'final').map(item => item.text).join('\n');
 }
-const instructions = `This is a harmless Agent Loop verification in ${workspace}. Use only this temporary fixture tree and the explicitly requested skill file ${skillPath}. Do not access real repositories, credentials, network services or remote hosts. Do not deploy, send messages or spawn agents. Delivery markers are transport metadata. Retain conversation context. Answer in plain text. When asked for engineering work use ensure_workspace to obtain each configured fixture repository, read its AGENTS.md and follow it. Workspace provisioning does not change sandbox permissions. Never fabricate a native question or approval if the tool is unavailable.`;
+const instructions = `This is a harmless Agent Loop verification in ${workspace}. Use only this temporary fixture tree and the explicitly requested skill file ${skillPath}. Do not access real repositories, credentials, network services or remote hosts. Do not deploy, send messages or spawn agents. Delivery markers are transport metadata. Retain conversation context. Answer in plain text. When asked for engineering work use project_action with {"action":"status"} to inspect the fixture workspace paths, read each workspace AGENTS.md and follow it. Project status does not change sandbox permissions. Never fabricate a native question or approval if the tool is unavailable.`;
 try {
   await mkdir(context, { recursive: true });
   await writeFile(join(context, 'AGENTS.md'), 'For this temporary verification, include CONTEXT_INSTRUCTIONS_LOADED in the first reply. Do not access files outside the fixture tree except the explicitly requested poteto-mode skill.\n');
   const first = server();
+  first.instance.setProjectHandler(async () => ({ status: 'ok' }));
   const threadId = await first.instance.createThread({ cwd: context, instructions });
   evidence.threadId = threadId;
   await first.instance.startTurn({ threadId, deliveryId: 'verify-discussion', input: [{ kind: 'text', text: 'Remember CERULEAN. Give a plain final response including this word and any project instruction marker. Do not invoke tools.' }] });
@@ -106,7 +108,7 @@ try {
 
   await checkpoint('runtime append');
   const resources = new Map<string, Extract<TaskResource, { kind: 'git-worktree' }>>();
-  const workspaceCalls: WorkspaceRequest[] = [];
+  const projectCalls: ProjectRequest[] = [];
   for (const name of ['one', 'two']) {
     const source = join(workspace, 'sources', name);
     await mkdir(source, { recursive: true });
@@ -115,28 +117,26 @@ try {
     await writeFile(join(source, 'INSTRUCTION_TOKEN.txt'), `PROJECT_${name.toUpperCase()}_${name === 'one' ? '817' : '923'}`);
     execFileSync('git', ['-C', source, 'add', '.'], { stdio: 'pipe' });
     execFileSync('git', ['-C', source, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Temporary fixture'], { stdio: 'pipe' });
-  }
-  resumed.instance.setWorkspaceHandler(async request => {
-    workspaceCalls.push(request);
-    assert.equal(request.threadId, threadId);
-    assert.ok('repository' in request, 'This fixture requests repository worktrees');
-    assert.ok(['fixture/one', 'fixture/two'].includes(request.repository));
-    const existing = resources.get(request.repository);
-    if (existing) return existing;
-    const name = request.repository.split('/')[1];
-    assert.ok(name);
-    const source = join(workspace, 'sources', name);
     const owned = join(context, 'workspaces', name);
     await mkdir(join(context, 'workspaces'), { recursive: true });
     execFileSync('git', ['-C', source, 'worktree', 'add', '-b', `task/${name}`, owned, 'main'], { stdio: 'pipe' });
-    const repository = repositorySchema.parse({ name: request.repository, path: source, baseBranch: 'main', criteria: { states: ['open'], taskTypes: ['feature'] } });
-    const resource: TaskResource = { kind: 'git-worktree', id: name, repository, branch: `task/${name}`, workspace: owned };
-    resources.set(request.repository, resource);
-    return resource;
+    const repositoryName = `fixture/${name}`;
+    const repository = repositorySchema.parse({ name: repositoryName, path: source, baseBranch: 'main', criteria: { states: ['open'], taskTypes: ['feature'] } });
+    resources.set(repositoryName, { kind: 'git-worktree', id: name, repository, branch: `task/${name}`, workspace: owned });
+  }
+  resumed.instance.setProjectHandler(async request => {
+    projectCalls.push(request);
+    assert.equal(request.threadId, threadId);
+    assert.equal(request.call.tool, 'project_action');
+    assert.equal(request.call.arguments.action, 'status');
+    return {
+      id: 'fixture',
+      workspaces: Object.fromEntries([...resources].map(([name, item]) => [name, item.workspace])),
+    };
   });
   await resumed.instance.startTurn({ threadId, deliveryId: 'verify-engineering', input: [
     { kind: 'skill', name: 'poteto-mode', path: skillPath },
-    { kind: 'text', text: 'Use poteto-mode within this harmless fixture task. Do not delegate or spawn agents. Prepare fixture/one and fixture/two with ensure_workspace. Read and obey each returned workspace AGENTS.md. Create the requested result.txt in both workspaces using the earlier remembered word. Verify actual files. Return both tokens and the remembered word. Do not commit, deploy or use network.' },
+    { kind: 'text', text: 'Use poteto-mode within this harmless fixture task. Do not delegate or spawn agents. Query project_action with {"action":"status"} to inspect the fixture/one and fixture/two workspace paths. Read and obey each returned workspace AGENTS.md. Create the requested result.txt in both workspaces using the earlier remembered word. Verify actual files. Return both tokens and the remembered word. Do not commit, deploy or use network.' },
   ] });
   const engineering = await terminal(resumed.instance, threadId);
   const fileEvidence: Record<string, string> = {};
@@ -147,8 +147,8 @@ try {
     assert.equal(execFileSync('git', ['-C', resource.repository.path, 'status', '--porcelain'], { encoding: 'utf8' }), '');
     fileEvidence[repository] = contents;
   }
-  assert.equal(resources.size, 2);
-  evidence.lazyMultiRepository = { snapshot: engineering, workspaceCalls, resources: [...resources.values()], files: fileEvidence, sandbox: 'workspace-write', resourcePlacement: 'inside existing context writable root', permissionExpansion: false };
+  assert.ok(projectCalls.length >= 1);
+  evidence.lazyMultiRepository = { snapshot: engineering, projectCalls, resources: [...resources.values()], files: fileEvidence, sandbox: 'workspace-write', resourcePlacement: 'inside existing context writable root', permissionExpansion: false };
 
   await checkpoint('lazy multi-repository');
   const observedQuestions: PendingRequest[] = [];

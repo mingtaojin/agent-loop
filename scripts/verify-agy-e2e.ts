@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { AgyAppServer } from '../src/adapters/agy.js';
 import { AgyMcpBridge, type AgyMcpServerConfig } from '../src/adapters/agy-mcp.js';
 import { ProjectDashboardReader } from '../src/dashboard-reader.js';
-import { taskSchema, type ExecutionSnapshot, type PendingRequest, type TaskResource } from '../src/domain.js';
+import { taskSchema, type ExecutionSnapshot, type PendingRequest } from '../src/domain.js';
 import type { ExecutionEvent } from '../src/execution-events.js';
 import { LiveExecution } from '../src/live-execution.js';
 import type { ExecutionHistoryPort, ProjectRequest } from '../src/ports.js';
@@ -239,7 +239,7 @@ async function main(): Promise<void> {
     `This is an automated, harmless verification run inside temporary workspace ${taskWorkspace}.`,
     'Work strictly within this temporary workspace. Never access files outside this workspace, never access network services, never spawn subagents.',
     'When asked to run a shell command, always use the run_command tool rather than file editing tools.',
-    'When asked to call an MCP host tool (send_group_message or ensure_workspace), invoke that MCP tool directly.',
+    'When asked to call an MCP host tool (send_group_message, send_agent_message, or project_action), invoke that MCP tool directly.',
     'Follow each user prompt literally and keep final answers concise.',
   ].join(' ');
 
@@ -293,21 +293,6 @@ async function main(): Promise<void> {
         status: 'sent',
       };
     });
-    agy1.setWorkspaceHandler(async request => {
-      const resource: TaskResource = {
-        id: 'e2e-ws-1',
-        kind: 'project',
-        workspace: taskWorkspace,
-        project: {
-          kind: 'project',
-          id: 'projectId' in request ? request.projectId : 'e2e-project',
-          name: 'E2E Workspace',
-          entryPath: taskWorkspace,
-          canonicalPath: taskWorkspace,
-        },
-      };
-      return resource;
-    });
 
     await recordGate('gate1_streaming_and_readonly_projection', async () => {
       const fixtureFile = join(taskWorkspace, 'fixture-note.txt');
@@ -316,6 +301,7 @@ async function main(): Promise<void> {
 
       threadId = await agy1.createThread({
         taskId,
+        role: 'worker',
         cwd: taskWorkspace,
         instructions,
         model: MODEL,

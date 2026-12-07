@@ -2,6 +2,7 @@ import { errorMessage, type ExecutionSnapshot, type PendingRequest } from '../do
 import { supportedExecutionBackends, type ExecutionBackend, type ExecutionCapabilities, type ReasoningEffort } from '../execution.js';
 import type { ExecutionEvent, ExecutionHistory } from '../execution-events.js';
 import type { Activity, ExecutionPort, TurnIdentity } from '../ports.js';
+import type { ProjectRole } from '../project.js';
 
 export interface ExecutionRouterOptions {
   backends: Partial<Record<ExecutionBackend, ExecutionPort>>;
@@ -88,8 +89,9 @@ export class ExecutionRouter implements ExecutionPort {
     model?: string,
     reasoningEffort?: ReasoningEffort,
     taskId?: string,
+    role?: ProjectRole,
   ): Promise<ExecutionSnapshot> {
-    return this.portForThread(threadId).inspect(threadId, instructions, model, reasoningEffort, taskId);
+    return this.portForThread(threadId).inspect(threadId, instructions, model, reasoningEffort, taskId, role);
   }
 
   activity(
@@ -98,8 +100,9 @@ export class ExecutionRouter implements ExecutionPort {
     model?: string,
     reasoningEffort?: ReasoningEffort,
     taskId?: string,
+    role?: ProjectRole,
   ): Promise<Activity> {
-    return this.portForThread(threadId).activity(threadId, instructions, model, reasoningEffort, taskId);
+    return this.portForThread(threadId).activity(threadId, instructions, model, reasoningEffort, taskId, role);
   }
 
   async executionUse(threadId: string): Promise<'idle' | 'busy' | 'unknown'> {
@@ -196,12 +199,6 @@ export class ExecutionRouter implements ExecutionPort {
   setObservationResetHandler(handler: () => void): void {
     for (const port of this.backends.values()) {
       port.setObservationResetHandler?.(handler);
-    }
-  }
-
-  setWorkspaceHandler(handler: Parameters<ExecutionPort['setWorkspaceHandler']>[0]): void {
-    for (const port of this.backends.values()) {
-      port.setWorkspaceHandler(handler);
     }
   }
 

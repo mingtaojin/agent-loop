@@ -9,12 +9,10 @@ import {
   errorMessage,
   RejectedInputError,
   UncertainOperationError,
-  workspaceTargetSchema,
   type AgentInput,
   type AgentOutput,
   type ExecutionSnapshot,
   type PendingRequest,
-  type WorkspaceRequest,
 } from '../domain.js';
 import {
   InvalidExecutionProfileError,
@@ -26,7 +24,7 @@ import {
 } from '../execution.js';
 import type { ExecutionEvent, ExecutionHistory } from '../execution-events.js';
 import type { Activity, ExecutionPort, ProjectRequest, TurnIdentity } from '../ports.js';
-import { projectToolCallSchema } from '../project.js';
+import { coordinatorToolCallSchema, workerToolCallSchema, type ProjectRole } from '../project.js';
 import { taskTitleInput, taskTitleInstructions, taskTitleOutputSchema } from '../task-title.js';
 import { AgyMcpBridge, type AgyMcpToolCallInput } from './agy-mcp.js';
 
@@ -262,6 +260,7 @@ interface SessionEntry {
   sessionId: string;
   cwd: string;
   taskId: string | undefined;
+  role: ProjectRole | undefined;
   instructions: string | undefined;
   model: string | undefined;
   reasoningEffort: ReasoningEffort | undefined;
@@ -1075,7 +1074,6 @@ export class AgyAppServer implements ExecutionPort {
   private readonly seenRequestIds = new Set<string>();
   private readonly replayCollectors = new Map<string, ReplayedUpdate[]>();
 
-  private workspaceHandler: Parameters<ExecutionPort['setWorkspaceHandler']>[0] | undefined;
   private projectHandler: Parameters<NonNullable<ExecutionPort['setProjectHandler']>>[0] | undefined;
   private observationReset: (() => void) | undefined;
   private eventHandler: ((event: ExecutionEvent) => void) | undefined;
@@ -1104,7 +1102,6 @@ export class AgyAppServer implements ExecutionPort {
 
   setObservationResetHandler(handler: () => void): void { this.observationReset = handler; }
   setEventHandler(handler: (event: ExecutionEvent) => void): void { this.eventHandler = handler; }
-  setWorkspaceHandler(handler: Parameters<ExecutionPort['setWorkspaceHandler']>[0]): void { this.workspaceHandler = handler; }
   setProjectHandler(handler: Parameters<NonNullable<ExecutionPort['setProjectHandler']>>[0]): void { this.projectHandler = handler; }
   setSessionCwd(threadId: string, cwd: string): void {
     const existing = this.sessions.get(threadId);
@@ -1116,6 +1113,7 @@ export class AgyAppServer implements ExecutionPort {
       sessionId: threadId,
       cwd,
       taskId: undefined,
+      role: undefined,
       instructions: undefined,
       model: undefined,
       reasoningEffort: undefined,
@@ -1160,6 +1158,7 @@ export class AgyAppServer implements ExecutionPort {
     taskId?: string;
     cwd: string;
     instructions: string;
+    role?: ProjectRole;
     model?: string;
     reasoningEffort?: ReasoningEffort;
   }): Promise<string> {
@@ -1170,6 +1169,7 @@ export class AgyAppServer implements ExecutionPort {
     const epoch = this.epoch;
     const mcp = await this.mcpBridge.issueSessionServer({
       ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+      ...(input.role !== undefined ? { role: input.role } : {}),
       connectionEpoch: epoch,
     });
 
@@ -1209,6 +1209,7 @@ export class AgyAppServer implements ExecutionPort {
       sessionId,
       cwd: input.cwd,
       taskId: input.taskId,
+      role: input.role,
       instructions: input.instructions,
       model: input.model,
       reasoningEffort: input.reasoningEffort,
@@ -1238,6 +1239,7 @@ export class AgyAppServer implements ExecutionPort {
     model?: string,
     reasoningEffort?: ReasoningEffort,
     taskId?: string,
+    role?: ProjectRole,
   ): Promise<ExecutionSnapshot> {
     await this.ready();
     const existing = this.sessions.get(threadId);
@@ -1258,6 +1260,7 @@ export class AgyAppServer implements ExecutionPort {
       existing
       && existing.load.kind === 'ready'
       && this.matchesRequestedConfig(existing, instructions, model, reasoningEffort)
+      && (role === undefined || existing.role === role)
       && existing.lastSnapshot !== null
     ) {
       if (taskId !== undefined && existing.taskId !== taskId) {
@@ -1272,7 +1275,7 @@ export class AgyAppServer implements ExecutionPort {
       };
     }
 
-    const reconciled = await this.attachSession(threadId, 'load', { instructions, model, reasoningEffort, taskId });
+    const reconciled = await this.attachSession(threadId, 'load', { instructions, model, reasoningEffort, taskId, role });
     return reconciled!;
   }
 
@@ -1282,6 +1285,7 @@ export class AgyAppServer implements ExecutionPort {
     model?: string,
     reasoningEffort?: ReasoningEffort,
     taskId?: string,
+    role?: ProjectRole,
   ): Promise<Activity> {
     await this.ready();
     const existing = this.sessions.get(threadId);
@@ -1303,7 +1307,8 @@ export class AgyAppServer implements ExecutionPort {
     if (
       existing
       && existing.load.kind === 'ready'
-      && !this.matchesRequestedConfig(existing, instructions, model, reasoningEffort)
+      && (!this.matchesRequestedConfig(existing, instructions, model, reasoningEffort)
+        || (role !== undefined && existing.role !== role))
     ) {
       existing.load = { kind: 'unloaded' };
     }
@@ -1891,6 +1896,7 @@ export class AgyAppServer implements ExecutionPort {
       model?: string;
       reasoningEffort?: ReasoningEffort;
       taskId?: string;
+      role?: ProjectRole;
     },
   ): Promise<ExecutionSnapshot | null> {
     await this.ready();
@@ -1904,6 +1910,7 @@ export class AgyAppServer implements ExecutionPort {
       current
       && current.load.kind === 'ready'
       && this.matchesRequestedConfig(current, overrides.instructions, overrides.model, overrides.reasoningEffort)
+      && (overrides.role === undefined || current.role === overrides.role)
     ) {
       if (overrides.taskId !== undefined && current.taskId !== overrides.taskId) {
         current.taskId = overrides.taskId;
@@ -1924,6 +1931,7 @@ export class AgyAppServer implements ExecutionPort {
     const model = overrides.model ?? current?.model;
     const reasoningEffort = overrides.reasoningEffort ?? current?.reasoningEffort;
     const taskId = overrides.taskId ?? current?.taskId;
+    const role = overrides.role ?? current?.role;
     if (model !== undefined) {
       resolveRequestedProfile(model, reasoningEffort);
     }
@@ -1934,6 +1942,7 @@ export class AgyAppServer implements ExecutionPort {
       sessionId: threadId,
       cwd,
       taskId,
+      role,
       instructions,
       model,
       reasoningEffort,
@@ -1947,6 +1956,7 @@ export class AgyAppServer implements ExecutionPort {
     };
     entry.cwd = cwd;
     entry.taskId = taskId;
+    entry.role = role;
     this.sessions.set(threadId, entry);
 
     let reconciledSnapshot: ExecutionSnapshot | null = null;
@@ -1955,6 +1965,7 @@ export class AgyAppServer implements ExecutionPort {
       const mcp = await this.mcpBridge.issueSessionServer({
         threadId,
         ...(taskId !== undefined ? { taskId } : {}),
+        ...(role !== undefined ? { role } : {}),
         connectionEpoch: epoch,
       });
 
@@ -2244,21 +2255,9 @@ export class AgyAppServer implements ExecutionPort {
       throw new Error('Request belongs to an inactive turn');
     }
 
-    if (call.tool === 'ensure_workspace') {
-      if (!this.workspaceHandler) throw new Error('Workspace provisioning is unavailable');
-      const args = workspaceTargetSchema.parse(call.arguments);
-      const request: WorkspaceRequest = {
-        threadId: call.threadId,
-        turnId: activeTurnId,
-        callId: call.callId,
-        connectionEpoch: this.epoch,
-        ...args,
-      };
-      return await this.workspaceHandler(request);
-    }
-
     if (!this.projectHandler) throw new Error('Project coordination is unavailable');
-    const command = projectToolCallSchema.parse({ tool: call.tool, arguments: call.arguments });
+    const schema = call.role === 'worker' ? workerToolCallSchema : coordinatorToolCallSchema;
+    const command = schema.parse({ tool: call.tool, arguments: call.arguments });
     const request: ProjectRequest = {
       threadId: call.threadId,
       turnId: activeTurnId,

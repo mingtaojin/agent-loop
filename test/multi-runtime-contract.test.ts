@@ -1530,11 +1530,11 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
   assert.throws(() => loop.store.saveTask(tampered), /Worker execution identity is immutable/);
 
   await assert.rejects(
-    loop.projectAction(coordId, {
-      action: 'migrate_execution',
-      requestId: 'mig-while-running',
+    loop.migrateExecution({
       taskId: workerId,
-      execution: agyWorkerProfile,
+      targetProfile: agyWorkerProfile,
+      requestId: 'mig-while-running',
+      actor: 'operator:test',
     }),
     /requires a paused task/,
   );
@@ -1543,11 +1543,11 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
   await loop.tick();
   assert.equal(loop.store.task(workerId).status, 'idle');
   await assert.rejects(
-    loop.projectAction(coordId, {
-      action: 'migrate_execution',
-      requestId: 'mig-while-idle',
+    loop.migrateExecution({
       taskId: workerId,
-      execution: agyWorkerProfile,
+      targetProfile: agyWorkerProfile,
+      requestId: 'mig-while-idle',
+      actor: 'operator:test',
     }),
     /requires a paused task/,
   );
@@ -1569,11 +1569,11 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
   }];
   loop.store.saveTask(withReq);
   await assert.rejects(
-    loop.projectAction(coordId, {
-      action: 'migrate_execution',
-      requestId: 'mig-blocked-req',
+    loop.migrateExecution({
       taskId: workerId,
-      execution: agyWorkerProfile,
+      targetProfile: agyWorkerProfile,
+      requestId: 'mig-blocked-req',
+      actor: 'operator:test',
     }),
     /unresolved native requests/,
   );
@@ -1593,11 +1593,11 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
   };
   loop.store.queueApproval(fakeAction);
   await assert.rejects(
-    loop.projectAction(coordId, {
-      action: 'migrate_execution',
-      requestId: 'mig-blocked-appr',
+    loop.migrateExecution({
       taskId: workerId,
-      execution: agyWorkerProfile,
+      targetProfile: agyWorkerProfile,
+      requestId: 'mig-blocked-appr',
+      actor: 'operator:test',
     }),
     /unresolved approvals/,
   );
@@ -1614,29 +1614,29 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
   });
   loop.store.markInput('unknown-inflight-block', 'uncertain');
   await assert.rejects(
-    loop.projectAction(coordId, {
-      action: 'migrate_execution',
-      requestId: 'mig-blocked-input',
+    loop.migrateExecution({
       taskId: workerId,
-      execution: agyWorkerProfile,
+      targetProfile: agyWorkerProfile,
+      requestId: 'mig-blocked-input',
+      actor: 'operator:test',
     }),
     /unresolved in-flight inputs/,
   );
   loop.store.markInput('unknown-inflight-block', 'delivered');
 
-  const migAction = {
-    action: 'migrate_execution' as const,
-    requestId: 'mig-clean-1',
+  const migRequest = {
     taskId: workerId,
-    execution: agyWorkerProfile,
+    targetProfile: agyWorkerProfile,
+    requestId: 'mig-clean-1',
+    actor: 'operator:test',
     reason: 'Move paused worker to agy Claude',
   };
-  const receipt1 = await loop.projectAction(coordId, migAction);
-  const receiptReplay = await loop.projectAction(coordId, migAction);
+  const receipt1 = await loop.migrateExecution(migRequest);
+  const receiptReplay = await loop.migrateExecution(migRequest);
   assert.deepEqual(receiptReplay, receipt1, 'identical requestId + args must replay idempotently');
 
   await assert.rejects(
-    loop.projectAction(coordId, { ...migAction, execution: codexWorkerProfile }),
+    loop.migrateExecution({ ...migRequest, targetProfile: codexWorkerProfile }),
     /different content|different parameters/,
   );
 
@@ -1654,7 +1654,7 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
   assert.equal(migEntry?.previousThreadId, oldCodexThreadId);
   assert.equal(migEntry?.previousThreadBackend, 'codex');
   assert.equal(migEntry?.requestId, 'mig-clean-1');
-  assert.equal(migEntry?.actor, coordId);
+  assert.equal(migEntry?.actor, 'operator:test');
   assert.equal(loop.store.meta(`project-archived-thread:${oldCodexThreadId}`), workerId);
   assert.equal(loop.store.meta(`project-archived-thread-backend:${oldCodexThreadId}`), 'codex');
   assert.ok(codex.releasedThreads.includes(oldCodexThreadId));

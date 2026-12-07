@@ -8,16 +8,14 @@ import { join, extname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WorkspaceBridge } from './workspace-bridge.js';
 import { z } from 'zod';
-import { criteriaSchema, requestSchema, workspaceTargetSchema } from './domain.js';
-import { discoverProjectsCached } from './project-discovery.js';
+import { criteriaSchema, requestSchema } from './domain.js';
 import type { Config } from './config.js';
-import { errorMessage, ExecutionBackendMismatchError, presentTaskSource, matchSource, RejectedInputError, TurnChangedError, type AgentInput, type ApprovalAction, type DiscoveredProject, type ExecutionSnapshot, type IncomingMessage, type Repository, type Source, type SourceComment, type Task, type TaskResource, type TaskSource, type WorkspaceTarget } from './domain.js';
+import { errorMessage, ExecutionBackendMismatchError, presentTaskSource, matchSource, RejectedInputError, TurnChangedError, type AgentInput, type ApprovalAction, type ExecutionSnapshot, type IncomingMessage, type Repository, type Source, type SourceComment, type Task, type TaskResource, type TaskSource } from './domain.js';
 import { fitsTaskTitle, parseTaskTitle } from './task-title.js';
 import { CodexProviderMismatchError, FeishuApiError, TaskGroupUnavailable, type ExecutionPort, type FeishuReconnectEvent, type RunningActivity, type TurnIdentity, type FeishuPort, type GitHubPort, type WorkspacePort } from './ports.js';
 import { ExecutionRouter } from './adapters/execution-router.js';
 import { TaskGroups, assertGroupBinding, groupGeneration, retireTaskGroup } from './task-groups.js';
 import { CleanupAdmissionBusy, isContinuationInput, TaskCloseout } from './task-closeout.js';
-import { GroupCleanup } from './group-cleanup.js';
 import { Store, type Inbox } from './store.js';
 import { FeishuProgressPublisher } from './feishu-progress.js';
 import { executionProfileSchema, HistoricalExecutionIdentityError, sameExecutionProfile, supportedExecutionBackends, validateExecutionProfileForBackend, type ExecutionBackend, type ExecutionProfile, type WorkerExecutionMigration } from './execution.js';
@@ -77,7 +75,6 @@ export class AgentLoop {
   private readonly progress: FeishuProgressPublisher | null;
   private readonly lanes = new Map<string, Promise<void>>();
   private readonly sweeps = new Map<string, Promise<void>>();
-  private readonly resourceLanes = new Map<string, Promise<TaskResource>>();
   private readonly timers: ReturnType<typeof setInterval>[] = [];
   private readonly sweepConcurrency = 4;
   private readonly settledCompletedAt = new Map<string, number>();
@@ -143,9 +140,6 @@ export class AgentLoop {
     this.projects = new ProjectRuntime(config, this.store, {
       closeout: this.closeout,
       makeTask: async (sourceId, prompt, allocationId) => this.allocateTask(sourceId, { kind: 'cli', ...ProjectRuntime.submission(sourceId, prompt), submittedAt: Date.now() }, 'execution', allocationId),
-      releaseWorkspace: (taskId, resourceId) => this.releaseWorkspace(taskId, resourceId),
-      control: (taskId, action) => this.control(taskId, action),
-      migrateExecution: input => this.migrateExecution(input),
       openGroup: taskId => this.openGroup(taskId),
       verifyGroup: async taskId => {
         const task = this.store.task(taskId);
@@ -154,14 +148,6 @@ export class AgentLoop {
         await this.ports.feishu.verifyGroup(task.chatId);
         assertGroupBinding(this.store, taskId, task.chatId);
         if (groupGeneration(this.store, taskId) !== generation) throw new Error('Task group binding changed');
-      },
-      groupCleanup: async (callerId, action) => {
-        const cleanup = new GroupCleanup(this.store, ports.feishu, config.feishu.userOpenId);
-        switch (action.action) {
-          case 'plan_group_cleanup': return cleanup.plan(callerId, action.requestId);
-          case 'confirm_group_cleanup': return cleanup.confirm(callerId, action.planId, action.messageId);
-          case 'apply_group_cleanup': return cleanup.apply(callerId, action.planId);
-        }
       },
     });
     const progress = config.feishu.progress;
@@ -189,19 +175,9 @@ export class AgentLoop {
         }
       } catch (error) { this.problem('debug:' + event.threadId, error); }
     });
-    this.workspaceBridge = new WorkspaceBridge(config.dataDir, async (taskId, repository) => {
-      const activity = await this.capabilityActivity(taskId);
-      this.assertActiveTask(taskId, activity);
-      return this.ensureWorkspace(taskId, repository);
-    }, async (taskId, call) => {
+    this.workspaceBridge = new WorkspaceBridge(config.dataDir, async (taskId, call) => {
       const activity = await this.capabilityActivity(taskId);
       return this.projectCall(taskId, call, () => this.assertActiveTask(taskId, activity), activity);
-    });
-    this.executionRouter.setWorkspaceHandler(async request => {
-      const task = this.store.taskForThread(request.threadId);
-      if (!task) throw new Error('Workspace request is not bound to an active task turn');
-      this.assertActiveTask(task.id, request);
-      return this.ensureWorkspace(task.id, 'projectId' in request ? { projectId: request.projectId } : { repository: request.repository });
     });
     this.executionRouter.setProjectHandler(async request => {
       const task = this.store.taskForThread(request.threadId);
@@ -481,7 +457,9 @@ export class AgentLoop {
     const rolePrompt = await this.rolePrompt(membership.role);
     const backend = this.executionProfile(task).backend;
     let projectFallback = '';
-    if (membership && backend !== 'agy') {
+    if (membership && backend === 'agy') {
+      projectFallback = '\nThe orchestrator provides project_action, send_agent_message, and send_group_message directly as MCP tools; invoke them directly rather than shell fallback scripts. Do not create background daemon schedules that outlive the current turn.';
+    } else if (membership) {
       const capability = await this.workspaceBridge.grant(task.id);
       const client = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? './project-client.ts' : './project-client.js', import.meta.url));
       const quote = (text: string) => `'${text.replaceAll("'", "'\"'\"'")}'`;
@@ -490,34 +468,11 @@ export class AgentLoop {
     }
     const delegation = this.store.meta(`project-delegation:${task.id}`)
       ?? (membership.role === 'worker' && task.source.kind === 'cli' ? task.source.prompt : null);
-    const artifactInstructions = '\nCurrent Runtime-owned artifact scopes are supplied with each input and available through status section closeout. Put temporary files, logs, build outputs and evidence there. Set supported build output flags and TMPDIR to a returned scope when needed. Use allocate_artifacts for a fresh scope, register_artifact for unique delivery holds. Execution cwd and original inputs are not artifact scopes.';
+    const artifactInstructions = '\nCurrent Runtime-owned artifact scopes are supplied with each input and available through status section closeout. Put temporary files, logs, build outputs and evidence there. Set supported build output flags and TMPDIR to a returned scope when needed. Execution cwd and original inputs are not artifact scopes.';
     const prompt = rolePrompt + (delegation ? `\nDelegation from your project coordinator:\n${delegation}` : '')
       + artifactInstructions + this.projects.instructions(task.id) + projectFallback;
     const skill = this.config.engineering?.skillPath;
-    let projects: DiscoveredProject[] = [];
-    let discoveryError = '';
-    if (this.config.engineering?.projectRoot) {
-      try { projects = await discoverProjectsCached(this.config.engineering.projectRoot); }
-      catch (error) {
-        discoveryError = ` Additional project discovery is unavailable: ${errorMessage(error)}.`;
-        this.problem(`discovery:${task.id}`, error);
-      }
-    }
-    let fallback: string;
-    if (backend === 'agy') {
-      fallback = 'The orchestrator provides ensure_workspace, project_action, send_agent_message, and send_group_message directly as MCP tools; invoke them directly rather than shell fallback scripts. Do not create background daemon schedules that outlive the current turn. Read the returned workspace project instructions before editing.';
-    } else {
-      const capability = await this.workspaceBridge.grant(task.id);
-      const client = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? './workspace-client.ts' : './workspace-client.js', import.meta.url));
-      const quote = (text: string) => `'${text.replaceAll("'", "'\"'\"'")}'`;
-      fallback = `If ensure_workspace is unavailable in this retained Thread, use your existing shell tool to run ${quote(process.execPath)} ${quote(client)} ${quote(capability)} '<configured-repository>', or replace the final argument with '--project' '<exact supplied project id>'. This task-scoped local command calls the same Runtime workspace provider. It does not grant additional editing permissions. Do not read or copy the capability file contents. Read the returned workspace project instructions before editing.`;
-    }
-    const workspaces = this.config.repositories.filter(repository => 'path' in repository).map(repository => ({ repository: repository.name,
-      kind: repository.workspace?.kind ?? 'git-worktree',
-      ...(repository.workspace?.kind === 'project-directory' ? { path: repository.workspace.path } : {}),
-    }));
-    const acquisition = ` To request an additional discovered project, call ensure_workspace with {"projectId":"<exact supplied project id>"}. For a configured repository or a saved legacy resource, use {"repository":"<repository name>"}. Available discovered projects: ${JSON.stringify(projects)}. Saved resources retain their identities and paths.${discoveryError}`;
-    return `${prompt}\nExecution environment: ${JSON.stringify({ cwd: this.executionDirectory(task), taskDataDirectory: task.contextDirectory, resources: task.resources.map(resource => resource.kind === 'project' ? { project: resource.project, kind: resource.kind, path: resource.workspace } : { repository: resource.repository.name, kind: resource.kind, path: resource.workspace }) })}. Follow the project instructions in the current working directory.\n${fallback}\nAvailable repositories: ${JSON.stringify(workspaces.map(repository => repository.repository))}.\nWorkspace policies: ${JSON.stringify(workspaces)}. Existing task resources retain their saved paths and policies. Project-directory resources return an existing shared engineering root. Follow its project instructions for working in them; they are not task-owned worktrees.${acquisition}${skill ? ` Engineering skill path: ${JSON.stringify(skill)}.` : ''}`;
+    return `${prompt}\nExecution environment: ${JSON.stringify({ cwd: this.executionDirectory(task), taskDataDirectory: task.contextDirectory, resources: task.resources.map(resource => resource.kind === 'project' ? { project: resource.project, kind: resource.kind, path: resource.workspace } : { repository: resource.repository.name, kind: resource.kind, path: resource.workspace }) })}. Follow the project instructions in the current working directory.${skill ? ` Engineering skill path: ${JSON.stringify(skill)}.` : ''}`;
   }
   private async admitted<T>(taskId: string, run: () => Promise<T>): Promise<T> {
     const release = this.closeout.reserve(taskId);
@@ -536,8 +491,9 @@ export class AgentLoop {
 
     const profile = this.executionProfile(task);
     this.assertThreadBackendMatches(task, profile);
+    const role = this.projects.ledger.membership(task.id)?.role;
     const snapshot = await this.admitted(task.id, () =>
-      this.executionRouter.inspect(threadId, instructions, profile.model, profile.reasoningEffort, task.id));
+      this.executionRouter.inspect(threadId, instructions, profile.model, profile.reasoningEffort, task.id, role));
     return snapshot;
   }
   private async observation(task: Task, reconcile = false): Promise<ExecutionSnapshot | RunningActivity> {
@@ -546,7 +502,8 @@ export class AgentLoop {
       && !this.store.approvals(task.id).some(approval => approval.status === 'processing' || approval.status === 'uncertain')) {
       const profile = this.executionProfile(task);
       this.assertThreadBackendMatches(task, profile);
-      const activity = await this.executionRouter.activity(task.threadId, await this.instructions(task), profile.model, profile.reasoningEffort, task.id);
+      const role = this.projects.ledger.membership(task.id)?.role;
+      const activity = await this.executionRouter.activity(task.threadId, await this.instructions(task), profile.model, profile.reasoningEffort, task.id, role);
       if (activity.kind === 'running') {
         return activity;
       }
@@ -723,7 +680,7 @@ export class AgentLoop {
       : await this.projects.resolveTask(task);
     if (!project) {
       if (!['paused', 'failed'].includes(task.status)) task.status = 'pending';
-      task.reason = '等待项目归属；协调者完成 claim_intake 或 dispatch 后才会创建执行 Thread。';
+      task.reason = '等待项目归属；协调者完成 dispatch 后才会创建执行 Thread。';
       this.persist(task);
       await this.flush(task);
       return false;
@@ -764,6 +721,7 @@ export class AgentLoop {
   private async setup(task: Task): Promise<boolean> {
     const member = this.requireMember(task);
     await mkdir(task.contextDirectory, { recursive: true, mode: 0o700 });
+    await this.closeout.ensureDefault(task);
     if (!task.chatId && member.role === 'coordinator' && groupGeneration(this.store, task.id) === 0) {
       task.chatId = await this.groups.open(task.id);
       this.persist(task);
@@ -788,6 +746,7 @@ export class AgentLoop {
             taskId: task.id,
             cwd: this.executionDirectory(task),
             instructions,
+            role: member.role,
             model: profile.model,
             reasoningEffort: profile.reasoningEffort,
           });
@@ -811,90 +770,9 @@ export class AgentLoop {
     try { const result = await run(); this.store.finishOperation(id, result); return result; }
     catch (error) { this.store.uncertainOperation(id, errorMessage(error)); throw error; }
   }
-  async ensureWorkspace(taskId: string, target: string | WorkspaceTarget): Promise<TaskResource> {
-    this.requireMember(this.store.task(taskId));
-    return this.acquireWorkspace(taskId, workspaceTargetSchema.parse(typeof target === 'string' ? { repository: target } : target));
-  }
-  private async releaseWorkspace(taskId: string, resourceId: string): Promise<unknown> {
-    const task = this.store.task(taskId);
-    const key = `released-resource:${taskId}:${resourceId}`;
-    if (this.store.meta(key) === 'released') return { released: true, resourceId };
-    const resource = task.resources.find(item => item.id === resourceId);
-    if (!resource || resource.kind !== 'git-worktree') throw new Error('Only task-owned registered Git worktrees can be released');
-    if (!this.ports.workspace.release) throw new Error('Workspace release is unavailable');
-    if (this.executionDirectory(task) === resource.workspace) throw new Error('Cannot release the active conversation directory');
-    if (this.store.tasks().some(other => other.id !== taskId && other.resources.some(item => item.workspace === resource.workspace))) throw new Error('Workspace is still associated with another task');
-    this.store.setMeta(key, 'releasing');
-    await this.ports.workspace.release({ taskId, resourceId, workspace: resource.workspace, repository: resource.repository, branch: resource.branch });
-    this.store.transaction(() => {
-      this.store.setMeta(key, 'released');
-      const latest = this.store.task(taskId);
-      latest.resources = latest.resources.filter(item => item.id !== resourceId);
-      this.store.saveTask(latest);
-    });
-    return { released: true, resourceId };
-  }
-  private async acquireWorkspace(taskId: string, target: WorkspaceTarget, snapshot?: Repository | DiscoveredProject): Promise<TaskResource> {
-    const key = JSON.stringify([taskId, 'projectId' in target ? ['project', target.projectId] : ['repository', target.repository.toLowerCase()]]);
-    const active = this.resourceLanes.get(key);
-    if (active) return active;
-    const releaseAdmission = this.closeout.reserve(taskId);
-    const work = (async () => {
-      const task = this.store.task(taskId);
-      let existing = task.resources.filter(resource => this.store.meta(`released-resource:${taskId}:${resource.id}`) !== 'released').find(resource => 'projectId' in target
-        ? resource.kind === 'project' && resource.project.id === target.projectId
-        : resource.kind !== 'project' && resource.repository.name.toLowerCase() === target.repository.toLowerCase());
-      if (existing) {
-        await this.restoreWorkspace(taskId, existing);
-        if (this.store.meta(`released-resource:${taskId}:${existing.id}`) === 'released') existing = undefined;
-      }
-      let resource: TaskResource;
-      if (existing) {
-        resource = existing;
-      } else {
-        if ('projectId' in target) {
-          const project = snapshot && 'kind' in snapshot ? snapshot
-            : this.config.engineering?.projectRoot ? (await discoverProjectsCached(this.config.engineering.projectRoot)).find(project => project.id === target.projectId) : undefined;
-          if (!project || project.id !== target.projectId) throw new Error('Project identity is not available');
-          const id = 'project-' + digest(project.id).slice(0, 32);
-          const workspace = await this.ports.workspace.ensure({ taskId, resourceId: id, kind: 'project-directory',
-            directory: project.entryPath, workspace: project.canonicalPath });
-          resource = { id, kind: 'project', workspace, project };
-        } else {
-          const repository = snapshot && !('kind' in snapshot) ? snapshot
-            : this.config.repositories.find((item): item is Repository => 'path' in item && item.name.toLowerCase() === target.repository.toLowerCase());
-          if (!repository || repository.name.toLowerCase() !== target.repository.toLowerCase()) throw new Error('Repository is not configured');
-          const baseId = digest(repository.name.toLowerCase()).slice(0, 16);
-          const generationKey = `workspace-generation:${taskId}:${baseId}`;
-          let generation = Number(this.store.meta(generationKey) ?? '0');
-          let id = generation === 0 ? baseId : `${baseId}-${generation}`;
-          while (this.store.meta(`released-resource:${taskId}:${id}`) === 'released') {
-            generation++; id = `${baseId}-${generation}`;
-          }
-          this.store.setMeta(generationKey, String(generation));
-          if (repository.workspace?.kind === 'project-directory') {
-            const workspace = await this.ports.workspace.ensure({ taskId, resourceId: id,
-              kind: 'project-directory', directory: repository.workspace.path });
-            resource = { id, kind: 'project-directory', workspace, repository: { ...repository, workspace: repository.workspace } };
-          } else {
-            const branch = `agent-loop/${taskId}/${id}`;
-            const workspace = await this.ports.workspace.ensure({ taskId, resourceId: id, kind: 'git-worktree', repository, branch, fresh: this.ports.workspace.supportsCloseout });
-            resource = { id, kind: 'git-worktree', repository, branch, workspace };
-            if (this.ports.workspace.supportsCloseout) await this.closeout.enrollWorktree(taskId, resource);
-          }
-        }
-      }
-      const latest = this.store.task(taskId);
-      latest.resources = [...latest.resources.filter(item => item.id !== resource.id), resource]; this.persist(latest);
-      return resource;
-    })();
-    this.resourceLanes.set(key, work);
-    try { return await work; } finally { this.resourceLanes.delete(key); releaseAdmission(); }
-  }
   private async restoreWorkspace(taskId: string, resource: TaskResource): Promise<void> {
     const releaseState = this.store.meta(`released-resource:${taskId}:${resource.id}`);
     if (releaseState === 'released') return;
-    if (releaseState === 'releasing') { await this.releaseWorkspace(taskId, resource.id); return; }
     const common = { taskId, resourceId: resource.id, workspace: resource.workspace };
     if (resource.kind === 'project' && resource.workspace !== resource.project.canonicalPath) throw new Error('Project workspace snapshot identity changed');
     const actual = await this.ports.workspace.ensure(resource.kind === 'project'
@@ -1271,14 +1149,16 @@ export class AgentLoop {
         const filter = { statuses: ['pending', 'held', 'failed', 'delivering', 'uncertain'] } satisfies Parameters<Store['hasInputs']>[1];
         if (this.store.hasInputs(task.id, filter) && !this.store.hasActiveInputs(task.id, filter)) { await this.flush(task); return; }
       }
-      if (task.status === 'pending' && !await this.setup(task)) { await this.flush(this.store.task(id)); return; }
+      const needsSetup = task.status === 'pending'
+        || (task.status === 'idle' && !task.threadId && this.closeout.pendingInputs(task.id).some(input => input.status === 'pending'));
+      if (needsSetup && !await this.setup(task)) { await this.flush(this.store.task(id)); return; }
       task = this.store.task(id);
       if (task.threadId) {
         const snapshot = await this.observation(task, reconcile);
         const status = 'kind' in snapshot ? snapshot.kind : snapshot.status;
         await this.processApprovals(task, snapshot);
         await this.observe(task, snapshot); task = this.store.task(id);
-        if (this.projects.rotateIfReady(task)) return;
+        if (this.projects.rotateIfThresholdReached(task)) { await this.flush(this.store.task(id)); return; }
         if (!completed && ['interrupted', 'failed'].includes(status) && task.status === 'running' && snapshot.turnId && !this.hasUnknownInput(task)
           && !this.closeout.pendingInputs(task.id).some(input => input.status === 'pending' && isContinuationInput(input))) {
           if (task.recovery.interruptedTurnId !== snapshot.turnId) this.fault(task, new Error('已确认原执行中断，等待有限恢复'), snapshot.turnId);
@@ -1349,6 +1229,7 @@ export class AgentLoop {
     if (status === 'running') { if (task.status !== 'failed') task.status = 'running'; }
     else if (status === 'completed' || status === 'idle') {
       if (task.status !== 'failed') task.status = 'idle';
+      if (snapshot.turnId && snapshot.turnId !== previousTurnId) this.projects.recordCompletedTurn(task.id, snapshot.turnId);
       task.lastHandledTurnId = snapshot.turnId; task.reason = null; task.recovery = recoveryState();
     } else if (status === 'interrupted' && waitingForRequest) {
       task.status = 'idle'; task.lastHandledTurnId = snapshot.turnId; task.recovery = recoveryState();
@@ -1459,6 +1340,7 @@ export class AgentLoop {
         if (this.stopping) return;
         const instructionsUpdate = await this.pendingInstructionsUpdate(task, threadId);
         const deliveryInput = instructionsUpdate ? [...prepared, { kind: 'text' as const, text: instructionsUpdate.text }] : prepared;
+        await this.closeout.ensureDefault(task);
         const releaseAdmission = this.closeout.reserve(task.id);
         this.store.transaction(() => { for (const input of initial) this.store.markInput(input.id, 'delivering'); });
         try {
@@ -1514,6 +1396,7 @@ export class AgentLoop {
       const instructionsUpdate = question ? null : await this.pendingInstructionsUpdate(task, threadId);
       const deliveryInput = instructionsUpdate ? [...prepared, { kind: 'text' as const, text: instructionsUpdate.text }] : prepared;
       if (this.stopping) break;
+      await this.closeout.ensureDefault(task);
       const releaseAdmission = this.closeout.reserve(task.id);
       this.store.markInput(input.id, 'delivering');
       try {
@@ -1817,7 +1700,7 @@ export class AgentLoop {
     await this.ports.feishu.close();
     await this.collecting;
     await Promise.allSettled([...this.sweeps.values()]);
-    await Promise.allSettled([...this.lanes.values(), ...this.resourceLanes.values()]);
+    await Promise.allSettled([...this.lanes.values()]);
     await this.workspaceBridge.close();
     await this.projects.close();
     await this.closeout.settle();

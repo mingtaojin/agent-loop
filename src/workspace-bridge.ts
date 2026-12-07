@@ -3,7 +3,6 @@ import { createServer, type Server } from 'node:http';
 import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { workspaceTargetSchema, type TaskResource, type WorkspaceTarget } from './domain.js';
 import { projectToolCallSchema, type ProjectToolCall } from './project.js';
 
 export class WorkspaceBridge {
@@ -11,7 +10,7 @@ export class WorkspaceBridge {
   private server: Server | null = null;
   private directory: string | null = null;
   private opening: Promise<string> | null = null;
-  constructor(private readonly dataDir: string, private readonly ensure: (taskId: string, target: WorkspaceTarget) => Promise<TaskResource>,
+  constructor(private readonly dataDir: string,
     private readonly project?: (taskId: string, call: ProjectToolCall) => Promise<unknown>) {}
 
   private open(): Promise<string> {
@@ -21,21 +20,19 @@ export class WorkspaceBridge {
       this.server = createServer(async (request, response) => {
         response.setHeader('content-type', 'application/json');
         try {
-          if (request.method !== 'POST' || !['/workspace', '/project'].includes(request.url ?? '')) { response.writeHead(404).end('{}'); return; }
+          if (request.method !== 'POST' || request.url !== '/project') { response.writeHead(404).end('{}'); return; }
           const capability = [...this.capabilities].find(([, value]) => request.headers.authorization === `Bearer ${value.token}`);
           if (!capability) { response.writeHead(403).end('{"error":"Invalid task capability"}'); return; }
           const chunks: Buffer[] = []; let size = 0;
           for await (const chunk of request) {
             const bytes: Buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
             size += bytes.length;
-            if (size > (request.url === '/project' ? 1024 * 1024 : 16_384)) { response.writeHead(413).end('{"error":"Request too large"}'); request.destroy(); return; }
+            if (size > 1024 * 1024) { response.writeHead(413).end('{"error":"Request too large"}'); request.destroy(); return; }
             chunks.push(bytes);
           }
           const raw: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-          if (request.url === '/project' && !this.project) throw new Error('Project actions unavailable');
-          const resource = request.url === '/project' && this.project
-            ? await this.project(capability[0], projectToolCallSchema.parse(raw))
-            : await this.ensure(capability[0], workspaceTargetSchema.parse(raw));
+          if (!this.project) throw new Error('Project actions unavailable');
+          const resource = await this.project(capability[0], projectToolCallSchema.parse(raw));
           response.end(JSON.stringify(resource));
         } catch (error) {
           response.writeHead(400).end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }));

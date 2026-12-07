@@ -2,11 +2,10 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { z } from 'zod';
-import { errorMessage, workspaceTargetSchema } from '../domain.js';
-import { projectToolCallSchema } from '../project.js';
+import { errorMessage } from '../domain.js';
+import { coordinatorToolCallSchema, workerToolCallSchema, type ProjectRole } from '../project.js';
 
 export const agyHostToolNames = [
-  'ensure_workspace',
   'project_action',
   'send_agent_message',
   'send_group_message',
@@ -17,6 +16,7 @@ export type AgyMcpToolName = typeof agyHostToolNames[number];
 export interface AgyMcpSessionBinding {
   threadId: string | null;
   taskId: string | null;
+  role: ProjectRole;
   connectionEpoch: string;
 }
 
@@ -31,6 +31,7 @@ export interface AgyMcpToolCallInput {
   token: string;
   threadId: string | null;
   taskId: string | null;
+  role: ProjectRole;
   connectionEpoch: string;
   callId: string;
   tool: AgyMcpToolName;
@@ -59,8 +60,12 @@ const toolCallParamsSchema = z.object({
   arguments: z.unknown().optional(),
 });
 
-const projectToolDescriptions: Record<Exclude<AgyMcpToolName, 'ensure_workspace'>, string> = {
-  project_action: 'Query project status, register business tasks and their Worker assignments or lifecycle, dispatch a Worker, manage groups and resources, record project facts or rotate the coordinator session. Membership and role determine allowed actions. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
+const projectActionDescriptions: Record<ProjectRole, string> = {
+  coordinator: 'Query project status, dispatch a Worker with optional business task source, update business task lifecycle, open a Worker group, complete a task, clean task artifact scopes, record project facts, or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
+  worker: 'Query your visible project status, open your own task group, record task facts, or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
+};
+
+const messageToolDescriptions = {
   send_agent_message: 'Send concise, actionable text and optional factual references to your own coordinator or one of your Workers for completed deliverables, blockers, decisions, scope changes, or explicit instructions—not routine progress or bare acknowledgements. taskId is the recipient. Delivery is durable and starts promptly, without waiting for your turn to end. Returns the original input ID and its current delivery state. Keep requestId stable for identical retries.',
   send_group_message: 'Send text for people to your currently bound group. This does not deliver an Agent input. Coordinator replies to users require this tool. Worker ordinary replies already appear in its group. Returns the original output ID and its current delivery state. Keep requestId stable for identical retries.',
 };
@@ -70,24 +75,22 @@ function toMcpInputSchema(schema: z.ZodType): Record<string, unknown> {
   return 'type' in rest ? rest : { type: 'object', ...rest };
 }
 
-function buildHostTools(): readonly AgyMcpToolDefinition[] {
-  const workspaceTool: AgyMcpToolDefinition = {
-    name: 'ensure_workspace',
-    description: 'Get an additional engineering workspace using an exact Runtime-supplied projectId, or a configured or saved legacy repository name. Use the returned absolute path and read its project instructions. This does not grant additional filesystem permissions.',
-    inputSchema: toMcpInputSchema(workspaceTargetSchema),
-  };
-  const projectTools: AgyMcpToolDefinition[] = projectToolCallSchema.options.map(schema => {
+function buildRoleHostTools(
+  role: ProjectRole,
+  toolCallSchema: typeof coordinatorToolCallSchema | typeof workerToolCallSchema,
+): readonly AgyMcpToolDefinition[] {
+  return toolCallSchema.options.map(schema => {
     const name = schema.shape.tool.value;
     return {
       name,
-      description: projectToolDescriptions[name],
+      description: name === 'project_action' ? projectActionDescriptions[role] : messageToolDescriptions[name],
       inputSchema: toMcpInputSchema(schema.shape.arguments),
     };
   });
-  return [workspaceTool, ...projectTools];
 }
 
-const agyHostTools = buildHostTools();
+export const agyCoordinatorHostTools = buildRoleHostTools('coordinator', coordinatorToolCallSchema);
+export const agyWorkerHostTools = buildRoleHostTools('worker', workerToolCallSchema);
 const agyHostToolNameSet = new Set<string>(agyHostToolNames);
 
 function isHostToolName(name: string): name is AgyMcpToolName {
@@ -174,6 +177,7 @@ export class AgyMcpBridge {
   async issueSessionServer(binding: {
     threadId?: string;
     taskId?: string;
+    role?: ProjectRole;
     connectionEpoch: string;
   }): Promise<{ token: string; config: AgyMcpServerConfig }> {
     if (this.closed) throw new Error('Agy MCP bridge is closed');
@@ -183,6 +187,7 @@ export class AgyMcpBridge {
     this.bindings.set(token, {
       threadId: binding.threadId ?? null,
       taskId: binding.taskId ?? null,
+      role: binding.role ?? 'coordinator',
       connectionEpoch: binding.connectionEpoch,
     });
     return {
@@ -359,10 +364,11 @@ export class AgyMcpBridge {
     }
 
     if (method === 'tools/list') {
+      const tools = binding.role === 'worker' ? agyWorkerHostTools : agyCoordinatorHostTools;
       writeJson(response, 200, {
         jsonrpc: '2.0',
         id,
-        result: { tools: agyHostTools },
+        result: { tools },
       });
       return;
     }
@@ -421,6 +427,7 @@ export class AgyMcpBridge {
           token,
           threadId: currentBinding.threadId,
           taskId: currentBinding.taskId,
+          role: currentBinding.role,
           connectionEpoch: currentBinding.connectionEpoch,
           callId: `mcp:${randomUUID()}`,
           tool: name,

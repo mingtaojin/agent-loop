@@ -986,26 +986,28 @@ test('loopback AgyMcpBridge security fencing: token-derived identity, active/end
     });
     return { accepted: true, callerThreadId: req.threadId, turnId: req.turnId };
   });
-  server.setWorkspaceHandler(async req => ({
-    kind: 'project',
-    id: 'ws-1',
-    workspace: anchorCwd,
-    project: {
-      kind: 'project',
-      id: 'projectId' in req ? req.projectId : 'repo-proj',
-      name: 'Demo',
-      entryPath: anchorCwd,
-      canonicalPath: anchorCwd,
-    },
-  }));
-
-  const s1 = await server.createThread({ taskId: 'task-alpha', cwd: anchorCwd, instructions: 'A', model: 'gemini-4-carbon', reasoningEffort: 'low' });
-  const s2 = await server.createThread({ taskId: 'task-beta', cwd: anchorCwd, instructions: 'B', model: 'gemini-4-carbon', reasoningEffort: 'low' });
+  const s1 = await server.createThread({ taskId: 'task-alpha', role: 'coordinator', cwd: anchorCwd, instructions: 'A', model: 'gemini-4-carbon', reasoningEffort: 'low' });
+  const s2 = await server.createThread({ taskId: 'task-beta', role: 'worker', cwd: anchorCwd, instructions: 'B', model: 'gemini-4-carbon', reasoningEffort: 'low' });
   const mcp1 = harness.sessions.get(s1)!.mcpServers[0]!;
   const mcp2 = harness.sessions.get(s2)!.mcpServers[0]!;
   const token1 = mcp1.url.split('/mcp/')[1]!;
   const token2 = mcp2.url.split('/mcp/')[1]!;
   const baseUrl = mcp1.url.slice(0, mcp1.url.indexOf('/mcp/'));
+
+  const coordToolsRes = await postMcp(mcp1.url, { jsonrpc: '2.0', id: 'list-coord', method: 'tools/list' }, { Authorization: `Bearer ${token1}` });
+  const workerToolsRes = await postMcp(mcp2.url, { jsonrpc: '2.0', id: 'list-worker', method: 'tools/list' }, { Authorization: `Bearer ${token2}` });
+  assert.equal(coordToolsRes.status, 200);
+  assert.equal(workerToolsRes.status, 200);
+  const coordTools = (coordToolsRes.json.result as { tools: { name: string; inputSchema: unknown }[] }).tools;
+  const workerTools = (workerToolsRes.json.result as { tools: { name: string; inputSchema: unknown }[] }).tools;
+  assert.deepEqual(coordTools.map(tool => tool.name), ['project_action', 'send_agent_message', 'send_group_message']);
+  assert.deepEqual(workerTools.map(tool => tool.name), ['project_action', 'send_agent_message', 'send_group_message']);
+  const coordSchemaJson = JSON.stringify(coordTools[0]?.inputSchema);
+  const workerSchemaJson = JSON.stringify(workerTools[0]?.inputSchema);
+  assert.ok(coordSchemaJson.includes('"dispatch"'));
+  assert.ok(!workerSchemaJson.includes('"dispatch"'));
+  assert.ok(!coordSchemaJson.includes('"ensure_workspace"'));
+  assert.ok(!workerSchemaJson.includes('"ensure_workspace"'));
 
   const turn1 = await server.startTurn({ threadId: s1, deliveryId: 'mcp-turn-1', input: [{ kind: 'text', text: 'Run' }] });
   await waitFor(() => pending.has(s1));

@@ -6,10 +6,11 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
+import { businessTaskIdSchema } from '../src/business-task.js';
 import { configSchema } from '../src/config.js';
 import { taskSchema, type Source, type SourceComment } from '../src/domain.js';
-import { ProjectLedger, matchesProjectIssue, projectActionSchema, projectConfigSchema, projectConfigInputSchema, projectStateSchema,
-  type ProjectAction, type ProjectConfig, type ProjectState } from '../src/project.js';
+import { ProjectLedger, coordinatorActionSchema, matchesProjectIssue, projectActionSchema, projectConfigSchema, projectConfigInputSchema, projectStateSchema,
+  workerActionSchema, type ProjectAction, type ProjectConfig, type ProjectState } from '../src/project.js';
 import { Store } from '../src/store.js';
 
 function config(id = 'alpha'): ProjectConfig {
@@ -115,23 +116,42 @@ test('project intake can require an assigned account AND Bug classification', ()
   assert.equal(matchesProjectIssue({ ...bug, state: 'closed' }, project), false);
 });
 
-test('project actions are discriminated strict shapes with a default worker role', () => {
+test('project actions are discriminated strict shapes with role-scoped coordinator vs worker schemas', () => {
   const actions: ProjectAction[] = [
-    { action: 'status' }, { action: 'dispatch', execution: testExecution.worker, requestId: 'd', prompt: 'Investigate.', role: 'worker' },
+    { action: 'status' },
+    { action: 'schedule_reminder', requestId: 'rem', dueAt: 1_700_000_000_000, text: 'Recheck.' },
+    { action: 'cancel_reminder', requestId: 'cancel', reminderId: 'rem-1' },
+    { action: 'dispatch', execution: testExecution.worker, requestId: 'd', prompt: 'Investigate.', role: 'worker' },
+    { action: 'set_business_task_lifecycle', requestId: 'biz', businessTaskId: businessTaskIdSchema.parse('bt-1'), expectedVersion: 1,
+      lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Shipped.' } },
+    { action: 'complete_task', requestId: 'done', taskId: 'worker-1', outcome: 'delivered', summary: 'Done.', deliveryReferences: [] },
+    { action: 'cleanup_artifacts', requestId: 'clean', taskId: 'worker-1', scopeIds: ['scope-1'] },
+    { action: 'open_group', requestId: 'grp', taskId: 'worker-1' },
     { action: 'record', requestId: 'n', key: 'decision', text: 'CSV.', expectedVersion: 0 },
-    { action: 'rotate', requestId: 'rot', checkpoint: 'Resume with task worker.' },
-    { action: 'release_workspace', requestId: 'rel', resourceId: 'resource' },
   ];
-  for (const action of actions) assert.deepEqual(projectActionSchema.parse(action), action);
-  assert.deepEqual(projectActionSchema.parse({ action: 'dispatch', execution: testExecution.worker, requestId: 'd', prompt: 'Investigate.' }), actions[1]);
+  for (const action of actions) {
+    assert.deepEqual(projectActionSchema.parse(action), action);
+    assert.deepEqual(coordinatorActionSchema.parse(action), action);
+  }
+  assert.deepEqual(projectActionSchema.parse({ action: 'dispatch', execution: testExecution.worker, requestId: 'd', prompt: 'Investigate.' }), actions[3]);
+  assert.deepEqual(workerActionSchema.parse({ action: 'open_group', requestId: 'self-grp' }), { action: 'open_group', requestId: 'self-grp' });
+  assert.equal(coordinatorActionSchema.safeParse({ action: 'open_group', requestId: 'self-grp' }).success, false);
+  assert.deepEqual(workerActionSchema.parse({ action: 'record', requestId: 'n', key: 'note', text: 'Local.', expectedVersion: 0, scope: { kind: 'task', taskId: 'worker-1' } }),
+    { action: 'record', requestId: 'n', key: 'note', text: 'Local.', expectedVersion: 0, scope: { kind: 'task', taskId: 'worker-1' } });
+  for (const scope of [{ kind: 'project' }, { kind: 'coordinator' }]) {
+    assert.equal(workerActionSchema.safeParse({ action: 'record', requestId: 'n', key: 'note', text: 'Global.', expectedVersion: 0, scope }).success, false);
+  }
+  for (const coordinatorOnly of actions.filter(item => ['dispatch', 'set_business_task_lifecycle', 'complete_task', 'cleanup_artifacts'].includes(item.action))) {
+    assert.equal(workerActionSchema.safeParse(coordinatorOnly).success, false);
+  }
   for (const action of actions) assert.equal(projectActionSchema.safeParse({ ...action, projectId: 'other' }).success, false);
 });
 
 test('status accepts optional bounded paging without injecting defaults', () => {
   const unpaged: ProjectAction = { action: 'status' };
   assert.deepEqual(projectActionSchema.parse(unpaged), unpaged);
-  for (const section of ['overview', 'issues', 'comments', 'records', 'tasks']) {
-    const action = { action: 'status', section, offset: 0, limit: 100 };
+  for (const section of ['overview', 'issues', 'comments', 'records', 'tasks', 'intakes', 'closeout', 'messages', 'business_tasks'] as const) {
+    const action = { action: 'status' as const, section, offset: 0, limit: 100 };
     assert.deepEqual(projectActionSchema.parse(action), action);
   }
   for (const input of [{ section: 'all' }, { offset: -1 }, { offset: 0.5 }, { offset: Infinity },
@@ -140,7 +160,7 @@ test('status accepts optional bounded paging without injecting defaults', () => 
   assert.deepEqual(projectActionSchema.parse({ action: 'status', offset: 20 }), { action: 'status', offset: 20 });
 });
 
-test('project actions reject blank or oversized payloads and invalid record versions', () => {
+test('project actions reject blank or oversized payloads, retired actions and invalid record versions', () => {
   const invalid: unknown[] = [
     { action: 'dispatch', execution: testExecution.worker, requestId: 'd', prompt: ' ' },
     { action: 'dispatch', execution: testExecution.worker, requestId: 'd', prompt: 'p'.repeat(131_073) },
@@ -152,8 +172,10 @@ test('project actions reject blank or oversized payloads and invalid record vers
     { action: 'record', requestId: 'n', key: 'decision', text: 'CSV.', expectedVersion: -1 },
     { action: 'record', requestId: 'n', key: 'decision', text: 'CSV.', expectedVersion: 0.5 },
     { action: 'record', requestId: 'n', key: 'decision', text: 'CSV.', expectedVersion: Number.MAX_SAFE_INTEGER + 1 },
-    { action: 'rotate', requestId: 'r', checkpoint: ' ' },
-    { action: 'release_workspace', requestId: 'r', resourceId: '\0' },
+    { action: 'open_group', requestId: ' ' },
+    { action: 'cleanup_artifacts', requestId: 'r', taskId: 'w', scopeIds: [] },
+    { action: 'list_reminders' },
+    { action: 'control', requestId: 'r', taskId: 'w', operation: 'pause' },
     { action: 'unknown' },
   ];
   for (const action of invalid) assert.equal(projectActionSchema.safeParse(action).success, false);

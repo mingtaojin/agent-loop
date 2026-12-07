@@ -67,7 +67,7 @@ Agent Loop 不再使用模型选择目录。任务必须先归属到已配置项
 
 ## 项目归属与正式任务
 
-新 Task 先保存原始任务与附件。项目协调者负责确认工程归属并通过 `claim_intake` 或 `dispatch` 派发 Worker；未归属 intake 和历史任务保持等待，不创建执行 Thread。确认归属后，协调者和 Worker 直接使用项目配置的目录，所有项目共用实例级角色执行配置。后续讨论、澄清、工程工作和恢复沿用正式 Thread。
+新 Task 先保存原始任务与附件。项目协调者负责评估并通过 `dispatch` 派发 Worker；未归属 intake 和历史任务保持等待，不创建执行 Thread。确认归属后，协调者和 Worker 直接使用项目配置的目录，所有项目共用实例级角色执行配置。后续讨论、澄清、工程工作和恢复沿用正式 Thread。
 
 凭证通过环境变量提供。默认名称为 `GITHUB_TOKEN`、`FEISHU_APP_ID`、`FEISHU_APP_SECRET`。配置仅保存变量名。程序加载当前目录的 `.env`，已有进程变量优先。可用 `--env-file` 指定其他文件。不要将真实凭证写入 JSON、prompt 或全局说明。
 
@@ -165,11 +165,9 @@ CLI `submit`、`answer` 及机器人私聊接单已经移除。运维 `doctor`�
 
 截图与文件附件按原文件保存在 `<dataDir>/attachments/<taskId>`，独立于工程 worktree。Runtime 不限制文件格式，压缩包、二进制文件和任意扩展名都以原文件名和本地绝对路径交给任务会话，由 Agent 按需读取或解压。相同文件名不会覆盖。下载失败、空文件或超出大小限制会保留消息并报告，失败消息的文字不伪装成完整送达。后续普通消息可继续投递。确认未送达的附件可通过服务 API `retryAttachment(taskId, inputId)` 重试；结果未知的输入不能直接重发。首版没有群聊附件重试命令。
 
-任务资料保存在 `<dataDir>/tasks/<taskId>`。接单记录中的原文、补充回答和附件保留到协调者派单后，再准备执行环境并创建正式 Thread。发现的项目直接使用已有项目目录，由 Worker 按项目约定创建独立工作树。旧独立 worktree 位于 `<dataDir>/workspaces/<taskId>--<resourceId>`，旧 `project-directory` 策略继续使用保存的完整项目目录。
+任务资料保存在 `<dataDir>/tasks/<taskId>`，并在初始化及清理后重开时自动分配默认专属产物目录。接单记录中的原文、补充回答和附件保留到协调者派单后，再准备执行环境并创建正式 Thread。协调者和 Worker 直接在项目配置的工程目录下工作，Worker 按项目约定自行管理独立工作树。历史已保存的独立 worktree（`<dataDir>/workspaces/<taskId>--<resourceId>`）与共享目录资源继续按保存的身份与路径核对恢复，目录或分支不符时停止并保留现场。
 
-正式任务可通过 `ensure_workspace` 的 `projectId` 参数申请额外发现的项目，原有 `repository` 参数继续支持显式仓库与保存的旧资源。同一 Task 可关联多个工程资源。已有资源优先按保存的身份与路径恢复，配置更新不迁移旧工作区。目录或分支不符时停止并保留现场。
-
-当前原生 Codex 不能为旧 Thread 补加动态工具。Runtime 继续为旧 Thread 提供任务限定的本地 shell 客户端，仍调用相同的工作区管理器；新正式 Thread 使用动态工具和项目目录。旧 Thread 的能力文件位于 `<dataDir>/workspace-capabilities`，进程重启后替换。不要复制或手工调用其他任务的能力文件。目录准备不代表额外授权，实际读取与修改继续受 Codex sandbox 和原生审批限制。
+当前原生 Codex 不能为旧 Thread 补加动态工具。新正式 Thread 按协调者与 Worker 角色注册裁剪后的 `project_action`、`send_agent_message` 和 `send_group_message` 动态工具；旧保留 Thread 可继续通过 `<dataDir>/workspace-capabilities` 下的任务限定能力文件调用 `project-client` 回退命令（暂停任务和无活跃 Turn 不能调用，且同样受角色 Schema 边界校验）。目录与工具调用不代表额外文件授权，实际读取与修改继续受 Codex sandbox 和原生审批限制。
 
 ## 重启和故障
 

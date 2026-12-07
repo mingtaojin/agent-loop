@@ -4,7 +4,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
 import { CodexAppServer } from './helpers/codex.js';
-import { RejectedInputError, TurnChangedError, UncertainOperationError, type WorkspaceRequest } from '../src/domain.js';
+import { RejectedInputError, TurnChangedError, UncertainOperationError } from '../src/domain.js';
+import type { ProjectRequest } from '../src/ports.js';
 
 const fixture = String.raw`
 const { createInterface } = require('node:readline');
@@ -36,9 +37,9 @@ createInterface({ input: process.stdin }).on('line', line => {
    receivedReply = m;
    if (mode === 'lost-approval') process.exit(24);
    if (mode === 'duplicate-approval') { send({ id: 'wire-approval', method: 'item/commandExecution/requestApproval', params: { threadId: 'thread-1', turnId: turns.at(-1).id, itemId: 'item-1', startedAtMs: Date.now(), command: 'echo safe' } }); return; }
-   if (mode.startsWith('workspace')) {
-     if (!['workspace', 'workspace-loss', 'workspace-project'].includes(mode)) { if (m.result.success !== false) throw new Error('invalid tool succeeded'); complete(); return; }
-     if (m.id !== 'workspace-wire' || !m.result.success || JSON.parse(m.result.contentItems[0].text).workspace !== '/tmp/owned-workspace') throw new Error('incorrect workspace result');
+   if (mode.startsWith('project-tool')) {
+     if (!['project-tool', 'project-tool-loss'].includes(mode)) { if (m.result.success !== false) throw new Error('invalid tool succeeded'); complete(); return; }
+     if (m.id !== 'project-wire' || !m.result.success || JSON.parse(m.result.contentItems[0].text).status !== 'ok') throw new Error('incorrect project tool result');
      complete(); return;
    }
    if (m.id !== 'wire-approval') throw new Error('wrong native request ID');
@@ -57,7 +58,9 @@ createInterface({ input: process.stdin }).on('line', line => {
  let result;
  switch(m.method) {
  case 'thread/start':
-  if (p.dynamicTools?.[0]?.name !== 'ensure_workspace' || p.dynamicTools[0].type !== 'function' || !p.dynamicTools[0].inputSchema?.anyOf?.some(target => target.properties?.repository) || !p.dynamicTools[0].inputSchema?.anyOf?.some(target => target.properties?.projectId)) throw new Error('missing dynamic workspace tool targets');
+  if (mode.startsWith('project-tool')) {
+   if (p.dynamicTools?.[0]?.name !== 'project_action' || p.dynamicTools[0].type !== 'function') throw new Error('missing dynamic project tool');
+  } else if (!Array.isArray(p.dynamicTools) || p.dynamicTools.length !== 0) throw new Error('unexpected dynamic tools without project handler');
   if (p.ephemeral !== false || p.approvalsReviewer !== 'user') throw new Error('missing durable or approval configuration');
   result = { thread: thread() }; break;
  case 'thread/resume':
@@ -102,8 +105,8 @@ createInterface({ input: process.stdin }).on('line', line => {
    result = { turn: { ...turns.at(-1), items: [], itemsView: 'notLoaded' } };
    if (mode === 'paginated-start-completed') { send({ method: 'turn/started', params: { threadId: 'thread-1', turn: { id: turns.at(-1).id } } }); complete(); }
   }
-  if (mode === 'workspace-completed') turns.at(-1).status = 'completed';
-  if (mode.startsWith('workspace')) send({ id: 'workspace-wire', method: 'item/tool/call', params: { threadId: mode === 'workspace-unknown' ? 'unknown-thread' : 'thread-1', turnId: mode === 'workspace-stale' ? 'old-turn' : turns.at(-1).id, callId: 'workspace-call', tool: 'ensure_workspace', arguments: mode === 'workspace-project' ? { projectId: 'project-fixture' } : mode === 'workspace-ambiguous' ? { projectId: 'project-fixture', repository: 'example/one' } : mode === 'workspace-project-path' ? { projectId: 'project-fixture', path: '/invented/path' } : { repository: 'example/one' } } });
+  if (mode === 'project-tool-completed') turns.at(-1).status = 'completed';
+  if (mode.startsWith('project-tool')) send({ id: 'project-wire', method: 'item/tool/call', params: { threadId: mode === 'project-tool-unknown' ? 'unknown-thread' : 'thread-1', turnId: mode === 'project-tool-stale' ? 'old-turn' : turns.at(-1).id, callId: 'project-call', tool: mode === 'project-tool-unknown-tool' ? 'ensure_workspace' : 'project_action', arguments: mode === 'project-tool-invalid' ? { action: 'status', projectId: 'forged' } : { action: 'status' } } });
   if (mode === 'outputs') {
     const item = { id: 'progress-1', type: 'agentMessage', phase: 'commentary', text: 'Complete progress sentence.' };
     const partial = { id: 'partial-1', type: 'agentMessage', phase: 'partial_answer', text: 'First part of the answer.' };
@@ -129,7 +132,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   break;
  case 'turn/steer':
   if (mode === 'instructions' && (p.additionalContext?.['agent-loop-runtime']?.kind !== 'application' || !p.additionalContext['agent-loop-runtime'].value.includes('Current runtime contract'))) throw new Error('missing trusted steer context');
-  if ((mode.startsWith('recover') || mode === 'workspace-loss') && p.clientUserMessageId === 'crash') { persist(); process.exit(23); }
+  if ((mode.startsWith('recover') || mode === 'project-tool-loss') && p.clientUserMessageId === 'crash') { persist(); process.exit(23); }
   if (mode === 'outputs') { turns.at(-1).items = turns.at(-1).items.filter(item => item.id !== 'incomplete-1'); complete(); }
   if (p.expectedTurnId !== turns.at(-1)?.id || mode === 'turn-changed') { send({ id: m.id, error: { code: -32602, message: 'expected turn id does not match active turn' } }); return; }
   if (mode === 'other-error') { send({ id: m.id, error: { code: -32602, message: 'invalid input' } }); return; }
@@ -669,37 +672,20 @@ test('interrupt retains finished messages and excludes unfinished assistant text
   assert.deepEqual(after.outputs, before.outputs);
 });
 
-test('workspace provisioning remains asynchronous while an RPC and callback inspect are pending', async t => {
-  const server = adapter('workspace'); t.after(() => server.close());
-  const requests: WorkspaceRequest[] = [];
-  server.setWorkspaceHandler(async request => {
+test('project tool handling remains asynchronous while an RPC and callback inspect are pending', async t => {
+  const server = adapter('project-tool'); t.after(() => server.close());
+  const requests: ProjectRequest[] = [];
+  server.setProjectHandler(async request => {
     requests.push(request);
     assert.equal((await server.inspect(request.threadId)).threadId, 'thread-1');
-    return { kind: 'git-worktree', id: 'resource-1', repository: { name: 'example/one', path: '/tmp/source', baseBranch: 'main', criteria: { states: ['open'], assigneesAny: [], taskTypes: ['feature'], labelsAll: [], labelsAny: [], labelsNone: [], nativeTypes: {}, typeLabels: {} } }, branch: 'task/one', workspace: '/tmp/owned-workspace' };
+    return { status: 'ok' };
   });
   await start(server);
   let snapshot = await server.inspect('thread-1');
   for (let attempt = 0; snapshot.status === 'running' && attempt < 10; attempt++) snapshot = await server.inspect('thread-1');
   assert.equal(snapshot.status, 'completed');
   assert.ok(requests[0]?.connectionEpoch);
-  assert.deepEqual(requests, [{ threadId: 'thread-1', turnId: 'turn-1', connectionEpoch: requests[0]?.connectionEpoch, callId: 'workspace-call', repository: 'example/one' }]);
-});
-
-test('dynamic project targets cross the adapter boundary with their exact Runtime identity', async t => {
-  const server = adapter('workspace-project'); t.after(() => server.close());
-  const requests: WorkspaceRequest[] = [];
-  server.setWorkspaceHandler(async request => {
-    requests.push(request);
-    return { kind: 'project', id: 'resource-project', workspace: '/tmp/owned-workspace', project: {
-      kind: 'project', id: 'project-fixture', name: 'local-project', entryPath: '/tmp/local-project', canonicalPath: '/tmp/owned-workspace',
-    } };
-  });
-  await start(server);
-  let snapshot = await server.inspect('thread-1');
-  for (let attempt = 0; snapshot.status === 'running' && attempt < 10; attempt++) snapshot = await server.inspect('thread-1');
-  assert.equal(snapshot.status, 'completed');
-  assert.ok(requests[0]?.connectionEpoch);
-  assert.deepEqual(requests, [{ threadId: 'thread-1', turnId: 'turn-1', connectionEpoch: requests[0]?.connectionEpoch, callId: 'workspace-call', projectId: 'project-fixture' }]);
+  assert.deepEqual(requests, [{ threadId: 'thread-1', turnId: 'turn-1', connectionEpoch: requests[0]?.connectionEpoch, callId: 'project-call', call: { tool: 'project_action', arguments: { action: 'status' } } }]);
 });
 
 test('inspection replaces historical developer instructions using the current runtime contract', async t => {
@@ -734,10 +720,10 @@ test('concurrent recovery replaces one transport and resumes the original thread
 });
 
 
-for (const mode of ['workspace-stale', 'workspace-unknown', 'workspace-completed', 'workspace-ambiguous', 'workspace-project-path']) test(`${mode} cannot create a workspace with an invalid native request`, async t => {
+for (const mode of ['project-tool-stale', 'project-tool-unknown', 'project-tool-completed', 'project-tool-unknown-tool', 'project-tool-invalid']) test(`${mode} cannot invoke the project handler with an invalid native request`, async t => {
   const server = adapter(mode); t.after(() => server.close());
   let calls = 0;
-  server.setWorkspaceHandler(async () => { calls++; throw new Error('must not provision'); });
+  server.setProjectHandler(async () => { calls++; throw new Error('must not invoke project handler'); });
   await start(server);
   for (let attempt = 0; attempt < 10; attempt++) await server.inspect('thread-1');
   assert.equal(calls, 0);
@@ -785,17 +771,17 @@ test('recover invalidates prior request epochs even when the native RPC ID is re
 });
 
 
-test('a workspace callback from the lost transport cannot answer the replacement transport', async t => {
-  const server = adapter('workspace-loss'); t.after(() => server.close());
+test('a project tool callback from the lost transport cannot answer the replacement transport', async t => {
+  const server = adapter('project-tool-loss'); t.after(() => server.close());
   let release: (() => void) | undefined;
   let entered: (() => void) | undefined;
   const started = new Promise<void>(resolve => { entered = resolve; });
   const held = new Promise<void>(resolve => { release = resolve; });
   let calls = 0;
-  server.setWorkspaceHandler(async () => {
+  server.setProjectHandler(async () => {
     calls++;
-    if (calls === 1) { entered?.(); await held; }
-    return { kind: 'git-worktree', id: 'one', repository: { name: 'example/one', path: '/tmp/source', baseBranch: 'main', criteria: { states: ['open'], assigneesAny: [], taskTypes: ['feature'], labelsAll: [], labelsAny: [], labelsNone: [], nativeTypes: {}, typeLabels: {} } }, branch: 'task/one', workspace: calls === 1 ? '/tmp/old-workspace' : '/tmp/owned-workspace' };
+    if (calls === 1) { entered?.(); await held; return { status: 'stale' }; }
+    return { status: 'ok' };
   });
   const active = await start(server);
   await started;
@@ -950,12 +936,12 @@ test('native completion admission sees authoritative nonblocking and unacknowled
 
 test('late native requests remain available to the original Thread and tool handlers', async t => {
   const f = await nativePolicyAdapter(t);
-  let toolCalls = 0; f.server.setWorkspaceHandler(async () => { toolCalls++; return { id: 'workspace', kind: 'project-directory', workspace: '/tmp', repository: { name: 'example/app', path: '/tmp', baseBranch: 'main', criteria: { states: ['open'], assigneesAny: [], taskTypes: ['bug'], labelsAll: [], labelsAny: [], labelsNone: [], nativeTypes: {}, typeLabels: {} }, workspace: { kind: 'project-directory', path: '/tmp' } } }; });
+  let toolCalls = 0; f.server.setProjectHandler(async () => { toolCalls++; return { status: 'ok' }; });
   const params = { ...f.active, itemId: 'late', startedAtMs: 1, cwd: '/tmp', command: 'effect' };
   await f.inject([
     { id: 'command', method: 'item/commandExecution/requestApproval', params },
     { id: 'question', method: 'item/tool/requestUserInput', params: { ...params, isBlocking: false, questions: [{ id: 'q', header: 'Q', question: 'Continue?', options: null }] } },
-    { id: 'dynamic', method: 'item/tool/call', params: { ...params, callId: 'call', tool: 'ensure_workspace', arguments: { repository: 'example/app' } } },
+    { id: 'dynamic', method: 'item/tool/call', params: { ...params, callId: 'call', tool: 'project_action', arguments: { action: 'status' } } },
   ]);
   const responses = await f.responses(1);
   assert.equal(responses[0]?.id, 'dynamic'); assert.equal(toolCalls, 1);

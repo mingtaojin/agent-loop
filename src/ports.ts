@@ -1,6 +1,6 @@
-import type { AgentOutput, AgentInput, ApprovalAction, Attachment, CollectionRepository, ExecutionSnapshot, IncomingMessage, PendingRequest, Repository, Source, SourceComment, TaskResource, WorkspaceRequest } from './domain.js';
+import type { AgentOutput, AgentInput, ApprovalAction, Attachment, CollectionRepository, ExecutionSnapshot, IncomingMessage, PendingRequest, Repository, Source, SourceComment } from './domain.js';
 import type { ExecutionEvent, ExecutionHistory } from './execution-events.js';
-import type { ProjectToolCall } from './project.js';
+import type { ProjectRole, ProjectToolCall } from './project.js';
 import type { ExecutionBackend, ExecutionCapabilities, ReasoningEffort } from './execution.js';
 
 export type Activity = { kind: 'reconcile' } | RunningActivity;
@@ -78,18 +78,17 @@ export interface ExecutionPort extends ExecutionHistoryPort {
   summarizeTitle?(input: { taskId: string; cwd: string; text: string; signal?: AbortSignal }): Promise<string>;
   setObservationResetHandler?(handler: () => void): void;
   setEventHandler?(handler: (event: ExecutionEvent) => void): void;
-  createThread(input: { taskId?: string; cwd: string; instructions: string; model?: string; reasoningEffort?: ReasoningEffort }): Promise<string>;
-  inspect(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort, taskId?: string): Promise<ExecutionSnapshot>;
+  createThread(input: { taskId?: string; cwd: string; instructions: string; role?: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort }): Promise<string>;
+  inspect(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort, taskId?: string, role?: ProjectRole): Promise<ExecutionSnapshot>;
   executionUse?(threadId: string): Promise<'idle' | 'busy' | 'unknown'>;
   assertThreadCompletionAllowed?(threadId: string): void;
-  activity(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort, taskId?: string): Promise<Activity>;
+  activity(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort, taskId?: string, role?: ProjectRole): Promise<Activity>;
   releaseThread?(threadId: string): Promise<void>;
   isActiveTurn(identity: TurnIdentity): boolean;
   startTurn(input: { threadId: string; input: AgentInput[]; deliveryId: string; additionalDeliveryIds?: string[]; additionalContext?: string }): Promise<string>;
   steer(input: { threadId: string; turnId: string; input: AgentInput[]; deliveryId: string; additionalContext?: string }): Promise<void>;
   reply(input: { request: PendingRequest; text: string }): Promise<void>;
   respondApproval(input: { request: PendingRequest; decision: 'approve' | 'reject' }): Promise<'confirmed' | 'uncertain'>;
-  setWorkspaceHandler(handler: (request: WorkspaceRequest) => Promise<TaskResource>): void;
   setProjectHandler?(handler: (request: ProjectRequest) => Promise<unknown>): void;
   recover(): Promise<void>;
   interrupt(input: { threadId: string; turnId: string }): Promise<void>;
@@ -103,7 +102,6 @@ export class CodexProviderMismatchError extends Error {
 }
 export interface WorkspacePort {
   readonly supportsCloseout?: boolean;
-  release?(input: { taskId: string; resourceId: string; workspace: string; repository: Repository; branch: string }): Promise<void>;
   ensure(input: { taskId: string; resourceId: string; workspace?: string; fresh?: boolean } & (
     { kind?: 'git-worktree'; repository: Repository; branch: string } |
     { kind: 'project-directory'; directory: string }
