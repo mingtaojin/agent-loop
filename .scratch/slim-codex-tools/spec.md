@@ -1,4 +1,4 @@
-Status: approved
+Status: ready-for-agent
 
 # 精简并提供按角色隔离的 Codex 动态工具
 

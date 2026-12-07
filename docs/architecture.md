@@ -9,12 +9,12 @@ Task 是一件事情的持续上下文，关联一个 Codex Thread，可按需�
 | `loop.ts` | 来源收集、会话绑定、任务内串行投递、请求与输出转发、有限恢复 |
 | `store.ts` | SQLite 迁移、单实例所有权、输入与输出、审批操作和未知结果记录 |
 | `domain.ts` | 人工与 GitHub 来源、资源、原生请求、输出和输入出处 |
-| `adapters/codex.ts` | App Server 连接、Thread、Turn、原生问题与审批、动态工作区调用 |
+| `adapters/codex.ts` | App Server 连接、Thread、Turn、原生问题与审批、按角色注册与校验动态协作工具 |
 | `adapters/feishu.ts` | 私聊和群消息、任务群、附件、历史、认证审批卡片 |
 | `adapters/github.ts` | Issue 与评论分页、稳定来源身份 |
-| `workspace.ts` | 获取独立 Git worktree 或共享项目目录，核对持久化关联 |
+| `workspace.ts` | 核对与恢复持久化 Git worktree 或共享项目目录关联 |
 | `project-discovery.ts` | 发现父目录的一级项目入口，保存入口路径与规范路径身份，不读取 Git 信息 |
-| `workspace-bridge.ts` | 为无动态工具的旧 Thread 提供任务限定的本地资源调用 |
+| `workspace-bridge.ts` | 为旧保留 Thread 提供任务限定的本地项目工具 IPC 调用 |
 
 同一 Task 的事件按串行队列处理。不同 Task 没有全局数量门槛。动态工具和本地资源调用不等待任务队列，避免执行器等待资源回调而 Runtime 等待执行器的死锁。资源按 Task 与仓库合并并发创建，同一 Git 公共目录的变更顺序执行。
 
@@ -42,21 +42,15 @@ Runtime 状态为 `pending`、`running`、`idle`、`paused`、`failed`。原生�
 
 收集条件只决定新建来源。默认 Bug 范围保持不变，Feature 由配置启用。已有来源始终按保存身份读取，即使仓库从新配置移除。内容变化使用观察序号与内容摘要标识，既去重重复轮询，也保留 A 到 B 到 A 到 B 的每次变化。只有更新时间变化不会唤醒。评论保留 ID、作者、URL、正文及时间。
 
-## 工作区与旧 Thread
+## 项目目录与旧 Thread
 
-新 Thread 注册 `ensure_workspace`。新工程资源必须属于发现的项目入口或原有显式工程配置，资源关联绑定当前 Task。GitHub 采集来源继续只由显式仓库名和收集条件决定。获取工程入口不复制或重置原始仓库的暂存、未暂存与未跟踪内容。已有分支或目录身份不符时报错，不覆盖。
+新正式 Thread 按协调者和 Worker 角色分别注册裁剪后的动态工具（`project_action`、`send_agent_message`、`send_group_message`），并在所属项目配置的工程目录及自动分配的任务专属产物目录下工作，不再注册 `ensure_workspace`。GitHub 采集来源继续只由显式仓库名和收集条件决定。
 
-`engineering.projectRoot` 提供可配置的父目录，相对路径以配置文件所在目录为基准，没有本机路径默认值。每次新的入口选择发现该父目录的一级工程目录，目录本身不要求 Git 元数据。临时模型从提供的候选中判断所需工程，Runtime 校验其身份并保存选中的目录快照，再使用已有共享目录准备逻辑建立资源。内部仓库和版本不作为独立入口。
+`engineering.projectRoot` 提供可配置的父目录，相对路径以配置文件所在目录为基准，没有本机路径默认值。历史已保存的项目目录关联和独立 Git worktree 保持原有恢复与清理核对规则：恢复时使用保存的入口路径、规范路径与分支身份，目录失效或改指向时报错并保留现场。
 
-项目入口身份与 GitHub 来源身份分别保存。恢复项目资源使用保存的入口路径与规范路径，改变发现根目录不能把同名的新目录绑定给已有任务。没有根目录的原有配置继续支持显式仓库入口，历史共享目录和独立 Git worktree 保持原来的恢复规则。
+真实协议探针确认旧 Thread 的 dynamicTools 在 resume 时不能替换。Runtime 因此提供本地 Unix socket 与任务能力文件，供旧保留 Thread 通过 `project-client` 提交项目动作，并按调用方角色执行相同的 Schema 校验与持久化。能力随进程更换，暂停任务和无活跃 Turn 不能调用。
 
-默认 `git-worktree` 资源归 Task 独立使用。显式 `project-directory` 策略返回已存在的完整工程目录，允许多个 Task 关联同一目录，不生成 Git 分支。资源种类与目录随仓库快照保存；恢复与重复申请核对原关联，不应用后来的配置迁移工作区。历史没有 kind 的资源在 schema 边界按 Git worktree 解析。共享目录失效或改指向时报错，不创建目录或重新绑定。
-
-真实协议探针确认旧 Thread 的 dynamicTools 在 resume 时不能追加。Runtime 因此提供本地 Unix socket 与任务能力文件。客户端提交工程目标，能力决定所属 Task，Runtime 是唯一 SQLite 写入者。原有仓库请求保持兼容，发现的项目使用明确的项目身份。能力随进程更换，暂停任务和无活跃 Turn 不能调用。该入口与动态工具共享资源校验和持久化，不创建新 Thread，也不修改 Codex 内部持久化。
-
-当前 Agent Loop 不再使用模型选择目录。任务先由项目配置或协调者完成工程归属，再创建 coordinator 或 Worker Thread。执行后端、模型和推理强度来自实例级 `execution` 配置。
-
-工作区路径返回不改变权限。Agent 读取项目说明，在实际 sandbox 与原生审批范围内使用目录。协议字段存在不代表目录访问已通过验证。
+任务先由项目配置完成工程归属，再创建 coordinator 或 Worker Thread。执行后端、模型和推理强度来自实例级 `execution` 配置。Agent 读取项目说明，在实际 sandbox 与原生审批范围内使用目录。
 
 ## 恢复
 
