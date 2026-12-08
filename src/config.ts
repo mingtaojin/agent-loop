@@ -2,7 +2,7 @@ import { access, readFile, stat } from 'node:fs/promises';
 import { constants, watch, type FSWatcher } from 'node:fs';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
-import { projectConfigSchema } from './project.js';
+import { projectConfigSchema } from './domain.js';
 import { daemonSettingsSchema, normalizeDaemonSettings } from './adapters/codex-daemon.js';
 import { assertSupportedExecutionBackends, executionConfigSchema } from './execution.js';
 

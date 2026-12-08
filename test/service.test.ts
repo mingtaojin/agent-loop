@@ -50,8 +50,8 @@ async function fixture(t: TestContext) {
   return {
     root, repository, config, github, feishu, codex,
     get loop() { return loop; },
-    project() { const state = loop.projects.ledger.project('example'); assert.ok(state); return state; },
-    workers() { return loop.tasks().filter(task => loop.projects.ledger.membership(task.id)?.role === 'worker'); },
+    project() { const state = loop.store.projects.project('example'); assert.ok(state); return state; },
+    workers() { return loop.tasks().filter(task => loop.store.projects.membership(task.id)?.role === 'worker'); },
     async restart(nextConfig: Config = config) {
       await loop.close();
       loop = new ControlPlaneRuntime(nextConfig, ports);
@@ -62,7 +62,7 @@ async function fixture(t: TestContext) {
       const targetIssue = state.issues.find(item => item.number === number);
       const member = targetIssue ? state.members.find(m => m.role === 'worker' && m.issueId === targetIssue.id) : state.members.find(m => m.role === 'worker');
       assert.ok(member, `Worker for issue ${number} exists`);
-      return loop.store.task(member.taskId);
+      return loop.store.actors.task(member.taskId);
     },
     async launch(numbers = [1], openGroup = true) {
       github.sources = numbers.map(number => issue(number));
@@ -108,12 +108,12 @@ test('collection classifies backlog, records skip reasons, deduplicates, and doe
   await Promise.all([f.loop.collect(), f.loop.collect()]);
   await f.loop.collect();
   assert.deepEqual(f.project().issues.map(item => item.number), [1, 2]);
-  const reasons = new Map(f.loop.store.sources().map(record => [record.source.number, record.reason]));
+  const reasons = new Map(f.loop.store.projects.sources().map(record => [record.source.number, record.reason]));
   assert.deepEqual([3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(number => reasons.get(number)),
     ['type_not_enabled', 'conflicting_type', 'unclassified', 'unmapped_native_type', 'pull_request', 'assignee', 'labels_all', 'labels_any', 'labels_none', 'state']);
   assert.equal(workerGroupCount(f.loop, f.feishu), 0);
   assert.equal(workerCalls(f.loop, f.codex).created.length, 0);
-  const coordInputs = f.loop.store.inputs(f.project().coordinatorTaskId).filter(item => item.provenance.kind === 'agent' && item.provenance.category === 'github_issue');
+  const coordInputs = f.loop.store.mailbox.inputs(f.project().coordinatorTaskId).filter(item => item.provenance.kind === 'agent' && item.provenance.category === 'github_issue');
   assert.equal(coordInputs.length, 2);
 });
 
@@ -132,12 +132,12 @@ test('open issue collection can omit type, assignee and label restrictions', asy
   ];
   await f.loop.collect();
   assert.deepEqual(f.project().issues.map(item => item.number), [1, 2, 3, 4, 5, 6]);
-  const reasons = new Map(f.loop.store.sources().map(record => [record.source.number, record.reason]));
+  const reasons = new Map(f.loop.store.projects.sources().map(record => [record.source.number, record.reason]));
   assert.ok([1, 2, 3, 4, 5, 6].every(number => reasons.get(number) === 'project:example'));
   assert.deepEqual([reasons.get(7), reasons.get(8)], ['state', 'pull_request']);
   assert.equal(reasons.has(9), false);
   await f.loop.collect();
-  assert.equal(f.loop.store.inputs(f.project().coordinatorTaskId).filter(item => item.provenance.kind === 'agent' && item.provenance.category === 'github_issue').length, 6);
+  assert.equal(f.loop.store.mailbox.inputs(f.project().coordinatorTaskId).filter(item => item.provenance.kind === 'agent' && item.provenance.category === 'github_issue').length, 6);
 });
 
 test('unrestricted issue types preserve configured assignee and label filters', () => {
@@ -194,7 +194,7 @@ test('configured Feature collection preserves scope and classification', async t
   assert.deepEqual(f.project().issues.map(item => item.number), [1, 2]);
   assert.equal(workerGroupCount(f.loop, f.feishu), 0);
   assert.equal(workerCalls(f.loop, f.codex).starts.length, 0);
-  const reasons = new Map(f.loop.store.sources().map(record => [record.source.number, record.reason]));
+  const reasons = new Map(f.loop.store.projects.sources().map(record => [record.source.number, record.reason]));
   assert.deepEqual(Array.from({ length: 11 }, (_, index) => reasons.get(index + 3)), [
     'unmapped_native_type', 'conflicting_type', 'conflicting_type',
     'unclassified', 'type_not_enabled', 'assignee', 'labels_all', 'labels_any', 'labels_none', 'state', 'pull_request',
@@ -226,7 +226,7 @@ test('dispatched Workers execute with the Worker role prompt and coordinator del
 
 test('retained Worker roles preserve native project tools and configured skill paths without legacy bridges', async t => {
   const f = await fixture(t); await f.launch();
-  const task = f.task(); f.loop.store.saveTask(task);
+  const task = f.task(); f.loop.store.actors.saveTask(task);
   const resumedInstructions: string[] = [];
   const inspect = f.codex.inspect.bind(f.codex);
   f.codex.inspect = async (threadId, instructions?: string) => {
@@ -311,7 +311,7 @@ test('native question receives ordinary answer while approval requires bound act
   await assert.rejects(f.loop.approve({ ...action, threadId: 'other-thread' }), /expired/);
   await assert.rejects(f.loop.approve({ ...action, turnId: 'other-turn' }), /expired/);
   await assert.rejects(f.loop.approve({ ...action, requestId: 'other-request' }), /expired/);
-  assert.deepEqual(f.loop.store.approvals(first.id), []);
+  assert.deepEqual(f.loop.store.outbox.approvals(first.id), []);
   await f.loop.approve(action);
   await f.loop.control(first.id, 'status');
   assert.deepEqual(f.codex.approvals.map(input => input.decision), ['reject']);
@@ -453,13 +453,13 @@ test('uncertain thread creation is reported and cannot create a second executor 
   await f.loop.projectAction(coordinator, { action: 'open_group', requestId: 'open-uncertain', taskId: created.taskId });
   f.codex.loseCreateAck = true;
   await f.loop.tick();
-  assert.equal(f.loop.store.task(created.taskId).status, 'failed');
+  assert.equal(f.loop.store.actors.task(created.taskId).status, 'failed');
   await f.restart();
   await f.loop.control(created.taskId, 'resume');
   await f.loop.tick();
   assert.equal(workerCalls(f.loop, f.codex).created.length, 1);
   assert.equal(workerCalls(f.loop, f.codex).starts.length, 0);
-  assert.equal(f.loop.store.task(created.taskId).status, 'failed');
+  assert.equal(f.loop.store.actors.task(created.taskId).status, 'failed');
   assert.ok(f.feishu.sent.some(message => message.text.includes('未重复创建')));
 });
 
@@ -506,7 +506,7 @@ test('unknown input delivery blocks replay and subsequent input until reconcilia
   f.codex.snapshot(thread(f.task())).seenInputIds = [];
   await f.restart(); await f.loop.receive(f.message(1, 'later', '/pause'));
   assert.equal(workerCalls(f.loop, f.codex).steers.length, 1); assert.equal(workerCalls(f.loop, f.codex).interrupts.length, 0);
-  assert.equal(f.loop.store.inputs(f.task().id).find(input => input.id === 'unknown')?.status, 'uncertain');
+  assert.equal(f.loop.store.mailbox.inputs(f.task().id).find(input => input.id === 'unknown')?.status, 'uncertain');
   await f.loop.control(f.task().id, 'pause'); assert.equal(workerCalls(f.loop, f.codex).interrupts.length, 1);
 });
 
@@ -565,11 +565,11 @@ test('configured custom Issue types reach project coordinator only when enabled'
   criteria.nativeTypes.Refactor = 'refactor'; criteria.typeLabels.refactor = 'refactor';
   f.github.sources = [issue(1, { nativeType: 'Refactor', labels: ['refactor'] })];
   await f.loop.collect(); assert.equal(f.project().issues.length, 0);
-  assert.equal(f.loop.store.sources()[0]?.reason, 'type_not_enabled');
+  assert.equal(f.loop.store.projects.sources()[0]?.reason, 'type_not_enabled');
   criteria.taskTypes = ['refactor']; await f.loop.collect();
   assert.equal(f.project().issues.length, 1);
   const worker = await dispatchWorker(f.loop, 'Refactor investigation', { requestId: 'refactor-worker', issueId: f.project().issues[0]!.id, openGroup: true });
   f.codex.complete(thread(worker), 'Refactor investigation answer without PR'); await tickWithDirectGroups(f.loop);
-  assert.equal(f.loop.store.task(worker.id).status, 'idle');
+  assert.equal(f.loop.store.actors.task(worker.id).status, 'idle');
   assert.ok(f.feishu.sent.some(output => output.text === 'Refactor investigation answer without PR'));
 });

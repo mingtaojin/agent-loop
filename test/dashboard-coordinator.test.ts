@@ -1,4 +1,5 @@
 import { ExecutionFixture } from './execution-fixture.js';
+import { testExecution } from './test-config.js';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -6,32 +7,64 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { startDashboard } from '../src/dashboard/server.js';
 import { ProjectDashboardReader, type ProjectDashboard, type ProjectTaskCard } from '../src/dashboard/reader.js';
-import { Store } from '../src/store.js';
-import { ProjectLedger } from '../src/project.js';
-import { taskSchema, type Task } from '../src/domain.js';
-import { taskCompletionSchema } from '../src/task-completion.js';
+import { ControlPlaneStore } from '../src/storage/index.js';
+import type { Task } from '../src/domain.js';
 
-function task(id: string, title: string, kind: 'coordinator' | 'dispatch' = 'dispatch') {
+function seedCoordinator(store: ControlPlaneStore, projectId: string, name: string, directory: string, id: string, title: string, patch: Partial<Task> = {}): Task {
   const now = Date.now();
-  return taskSchema.parse({
-    id, sourceId: id + ':source',
-    source: kind === 'coordinator'
-      ? { kind: 'coordinator', projectId: 'project-a', prompt: title }
-      : { kind: 'dispatch', projectId: 'project-a', prompt: title, dispatchedAt: now },
-    contextDirectory: '/tmp/' + id, status: 'running', reason: null,
-    prompt: title, promptHash: id, skillPath: null, chatId: 'chat:' + id, threadId: 'thread:' + id, turnId: 'turn:' + id,
-    executionStatus: 'running', lastHandledTurnId: null, requests: [],
-    recovery: { attempts: 0, nextAttemptAt: null, lastError: null, interruptedTurnId: null, lastUserInputSeq: null },
-    createdAt: now, updatedAt: now,
+  store.projects.ensureProjectRow({ id: projectId, name, directory, repositories: [], instructions: '' });
+  const created = store.actors.createCoordinator({
+    id, projectId, sourceId: `${id}:source`, prompt: title, contextDirectory: '/tmp/' + id, skillPath: null, createdAt: now,
   });
+  const next: Task = {
+    ...created,
+    status: 'running',
+    executionStatus: 'running',
+    chatId: 'chat:' + id,
+    threadId: 'thread:' + id,
+    threadBackend: 'codex',
+    turnId: 'turn:' + id,
+    ...patch,
+  };
+  store.actors.saveTask(next);
+  return next;
+}
+
+function seedWorker(store: ControlPlaneStore, projectId: string, coordinatorId: string, id: string, title: string, patch: Partial<Task> = {}): Task {
+  const now = Date.now();
+  const created = store.actors.createWorker({
+    id,
+    projectId,
+    sourceId: `${id}:source`,
+    prompt: title,
+    dispatchedAt: now,
+    dispatchRequestId: `req:${id}`,
+    dispatchedByActorId: coordinatorId,
+    contextDirectory: '/tmp/' + id,
+    skillPath: null,
+    execution: testExecution.worker,
+    createdAt: now,
+  });
+  const next: Task = {
+    ...created,
+    status: 'running',
+    executionStatus: 'running',
+    chatId: 'chat:' + id,
+    threadId: 'thread:' + id,
+    threadBackend: 'codex',
+    turnId: 'turn:' + id,
+    ...patch,
+  };
+  store.actors.saveTask(next);
+  return next;
 }
 
 test('overview retains every explicit coordinator, open task state and formal completion outcome', async t => {
   const root = await mkdtemp(join(tmpdir(), 'dashboard-overview-lifecycle-'));
-  const store = new Store(root), source = new ExecutionFixture();
+  const store = new ControlPlaneStore(root), source = new ExecutionFixture();
   t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
-  const coordinator = { ...task('coordinator', 'Coordinator A', 'coordinator'), status: 'idle', executionStatus: 'idle' } satisfies Task;
-  const empty = { ...task('empty-coordinator', 'Coordinator B', 'coordinator'), status: 'paused', executionStatus: 'unknown' } satisfies Task;
+  const coordinator = seedCoordinator(store, 'project-a', 'Project A', join(root, 'project-a'), 'coordinator', 'Coordinator A', { status: 'idle', executionStatus: 'idle' });
+  const empty = seedCoordinator(store, 'project-b', 'Project B', join(root, 'project-b'), 'empty-coordinator', 'Coordinator B', { status: 'paused', executionStatus: 'unknown' });
   const states = [
     { id: 'pending', status: 'pending', executionStatus: 'unbound' },
     { id: 'running', status: 'running', executionStatus: 'running' },
@@ -41,23 +74,25 @@ test('overview retains every explicit coordinator, open task state and formal co
     { id: 'turn-complete', status: 'idle', executionStatus: 'completed' },
     { id: 'unknown', status: 'idle', executionStatus: 'unknown' },
   ] satisfies Pick<Task, 'id' | 'status' | 'executionStatus'>[];
-  const ledger = new ProjectLedger(store);
-  store.saveTask(coordinator); store.saveTask(empty);
-  ledger.create({ id: 'project-a', name: 'Project A', directory: root, repositories: [], instructions: '' }, coordinator.id);
-  ledger.create({ id: 'project-b', name: 'Project B', directory: root, repositories: [], instructions: '' }, empty.id);
   for (const state of states) {
-    store.saveTask({ ...task(state.id, state.id), ...state });
-    ledger.addMember('project-a', state.id, 'worker');
+    seedWorker(store, 'project-a', coordinator.id, state.id, state.id, state);
   }
   for (const outcome of ['delivered', 'terminated'] as const) {
-    const value = task(outcome, outcome); store.saveTask(value); ledger.addMember('project-a', value.id, 'worker');
-    store.setMeta('task-completion:' + value.id, JSON.stringify(taskCompletionSchema.parse({
-      taskId: value.id, projectId: 'project-a',
-      lifecycle: { kind: 'completed', outcome, summary: outcome + ' fact', deliveryReferences: [outcome + ' reference'], at: 20, operationId: 'completion-' + outcome },
-      completionHistory: [], predecessorTaskId: null,
-    })));
+    const value = seedWorker(store, 'project-a', coordinator.id, outcome, outcome);
+    store.actors.recordCompletion({
+      taskId: value.id,
+      callerId: coordinator.id,
+      projectId: 'project-a',
+      requestId: 'complete-' + outcome,
+      outcome,
+      summary: outcome + ' fact',
+      deliveryReferences: [outcome + ' reference'],
+      inboxSequence: 0,
+      pendingInputIds: [],
+      at: 20,
+      operationId: 'completion-' + outcome,
+    });
   }
-  store.saveTask(task('unassociated', 'Same directory, no membership'));
   const dashboard = await startDashboard({ execution: source.execution, dataDir: root, port: 0, host: '127.0.0.1' });
   t.after(() => dashboard.close());
   const snapshot: { tasks: ProjectTaskCard[]; projects: ProjectDashboard[] } = await (await fetch(dashboard.url + '/api/snapshot')).json();
@@ -76,26 +111,20 @@ test('overview retains every explicit coordinator, open task state and formal co
     const detail = await (await fetch(dashboard.url + '/api/tasks/' + outcome)).json();
     assert.deepEqual(detail.task.lifecycle, card.lifecycle);
   }
-  const unassociated = snapshot.tasks.find(value => value.id === 'unassociated'); assert.ok(unassociated);
-  assert.equal(unassociated.projectId, null); assert.equal(unassociated.role, null);
-  assert.equal(snapshot.projects.some(value => value.tasks.some(card => card.id === unassociated.id)), false);
   assert.deepEqual(source.reads.sort(), ['thread:delivered', 'thread:terminated'].sort());
 });
 
 test('work summaries use published current Thread events, reasons and no record without inventing times', async t => {
   const root = await mkdtemp(join(tmpdir(), 'dashboard-work-summary-'));
-  const store = new Store(root), source = new ExecutionFixture();
+  const store = new ControlPlaneStore(root), source = new ExecutionFixture();
   t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
-  const coordinator = task('coordinator', 'Coordinator', 'coordinator'); store.saveTask(coordinator);
-  const ledger = new ProjectLedger(store);
-  ledger.create({ id: 'project-a', name: 'Project A', directory: root, repositories: [], instructions: '' }, coordinator.id);
-  const workers = ['live', 'stale-thread', 'reason', 'empty', 'historical'].map(id => task(id, id));
-  for (const worker of workers) { store.saveTask(worker); ledger.addMember('project-a', worker.id, 'worker'); }
+  const coordinator = seedCoordinator(store, 'project-a', 'Project A', root, 'coordinator', 'Coordinator');
+  const workers = ['live', 'stale-thread', 'reason', 'empty', 'historical'].map(id => seedWorker(store, 'project-a', coordinator.id, id, id));
   const historical = workers.find(worker => worker.id === 'historical'); assert.ok(historical?.threadId);
   source.publish(historical.id, { threadId: historical.threadId, turnId: 'old-turn', itemId: 'history', kind: 'agent_message', label: 'Agent', text: 'Canonical history only', createdAt: 10 });
   source.restart();
-  const live = store.task('live'); live.status = 'paused'; live.reason = 'Operator pause'; live.updatedAt = 9000; store.saveTask(live);
-  const reason = store.task('reason'); reason.reason = 'Needs input'; reason.updatedAt = 8000; store.saveTask(reason);
+  const live = store.actors.task('live'); live.status = 'paused'; live.reason = 'Operator pause'; live.updatedAt = 9000; store.actors.saveTask(live);
+  const reason = store.actors.task('reason'); reason.reason = 'Needs input'; reason.updatedAt = 8000; store.actors.saveTask(reason);
   source.publish('live', { threadId: live.threadId!, turnId: live.turnId, itemId: 'live', kind: 'tool_end', label: '命令 · completed', text: '$ npm test\nPRIVATE_OUTPUT', createdAt: 21 });
   source.publish('stale-thread', { threadId: 'previous-thread', turnId: 'previous-turn', itemId: 'old', kind: 'agent_message', label: 'Agent', text: 'Obsolete Thread event', createdAt: 99 });
   const reader = new ProjectDashboardReader(store, source.execution);
@@ -116,7 +145,7 @@ test('work summaries use published current Thread events, reasons and no record 
   assert.match(JSON.stringify(detail.timeline), /Canonical history only/);
   assert.deepEqual(card('historical').workSummary, { kind: 'no-record' });
   assert.equal(card('historical').latestActivity, null);
-  const rebound = store.task('live'); rebound.threadId = 'replacement'; store.saveTask(rebound);
+  const rebound = store.actors.task('live'); rebound.threadId = 'replacement'; store.actors.saveTask(rebound);
   assert.deepEqual(card('live').workSummary, { kind: 'waiting', text: 'Operator pause', createdAt: null });
   source.execution.reset();
   assert.deepEqual(card('live').workSummary, { kind: 'waiting', text: 'Operator pause', createdAt: null });
@@ -125,35 +154,33 @@ test('work summaries use published current Thread events, reasons and no record 
 
 test('project dashboard uses ledger membership and redacted task events', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-dashboard-coordinator-'));
-  const store = new Store(root); const source = new ExecutionFixture();
-  const coordinator = task('coordinator', 'Coordinate release', 'coordinator');
-  const worker = task('worker', 'Implement dashboard');
-  const secondWorker = task('second-worker', 'Verify dashboard');
-  const foreign = task('foreign', 'Other project');
+  const store = new ControlPlaneStore(root); const source = new ExecutionFixture();
+  let worker!: Task;
   store.transaction(() => {
-    for (const value of [coordinator, worker, secondWorker, foreign]) store.saveTask(value);
-    const ledger = new ProjectLedger(store);
-    ledger.create({ id: 'project-a', name: 'Project A', directory: root, repositories: [], instructions: '' }, coordinator.id);
-    ledger.addMember('project-a', worker.id, 'worker');
-    ledger.addMember('project-a', secondWorker.id, 'worker');
+    const coordinator = seedCoordinator(store, 'project-a', 'Project A', join(root, 'a'), 'coordinator', 'Coordinate release');
+    worker = seedWorker(store, 'project-a', coordinator.id, 'worker', 'Implement dashboard');
+    seedWorker(store, 'project-a', coordinator.id, 'second-worker', 'Verify dashboard');
+    const otherCoord = seedCoordinator(store, 'project-b', 'Project B', join(root, 'b'), 'coord-b', 'Other coordinator');
+    seedWorker(store, 'project-b', otherCoord.id, 'foreign', 'Other project');
     source.publish(worker.id, { threadId: worker.threadId!, turnId: worker.turnId, itemId: 'agent', kind: 'agent_message', label: 'Agent', text: 'Visible progress', createdAt: Date.now() });
     source.publish(worker.id, { threadId: worker.threadId!, turnId: worker.turnId, itemId: 'tool', kind: 'tool_end', label: '命令 · completed · exit 0', text: '$ npm test', createdAt: Date.now() });
     source.publish(worker.id, { threadId: worker.threadId!, turnId: worker.turnId, itemId: 'legacy-tool', kind: 'tool_end', label: '命令 · completed · exit 0', text: '$ npm test\nSECRET_OUTPUT', createdAt: Date.now() });
     source.publish(worker.id, { threadId: worker.threadId!, turnId: worker.turnId, itemId: 'tool', kind: 'tool_output', label: '工具输出', text: 'SECRET_OUTPUT', createdAt: Date.now() });
     for (let index = 0; index < 501; index++) source.publish(worker.id, { threadId: worker.threadId!, turnId: worker.turnId, itemId: 'legacy-tool-' + index, kind: 'tool_output', label: '工具输出', text: 'OLD_OUTPUT_' + index, createdAt: Date.now() });
     source.publish(worker.id, { threadId: worker.threadId!, turnId: worker.turnId, itemId: 'after-gap', kind: 'agent_message', label: '最终回答', text: 'VISIBLE_AFTER_GAP', createdAt: Date.now() });
-    store.receive(worker.id, { id: 'long-input', chatId: worker.chatId!, senderId: 'owner', text: 'x'.repeat(40_000), attachments: [], createdAt: Date.now(), chatType: 'group' }, 'user');
+    store.mailbox.receive(worker.id, { id: 'long-input', chatId: worker.chatId!, senderId: 'owner', text: 'x'.repeat(40_000), attachments: [], createdAt: Date.now(), chatType: 'group' }, 'user');
   });
   const dashboard = await startDashboard({ execution: source.execution, dataDir: root, port: 0 });
   t.after(async () => { await dashboard.close(); store.close(); await rm(root, { recursive: true, force: true }); });
 
   const projects = await (await fetch(dashboard.url + '/api/projects')).json();
-  assert.equal(projects.length, 1);
-  assert.deepEqual(projects[0].tasks.map((item: { id: string; role: string }) => [item.id, item.role]).sort(), [
+  const projectA = projects.find((item: { id: string }) => item.id === 'project-a');
+  assert.ok(projectA);
+  assert.deepEqual(projectA.tasks.map((item: { id: string; role: string }) => [item.id, item.role]).sort(), [
     ['coordinator', 'coordinator'], ['worker', 'worker'], ['second-worker', 'worker'],
   ].sort());
-  assert.equal(projects[0].tasks.some((item: { id: string }) => item.id === 'foreign'), false);
-  const workerCard = projects[0].tasks.find((item: { id: string }) => item.id === worker.id);
+  assert.equal(projectA.tasks.some((item: { id: string }) => item.id === 'foreign'), false);
+  const workerCard = projectA.tasks.find((item: { id: string }) => item.id === worker.id);
   assert.match(workerCard.latestActivity.text, /VISIBLE_AFTER_GAP/);
 
   const detail = await (await fetch(dashboard.url + '/api/tasks/' + worker.id)).json();

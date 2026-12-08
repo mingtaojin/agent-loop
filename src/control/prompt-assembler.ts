@@ -2,17 +2,15 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import type { Config } from '../config.js';
-import { errorMessage, ExecutionBackendMismatchError, presentTaskSource, type Task } from '../domain.js';
+import { errorMessage, ExecutionBackendMismatchError, presentTaskSource, type ProjectConfig, type Task } from '../domain.js';
 import { supportedExecutionBackends, type ExecutionBackend, type ExecutionProfile } from '../execution.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
-import type { Store } from '../store.js';
+import type { ControlPlaneStore } from '../storage/index.js';
 import { fitsTaskTitle, parseTaskTitle } from '../task-title.js';
-import type { ProjectConfig, ProjectLedger } from '../project.js';
 
 export const sha256Hex = (value: string | Uint8Array): string => createHash('sha256').update(value).digest('hex');
 
 export interface PromptProjectLookup {
-  readonly ledger: ProjectLedger;
   config(taskId: string): ProjectConfig | null;
   executionProfile(taskId: string): ExecutionProfile | null;
   instructions(taskId: string): string;
@@ -21,7 +19,7 @@ export interface PromptProjectLookup {
 export class PromptAssembler {
   constructor(
     private readonly config: Config,
-    private readonly store: Store,
+    private readonly store: ControlPlaneStore,
     private readonly executionRouter: ExecutionRouter,
     private readonly projects: PromptProjectLookup,
     private readonly reportProblem: (scope: string, error: unknown) => void,
@@ -52,14 +50,8 @@ export class PromptAssembler {
   }
 
   resolveThreadBackend(threadId: string): ExecutionBackend {
-    const taskBackend = this.store.taskForThread(threadId)?.threadBackend;
-    if (taskBackend && (supportedExecutionBackends as readonly string[]).includes(taskBackend)) {
-      return taskBackend as ExecutionBackend;
-    }
-    const archived = this.store.meta(`project-archived-thread-backend:${threadId}`);
-    if (archived && (supportedExecutionBackends as readonly string[]).includes(archived)) {
-      return archived as ExecutionBackend;
-    }
+    const resolved = this.store.actors.resolveThreadBackend(threadId);
+    if (resolved) return resolved;
     if (this.executionRouter.hasBackend('codex')) return 'codex';
     const first = supportedExecutionBackends.find(backend => this.executionRouter.hasBackend(backend));
     if (!first) throw new Error('No execution backends are registered');
@@ -83,7 +75,7 @@ export class PromptAssembler {
   }
 
   requireMember(task: Task) {
-    const member = this.projects.ledger.membership(task.id);
+    const member = this.store.actors.membership(task.id);
     if (!member) throw new Error('Formal execution requires a project coordinator or delegated Worker');
     if (!this.projects.config(task.id)) throw new Error('The execution project is unavailable');
     return member;
@@ -97,19 +89,15 @@ export class PromptAssembler {
     }
   }
 
-  deliveredInstructionsKey(taskId: string, threadId: string): string {
-    return `delivered-instructions-hash:${taskId}:${threadId}`;
+  markInstructionsDelivered(taskId: string, hash: string): void {
+    this.store.actors.setDeliveredInstructionsHash(taskId, hash);
   }
 
-  markInstructionsDelivered(taskId: string, threadId: string, hash: string): void {
-    this.store.setMeta(this.deliveredInstructionsKey(taskId, threadId), hash);
-  }
-
-  async pendingInstructionsUpdate(task: Task, threadId: string): Promise<{ text: string; hash: string } | null> {
-    if (!this.projects.ledger.membership(task.id)) return null;
+  async pendingInstructionsUpdate(task: Task): Promise<{ text: string; hash: string } | null> {
+    if (!this.store.actors.membership(task.id)) return null;
     const text = await this.instructions(task);
     const hash = sha256Hex(text);
-    if (this.store.meta(this.deliveredInstructionsKey(task.id, threadId)) === hash) return null;
+    if (this.store.actors.deliveredInstructionsHash(task.id) === hash) return null;
     return { text, hash };
   }
 

@@ -5,57 +5,104 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
-import { z } from 'zod';
-import { businessTaskIdSchema } from '../src/business-task.js';
 import { configSchema } from '../src/config.js';
-import { taskSchema, type Source, type SourceComment } from '../src/domain.js';
-import { ProjectLedger, coordinatorActionSchema, matchesProjectIssue, projectActionSchema, projectConfigSchema, projectStateSchema,
-  workerActionSchema, type ProjectAction, type ProjectConfig, type ProjectState } from '../src/project.js';
-import { Store } from '../src/store.js';
+import {
+  businessTaskIdSchema,
+  matchesProjectIssue,
+  projectConfigSchema,
+  projectStateSchema,
+  type ProjectConfig,
+  type ProjectState,
+  type Source,
+  type SourceComment,
+} from '../src/domain.js';
+import {
+  coordinatorActionSchema,
+  projectActionSchema,
+  workerActionSchema,
+  type ProjectAction,
+} from '../src/tools.js';
+import { ControlPlaneStore } from '../src/storage/index.js';
 
 function config(id = 'alpha'): ProjectConfig {
-  return projectConfigSchema.parse({ id, name: id, directory: `/projects/${id}`,
+  return projectConfigSchema.parse({
+    id,
+    name: id,
+    directory: `/projects/${id}`,
     repositories: [
       { name: 'owner/frontend', criteria: { labelsAny: ['project'], taskTypes: null } },
       { name: 'owner/backend', criteria: { assigneesAny: ['bob'], taskTypes: null } },
-    ] });
+    ],
+  });
 }
+
 function source(fields: Partial<Source> = {}): Source {
-  return { id: 'issue-1', repository: 'owner/frontend', number: 1, url: 'https://example.test/issues/1',
+  return {
+    id: 'issue-1', repository: 'owner/frontend', number: 1, url: 'https://example.test/issues/1',
     title: 'Support export', body: 'Export the selected rows.', state: 'open', assignees: [], labels: ['project'],
-    nativeType: 'Feature', updatedAt: '2026-11-12T01:00:00Z', isPullRequest: false, ...fields };
+    nativeType: 'Feature', updatedAt: '2026-11-12T01:00:00Z', isPullRequest: false, ...fields,
+  };
 }
+
 function comment(fields: Partial<SourceComment> = {}): SourceComment {
-  return { id: 'comment-1', sourceId: 'issue-1', url: 'https://example.test/issues/1#comment-1',
-    author: 'alice', body: 'Keep the selected order.', createdAt: '2026-11-12T02:00:00Z', updatedAt: '2026-11-12T02:00:00Z', ...fields };
+  return {
+    id: 'comment-1', sourceId: 'issue-1', url: 'https://example.test/issues/1#comment-1',
+    author: 'alice', body: 'Keep the selected order.', createdAt: '2026-11-12T02:00:00Z', updatedAt: '2026-11-12T02:00:00Z', ...fields,
+  };
 }
+
 function fixture(t: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), 'project-ledger-'));
-  let store = new Store(directory);
-  let ledger = new ProjectLedger(store);
+  let store = new ControlPlaneStore(directory);
   t.after(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
   return {
     directory,
-    get store() { return store; }, get ledger() { return ledger; },
-    create(projectConfig = config(), coordinator = 'coordinator') {
-      return store.transaction(() => ledger.create(projectConfig, coordinator));
+    get store() { return store; },
+    get projects() { return store.projects; },
+    create(projectConfig = config(), coordinator = 'coordinator'): ProjectState {
+      return store.transaction(() => {
+        store.projects.ensureProjectRow(projectConfig);
+        const existingCoord = store.actors.coordinatorIdForProject(projectConfig.id);
+        if (existingCoord) {
+          if (existingCoord !== coordinator) throw new Error('Project identity conflicts with existing coordinator');
+        } else {
+          store.actors.createCoordinator({
+            id: coordinator,
+            projectId: projectConfig.id,
+            sourceId: `project:${projectConfig.id}:coordinator`,
+            prompt: `Coordinate ${projectConfig.name}`,
+            contextDirectory: join(directory, 'tasks', coordinator),
+            skillPath: null,
+          });
+        }
+        return store.projects.project(projectConfig.id)!;
+      });
     },
-    write<T>(action: (ledger: ProjectLedger) => T): T { return store.transaction(() => action(ledger)); },
-    restart() { store.close(); store = new Store(directory); ledger = new ProjectLedger(store); },
-    persisted(projectId = 'alpha') {
-      const payload = store.meta(`project:${JSON.stringify(['state', projectId])}`);
-      assert.notEqual(payload, null);
-      return z.strictObject({ state: projectStateSchema,
-        issueRevisions: z.array(z.object({ eventId: z.string(), source: z.object({ id: z.string(), title: z.string(), body: z.string() }) })),
-        commentRevisions: z.array(z.object({ eventId: z.string(), comment: z.object({ id: z.string(), body: z.string() }) })),
-      }).parse(JSON.parse(payload ?? 'null'));
+    addWorker(projectId: string, workerId: string, issueId?: string) {
+      const coordinatorId = store.actors.coordinatorIdForProject(projectId);
+      if (!coordinatorId) throw new Error(`Unknown project ${projectId}`);
+      return store.actors.createWorker({
+        id: workerId,
+        projectId,
+        sourceId: `project:${projectId}:dispatch:${workerId}`,
+        prompt: `Work on ${workerId}`,
+        dispatchedAt: Date.now(),
+        dispatchRequestId: `req:${workerId}`,
+        dispatchedByActorId: coordinatorId,
+        contextDirectory: join(directory, 'tasks', workerId),
+        skillPath: null,
+        execution: testExecution.worker,
+        issueId: issueId ?? null,
+      });
+    },
+    write<T>(action: () => T): T { return store.transaction(action); },
+    restart() { store.close(); store = new ControlPlaneStore(directory); },
+    state(projectId = 'alpha'): ProjectState {
+      const result = store.projects.project(projectId);
+      assert.ok(result);
+      return result;
     },
   };
-}
-function state(ledger: ProjectLedger, projectId = 'alpha'): ProjectState {
-  const result = ledger.project(projectId);
-  assert.ok(result);
-  return result;
 }
 
 test('project config applies defaults and rejects duplicate repositories and unexpected settings', () => {
@@ -101,10 +148,14 @@ test('project intake matches configured label and assignee criteria on open non-
 });
 
 test('project intake can require an assigned account AND Bug classification', () => {
-  const project = projectConfigSchema.parse({ id: 'opentest', name: 'OpenTest', directory: '/projects/opentest',
-    repositories: [{ name: 'crysound/OpenTest', criteria: {
-      assigneesAny: ['mingtaojin'], taskTypes: ['bug'], typeLabels: { bug: 'bug', '类型:缺陷': 'bug', enhancement: 'feature' },
-    } }] });
+  const project = projectConfigSchema.parse({
+    id: 'opentest', name: 'OpenTest', directory: '/projects/opentest',
+    repositories: [{
+      name: 'crysound/OpenTest', criteria: {
+        assigneesAny: ['mingtaojin'], taskTypes: ['bug'], typeLabels: { bug: 'bug', '类型:缺陷': 'bug', enhancement: 'feature' },
+      },
+    }],
+  });
   const bug = source({ repository: 'crysound/OpenTest', assignees: ['mingtaojin'], nativeType: 'Bug', labels: [] });
   assert.equal(matchesProjectIssue(bug, project), true);
   assert.equal(matchesProjectIssue({ ...bug, assignees: [] }, project), false);
@@ -121,8 +172,10 @@ test('project actions are discriminated strict shapes with role-scoped coordinat
     { action: 'schedule_reminder', requestId: 'rem', dueAt: 1_700_000_000_000, text: 'Recheck.' },
     { action: 'cancel_reminder', requestId: 'cancel', reminderId: 'rem-1' },
     { action: 'dispatch', execution: testExecution.worker, requestId: 'd', prompt: 'Investigate.', role: 'worker' },
-    { action: 'set_business_task_lifecycle', requestId: 'biz', businessTaskId: businessTaskIdSchema.parse('bt-1'), expectedVersion: 1,
-      lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Shipped.' } },
+    {
+      action: 'set_business_task_lifecycle', requestId: 'biz', businessTaskId: businessTaskIdSchema.parse('bt-1'), expectedVersion: 1,
+      lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Shipped.' },
+    },
     { action: 'complete_task', requestId: 'done', taskId: 'worker-1', outcome: 'delivered', summary: 'Done.', deliveryReferences: [] },
     { action: 'open_group', requestId: 'grp', taskId: 'worker-1' },
     { action: 'record', requestId: 'n', key: 'decision', text: 'CSV.', expectedVersion: 0 },
@@ -153,8 +206,9 @@ test('status accepts optional bounded paging without injecting defaults', () => 
     assert.deepEqual(projectActionSchema.parse(action), action);
   }
   for (const input of [{ section: 'all' }, { offset: -1 }, { offset: 0.5 }, { offset: Infinity },
-    { offset: Number.MAX_SAFE_INTEGER + 1 }, { limit: 0 }, { limit: 101 }, { limit: 1.5 }, { limit: '10' }, { cursor: 'next' }])
+    { offset: Number.MAX_SAFE_INTEGER + 1 }, { limit: 0 }, { limit: 101 }, { limit: 1.5 }, { limit: '10' }, { cursor: 'next' }]) {
     assert.equal(projectActionSchema.safeParse({ action: 'status', ...input }).success, false);
+  }
   assert.deepEqual(projectActionSchema.parse({ action: 'status', offset: 20 }), { action: 'status', offset: 20 });
 });
 
@@ -181,447 +235,299 @@ test('project actions reject blank or oversized payloads, retired actions and in
 
 test('project creation is durable and idempotent while project and coordinator identities remain fixed', t => {
   const fx = fixture(t);
-  assert.equal(fx.ledger.project('alpha'), null);
-  assert.equal(fx.ledger.membership('unknown'), null);
+  assert.equal(fx.projects.project('alpha'), null);
+  assert.equal(fx.projects.membership('unknown'), null);
   const created = fx.create();
   assert.equal(created.version, 0);
-  assert.deepEqual(fx.ledger.membership('coordinator'), { projectId: 'alpha', role: 'coordinator' });
+  assert.deepEqual(fx.projects.membership('coordinator'), { projectId: 'alpha', role: 'coordinator' });
   assert.deepEqual(fx.create(), created);
   fx.restart();
   assert.deepEqual(fx.create(), created);
   assert.throws(() => fx.create({ ...config(), directory: '/elsewhere' }));
   assert.throws(() => fx.create(config(), 'replacement'));
   assert.throws(() => fx.create(config('beta'), 'coordinator'));
-  assert.equal(fx.ledger.project('beta'), null);
+  assert.equal(fx.projects.project('beta'), null);
 });
 
-test('membership records existing worker tasks without rewriting their payload or creating a new execution', t => {
-  const fx = fixture(t);
-  const task = taskSchema.parse({ id: 'existing', sourceId: 'project:alpha:dispatch:existing',
-    source: { kind: 'dispatch', projectId: 'alpha', prompt: 'Existing work.', dispatchedAt: 1 },
-    contextDirectory: '/existing', status: 'running', reason: null,
-    prompt: 'Original prompt.', promptHash: 'original', skillPath: null, chatId: 'existing-chat', threadId: 'existing-thread',
-    turnId: 'active-turn', lastHandledTurnId: null, requests: [], createdAt: 1, updatedAt: 2 });
-  fx.store.saveTask(task);
-  fx.create();
-  fx.write(ledger => ledger.issue('alpha', source()));
-  fx.write(ledger => ledger.addMember('alpha', task.id, 'worker', 'issue-1'));
-  fx.write(ledger => ledger.addMember('alpha', task.id, 'worker', 'issue-1'));
-  assert.deepEqual(fx.store.task(task.id), task);
-  assert.equal(fx.store.tasks().length, 1);
-  assert.equal(fx.store.inputs(task.id).length, 0);
-  fx.restart();
-  assert.deepEqual(fx.ledger.membership(task.id), { projectId: 'alpha', role: 'worker' });
-  assert.deepEqual(state(fx.ledger).members, [{ taskId: 'coordinator', role: 'coordinator' },
-    { taskId: 'existing', role: 'worker', issueId: 'issue-1' }]);
-  assert.deepEqual(fx.store.task(task.id), task);
-});
-
-test('membership rejects cross-project reuse, role changes and missing issue associations', t => {
+test('membership rejects cross-project reuse, duplicate coordinators and missing issue associations', t => {
   const fx = fixture(t);
   fx.create(); fx.create(config('beta'), 'beta-coordinator');
-  fx.write(ledger => ledger.addMember('alpha', 'worker', 'worker'));
-  assert.throws(() => fx.write(ledger => ledger.addMember('beta', 'worker', 'worker')));
+  fx.addWorker('alpha', 'worker');
+  assert.throws(() => fx.addWorker('beta', 'worker'));
   assert.throws(() => projectActionSchema.parse({ action: 'dispatch', execution: testExecution.worker, requestId: 'v', prompt: 'Verify.', role: 'verifier', issueId: 'issue-1' }));
-  assert.throws(() => fx.write(ledger => ledger.addMember('alpha', 'second-coordinator', 'coordinator')));
-  assert.throws(() => fx.write(ledger => ledger.addMember('alpha', 'new-worker', 'worker', 'missing')));
-  assert.throws(() => fx.write(ledger => ledger.addMember('missing', 'new-worker', 'worker')));
-  assert.equal(fx.ledger.membership('new-worker'), null);
-  assert.deepEqual(fx.ledger.membership('worker'), { projectId: 'alpha', role: 'worker' });
+  assert.throws(() => fx.store.actors.createCoordinator({
+    id: 'second-coordinator', projectId: 'alpha', sourceId: 'second-coord', prompt: 'Duplicate', contextDirectory: fx.directory, skillPath: null,
+  }));
+  assert.throws(() => fx.addWorker('alpha', 'new-worker', 'missing'));
+  assert.throws(() => fx.addWorker('missing', 'new-worker'));
+  assert.equal(fx.projects.membership('new-worker'), null);
+  assert.deepEqual(fx.projects.membership('worker'), { projectId: 'alpha', role: 'worker' });
 });
 
 test('issue snapshots persist immutable semantic revisions and replay distinct changes only', t => {
   const fx = fixture(t); fx.create();
   const original = source({ labels: ['project', 'enhancement'], assignees: ['alice', 'bob'] });
-  const first = fx.write(ledger => ledger.issue('alpha', original));
+  const first = fx.write(() => fx.projects.issue('alpha', original));
   assert.equal(first.changed, true);
-  assert.deepEqual(fx.ledger.issue('alpha', original), { changed: false, eventId: first.eventId });
+  assert.deepEqual(fx.projects.issue('alpha', original), { changed: false, eventId: first.eventId });
   const refresh = { ...original, labels: ['enhancement', 'project'], assignees: ['bob', 'alice'], updatedAt: '2026-11-12T02:00:00Z' };
-  assert.deepEqual(fx.ledger.issue('alpha', refresh), { changed: false, eventId: first.eventId });
-  assert.deepEqual(state(fx.ledger).issues, [refresh]);
+  assert.deepEqual(fx.projects.issue('alpha', refresh), { changed: false, eventId: first.eventId });
+  assert.deepEqual(fx.state().issues, [refresh]);
   const update = { ...refresh, title: 'Export CSV', updatedAt: '2026-11-12T03:00:00Z' };
-  const second = fx.ledger.issue('alpha', update);
+  const second = fx.projects.issue('alpha', update);
   assert.equal(second.changed, true); assert.notEqual(second.eventId, first.eventId);
   fx.restart();
-  assert.deepEqual(fx.ledger.issue('alpha', update), { changed: false, eventId: second.eventId });
-  assert.equal(fx.ledger.issue('alpha', original).changed, false);
-  assert.deepEqual(state(fx.ledger).issues, [update]);
-  const third = fx.ledger.issue('alpha', { ...original, updatedAt: '2026-11-12T04:00:00Z' });
+  assert.deepEqual(fx.projects.issue('alpha', update), { changed: false, eventId: second.eventId });
+  assert.equal(fx.projects.issue('alpha', original).changed, false);
+  assert.deepEqual(fx.state().issues, [update]);
+  const third = fx.projects.issue('alpha', { ...original, updatedAt: '2026-11-12T04:00:00Z' });
   assert.equal(third.changed, true); assert.notEqual(third.eventId, first.eventId);
-  const document = fx.persisted();
-  assert.deepEqual(document.issueRevisions.map(revision => [revision.eventId, revision.source.title]),
+  const revisions = fx.projects.revisions('alpha', 'issue');
+  assert.deepEqual(revisions.map(revision => [revision.eventId, revision.snapshot.title]),
     [[first.eventId, 'Support export'], [second.eventId, 'Export CSV'], [third.eventId, 'Support export']]);
-  assert.equal(document.state.version, 0);
+  assert.equal(fx.state().version, 0);
 });
 
 test('owned issue updates retain closure and selector changes without invoking workflow policy', t => {
   const fx = fixture(t); fx.create();
-  fx.ledger.issue('alpha', source());
+  fx.projects.issue('alpha', source());
   const update = source({ state: 'closed', labels: [], assignees: [], body: 'Closed upstream.', updatedAt: '2026-11-12T05:00:00Z' });
-  assert.equal(fx.ledger.issue('alpha', update).changed, true);
-  assert.deepEqual(state(fx.ledger).issues, [update]);
-  assert.throws(() => fx.ledger.issue('alpha', { ...update, repository: 'owner/other', updatedAt: '2026-11-12T06:00:00Z' }));
-  assert.throws(() => fx.ledger.issue('alpha', { ...update, number: 2, updatedAt: '2026-11-12T06:00:00Z' }));
-  assert.throws(() => fx.ledger.issue('alpha', { ...update, repository: 'owner/other', updatedAt: '2026-11-12T01:00:00Z' }));
-  assert.deepEqual(state(fx.ledger).issues, [update]);
+  assert.equal(fx.projects.issue('alpha', update).changed, true);
+  assert.deepEqual(fx.state().issues, [update]);
+  assert.throws(() => fx.projects.issue('alpha', { ...update, repository: 'owner/other', updatedAt: '2026-11-12T06:00:00Z' }));
+  assert.throws(() => fx.projects.issue('alpha', { ...update, number: 2, updatedAt: '2026-11-12T06:00:00Z' }));
+  assert.throws(() => fx.projects.issue('alpha', { ...update, repository: 'owner/other', updatedAt: '2026-11-12T01:00:00Z' }));
+  assert.deepEqual(fx.state().issues, [update]);
 });
 
 test('comment revisions preserve provenance, survive restart and deduplicate retried deliveries', t => {
-  const fx = fixture(t); fx.create(); fx.ledger.issue('alpha', source());
+  const fx = fixture(t); fx.create(); fx.projects.issue('alpha', source());
   const original = comment();
-  const first = fx.ledger.comment('alpha', original);
+  const first = fx.projects.comment('alpha', original);
   assert.equal(first.changed, true);
-  assert.deepEqual(fx.ledger.comment('alpha', original), { changed: false, eventId: first.eventId });
+  assert.deepEqual(fx.projects.comment('alpha', original), { changed: false, eventId: first.eventId });
   const refresh = { ...original, updatedAt: '2026-11-12T03:00:00Z' };
-  assert.deepEqual(fx.ledger.comment('alpha', refresh), { changed: false, eventId: first.eventId });
+  assert.deepEqual(fx.projects.comment('alpha', refresh), { changed: false, eventId: first.eventId });
   const edit = { ...original, body: 'Preserve the original order.', updatedAt: '2026-11-12T04:00:00Z' };
-  const second = fx.ledger.comment('alpha', edit);
+  const second = fx.projects.comment('alpha', edit);
   assert.equal(second.changed, true); assert.notEqual(second.eventId, first.eventId);
   fx.restart();
-  assert.deepEqual(fx.ledger.comment('alpha', edit), { changed: false, eventId: second.eventId });
-  assert.equal(fx.ledger.comment('alpha', original).changed, false);
-  assert.deepEqual(state(fx.ledger).comments, [edit]);
-  assert.equal(fx.ledger.comment('alpha', { ...original, updatedAt: '2026-11-12T05:00:00Z' }).changed, true);
-  assert.deepEqual(fx.persisted().commentRevisions.map(revision => revision.comment.body),
+  assert.deepEqual(fx.projects.comment('alpha', edit), { changed: false, eventId: second.eventId });
+  assert.equal(fx.projects.comment('alpha', original).changed, false);
+  assert.deepEqual(fx.state().comments, [edit]);
+  assert.equal(fx.projects.comment('alpha', { ...original, updatedAt: '2026-11-12T05:00:00Z' }).changed, true);
+  assert.deepEqual(fx.projects.revisions('alpha', 'comment').map(revision => revision.snapshot.body),
     [original.body, edit.body, original.body]);
 });
 
 test('comment identity cannot move to another issue or author and unknown source references fail atomically', t => {
-  const fx = fixture(t); fx.create(); fx.ledger.issue('alpha', source());
-  assert.throws(() => fx.ledger.comment('alpha', comment({ sourceId: 'missing' })));
-  fx.ledger.issue('alpha', source({ id: 'issue-2', number: 2 }));
-  fx.ledger.comment('alpha', comment());
-  assert.throws(() => fx.ledger.comment('alpha', comment({ sourceId: 'issue-2' })));
-  assert.throws(() => fx.ledger.comment('alpha', comment({ author: 'mallory' })));
-  assert.throws(() => fx.ledger.comment('alpha', comment({ author: 'mallory', updatedAt: '2026-11-11T01:00:00Z' })));
-  assert.throws(() => fx.ledger.comment('alpha', comment({ createdAt: '2026-11-11T02:00:00Z' })));
-  assert.deepEqual(state(fx.ledger).comments, [comment()]);
-  assert.equal(fx.persisted().commentRevisions.length, 1);
+  const fx = fixture(t); fx.create(); fx.projects.issue('alpha', source());
+  assert.throws(() => fx.projects.comment('alpha', comment({ sourceId: 'missing' })));
+  fx.projects.issue('alpha', source({ id: 'issue-2', number: 2 }));
+  fx.projects.comment('alpha', comment());
+  assert.throws(() => fx.projects.comment('alpha', comment({ sourceId: 'issue-2' })));
+  assert.throws(() => fx.projects.comment('alpha', comment({ author: 'mallory' })));
+  assert.throws(() => fx.projects.comment('alpha', comment({ author: 'mallory', updatedAt: '2026-11-11T01:00:00Z' })));
+  assert.throws(() => fx.projects.comment('alpha', comment({ createdAt: '2026-11-11T02:00:00Z' })));
+  assert.deepEqual(fx.state().comments, [comment()]);
+  assert.equal(fx.projects.revisions('alpha', 'comment').length, 1);
 });
 
 test('semantic changes and reversions remain observable within the same upstream timestamp', t => {
   const fx = fixture(t); fx.create();
-  const firstIssue = fx.ledger.issue('alpha', source());
-  const secondIssue = fx.ledger.issue('alpha', source({ body: 'Changed.' }));
-  const thirdIssue = fx.ledger.issue('alpha', source());
+  const firstIssue = fx.projects.issue('alpha', source());
+  const secondIssue = fx.projects.issue('alpha', source({ body: 'Changed.' }));
+  const thirdIssue = fx.projects.issue('alpha', source());
   assert.equal(secondIssue.changed, true); assert.equal(thirdIssue.changed, true);
   assert.notEqual(firstIssue.eventId, thirdIssue.eventId);
-  assert.deepEqual(fx.ledger.issue('alpha', source()), { changed: false, eventId: thirdIssue.eventId });
-  const firstComment = fx.ledger.comment('alpha', comment());
-  const secondComment = fx.ledger.comment('alpha', comment({ body: 'Changed.' }));
-  const thirdComment = fx.ledger.comment('alpha', comment());
+  assert.deepEqual(fx.projects.issue('alpha', source()), { changed: false, eventId: thirdIssue.eventId });
+  const firstComment = fx.projects.comment('alpha', comment());
+  const secondComment = fx.projects.comment('alpha', comment({ body: 'Changed.' }));
+  const thirdComment = fx.projects.comment('alpha', comment());
   assert.equal(secondComment.changed, true); assert.equal(thirdComment.changed, true);
   assert.notEqual(firstComment.eventId, thirdComment.eventId);
-  assert.deepEqual(fx.ledger.comment('alpha', comment()), { changed: false, eventId: thirdComment.eventId });
-  assert.equal(fx.persisted().issueRevisions.length, 3);
-  assert.equal(fx.persisted().commentRevisions.length, 3);
+  assert.deepEqual(fx.projects.comment('alpha', comment()), { changed: false, eventId: thirdComment.eventId });
+  assert.equal(fx.projects.revisions('alpha', 'issue').length, 3);
+  assert.equal(fx.projects.revisions('alpha', 'comment').length, 3);
 });
 
 test('receipts scope request identity by project and caller and reject conflicting retries', t => {
   const fx = fixture(t); fx.create(); fx.create(config('beta'), 'beta-coordinator');
-  fx.write(ledger => ledger.addMember('alpha', 'worker', 'worker'));
-  assert.equal(fx.ledger.receipt('alpha', 'coordinator', 'same'), null);
-  fx.ledger.saveReceipt('alpha', 'coordinator', 'same', 'dispatch-one', { taskId: 'worker', status: 'created' });
-  fx.ledger.saveReceipt('alpha', 'coordinator', 'same', 'dispatch-one', { status: 'created', taskId: 'worker' });
-  fx.ledger.saveReceipt('alpha', 'worker', 'same', 'report-one', null);
-  fx.ledger.saveReceipt('beta', 'beta-coordinator', 'same', 'dispatch-two', ['another-task']);
+  fx.addWorker('alpha', 'worker');
+  assert.equal(fx.projects.receipt('alpha', 'coordinator', 'same'), null);
+  fx.projects.saveReceipt('alpha', 'coordinator', 'same', 'dispatch-one', { taskId: 'worker', status: 'created' });
+  fx.projects.saveReceipt('alpha', 'coordinator', 'same', 'dispatch-one', { status: 'created', taskId: 'worker' });
+  fx.projects.saveReceipt('alpha', 'worker', 'same', 'report-one', null);
+  fx.projects.saveReceipt('beta', 'beta-coordinator', 'same', 'dispatch-two', ['another-task']);
   fx.restart();
-  assert.deepEqual(fx.ledger.receipt('alpha', 'coordinator', 'same'),
-    { fingerprint: 'dispatch-one', value: { taskId: 'worker', status: 'created' } });
-  assert.deepEqual(fx.ledger.receipt('alpha', 'worker', 'same'), { fingerprint: 'report-one', value: null });
-  assert.deepEqual(fx.ledger.receipt('beta', 'beta-coordinator', 'same'), { fingerprint: 'dispatch-two', value: ['another-task'] });
-  assert.throws(() => fx.ledger.saveReceipt('alpha', 'coordinator', 'same', 'different', {}));
-  assert.throws(() => fx.ledger.saveReceipt('alpha', 'coordinator', 'same', 'dispatch-one', { taskId: 'different' }));
-  assert.throws(() => fx.ledger.receipt('beta', 'coordinator', 'same'));
-  assert.throws(() => fx.ledger.saveReceipt('alpha', 'outsider', 'same', 'f', {}));
-  for (const value of [undefined, NaN, Infinity, BigInt(1), () => 1, { nested: undefined }])
-    assert.throws(() => fx.ledger.saveReceipt('alpha', 'coordinator', 'invalid', 'f', value));
-  assert.equal(fx.ledger.receipt('alpha', 'coordinator', 'invalid'), null);
+  assert.deepEqual(fx.projects.receipt('alpha', 'coordinator', 'same'),
+    { fingerprint: 'dispatch-one', status: 'committed', value: { taskId: 'worker', status: 'created' } });
+  assert.deepEqual(fx.projects.receipt('alpha', 'worker', 'same'), { fingerprint: 'report-one', status: 'committed', value: null });
+  assert.deepEqual(fx.projects.receipt('beta', 'beta-coordinator', 'same'), { fingerprint: 'dispatch-two', status: 'committed', value: ['another-task'] });
+  assert.throws(() => fx.projects.saveReceipt('alpha', 'coordinator', 'same', 'different', {}));
+  assert.throws(() => fx.projects.saveReceipt('alpha', 'coordinator', 'same', 'dispatch-one', { taskId: 'different' }));
+  assert.throws(() => fx.projects.receipt('beta', 'coordinator', 'same'));
+  assert.throws(() => fx.projects.saveReceipt('alpha', 'outsider', 'same', 'f', {}));
 });
 
-test('metadata tuple keys cannot collide when task or request identifiers contain delimiters', t => {
+test('relational receipt composite primary key cannot collide on identifiers containing delimiters', t => {
   const fx = fixture(t); fx.create();
-  fx.write(ledger => ledger.addMember('alpha', 'worker:one', 'worker'));
-  fx.write(ledger => ledger.addMember('alpha', 'worker', 'worker'));
-  fx.ledger.saveReceipt('alpha', 'worker:one', 'two', 'f1', 'first');
-  fx.ledger.saveReceipt('alpha', 'worker', 'one:two', 'f2', 'second');
-  assert.equal(fx.ledger.receipt('alpha', 'worker:one', 'two')?.value, 'first');
-  assert.equal(fx.ledger.receipt('alpha', 'worker', 'one:two')?.value, 'second');
+  fx.addWorker('alpha', 'worker:one');
+  fx.addWorker('alpha', 'worker');
+  fx.projects.saveReceipt('alpha', 'worker:one', 'two', 'f1', 'first');
+  fx.projects.saveReceipt('alpha', 'worker', 'one:two', 'f2', 'second');
+  assert.equal(fx.projects.receipt('alpha', 'worker:one', 'two')?.value, 'first');
+  assert.equal(fx.projects.receipt('alpha', 'worker', 'one:two')?.value, 'second');
 });
 
 test('record CAS rejects stale writers and idempotent retries preserve immutable history', t => {
   const fx = fixture(t); fx.create();
-  fx.write(ledger => ledger.addMember('alpha', 'worker', 'worker'));
+  fx.addWorker('alpha', 'worker');
   const original = { requestId: 'decision-1', key: 'format', text: 'CSV.', expectedVersion: 0, authorTaskId: 'coordinator' };
-  const first = fx.write(ledger => ledger.record('alpha', original));
+  const first = fx.write(() => fx.projects.record('alpha', original));
   assert.equal(first.version, 1);
   assert.equal(first.records[0]?.text, 'CSV.');
   assert.ok((first.records[0]?.createdAt ?? 0) > 0);
-  assert.throws(() => fx.ledger.record('alpha', { ...original, requestId: 'stale', text: 'JSON.' }));
-  const second = fx.write(ledger => ledger.record('alpha', {
+  assert.throws(() => fx.projects.record('alpha', { ...original, requestId: 'stale', text: 'JSON.' }));
+  const second = fx.write(() => fx.projects.record('alpha', {
     requestId: 'decision-2', key: 'format', text: 'JSON.', expectedVersion: 1, authorTaskId: 'worker',
   }));
   assert.equal(second.version, 2);
   fx.restart();
-  assert.deepEqual(fx.ledger.record('alpha', original), second);
-  assert.equal(state(fx.ledger).records.length, 2);
-  assert.throws(() => fx.ledger.record('alpha', { ...original, key: 'other' }));
-  assert.throws(() => fx.ledger.record('alpha', { ...original, text: 'Changed.' }));
-  assert.throws(() => fx.ledger.record('alpha', { ...original, expectedVersion: 2 }));
-  assert.throws(() => fx.ledger.record('alpha', { ...original, requestId: 'outsider', expectedVersion: 2, authorTaskId: 'unknown' }));
-  assert.deepEqual(state(fx.ledger), second);
+  assert.deepEqual(fx.projects.record('alpha', original), second);
+  assert.equal(fx.state().records.length, 2);
+  assert.throws(() => fx.projects.record('alpha', { ...original, key: 'other' }));
+  assert.throws(() => fx.projects.record('alpha', { ...original, text: 'Changed.' }));
+  assert.throws(() => fx.projects.record('alpha', { ...original, expectedVersion: 2 }));
+  assert.throws(() => fx.projects.record('alpha', { ...original, requestId: 'outsider', expectedVersion: 2, authorTaskId: 'unknown' }));
+  assert.deepEqual(fx.state(), second);
 });
 
 test('record request IDs are scoped to their author while the CAS version is project-wide', t => {
   const fx = fixture(t); fx.create();
-  fx.write(ledger => ledger.addMember('alpha', 'second-worker', 'worker'));
+  fx.addWorker('alpha', 'second-worker');
   const input = { requestId: 'shared', key: 'evidence', text: 'Author report.', expectedVersion: 0, authorTaskId: 'coordinator' };
-  fx.ledger.record('alpha', input);
-  const second = fx.ledger.record('alpha', { ...input, text: 'Worker result.', expectedVersion: 1, authorTaskId: 'second-worker' });
+  fx.projects.record('alpha', input);
+  const second = fx.projects.record('alpha', { ...input, text: 'Worker result.', expectedVersion: 1, authorTaskId: 'second-worker' });
   assert.deepEqual(second.records.map(record => [record.authorTaskId, record.version]), [['coordinator', 1], ['second-worker', 2]]);
 });
 
-test('save validates relational state invariants and forbids rewriting durable identities and history', t => {
+test('projectStateSchema validates structural invariants', t => {
   const fx = fixture(t); fx.create();
-  fx.ledger.issue('alpha', source()); fx.ledger.comment('alpha', comment());
-  fx.ledger.record('alpha', { requestId: 'r', key: 'decision', text: 'CSV.', expectedVersion: 0, authorTaskId: 'coordinator' });
-  const original = state(fx.ledger);
+  fx.projects.issue('alpha', source()); fx.projects.comment('alpha', comment());
+  fx.projects.record('alpha', { requestId: 'r', key: 'decision', text: 'CSV.', expectedVersion: 0, authorTaskId: 'coordinator' });
+  const original = fx.state();
   const invalid: unknown[] = [
-    { ...original, unknown: true }, { ...original, directory: '/moved' },
+    { ...original, unknown: true },
     { ...original, coordinatorTaskId: 'different' }, { ...original, members: [] },
     { ...original, members: [...original.members, ...original.members] },
     { ...original, members: [...original.members, { taskId: 'other', role: 'coordinator' }] },
-    { ...original, issues: [] }, { ...original, comments: [] },
     { ...original, issues: [source(), source({ id: 'duplicate' })] },
     { ...original, comments: [comment(), comment()] },
     { ...original, comments: [comment({ sourceId: 'missing' })] },
-    { ...original, records: [], version: 0 }, { ...original, version: 2 },
-    { ...original, records: original.records.map(record => ({ ...record, text: 'Changed.' })) },
+    { ...original, version: 2 },
     { ...original, records: original.records.map(record => ({ ...record, authorTaskId: 'outsider' })) },
     { ...original, records: original.records.map(record => ({ ...record, version: 2 })) },
   ];
   for (const input of invalid) {
-    assert.throws(() => fx.write(ledger => ledger.save(projectStateSchema.parse(input))));
-    assert.deepEqual(state(fx.ledger), original);
+    assert.equal(projectStateSchema.safeParse(input).success, false);
   }
-  fx.write(ledger => ledger.save({ ...original, name: 'New display name' }));
-  assert.equal(state(fx.ledger).name, 'New display name');
-  assert.equal(fx.persisted().issueRevisions.length, 1);
-  assert.equal(fx.persisted().commentRevisions.length, 1);
 });
 
 test('caller transactions atomically roll back project membership, revisions, records and receipts', t => {
   const fx = fixture(t);
-  assert.throws(() => fx.write(ledger => { ledger.create(config(), 'coordinator'); throw new Error('Abort create'); }));
-  assert.equal(fx.ledger.project('alpha'), null);
-  assert.equal(fx.ledger.membership('coordinator'), null);
+  assert.throws(() => fx.write(() => { fx.create(); throw new Error('Abort create'); }));
+  assert.equal(fx.projects.project('alpha'), null);
+  assert.equal(fx.projects.membership('coordinator'), null);
   fx.create();
-  const original = state(fx.ledger);
-  assert.throws(() => fx.write(ledger => {
-    ledger.issue('alpha', source()); ledger.comment('alpha', comment());
-    ledger.addMember('alpha', 'worker', 'worker', 'issue-1');
-    ledger.record('alpha', { requestId: 'r', key: 'decision', text: 'CSV.', expectedVersion: 0, authorTaskId: 'coordinator' });
-    ledger.saveReceipt('alpha', 'coordinator', 'dispatch', 'f', { taskId: 'worker' });
+  const original = fx.state();
+  assert.throws(() => fx.write(() => {
+    fx.projects.issue('alpha', source()); fx.projects.comment('alpha', comment());
+    fx.addWorker('alpha', 'worker', 'issue-1');
+    fx.projects.record('alpha', { requestId: 'r', key: 'decision', text: 'CSV.', expectedVersion: 0, authorTaskId: 'coordinator' });
+    fx.projects.saveReceipt('alpha', 'coordinator', 'dispatch', 'f', { taskId: 'worker' });
     throw new Error('Abort dispatch');
   }));
-  assert.deepEqual(state(fx.ledger), original);
-  assert.equal(fx.ledger.membership('worker'), null);
-  assert.equal(fx.ledger.receipt('alpha', 'coordinator', 'dispatch'), null);
-  assert.equal(fx.persisted().issueRevisions.length, 0);
-  assert.equal(fx.persisted().commentRevisions.length, 0);
-  fx.write(ledger => ledger.addMember('alpha', 'worker', 'worker'));
-  assert.deepEqual(fx.ledger.membership('worker'), { projectId: 'alpha', role: 'worker' });
+  assert.deepEqual(fx.state(), original);
+  assert.equal(fx.projects.membership('worker'), null);
+  assert.equal(fx.projects.receipt('alpha', 'coordinator', 'dispatch'), null);
+  assert.equal(fx.projects.revisions('alpha', 'issue').length, 0);
+  assert.equal(fx.projects.revisions('alpha', 'comment').length, 0);
+  fx.addWorker('alpha', 'worker');
+  assert.deepEqual(fx.projects.membership('worker'), { projectId: 'alpha', role: 'worker' });
 });
 
-test('reads and returned snapshots do not alias persisted state and malformed persisted data fails validation', t => {
-  const fx = fixture(t); fx.create(); fx.ledger.issue('alpha', source());
-  const snapshot = state(fx.ledger);
+test('reads and returned snapshots do not alias persisted state', t => {
+  const fx = fixture(t); fx.create(); fx.projects.issue('alpha', source());
+  const snapshot = fx.state();
   snapshot.members.push({ taskId: 'invented', role: 'worker' });
   snapshot.issues[0]?.labels.push('unexpected');
-  assert.equal(fx.ledger.membership('invented'), null);
-  assert.deepEqual(state(fx.ledger).issues, [source()]);
-  const key = `project:${JSON.stringify(['state', 'alpha'])}`;
-  const payload = fx.store.meta(key);
-  fx.store.setMeta(key, JSON.stringify({ state: { ...state(fx.ledger), version: 9 }, issueRevisions: [], commentRevisions: [] }));
-  assert.throws(() => fx.ledger.project('alpha'));
-  assert.ok(payload); fx.store.setMeta(key, payload);
-  fx.store.setMeta(`project:${JSON.stringify(['member', 'coordinator'])}`, JSON.stringify({ projectId: 'alpha', role: 'worker' }));
-  assert.throws(() => fx.ledger.membership('coordinator'));
+  assert.equal(fx.projects.membership('invented'), null);
+  assert.deepEqual(fx.state().issues, [source()]);
 });
 
-test('persisted revision history must retain its source identity and agree with the current snapshot', t => {
-  const fx = fixture(t); fx.create();
-  const issueEvent = fx.ledger.issue('alpha', source()).eventId;
-  const commentEvent = fx.ledger.comment('alpha', comment()).eventId;
-  const key = `project:${JSON.stringify(['state', 'alpha'])}`;
-  const original = fx.store.meta(key);
-  assert.ok(original);
-  const issueRevision = { eventId: issueEvent, source: source() };
-  const commentRevision = { eventId: commentEvent, comment: comment() };
-  const current = state(fx.ledger);
-  const variants = [
-    { issueRevisions: [], commentRevisions: [commentRevision] },
-    { issueRevisions: [issueRevision], commentRevisions: [] },
-    { issueRevisions: [{ ...issueRevision, source: source({ body: 'Forged body.' }) }], commentRevisions: [commentRevision] },
-    { issueRevisions: [{ ...issueRevision, source: source({ id: 'missing' }) }], commentRevisions: [commentRevision] },
-    { issueRevisions: [issueRevision], commentRevisions: [{ ...commentRevision, comment: comment({ author: 'forged-author' }) }] },
-    { issueRevisions: [issueRevision], commentRevisions: [{ ...commentRevision, comment: comment({ body: 'Forged comment.' }) }] },
-    { issueRevisions: [issueRevision, { ...issueRevision, eventId: 'duplicate-content' }], commentRevisions: [commentRevision] },
-    { issueRevisions: [issueRevision], commentRevisions: [{ ...commentRevision, eventId: issueEvent }] },
-  ];
-  for (const history of variants) {
-    fx.store.setMeta(key, JSON.stringify({ state: current, ...history }));
-    assert.throws(() => fx.ledger.project('alpha'));
-  }
-  fx.store.setMeta(key, original);
-  assert.deepEqual(state(fx.ledger), current);
-});
-
-test('an open reader observes committed project changes and rejects corruption after a valid read', t => {
-  const fx = fixture(t); fx.create(); fx.ledger.issue('alpha', source());
-  const reader = new Store(fx.directory, { readOnly: true });
+test('an open reader observes committed project changes and rejects uncommitted rollbacks', t => {
+  const fx = fixture(t); fx.create(); fx.projects.issue('alpha', source());
+  const reader = new ControlPlaneStore(fx.directory, { readOnly: true });
   t.after(() => reader.close());
-  const ledger = new ProjectLedger(reader);
-  assert.equal(state(ledger).name, 'alpha');
-  fx.write(writer => writer.save({ ...state(writer), name: 'Renamed project' }));
-  assert.equal(state(ledger).name, 'Renamed project');
-  assert.throws(() => fx.write(writer => {
-    writer.save({ ...state(writer), name: 'Uncommitted rename' });
-    assert.equal(state(writer).name, 'Uncommitted rename');
-    assert.equal(state(ledger).name, 'Renamed project');
+  assert.equal(reader.projects.project('alpha')?.name, 'alpha');
+  fx.store.db.prepare('UPDATE projects SET name = ? WHERE id = ?').run('Renamed project', 'alpha');
+  assert.equal(reader.projects.project('alpha')?.name, 'Renamed project');
+  assert.throws(() => fx.write(() => {
+    fx.store.db.prepare('UPDATE projects SET name = ? WHERE id = ?').run('Uncommitted rename', 'alpha');
+    assert.equal(fx.state().name, 'Uncommitted rename');
+    assert.equal(reader.projects.project('alpha')?.name, 'Renamed project');
     throw new Error('Abort rename');
   }));
-  assert.equal(state(fx.ledger).name, 'Renamed project');
-  assert.equal(state(ledger).name, 'Renamed project');
-  const key = 'project:["state","alpha"]';
-  const payload = fx.store.meta(key); assert.ok(payload);
-  fx.store.setMeta(key, JSON.stringify({ ...fx.persisted(), issueRevisions: [] }));
-  assert.throws(() => ledger.project('alpha'));
-  fx.store.setMeta(key, payload);
-  assert.equal(state(ledger).name, 'Renamed project');
-});
-
-test('a rolled-back cached document cannot leak into the next transaction', t => {
-  const fx = fixture(t); fx.create();
-  assert.throws(() => fx.write(ledger => {
-    ledger.save({ ...state(ledger), name: 'Rolled back' });
-    assert.equal(state(ledger).name, 'Rolled back');
-    throw new Error('Abort');
-  }), /Abort/);
-  fx.write(ledger => {
-    assert.equal(state(ledger).name, 'alpha');
-    ledger.save({ ...state(ledger), name: 'Committed next' });
-  });
-  assert.equal(state(fx.ledger).name, 'Committed next');
-});
-
-test('a warm writer sees external replacement, deletion and corruption, including a write during save', t => {
-  const fx = fixture(t); fx.create();
-  const external = new DatabaseSync(join(fx.directory, 'tasks.sqlite'));
-  t.after(() => external.close());
-  const key = 'project:["state","alpha"]';
-  const original = fx.store.meta(key); assert.ok(original);
-  const replace = (payload: string) => external.prepare('INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, payload);
-  assert.equal(state(fx.ledger).name, 'alpha');
-  const changed = JSON.stringify({ ...JSON.parse(original), state: { ...state(fx.ledger), name: 'External replacement' } });
-  replace(changed); assert.equal(state(fx.ledger).name, 'External replacement');
-  external.prepare('DELETE FROM meta WHERE key=?').run(key); assert.equal(fx.ledger.project('alpha'), null);
-  replace('{'); assert.throws(() => fx.ledger.project('alpha'));
-  replace(original); assert.equal(state(fx.ledger).name, 'alpha');
-  fx.store.deleteMeta(key); assert.equal(fx.ledger.project('alpha'), null);
-  fx.store.setMeta(key, original); assert.equal(state(fx.ledger).name, 'alpha');
-  const setMeta = fx.store.setMeta.bind(fx.store);
-  fx.store.setMeta = (name, payload) => { setMeta(name, payload); if (name === key) replace(changed); };
-  fx.ledger.save({ ...state(fx.ledger), name: 'Local save' });
-  assert.equal(state(fx.ledger).name, 'External replacement');
-});
-
-test('an external commit during a payload read is visible on the next cached lookup', t => {
-  const fx = fixture(t); fx.create();
-  const external = new DatabaseSync(join(fx.directory, 'tasks.sqlite'));
-  t.after(() => external.close());
-  const key = 'project:["state","alpha"]', read = fx.store.meta.bind(fx.store);
-  let changed = false;
-  fx.store.meta = name => {
-    const payload = read(name);
-    if (name === key && payload && !changed) {
-      changed = true;
-      const document = JSON.parse(payload); document.state.name = 'Committed during read';
-      external.prepare('UPDATE meta SET value=? WHERE key=?').run(JSON.stringify(document), key);
-    }
-    return payload;
-  };
-  const reader = new ProjectLedger(fx.store);
-  assert.equal(state(reader).name, 'alpha');
-  assert.equal(state(reader).name, 'Committed during read');
+  assert.equal(fx.state().name, 'Renamed project');
+  assert.equal(reader.projects.project('alpha')?.name, 'Renamed project');
 });
 
 test('routing snapshots contain only independent project identity and ownership facts', t => {
   const fx = fixture(t);
-  assert.equal(fx.ledger.routing('alpha'), null);
+  assert.equal(fx.projects.routing('alpha'), null);
   fx.create();
-  fx.write(ledger => {
-    ledger.issue('alpha', source());
-    ledger.comment('alpha', comment());
-    ledger.addMember('alpha', 'worker', 'worker', 'issue-1');
-    ledger.record('alpha', { requestId: 'record', key: 'decision', text: 'Preserve history.', expectedVersion: 0, authorTaskId: 'coordinator' });
+  fx.write(() => {
+    fx.projects.issue('alpha', source());
+    fx.projects.comment('alpha', comment());
+    fx.addWorker('alpha', 'worker', 'issue-1');
+    fx.projects.record('alpha', { requestId: 'record', key: 'decision', text: 'Preserve history.', expectedVersion: 0, authorTaskId: 'coordinator' });
   });
-  const full = state(fx.ledger);
-  const expected = { id: 'alpha', directory: '/projects/alpha', coordinatorTaskId: 'coordinator',
+  const full = fx.state();
+  const expected = {
+    id: 'alpha', directory: '/projects/alpha', coordinatorTaskId: 'coordinator',
     issues: [{ id: 'issue-1', repository: 'owner/frontend', number: 1 }],
-    members: [{ taskId: 'coordinator', role: 'coordinator' }, { taskId: 'worker', role: 'worker', issueId: 'issue-1' }] };
-  const snapshot = fx.ledger.routing('alpha'); assert.ok(snapshot);
+    members: [{ taskId: 'coordinator', role: 'coordinator' }, { taskId: 'worker', role: 'worker', issueId: 'issue-1' }],
+  };
+  const snapshot = fx.projects.routing('alpha'); assert.ok(snapshot);
   assert.deepEqual(snapshot, expected);
   snapshot.id = 'changed'; snapshot.directory = '/changed'; snapshot.coordinatorTaskId = 'changed';
-  const issue = snapshot.issues[0]; assert.ok(issue); issue.id = 'changed'; issue.repository = 'other/repo'; issue.number = 7;
+  const issueItem = snapshot.issues[0]; assert.ok(issueItem); issueItem.id = 'changed'; issueItem.repository = 'other/repo'; issueItem.number = 7;
   const member = snapshot.members[1]; assert.ok(member); member.taskId = 'changed'; member.role = 'coordinator'; member.issueId = 'changed';
   snapshot.issues.splice(0); snapshot.members.push({ taskId: 'invented', role: 'worker' });
-  assert.deepEqual(fx.ledger.routing('alpha'), expected);
-  assert.deepEqual(state(fx.ledger), full);
-  const clone = t.mock.method(globalThis, 'structuredClone');
-  for (let i = 0; i < 5; i++) assert.deepEqual(fx.ledger.routing('alpha'), expected);
-  assert.equal(clone.mock.callCount(), 0);
+  assert.deepEqual(fx.projects.routing('alpha'), expected);
+  assert.deepEqual(fx.state(), full);
 });
 
-test('routing snapshots observe local commits and discard observed rolled-back routes', t => {
+test('routing snapshots observe local commits, rollbacks and external updates', t => {
   const fx = fixture(t); fx.create();
-  const original = fx.ledger.routing('alpha'); assert.ok(original);
-  fx.write(ledger => ledger.issue('alpha', source()));
-  const committed = fx.ledger.routing('alpha'); assert.ok(committed);
+  const original = fx.projects.routing('alpha'); assert.ok(original);
+  fx.write(() => fx.projects.issue('alpha', source()));
+  const committed = fx.projects.routing('alpha'); assert.ok(committed);
   assert.equal(committed.issues.length, 1);
   assert.equal(original.issues.length, 0);
-  assert.throws(() => fx.write(ledger => {
-    ledger.issue('alpha', source({ id: 'issue-2', number: 2 }));
-    ledger.addMember('alpha', 'temporary', 'worker', 'issue-2');
-    assert.equal(ledger.routing('alpha')?.issues.length, 2);
-    assert.equal(ledger.routing('alpha')?.members.length, 2);
+  assert.throws(() => fx.write(() => {
+    fx.projects.issue('alpha', source({ id: 'issue-2', number: 2 }));
+    fx.addWorker('alpha', 'temporary', 'issue-2');
+    assert.equal(fx.projects.routing('alpha')?.issues.length, 2);
+    assert.equal(fx.projects.routing('alpha')?.members.length, 2);
     throw new Error('Abort routes');
   }), /Abort routes/);
-  assert.deepEqual(fx.ledger.routing('alpha'), committed);
-  fx.write(ledger => ledger.addMember('alpha', 'worker', 'worker', 'issue-1'));
-  assert.equal(fx.ledger.routing('alpha')?.members.length, 2);
-  assert.equal(committed.members.length, 1);
-});
-
-test('routing snapshots observe external replacement and deletion and reject changed corrupt data', t => {
-  const fx = fixture(t); fx.create();
-  const key = 'project:["state","alpha"]';
-  const original = fx.store.meta(key); assert.ok(original);
-  const before = fx.ledger.routing('alpha'); assert.ok(before);
-  fx.write(ledger => ledger.issue('alpha', source()));
-  const replacement = fx.store.meta(key); assert.ok(replacement);
-  const expected = fx.ledger.routing('alpha'); assert.ok(expected);
-  fx.store.setMeta(key, original);
-  assert.deepEqual(fx.ledger.routing('alpha'), before);
+  assert.deepEqual(fx.projects.routing('alpha'), committed);
+  fx.addWorker('alpha', 'worker', 'issue-1');
+  assert.equal(fx.projects.routing('alpha')?.members.length, 2);
   const external = new DatabaseSync(join(fx.directory, 'tasks.sqlite'));
   t.after(() => external.close());
-  const replace = (payload: string) => external.prepare('INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, payload);
-  replace(replacement); assert.deepEqual(fx.ledger.routing('alpha'), expected);
-  external.prepare('DELETE FROM meta WHERE key=?').run(key); assert.equal(fx.ledger.routing('alpha'), null);
-  replace('{'); assert.throws(() => fx.ledger.routing('alpha'));
-  replace(JSON.stringify({ ...JSON.parse(original), state: { ...JSON.parse(original).state, directory: 42 } }));
-  assert.throws(() => fx.ledger.routing('alpha'));
-  replace(original); assert.deepEqual(fx.ledger.routing('alpha'), before);
-  fx.store.deleteMeta(key); assert.equal(fx.ledger.routing('alpha'), null);
-  fx.store.setMeta(key, replacement); assert.deepEqual(fx.ledger.routing('alpha'), expected);
+  external.prepare("UPDATE projects SET canonical_directory = '/external/alpha' WHERE id = 'alpha'").run();
+  assert.equal(fx.projects.routing('alpha')?.directory, '/external/alpha');
 });

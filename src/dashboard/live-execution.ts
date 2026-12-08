@@ -1,11 +1,11 @@
 import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { executionKey, type ExecutionEvent, type VisibleExecution } from '../execution-events.js';
 import type { ExecutionHistoryPort } from '../ports.js';
-import type { Store } from '../store.js';
+import type { ControlPlaneStore } from '../storage/index.js';
 
 export interface ExecutionReadOptions {
   backend?: string;
-  store?: Store;
+  store?: ControlPlaneStore;
   includeArchived?: boolean;
 }
 export interface ExecutionObservation {
@@ -31,8 +31,8 @@ export class LiveExecution {
   private readonly items = new Map<string, LiveItem>();
   private readonly changes: ExecutionChange[] = [];
   private readonly listeners = new Set<(change: ExecutionChange | { cursor: string; event: null }) => void>();
-  constructor(private readonly history?: ExecutionHistoryPort, private readonly capacity = 4096, private store?: Store) {}
-  setStore(store?: Store): void { this.store = store; }
+  constructor(private readonly history?: ExecutionHistoryPort, private readonly capacity = 4096, private store?: ControlPlaneStore) {}
+  setStore(store?: ControlPlaneStore): void { this.store = store; }
   get cursor(): string { return `${this.epoch}:${this.sequence}`; }
   private notify(change: ExecutionChange | { cursor: string; event: null }): void {
     for (const listener of this.listeners) {
@@ -89,10 +89,10 @@ export class LiveExecution {
   current(taskId: string, threadId?: string | null): VisibleExecution[] {
     return [...this.items.values()].flatMap(item => item.kind === 'snapshot' && item.event.taskId === taskId && (threadId === undefined || item.event.threadId === threadId) ? [item.event] : []);
   }
-  latestPublished(taskId: string, threadId: string | null, store?: Store): VisibleExecution | null {
+  latestPublished(taskId: string, threadId: string | null, store?: ControlPlaneStore): VisibleExecution | null {
     const live = this.changes.findLast(change => change.event.taskId === taskId && change.event.threadId === threadId)?.event;
     if (live) return live;
-    const persisted = (store ?? this.store)?.latestExecutionEvent(taskId, threadId) ?? null;
+    const persisted = (store ?? this.store)?.actors.latestExecutionEvent(taskId, threadId) ?? null;
     return persisted ? normalizeProjected(persisted) : null;
   }
   revision(taskId: string, threadId?: string | null): number {
@@ -103,9 +103,9 @@ export class LiveExecution {
     let entries: VisibleExecution[] = [], history: ExecutionObservation['history'];
     const projectionStore = options?.store ?? this.store;
     try {
-      const useProjection = Boolean(projectionStore && (projectionStore.hasExecutionEvents(taskId, threadId) || options?.backend === 'agy'));
+      const useProjection = Boolean(projectionStore && (projectionStore.actors.hasExecutionEvents(taskId, threadId) || options?.backend === 'agy'));
       if (useProjection && projectionStore) {
-        entries = projectionStore.readExecutionEvents(taskId, { threadId })
+        entries = projectionStore.actors.readExecutionEvents(taskId, { threadId })
           .map(event => ({ ...normalizeProjected(event), taskId, seq: startedAtSequence }));
         history = { kind: 'available' };
       } else {
@@ -165,7 +165,7 @@ export class LiveExecution {
     let archived: VisibleExecution[] = [];
     if (options?.includeArchived && projectionStore) {
       try {
-        archived = projectionStore.readExecutionEvents(taskId)
+        archived = projectionStore.actors.readExecutionEvents(taskId)
           .filter(event => event.threadId !== threadId)
           .map(normalizeProjected);
       } catch {}

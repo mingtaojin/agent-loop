@@ -1,0 +1,86 @@
+import { ControlPlaneDatabase, diagnosticRetentionLimit, REQUIRED_V4_TABLES, SCHEMA_VERSION, type DiagnosticEntry, type RuntimeHeartbeat } from './database.js';
+import { ActorRepository, executionEventRetentionLimit, type ArchivedThreadRecord, type BackfillFailureState, type BackfillState, type CreateCoordinatorInput, type CreateWorkerInput, type DurableOperation, type SavedMigrationRecord } from './actor-repo.js';
+import { MailboxRepository, type DownloadedAttachmentRecord, type Inbox, type InboxFilter, type MailboxOrigin, type MailboxStatus } from './mailbox-repo.js';
+import { OutboxRepository, type ApprovalActionRow, type GroupDelivery, type Outbox, type OutboxKind, type OutboxStatus, type WorkerDelivery } from './outbox-repo.js';
+import { ProjectRepository, type ActionReceipt } from './project-repo.js';
+
+export {
+  ActorRepository,
+  ControlPlaneDatabase,
+  diagnosticRetentionLimit,
+  executionEventRetentionLimit,
+  MailboxRepository,
+  OutboxRepository,
+  ProjectRepository,
+  REQUIRED_V4_TABLES,
+  SCHEMA_VERSION,
+  type ActionReceipt,
+  type ApprovalActionRow,
+  type ArchivedThreadRecord,
+  type BackfillFailureState,
+  type BackfillState,
+  type CreateCoordinatorInput,
+  type CreateWorkerInput,
+  type DiagnosticEntry,
+  type DownloadedAttachmentRecord,
+  type DurableOperation,
+  type GroupDelivery,
+  type Inbox,
+  type InboxFilter,
+  type MailboxOrigin,
+  type MailboxStatus,
+  type Outbox,
+  type OutboxKind,
+  type OutboxStatus,
+  type RuntimeHeartbeat,
+  type SavedMigrationRecord,
+  type WorkerDelivery,
+};
+
+export class ControlPlaneStore {
+  readonly db: ControlPlaneDatabase;
+  readonly actors: ActorRepository;
+  readonly mailbox: MailboxRepository;
+  readonly outbox: OutboxRepository;
+  readonly projects: ProjectRepository;
+
+  constructor(readonly dataDir: string, options: { readOnly?: boolean } = {}) {
+    this.db = new ControlPlaneDatabase(dataDir, options);
+    this.actors = new ActorRepository(this.db);
+    this.mailbox = new MailboxRepository(this.db, this.actors);
+    this.outbox = new OutboxRepository(this.db);
+    this.projects = new ProjectRepository(this.db, this.actors);
+  }
+
+  isAvailable(): boolean {
+    return this.db.isAvailable();
+  }
+
+  transaction<T>(fn: () => T): T {
+    return this.db.transaction(fn);
+  }
+
+  dataVersion(): number {
+    return this.db.dataVersion();
+  }
+
+  saveHeartbeat(status: 'running' | 'stopped', intervalMs: number): void {
+    this.db.saveHeartbeat(status, intervalMs);
+  }
+
+  heartbeat(): RuntimeHeartbeat | null {
+    return this.db.heartbeat();
+  }
+
+  diagnostic(scope: string, message: string): void {
+    this.db.recordDiagnostic(scope, message);
+  }
+
+  diagnostics(): DiagnosticEntry[] {
+    return this.db.diagnostics();
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}

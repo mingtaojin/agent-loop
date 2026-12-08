@@ -1,20 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { z } from 'zod';
 import type { Config } from '../config.js';
 import type { IncomingMessage, Task } from '../domain.js';
 import type { FeishuPort, FeishuReconnectEvent } from '../ports.js';
-import type { Store } from '../store.js';
+import type { ControlPlaneStore } from '../storage/index.js';
 import type { GroupManager } from '../control/group-manager.js';
 import type { InterruptManager } from '../control/interrupt-manager.js';
 import type { ActorWakeup, RuntimeLifecycle } from '../control/lanes.js';
 import type { OutboxDispatcher } from '../control/outbox-dispatcher.js';
-
-const historyFailureSchema = z.object({
-  episodeId: z.string().min(1),
-  startedAt: z.number(),
-  failures: z.number().int().positive(),
-  recoveredCount: z.number().int().nonnegative(),
-});
 
 const historyNoticeAfterFailures = 2;
 const historyDelayedNotice = [
@@ -33,7 +25,7 @@ export class FeishuIngress {
 
   constructor(
     private readonly config: Config,
-    private readonly store: Store,
+    private readonly store: ControlPlaneStore,
     private readonly feishu: FeishuPort,
     private readonly groups: GroupManager,
     private readonly outbox: OutboxDispatcher,
@@ -56,7 +48,7 @@ export class FeishuIngress {
     if (this.lifecycle.isStopping()) throw new Error('Agent Loop is closing');
     if (message.senderId !== this.config.feishu.userOpenId) return;
     if (message.chatType === 'p2p') return;
-    const task = this.store.taskForChat(message.chatId);
+    const task = this.store.actors.taskForChat(message.chatId);
     if (!task || !this.receiveOwner(task, message)) return;
     if (this.lifecycle.isRunning() || !this.lifecycle.isStarted()) {
       await this.wakeup.advance(task.id);
@@ -64,13 +56,13 @@ export class FeishuIngress {
   }
 
   private receiveOwner(task: Task, message: IncomingMessage): boolean {
-    return this.store.receive(task.id, message, 'user');
+    return this.store.mailbox.receive(task.id, message, 'user');
   }
 
   async backfill(): Promise<void> {
     if (this.backfilling) return this.backfilling;
     const work = Promise.all(
-      this.store.tasks().filter(task => task.chatId).map(task => this.backfillTask(task)),
+      this.store.actors.tasks().filter(task => task.chatId).map(task => this.backfillTask(task)),
     ).then(() => undefined);
     this.backfilling = work;
     try { await work; } finally { if (this.backfilling === work) this.backfilling = null; }
@@ -78,24 +70,21 @@ export class FeishuIngress {
 
   private async backfillTask(task: Task): Promise<void> {
     if (!task.chatId) return;
-    const previous = Number(this.store.meta(`history:${task.id}`) ?? task.createdAt);
-    const failureKey = `history-failure:${task.id}`;
-    const rawFailure = this.store.meta(failureKey);
-    const failure = rawFailure ? historyFailureSchema.parse(JSON.parse(rawFailure)) : null;
+    const state = this.store.actors.backfillState(task.id, task.createdAt);
+    const failure = state.failure;
     let recovered = 0;
     try {
       const cursor = Date.now();
-      const since = Math.max(task.createdAt, previous - this.config.pollIntervalMs * 2);
+      const since = Math.max(task.createdAt, state.cursorMs - this.config.pollIntervalMs * 2);
       for (const message of await this.feishu.history({ chatId: task.chatId, since })) {
         if (message.senderId === this.config.feishu.userOpenId && this.receiveOwner(task, message)) recovered++;
       }
       this.store.transaction(() => {
-        this.store.setMeta(`history:${task.id}`, String(cursor));
+        this.store.actors.recordBackfillSuccess(task.id, cursor);
         if (!failure) return;
-        this.store.deleteMeta(failureKey);
         if (failure.failures >= historyNoticeAfterFailures) {
           this.outbox.notify(
-            this.store.task(task.id),
+            this.store.actors.task(task.id),
             historyRecoveredNotice(failure.recoveredCount + recovered),
             `history-recovered:${task.id}:${failure.episodeId}`,
           );
@@ -114,15 +103,15 @@ export class FeishuIngress {
         recoveredCount: (failure?.recoveredCount ?? 0) + recovered,
       };
       this.store.transaction(() => {
-        this.store.setMeta(failureKey, JSON.stringify(next));
+        this.store.actors.recordBackfillFailure(task.id, state.cursorMs, next);
         if (next.failures === historyNoticeAfterFailures) {
-          this.outbox.notify(this.store.task(task.id), historyDelayedNotice, `history-delayed:${task.id}:${next.episodeId}`);
+          this.outbox.notify(this.store.actors.task(task.id), historyDelayedNotice, `history-delayed:${task.id}:${next.episodeId}`);
         }
       });
     }
     if (recovered > 0) {
       await this.wakeup.advance(task.id);
-    } else if (this.store.hasOutputs(task.id, ['pending', 'sending', 'uncertain'])) {
+    } else if (this.store.outbox.hasOutputs(task.id, ['pending', 'sending', 'uncertain'])) {
       await this.wakeup.flush(task.id);
     }
   }

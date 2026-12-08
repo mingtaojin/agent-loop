@@ -112,7 +112,7 @@ async function bounded<T>(label: string, work: Promise<T>, until = deadline): Pr
 }
 function currentLoop(): ControlPlaneRuntime { assert.ok(loop); return loop; }
 function project() {
-  const state = currentLoop().projects.ledger.project(projectId);
+  const state = currentLoop().store.projects.project(projectId);
   assert.ok(state, 'The isolated project must exist');
   return state;
 }
@@ -244,7 +244,7 @@ class ObservedCodex extends CodexAppServer {
     inputReceipts.push({ method, threadId: input.threadId, turnId, inputIds: [input.deliveryId, ...input.additionalDeliveryIds ?? []], at: Date.now() });
     const progress = calls.find(call => call.request.call.tool === 'send_agent_message');
     if (!progress || !input.input.some(item => item.kind === 'text' && item.text.includes(marker))) return;
-    if (input.threadId !== currentLoop().store.task(project().coordinatorTaskId).threadId) return;
+    if (input.threadId !== currentLoop().store.actors.task(project().coordinatorTaskId).threadId) return;
     const delivery = { method, threadId: input.threadId, turnId, deliveryId: input.deliveryId, at: Date.now(),
       sender: progress.request, senderStillActive: this.isActiveTurn(progress.request) };
     deliveries.push(delivery);
@@ -412,9 +412,9 @@ If a later input explicitly identifies itself as a synthetic direct user questio
     await bounded('isolated Runtime tick', loop.tick());
     const state = project();
     assert.ok(state.members.length <= 2, 'No additional Worker may be created');
-    const coordinator = loop.store.task(coordinatorId);
+    const coordinator = loop.store.actors.task(coordinatorId);
     const workerMember = state.members.find(member => member.role === 'worker');
-    const worker = workerMember ? loop.store.task(workerMember.taskId) : undefined;
+    const worker = workerMember ? loop.store.actors.task(workerMember.taskId) : undefined;
     if (fakeFeishu) for (const [taskId, chatId] of fakeFeishu.groups) {
       if (!groups.some(group => group.chatId === chatId)) groups.push({ taskId, chatId, title: `${titlePrefix} fake` });
     }
@@ -464,7 +464,7 @@ If a later input explicitly identifies itself as a synthetic direct user questio
     assert.equal(sentProgress.callerChatId, null);
     const delivery = deliveries.find(item => item.senderStillActive); assert.ok(delivery, 'Coordinator must receive the marker while the sending Worker Turn is still active');
     assert.equal(delivery.sender.turnId, sentProgress.request.turnId);
-    const inbox = loop.store.inputs(coordinatorId).filter(input => input.provenance.kind === 'agent_message'
+    const inbox = loop.store.mailbox.inputs(coordinatorId).filter(input => input.provenance.kind === 'agent_message'
       && input.provenance.fromTaskId === worker.id && input.message.text.includes(marker));
     assert.equal(inbox.length, 1, 'Exactly one durable Worker message must exist');
     assert.equal(inbox[0]?.status, 'delivered');
@@ -485,10 +485,10 @@ If a later input explicitly identifies itself as a synthetic direct user questio
         && !!event.isFinalAnswer === (value === markers.final) && event.text.includes(value)),
         `Worker must emit ordinary assistant text containing ${value}`);
     }
-    const reminders = loop.store.reminders({ projectId, taskId: coordinatorId, offset: 0, limit: 100 });
+    const reminders = loop.store.mailbox.reminders({ projectId, taskId: coordinatorId, offset: 0, limit: 100 });
     assert.equal(reminders.total, 1);
     assert.equal(reminders.reminders[0]?.status, 'fired');
-    const reminderInputs = loop.store.inputs(coordinatorId).filter(input => input.provenance.kind === 'reminder');
+    const reminderInputs = loop.store.mailbox.inputs(coordinatorId).filter(input => input.provenance.kind === 'reminder');
     assert.equal(reminderInputs.length, 1);
     assert.equal(reminderInputs[0]?.status, 'delivered');
     const reminderDelivery = inputReceipts.find(item => item.inputIds.includes(reminderInputs[0]?.id ?? ''));
@@ -499,7 +499,7 @@ If a later input explicitly identifies itself as a synthetic direct user questio
     assert.equal(reminderAction.request.turnId, reminderDelivery.turnId);
     assert.equal(calls.filter(call => call.request.call.tool === 'project_action' && call.request.call.arguments.action === 'schedule_reminder').length, 1);
     assert.equal(calls.filter(call => call.request.call.tool === 'send_group_message' && call.request.call.arguments.requestId === 'probe-reminder-group').length, 1);
-    assert.ok(loop.store.input(coordinatorId, directInputId ?? '')?.status === 'delivered');
+    assert.ok(loop.store.mailbox.input(coordinatorId, directInputId ?? '')?.status === 'delivered');
     const allowedCommands = new Set([
       `cat ${join(directory, 'AGENTS.md')}`, `cat ${proofPath}`, `cat ${join(directory, 'AGENTS.md')} ${proofPath}`,
       'cat AGENTS.md', 'cat proof.txt', 'cat AGENTS.md proof.txt', `node ${waitPath}`, `node ${duePath}`, 'node wait.cjs', 'node due.cjs',
@@ -517,10 +517,10 @@ If a later input explicitly identifies itself as a synthetic direct user questio
         assert.equal(readback.filter(item => item.chatId === coordinator.chatId && item.body.includes(value)).length, 1, 'Explicit coordinator messages must appear exactly once');
       }
     }
-    const settled = { calls: calls.length, inputs: loop.store.inputs(coordinatorId).map(input => input.id) };
+    const settled = { calls: calls.length, inputs: loop.store.mailbox.inputs(coordinatorId).map(input => input.id) };
     for (let repeat = 0; repeat < 3; repeat++) await bounded('repeat due scan', loop.tick());
     assert.equal(calls.length, settled.calls, 'Repeated ticks must not redispatch or resend');
-    assert.deepEqual(loop.store.inputs(coordinatorId).map(input => input.id), settled.inputs, 'Repeated ticks must not create another reminder input');
+    assert.deepEqual(loop.store.mailbox.inputs(coordinatorId).map(input => input.id), settled.inputs, 'Repeated ticks must not create another reminder input');
     assert.deepEqual(await fixtureHash(), before, 'Fixture files must remain unchanged');
     assert.deepEqual(await fingerprint(), sourceAtStart, 'Acceptance source must not change during the run');
     proof = { coordinatorId, workerId: worker.id, coordinatorThreadId: coordinator.threadId, workerThreadId: worker.threadId,
@@ -542,8 +542,8 @@ try {
   note('acceptance_stopped', outcome);
 } finally {
   if (loop) {
-    runtime = { project: loop.projects.ledger.project(projectId), tasks: loop.tasks().map(task => ({ task,
-      inputs: loop?.store.inputs(task.id), outputs: loop?.store.outputs(task.id) })), diagnostics: loop.store.diagnostics() };
+    runtime = { project: loop.store.projects.project(projectId), tasks: loop.tasks().map(task => ({ task,
+      inputs: loop?.store.mailbox.inputs(task.id), outputs: loop?.store.outbox.outputs(task.id) })), diagnostics: loop.store.diagnostics() };
     try { database = readDatabase(); } catch (error) { cleanup.push({ resource: 'SQLite evidence', result: errorText(error) }); }
     try {
       for (const name of await readdir(join(dataDir, 'workspace-capabilities'))) {

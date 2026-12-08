@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { coordinatorProjectTools, workerProjectTools } from '../src/adapters/codex.js';
-import { coordinatorActionSchema, workerActionSchema, projectActionSchema } from '../src/project.js';
+import { coordinatorActionSchema, workerActionSchema, projectActionSchema } from '../src/tools.js';
 
 const baseline = {
   tools: 4,

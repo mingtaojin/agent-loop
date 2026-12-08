@@ -17,7 +17,7 @@ import { dashboardScript } from '../src/dashboard/page.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { configSchema } from '../src/config.js';
 import { CodexAppServer } from './helpers/codex.js';
-import { Store } from '../src/store.js';
+import { ControlPlaneStore } from '../src/storage/index.js';
 import { executionEventSchema, executionEvent } from '../src/execution-events.js';
 import { FeishuFake, GitHubFake } from './fakes.js';
 
@@ -95,7 +95,7 @@ test('group and dashboard titles share normalization while persisted dispatch pr
   const response = await fetch(dashboard.url + '/api/snapshot'); assert.equal(response.status, 200);
   const snapshot = await response.json();
   for (const { worker, input } of created) {
-    const task = loop.store.task(worker.id); assert.equal(task.source.kind, 'dispatch');
+    const task = loop.store.actors.task(worker.id); assert.equal(task.source.kind, 'dispatch');
     if (task.source.kind === 'dispatch') assert.equal(task.source.prompt, input.text);
     assert.equal(groupTitles.get(task.id), input.title.slice(0, 100));
     const projected = snapshot.tasks.find((item: { id: string }) => item.id === task.id); assert.ok(projected);
@@ -117,7 +117,7 @@ test('real adapter through transient feed to SSE streams partial text, tools and
   await restoreSurface(loop, message('one', 'First task')); await loop.tick();
   await restoreSurface(loop, message('two', '<img src=x onerror=alert(1)>')); await loop.tick();
   const [first, second] = loop.tasks().filter(task => task.source.kind === 'dispatch'); assert.ok(first?.threadId && first.chatId && second?.threadId);
-  assert.throws(() => new Store(root), /已有 Agent Loop/);
+  assert.throws(() => new ControlPlaneStore(root), /已有 Agent Loop/);
   const initial = await (await fetch(dashboard.url + '/api/snapshot')).json();
   assert.equal(initial.tasks.length, 3);
   const response = await fetch(dashboard.url + '/api/events?taskId=' + first.id + '&after=' + encodeURIComponent(initialCursor), { signal: abort.signal });
@@ -131,7 +131,7 @@ test('real adapter through transient feed to SSE streams partial text, tools and
   const before = loop.execution.current(first.id);
   assert.equal(before.some(event => event.kind === 'agent_message'), false);
   assert.equal(before.some(event => event.kind === 'turn_end'), false);
-  assert.equal(loop.store.task(first.id).status, 'running');
+  assert.equal(loop.store.actors.task(first.id).status, 'running');
   const resumeCursor = loop.execution.cursor;
   await restoreSurface(loop, message('finish', 'finish', first.chatId, 'group')); await loop.tick();
   const events = loop.execution.current(first.id);
@@ -149,7 +149,7 @@ test('real adapter through transient feed to SSE streams partial text, tools and
   assert.ok(resumedEvents.every(event => event.seq > cursor && event.taskId === first.id));
   assert.equal(resumedEvents.at(-1)?.kind, 'turn_end');
   assert.equal((await (await fetch(dashboard.url + '/api/tasks/' + first.id)).json()).outputs.some((row: { text: string }) => row.text === '正在检查运行状态，校验已完成。'), true);
-  assert.equal(loop.store.task(second.id).status, 'running');
+  assert.equal(loop.store.actors.task(second.id).status, 'running');
 });
 
 test('debug event projection excludes untrusted protocol configuration and private reasoning', () => {

@@ -1,4 +1,5 @@
 import { ExecutionFixture } from './execution-fixture.js';
+import { testExecution } from './test-config.js';
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
@@ -6,17 +7,41 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { taskSchema } from '../src/domain.js';
+import type { Task } from '../src/domain.js';
 import type { ExecutionEvent } from '../src/execution-events.js';
 import { startDashboard } from '../src/dashboard/server.js';
-import { Store, diagnosticRetentionLimit } from '../src/store.js';
+import { ControlPlaneStore, diagnosticRetentionLimit } from '../src/storage/index.js';
 
-function task(root: string) {
-  return taskSchema.parse({
-    id: 'task', sourceId: 'source', source: { kind: 'dispatch', projectId: 'app', prompt: 'Keep this user message', dispatchedAt: 1 }, contextDirectory: root,
-    status: 'idle', reason: null, skillPath: null, chatId: 'chat', threadId: 'thread', turnId: 'turn',
-    executionStatus: 'idle', lastHandledTurnId: null, requests: [], recovery: { attempts: 0, nextAttemptAt: null, lastError: null, interruptedTurnId: null, lastUserInputSeq: null }, createdAt: 1, updatedAt: 1,
+function seedTask(store: ControlPlaneStore, root: string, id = 'task', patch: Partial<Task> = {}): Task {
+  store.projects.ensureProjectRow({ id: 'app', name: 'App', directory: root, repositories: [], instructions: '' });
+  const coordinatorId = store.actors.coordinatorIdForProject('app') ?? store.actors.createCoordinator({
+    id: 'coord', projectId: 'app', sourceId: 'coord:source', prompt: 'Coordinate app', contextDirectory: root, skillPath: null, createdAt: 1,
+  }).id;
+  const worker = store.actors.createWorker({
+    id,
+    projectId: 'app',
+    sourceId: `${id}:source`,
+    prompt: 'Keep this user message',
+    dispatchedAt: 1,
+    dispatchRequestId: `req:${id}`,
+    dispatchedByActorId: coordinatorId,
+    contextDirectory: root,
+    skillPath: null,
+    execution: testExecution.worker,
+    createdAt: 1,
   });
+  const next: Task = {
+    ...worker,
+    status: 'idle',
+    executionStatus: 'idle',
+    chatId: id === 'task' ? 'chat' : `${id}-chat`,
+    threadId: id === 'task' ? 'thread' : `${id}-thread`,
+    threadBackend: 'codex',
+    turnId: 'turn',
+    ...patch,
+  };
+  store.actors.saveTask(next);
+  return next;
 }
 
 function event(kind: ExecutionEvent['kind'], text: string, createdAt = 10): ExecutionEvent {
@@ -25,73 +50,66 @@ function event(kind: ExecutionEvent['kind'], text: string, createdAt = 10): Exec
 
 test('thread event routing resolves only the task identity', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-dashboard-thread-lookup-'));
-  const source = new ExecutionFixture();
-  const store = new Store(root); const saved = task(root); store.saveTask(saved);
+  const store = new ControlPlaneStore(root); const saved = seedTask(store, root);
   t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
-  assert.equal(store.taskIdForThread(saved.threadId!), saved.id);
-  assert.equal(store.taskIdForThread('missing-thread'), null);
-  saved.threadId = 'new-thread'; store.saveTask(saved);
-  assert.equal(store.taskIdForThread('thread'), null);
-  assert.equal(store.taskIdForThread('new-thread'), saved.id);
-  assert.throws(() => store.transaction(() => { saved.threadId = 'rolled-back-thread'; store.saveTask(saved); throw new Error('rollback'); }));
-  assert.equal(store.taskIdForThread('new-thread'), saved.id);
-  assert.equal(store.taskIdForThread('rolled-back-thread'), null);
+  assert.equal(store.actors.taskIdForThread(saved.threadId!), saved.id);
+  assert.equal(store.actors.taskIdForThread('missing-thread'), null);
+  saved.threadId = 'new-thread'; store.actors.saveTask(saved);
+  assert.equal(store.actors.taskIdForThread('thread'), null);
+  assert.equal(store.actors.taskIdForThread('new-thread'), saved.id);
+  assert.throws(() => store.transaction(() => { saved.threadId = 'rolled-back-thread'; store.actors.saveTask(saved); throw new Error('rollback'); }));
+  assert.equal(store.actors.taskIdForThread('new-thread'), saved.id);
+  assert.equal(store.actors.taskIdForThread('rolled-back-thread'), null);
 });
 
 test('a rejected task save retains both existing thread routes', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-dashboard-thread-conflict-'));
-  const source = new ExecutionFixture();
-  const store = new Store(root); const saved = task(root);
+  const store = new ControlPlaneStore(root); const saved = seedTask(store, root);
   t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
-  store.saveTask(saved);
-  store.saveTask({ ...saved, id: 'other', sourceId: 'other-source', chatId: 'other-chat', threadId: 'other-thread' });
-  assert.throws(() => store.saveTask({ ...saved, threadId: 'other-thread' }), /UNIQUE constraint failed/);
-  assert.equal(store.task(saved.id).threadId, 'thread');
-  assert.equal(store.taskIdForThread('thread'), saved.id);
-  assert.equal(store.taskIdForThread('other-thread'), 'other');
+  seedTask(store, root, 'other');
+  assert.throws(() => store.actors.saveTask({ ...saved, threadId: 'other-thread' }), /UNIQUE constraint failed/);
+  assert.equal(store.actors.task(saved.id).threadId, 'thread');
+  assert.equal(store.actors.taskIdForThread('thread'), saved.id);
+  assert.equal(store.actors.taskIdForThread('other-thread'), 'other');
 });
 
 test('outbox status selection preserves insertion order and isolates tasks', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-dashboard-outbox-filter-'));
-  const source = new ExecutionFixture();
-  const store = new Store(root); const saved = task(root);
+  const store = new ControlPlaneStore(root); const saved = seedTask(store, root);
   t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
-  store.saveTask(saved);
-  store.saveTask({ ...saved, id: 'other', sourceId: 'other-source', chatId: 'other-chat', threadId: 'other-thread' });
+  seedTask(store, root, 'other');
   const ids = (['sent', 'pending', 'dropped', 'uncertain', 'sending'] as const).map(status => {
-    const id = store.enqueue(saved.id, status, status); store.markOutput(id, status); return id;
+    const id = store.outbox.enqueue(saved.id, status, status); store.outbox.markOutput(id, status); return id;
   });
-  store.enqueue('other', 'Other pending message', 'other');
-  assert.deepEqual(store.outputs(saved.id).map(row => row.id), ids);
-  assert.deepEqual(store.outputs(saved.id, ['sending', 'pending', 'uncertain']).map(row => row.id), [ids[1], ids[3], ids[4]]);
-  assert.deepEqual(store.outputs(saved.id, []), []);
-  assert.deepEqual(store.outputs(saved.id, ['sent']).map(row => row.text), ['sent']);
-  assert.equal(store.hasOutputs(saved.id, ['pending']), true);
-  assert.equal(store.hasOutputs(saved.id, []), false);
+  store.outbox.enqueue('other', 'Other pending message', 'other');
+  assert.deepEqual(store.outbox.outputs(saved.id).map(row => row.id), ids);
+  assert.deepEqual(store.outbox.outputs(saved.id, ['sending', 'pending', 'uncertain']).map(row => row.id), [ids[1], ids[3], ids[4]]);
+  assert.deepEqual(store.outbox.outputs(saved.id, []), []);
+  assert.deepEqual(store.outbox.outputs(saved.id, ['sent']).map(row => row.text), ['sent']);
+  assert.equal(store.outbox.hasOutputs(saved.id, ['pending']), true);
+  assert.equal(store.outbox.hasOutputs(saved.id, []), false);
 });
-
 
 test('diagnostics roll up duplicates and data_version invalidates the dashboard read model', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-dashboard-cache-'));
   const source = new ExecutionFixture();
-  const store = new Store(root); const saved = task(root); store.saveTask(saved);
+  const store = new ControlPlaneStore(root); const saved = seedTask(store, root);
   t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
   for (let index = 0; index < diagnosticRetentionLimit + 100; index++) store.diagnostic('scope', 'same failure');
   assert.equal(store.diagnostics().filter(item => item.scope === 'scope' && item.message === 'same failure').length, 1);
   const dashboard = await startDashboard({ execution: source.execution, dataDir: root, port: 0, host: '127.0.0.1' });
   t.after(async () => { await dashboard.close(); });
   const first = await (await fetch(dashboard.url + '/api/snapshot')).json();
-  saved.updatedAt = 2; saved.reason = 'changed'; store.saveTask(saved);
+  saved.updatedAt = 2; saved.reason = 'changed'; store.actors.saveTask(saved);
   const second = await (await fetch(dashboard.url + '/api/snapshot')).json();
-  assert.equal(first.tasks[0].reason, null); assert.equal(second.tasks[0].reason, 'changed');
+  assert.equal(first.tasks.find((item: { id: string }) => item.id === saved.id).reason, null);
+  assert.equal(second.tasks.find((item: { id: string }) => item.id === saved.id).reason, 'changed');
 });
-
-
 
 test('Dashboard v1 timeline exposes typed visible events and omits private tool output', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-dashboard-v1-timeline-'));
   const source = new ExecutionFixture();
-  const store = new Store(root); const saved = task(root); store.saveTask(saved);
+  const store = new ControlPlaneStore(root); const saved = seedTask(store, root);
   t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
   source.publish(saved.id, event('turn_start', 'inProgress', 10));
   source.publish(saved.id, { ...event('agent_message', 'Visible output', 11), label: '最终回答' });
@@ -107,7 +125,7 @@ test('Dashboard v1 timeline exposes typed visible events and omits private tool 
 test('Dashboard v1 API remains under the 500 ms interface budget with a retained event fixture', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-dashboard-v1-api-'));
   const source = new ExecutionFixture();
-  const store = new Store(root); const saved = task(root); store.saveTask(saved);
+  const store = new ControlPlaneStore(root); const saved = seedTask(store, root);
   for (let index = 0; index < 500; index++) source.publish(saved.id, event('turn_status', 'running', index + 1));
   const dashboard = await startDashboard({ execution: source.execution, dataDir: root, port: 0, host: '127.0.0.1' });
   t.after(async () => { await dashboard.close(); store.close(); await rm(root, { recursive: true, force: true }); });
@@ -127,17 +145,17 @@ test('Dashboard v1 API remains under the 500 ms interface budget with a retained
 
 test('in-memory live execution publish does not mutate sqlite while normalized event projections remain bounded', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-no-trace-'));
-  const store = new Store(root); store.saveTask(task(root));
+  const store = new ControlPlaneStore(root); seedTask(store, root);
   const source = new ExecutionFixture();
   const db = new DatabaseSync(join(root, 'tasks.sqlite'));
   t.after(async () => { db.close(); store.close(); await rm(root, { recursive: true, force: true }); });
   const version = db.prepare('PRAGMA data_version').get();
   source.publish('task', event('agent_message', 'TRACE_SENTINEL'));
   assert.deepEqual(db.prepare('PRAGMA data_version').get(), version);
-  assert.equal(store.readExecutionEvents('task').length, 0);
-  store.recordExecutionEvent('task', 'agy', event('agent_delta', 'DELTA_SKIPPED'));
-  store.recordExecutionEvent('task', 'agy', event('tool_output', 'PRIVATE_TOOL_OUTPUT'));
-  assert.equal(store.readExecutionEvents('task').length, 0);
+  assert.equal(store.actors.readExecutionEvents('task').length, 0);
+  store.actors.recordExecutionEvent('task', 'agy', event('agent_delta', 'DELTA_SKIPPED'));
+  store.actors.recordExecutionEvent('task', 'agy', event('tool_output', 'PRIVATE_TOOL_OUTPUT'));
+  assert.equal(store.actors.readExecutionEvents('task').length, 0);
   source.restart();
   assert.deepEqual(source.execution.current('task'), []);
   assert.equal((await source.execution.read('task', 'thread')).entries[0]?.text, 'TRACE_SENTINEL');

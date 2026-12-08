@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { projectActionSchema } from '../src/project.js';
+import { projectActionSchema } from '../src/tools.js';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -11,7 +11,7 @@ import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import type { ExecutionProfile } from '../src/execution.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
 import type { CodexPort } from '../src/ports.js';
-import { Store } from '../src/store.js';
+import { ControlPlaneStore } from '../src/storage/index.js';
 
 const workerA: ExecutionProfile = { backend: 'codex', model: 'worker-a', reasoningEffort: 'high' };
 const workerB: ExecutionProfile = { backend: 'codex', model: 'worker-b', reasoningEffort: 'medium' };
@@ -41,14 +41,14 @@ async function fixture(t: TestContext, profiles = [workerA, workerB]) {
   });
   const codex = new IdentityCodex();
   const ports = { github: new GitHubFake(), feishu: new FeishuFake(), codex };
-  let loop = new ControlPlaneRuntime(config, ports, new Store(root));
+  let loop = new ControlPlaneRuntime(config, ports, new ControlPlaneStore(root));
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
   await loop.collect(); await loop.tick();
-  const project = loop.projects.ledger.project('app');
+  const project = loop.store.projects.project('app');
   assert.ok(project);
-  const coordinatorTask = loop.store.task(project.coordinatorTaskId);
+  const coordinatorTask = loop.store.actors.task(project.coordinatorTaskId);
   return { root, config, get loop() { return loop; }, codex, coordinatorTask,
-    async restart() { await loop.close(); loop = new ControlPlaneRuntime(config, ports, new Store(root)); await loop.recover(); } };
+    async restart() { await loop.close(); loop = new ControlPlaneRuntime(config, ports, new ControlPlaneStore(root)); await loop.recover(); } };
 }
 
 async function dispatch(f: Awaited<ReturnType<typeof fixture>>, execution?: ExecutionProfile) {
@@ -56,7 +56,7 @@ async function dispatch(f: Awaited<ReturnType<typeof fixture>>, execution?: Exec
     prompt: 'Preserve the selected execution identity.', ...(execution ? { execution } : {}) };
   const result = await f.loop.projectAction(f.coordinatorTask.id, projectActionSchema.parse(action));
   await f.loop.tick();
-  return f.loop.store.task(z.object({ taskId: z.string() }).parse(result).taskId);
+  return f.loop.store.actors.task(z.object({ taskId: z.string() }).parse(result).taskId);
 }
 
 test('worker dispatch accepts only complete allowlisted execution profiles', async t => {
@@ -74,7 +74,7 @@ test('a saved Worker identity survives allowlist deletion and restart', async t 
   const created = f.codex.created.length;
   f.config.execution.worker = [workerA];
   await f.restart(); await f.loop.tick();
-  const restored = f.loop.store.task(worker.id);
+  const restored = f.loop.store.actors.task(worker.id);
   assert.deepEqual(restored.workerExecution?.profile, workerB);
   assert.equal(f.codex.created.length, created);
   const calls = f.codex.observations.filter(call => call.threadId === worker.threadId);
@@ -89,10 +89,10 @@ test('saved execution identity cannot be changed or deleted through task persist
   await assert.rejects(f.loop.projectAction(f.coordinatorTask.id, { action: 'dispatch', requestId: worker.workerExecution.source.kind === 'dispatch' ? worker.workerExecution.source.requestId : 'unexpected', prompt: 'Preserve the selected execution identity.', role: 'worker', execution: workerB }), /different content/);
   const changed = structuredClone(worker);
   changed.workerExecution!.profile = workerB;
-  assert.throws(() => f.loop.store.saveTask(changed), /immutable/);
+  assert.throws(() => f.loop.store.actors.saveTask(changed), /immutable/);
   delete changed.workerExecution;
-  assert.throws(() => f.loop.store.saveTask(changed), /immutable/);
-  assert.deepEqual(f.loop.store.task(worker.id).workerExecution, worker.workerExecution);
+  assert.throws(() => f.loop.store.actors.saveTask(changed), /immutable/);
+  assert.deepEqual(f.loop.store.actors.task(worker.id).workerExecution, worker.workerExecution);
 });
 
 test('missing explicit selection rejects even a one-entry allowlist', async t => {
@@ -111,7 +111,7 @@ test('saved Worker pair remains fixed across multiple turns, pause and explicit 
   assert.ok(worker.threadId);
   f.config.execution.worker = [workerA];
   await f.loop.projectAction(f.coordinatorTask.id, { action: 'open_group', requestId: 'open', taskId: worker.id });
-  const opened = f.loop.store.task(worker.id);
+  const opened = f.loop.store.actors.task(worker.id);
   assert.ok(opened.chatId);
   f.codex.complete(worker.threadId, null); await f.loop.tick();
   await f.loop.receive({ id: 'second-turn', chatId: opened.chatId, senderId: 'owner', chatType: 'group', text: 'Continue the same task.', attachments: [], createdAt: Date.now() });
@@ -119,7 +119,7 @@ test('saved Worker pair remains fixed across multiple turns, pause and explicit 
   await f.loop.control(worker.id, 'pause');
   await f.loop.migrateExecution({ taskId: worker.id, targetProfile: workerA, requestId: 'explicit-migrate-1', actor: 'operator:test' });
   await f.loop.control(worker.id, 'resume'); await f.loop.tick();
-  const migrated = f.loop.store.task(worker.id);
+  const migrated = f.loop.store.actors.task(worker.id);
   assert.notEqual(migrated.threadId, worker.threadId);
   assert.deepEqual(migrated.workerExecution?.profile, workerA);
   assert.equal(migrated.workerExecution?.source.kind, 'dispatch');
@@ -131,13 +131,13 @@ test('saved Worker pair remains fixed across multiple turns, pause and explicit 
 test('lost dispatch receipt retries preserve the accepted pair after it is removed from the allowlist', async t => {
   const f = await fixture(t);
   const action = { action: 'dispatch' as const, requestId: 'lost-receipt', prompt: 'Preserve accepted work.', role: 'worker' as const, execution: workerB };
-  t.mock.method(f.loop.projects.ledger, 'saveReceipt', () => { throw new Error('Receipt write failed after acceptance'); }, { times: 1 });
+  t.mock.method(f.loop.store.projects, 'saveReceipt', () => { throw new Error('Receipt write failed after acceptance'); }, { times: 1 });
   await assert.rejects(f.loop.projectAction(f.coordinatorTask.id, action), /Receipt write failed/);
-  const accepted = f.loop.tasks().find(task => f.loop.projects.ledger.membership(task.id)?.role === 'worker');
+  const accepted = f.loop.tasks().find(task => f.loop.store.projects.membership(task.id)?.role === 'worker');
   assert.ok(accepted);
   f.config.execution.worker = [workerA];
   await f.restart();
   assert.deepEqual(await f.loop.projectAction(f.coordinatorTask.id, action), { taskId: accepted.id });
-  assert.deepEqual(f.loop.store.task(accepted.id).workerExecution?.profile, workerB);
-  assert.equal(f.loop.tasks().filter(task => f.loop.projects.ledger.membership(task.id)?.role === 'worker').length, 1);
+  assert.deepEqual(f.loop.store.actors.task(accepted.id).workerExecution?.profile, workerB);
+  assert.equal(f.loop.tasks().filter(task => f.loop.store.projects.membership(task.id)?.role === 'worker').length, 1);
 });

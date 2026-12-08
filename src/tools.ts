@@ -1,31 +1,23 @@
 import { z } from 'zod';
-import { epochMillisecondsSchema } from './domain.js';
-import { businessLifecycleChangeSchema, businessSourceSelectorSchema, businessTaskIdSchema } from './business-task.js';
+import {
+  businessLifecycleChangeSchema,
+  businessSourceSelectorSchema,
+  businessTaskIdSchema,
+  epochMillisecondsSchema,
+  idSchema,
+  projectRoleSchema,
+  recordRequestSchema,
+  recordScopeSchema,
+  textSchema,
+  versionSchema,
+  type ProjectRole,
+  type RecordScope,
+} from './domain.js';
 import { executionProfileSchema } from './execution.js';
 
-export const idSchema = z.string().min(1).max(512)
-  .refine(value => value.trim().length > 0 && !/[\u0000-\u001f\u007f]/u.test(value), 'Invalid identifier');
-export const textSchema = z.string().max(131_072).refine(value => value.trim().length > 0, 'Text must not be blank');
-export const versionSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
-
-export const projectRoleSchema = z.enum(['coordinator', 'worker']);
-export type ProjectRole = z.infer<typeof projectRoleSchema>;
-
-export const recordScopeSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('project') }),
-  z.strictObject({ kind: z.literal('task'), taskId: idSchema }),
-  z.strictObject({ kind: z.literal('coordinator') }),
-]);
-export type RecordScope = z.infer<typeof recordScopeSchema>;
+export { idSchema, projectRoleSchema, recordRequestSchema, recordScopeSchema, textSchema, versionSchema, type ProjectRole, type RecordScope };
 
 const workerRecordScopeSchema = z.strictObject({ kind: z.literal('task'), taskId: idSchema });
-export const recordRequestSchema = z.strictObject({
-  requestId: idSchema,
-  key: idSchema,
-  text: textSchema,
-  expectedVersion: versionSchema,
-  scope: recordScopeSchema.optional(),
-});
 
 const statusSectionSchema = z.enum(['overview', 'issues', 'comments', 'records', 'tasks', 'messages', 'business_tasks']);
 const sharedActionSchemas = [

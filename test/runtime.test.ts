@@ -33,7 +33,7 @@ async function fixture(t: TestContext) {
   const message = (id: string, text: string, chatId = 'private', chatType: 'p2p' | 'group' = 'p2p'): IncomingMessage => ({
     id, text, chatId, chatType, senderId: 'owner', attachments: [], createdAt: Date.now(),
   });
-  const workers = () => loop.tasks().filter(task => loop.projects.ledger.membership(task.id)?.role === 'worker');
+  const workers = () => loop.tasks().filter(task => loop.store.projects.membership(task.id)?.role === 'worker');
   const task = () => { const value = workers()[0]; assert.ok(value); return value; };
   const starts = () => codex.starts.filter(start => workers().some(worker => worker.threadId === start.threadId));
   const created = () => codex.created.filter(input => input.instructions.includes('\nProject role: worker.'));
@@ -52,7 +52,7 @@ async function fixture(t: TestContext) {
       github.sources = [issue(1)];
       await loop.collect();
       await loop.tick();
-      const coordinator = loop.projects.ledger.project('runtime')!.coordinatorTaskId;
+      const coordinator = loop.store.projects.project('runtime')!.coordinatorTaskId;
       await loop.projectAction(coordinator, {
         action: 'dispatch', execution: testExecution.worker, requestId: 'test-issue-1', issueId: 'issue-1', role: 'worker', prompt: 'Investigate Issue 1.',
       });
@@ -81,19 +81,19 @@ function action(f: Awaited<ReturnType<typeof fixture>>, native: PendingRequest):
 
 test('retired project tool requests reject before old receipts, cards, inbox or ledger effects', async t => {
   const f = await fixture(t); await f.loop.projects.ensure();
-  const project = f.loop.projects.ledger.project('runtime'); assert.ok(project);
+  const project = f.loop.store.projects.project('runtime'); assert.ok(project);
   const caller = project.coordinatorTaskId;
   const old = { action: 'request_decision', requestId: 'old-decision', key: 'strategy', prompt: 'Choose.', options: ['A', 'B'] };
-  f.loop.projects.ledger.saveReceipt('runtime', caller, old.requestId, 'historical-fingerprint', { accepted: true, cardId: 'old-card' });
-  const before = { project: f.loop.projects.ledger.project('runtime'), cards: f.loop.store.feishuCards(), inputs: f.loop.store.inputs(caller), sent: f.feishu.sent.length };
+  f.loop.store.projects.saveReceipt('runtime', caller, old.requestId, 'historical-fingerprint', { accepted: true, cardId: 'old-card' });
+  const before = { project: f.loop.store.projects.project('runtime'), cards: f.loop.store.outbox.interruptCards(), inputs: f.loop.store.mailbox.inputs(caller), sent: f.feishu.sent.length };
   for (const requestId of ['new-decision', old.requestId]) {
     await assert.rejects(f.loop.projects.call(caller, { tool: 'project_action', arguments: { ...old, requestId } }), z.ZodError);
     await assert.rejects(f.loop.projects.action(caller, { ...old, requestId }), z.ZodError);
-    assert.equal(f.loop.store.meta(`project-action-intent:${JSON.stringify(['runtime', caller, requestId])}`), null);
+    assert.deepEqual(f.loop.store.projects.receipt('runtime', caller, requestId), requestId === old.requestId ? f.loop.store.projects.receipt('runtime', caller, old.requestId) : null);
   }
-  assert.deepEqual({ project: f.loop.projects.ledger.project('runtime'), cards: f.loop.store.feishuCards(), inputs: f.loop.store.inputs(caller), sent: f.feishu.sent.length }, before);
-  assert.deepEqual(f.loop.projects.ledger.receipt('runtime', caller, old.requestId)?.value, { accepted: true, cardId: 'old-card' });
-  assert.equal(f.loop.projects.ledger.receipt('runtime', caller, 'new-decision'), null);
+  assert.deepEqual({ project: f.loop.store.projects.project('runtime'), cards: f.loop.store.outbox.interruptCards(), inputs: f.loop.store.mailbox.inputs(caller), sent: f.feishu.sent.length }, before);
+  assert.deepEqual(f.loop.store.projects.receipt('runtime', caller, old.requestId)?.value, { accepted: true, cardId: 'old-card' });
+  assert.equal(f.loop.store.projects.receipt('runtime', caller, 'new-decision'), null);
   assert.deepEqual(f.codex.approvals, []);
 });
 
@@ -131,7 +131,7 @@ test('group follow-ups retain command-looking text verbatim', async t => {
   const f = await fixture(t); const task = await f.worker(); assert.ok(task.chatId);
   const followUp = ' \n/new is ordinary group text';
   await f.loop.receive(f.message('group-new', followUp, task.chatId, 'group'));
-  assert.equal(f.loop.store.inputs(task.id).at(-1)?.message.text, followUp);
+  assert.equal(f.loop.store.mailbox.inputs(task.id).at(-1)?.message.text, followUp);
 });
 
 test('reply targets persist through task inputs and restart without changing chat routing', async t => {
@@ -139,13 +139,13 @@ test('reply targets persist through task inputs and restart without changing cha
   const task = await f.worker(); assert.ok(task.chatId);
   const first = { ...f.message('reply-first', 'First group follow-up', task.chatId, 'group'), replyTo: { parentId: 'shared-target', rootId: 'om_root' } };
   await f.loop.receive(first);
-  assert.deepEqual(f.loop.store.inputs(task.id).find(input => input.id === first.id)?.message.replyTo, first.replyTo);
+  assert.deepEqual(f.loop.store.mailbox.inputs(task.id).find(input => input.id === first.id)?.message.replyTo, first.replyTo);
   await f.restart();
-  assert.deepEqual(f.loop.store.inputs(task.id).find(input => input.id === first.id)?.message.replyTo, first.replyTo);
+  assert.deepEqual(f.loop.store.mailbox.inputs(task.id).find(input => input.id === first.id)?.message.replyTo, first.replyTo);
   const second = { ...f.message('reply-other-chat', 'Other group message', 'unrelated-chat', 'group'), replyTo: { parentId: 'shared-target', rootId: null } };
   await f.loop.receive(second);
-  assert.equal(f.loop.store.inputs(task.id).some(input => input.id === second.id), false, 'reply IDs never override exact chat routing');
-  assert.equal(f.loop.store.receive(task.id, second), false, 'the durable ingress guard rejects a cross-chat message');
+  assert.equal(f.loop.store.mailbox.inputs(task.id).some(input => input.id === second.id), false, 'reply IDs never override exact chat routing');
+  assert.equal(f.loop.store.mailbox.receive(task.id, second), false, 'the durable ingress guard rejects a cross-chat message');
 });
 
 test('approval receipt is durable before native resolution and duplicate decisions never replay', async t => {
@@ -155,14 +155,14 @@ test('approval receipt is durable before native resolution and duplicate decisio
   f.codex.respondApproval = async input => { entered.resolve(); await release.promise; return respond(input); };
   try {
     await f.loop.approve(action(f, native));
-    assert.equal(f.loop.store.approvals(f.task().id).length, 1);
+    assert.equal(f.loop.store.outbox.approvals(f.task().id).length, 1);
     await entered.promise;
-    assert.equal(f.loop.store.approvals(f.task().id)[0]?.status, 'processing');
+    assert.equal(f.loop.store.outbox.approvals(f.task().id)[0]?.status, 'processing');
     await assert.rejects(f.loop.approve({ ...action(f, native), decision: 'reject' }), /already/);
     assert.equal(f.codex.approvals.length, 0);
   } finally { release.resolve(); }
   await f.loop.control(f.task().id, 'status');
-  assert.equal(f.codex.approvals.length, 1); assert.equal(f.loop.store.approvals(f.task().id)[0]?.status, 'confirmed');
+  assert.equal(f.codex.approvals.length, 1); assert.equal(f.loop.store.outbox.approvals(f.task().id)[0]?.status, 'confirmed');
 });
 
 for (const nativeType of [
@@ -210,18 +210,18 @@ for (const nativeType of [
       const first = feedback.parse(await click(decision === 'approve' ? 0 : 1));
       assert.equal(first.toast.type, 'info');
       assert.match(first.toast.content, /已接收/);
-      assert.equal(f.loop.store.approvals(task.id).length, 1);
-      assert.equal(f.loop.store.approvals(task.id)[0]?.action.decision, decision);
+      assert.equal(f.loop.store.outbox.approvals(task.id).length, 1);
+      assert.equal(f.loop.store.outbox.approvals(task.id)[0]?.action.decision, decision);
       await entered.promise;
-      assert.equal(f.loop.store.approvals(task.id)[0]?.status, 'processing');
+      assert.equal(f.loop.store.outbox.approvals(task.id)[0]?.status, 'processing');
       assert.equal(f.codex.approvals.length, 0);
       for (const index of [0, 1]) assert.equal(feedback.parse(await click(index)).toast.type, 'error');
-      assert.equal(f.loop.store.approvals(task.id).length, 1);
+      assert.equal(f.loop.store.outbox.approvals(task.id).length, 1);
     } finally { release.resolve(); }
     await f.loop.control(task.id, 'status');
     assert.equal(f.codex.approvals.length, 1);
     assert.equal(f.codex.approvals[0]?.decision, decision);
-    assert.equal(f.loop.store.approvals(task.id)[0]?.status, 'confirmed');
+    assert.equal(f.loop.store.outbox.approvals(task.id)[0]?.status, 'confirmed');
     assert.equal(feedback.parse(await click(0)).toast.type, 'error');
     assert.equal(f.codex.approvals.length, 1);
     assert.equal(errors.length, 3);
@@ -232,22 +232,22 @@ test('approval with lost native acknowledgement remains uncertain across restart
   const f = await fixture(t); await f.worker(); const native = request(f); f.snapshot().requests = [native]; await f.loop.tick();
   f.codex.respondApproval = async () => 'uncertain';
   await f.loop.approve(action(f, native)); await f.loop.control(f.task().id, 'status');
-  assert.equal(f.loop.store.approvals(f.task().id)[0]?.status, 'uncertain');
+  assert.equal(f.loop.store.outbox.approvals(f.task().id)[0]?.status, 'uncertain');
   await f.restart(); await assert.rejects(f.loop.approve(action(f, native)), /already/);
   assert.ok(f.feishu.sent.some(output => output.text.includes('审批结果不确定')));
 });
 
 test('restart does not replay an approval whose write may already have happened', async t => {
   const f = await fixture(t); await f.worker(); const native = request(f); f.snapshot().requests = [native]; await f.loop.tick();
-  const click = action(f, native); f.loop.store.queueApproval(click); f.loop.store.markApproval(f.loop.store.approvalKey(click), 'processing');
+  const click = action(f, native); f.loop.store.outbox.queueApproval(click); f.loop.store.outbox.markApproval(f.loop.store.outbox.approvalKey(click), 'processing');
   await f.restart();
-  assert.equal(f.codex.approvals.length, 0); assert.equal(f.loop.store.approvals(f.task().id)[0]?.status, 'uncertain');
+  assert.equal(f.codex.approvals.length, 0); assert.equal(f.loop.store.outbox.approvals(f.task().id)[0]?.status, 'uncertain');
 });
 
 test('Issue and comment changes wake only the coordinator until it sends instructions to the Worker', async t => {
   const f = await fixture(t); await f.githubTask();
-  const coordinatorId = f.loop.projects.ledger.project('runtime')!.coordinatorTaskId;
-  const events = () => f.loop.store.inputs(coordinatorId).filter(input => input.provenance.kind === 'agent' && ['github_issue', 'github_comment'].includes(input.provenance.category));
+  const coordinatorId = f.loop.store.projects.project('runtime')!.coordinatorTaskId;
+  const events = () => f.loop.store.mailbox.inputs(coordinatorId).filter(input => input.provenance.kind === 'agent' && ['github_issue', 'github_comment'].includes(input.provenance.category));
   const initial = events().length;
   for (const body of ['B', 'A', 'B']) {
     f.github.sources = [issue(1, { body })]; await f.loop.collect(); await f.loop.tick(); await f.loop.collect();
@@ -358,7 +358,7 @@ test('final answers route once per task and uncertain sends are never blindly re
     assert.equal(f.feishu.sent.filter(output => output.text === `Progress for ${task.id}` && output.chatId === task.chatId).length, 1);
     assert.equal(f.feishu.sent.filter(output => output.text === `Answer for ${task.id}` && output.chatId === task.chatId).length, 1);
   }
-  assert.ok(f.loop.store.outputs(first.id).some(output => output.text === `Answer for ${first.id}` && output.status === 'uncertain'));
+  assert.ok(f.loop.store.outbox.outputs(first.id).some(output => output.text === `Answer for ${first.id}` && output.status === 'uncertain'));
   assert.equal(f.feishu.sent.filter(output => output.chatId === first.chatId && output.text === '本轮已结束').length, 0);
   assert.equal(f.feishu.sent.filter(output => output.chatId === second.chatId && output.text === '本轮已结束').length, 1);
 });
@@ -389,7 +389,7 @@ test('transport recovery is bounded, does not wake idle tasks, and silence does 
   const other = await f.worker('independent task');
   assert.ok(other.threadId);
   f.codex.complete(other.threadId, 'done'); await f.loop.tick(); await f.restart();
-  assert.equal(f.loop.store.task(other.id).status, 'idle'); assert.equal(f.starts().length, 2);
+  assert.equal(f.loop.store.actors.task(other.id).status, 'idle'); assert.equal(f.starts().length, 2);
 });
 
 for (const status of ['interrupted', 'failed'] as const) test(`owner follow-up resumes exhausted ${status} execution in the same Thread once`, async t => {
@@ -405,7 +405,7 @@ for (const status of ['interrupted', 'failed'] as const) test(`owner follow-up r
   assert.equal(f.created().length, 1); assert.equal(f.feishu.groups.size, 2);
   assert.equal(f.starts().length, 2); assert.equal(f.codex.recoveries, 0);
   assert.deepEqual(f.starts()[1]?.input[0], { kind: 'text', text: followUp.text });
-  assert.equal(f.loop.store.inputs(original.id).find(input => input.id === followUp.id)?.status, 'delivered');
+  assert.equal(f.loop.store.mailbox.inputs(original.id).find(input => input.id === followUp.id)?.status, 'delivered');
   await f.loop.receive(followUp); await f.restart(); await f.loop.tick();
   assert.equal(f.starts().length, 2);
   f.snapshot().status = status; await f.loop.tick(); await f.loop.tick();
@@ -416,14 +416,14 @@ test('persisted owner follow-ups wake an older failed task after restart', async
   const f = await fixture(t); f.config.recovery.maxAttempts = 0;
   const original = await f.worker();
   f.snapshot().status = 'failed'; await f.loop.tick();
-  const failed = f.task(); failed.recovery.lastUserInputSeq = null; f.loop.store.saveTask(failed);
+  const failed = f.task(); failed.recovery.lastUserInputSeq = null; f.loop.store.actors.saveTask(failed);
   const pending = f.message('offline-continue', 'Continue with the correction', original.chatId!, 'group');
   pending.createdAt = f.task().updatedAt + 1;
-  f.loop.store.receive(original.id, pending);
+  f.loop.store.mailbox.receive(original.id, pending);
   await f.restart();
   assert.equal(f.task().status, 'running'); assert.equal(f.task().threadId, original.threadId);
   assert.equal(f.starts().length, 2);
-  assert.equal(f.loop.store.inputs(original.id).find(input => input.id === pending.id)?.status, 'delivered');
+  assert.equal(f.loop.store.mailbox.inputs(original.id).find(input => input.id === pending.id)?.status, 'delivered');
 });
 
 test('failed tasks ignore source updates and unauthorized input', async t => {
@@ -438,11 +438,11 @@ test('owner follow-up retains uncertain delivery barriers', async t => {
   const f = await fixture(t); await f.worker();
   f.config.recovery.maxAttempts = 0; f.snapshot().status = 'failed'; await f.loop.tick();
   const unknown = f.message('unknown-input', 'Unknown previous delivery', f.task().chatId!, 'group');
-  f.loop.store.receive(f.task().id, unknown); f.loop.store.markInput(unknown.id, 'uncertain');
+  f.loop.store.mailbox.receive(f.task().id, unknown); f.loop.store.mailbox.markInput(unknown.id, 'uncertain');
   await f.loop.receive(f.message('continue-after-unknown', 'Continue', f.task().chatId!, 'group'));
   assert.equal(f.starts().length, 1);
-  assert.equal(f.loop.store.inputs(f.task().id).find(input => input.id === unknown.id)?.status, 'uncertain');
-  assert.equal(f.loop.store.inputs(f.task().id).at(-1)?.status, 'pending');
+  assert.equal(f.loop.store.mailbox.inputs(f.task().id).find(input => input.id === unknown.id)?.status, 'uncertain');
+  assert.equal(f.loop.store.mailbox.inputs(f.task().id).at(-1)?.status, 'pending');
 });
 
 test('undelivered owner follow-up cannot reset the recovery budget repeatedly', async t => {
@@ -454,7 +454,7 @@ test('undelivered owner follow-up cannot reset the recovery budget repeatedly', 
   f.codex.inspectError = null;
   await f.loop.tick(); await f.restart(); await f.loop.tick();
   assert.equal(f.task().status, 'failed'); assert.equal(f.starts().length, 1);
-  assert.equal(f.loop.store.inputs(f.task().id).at(-1)?.status, 'pending');
+  assert.equal(f.loop.store.mailbox.inputs(f.task().id).at(-1)?.status, 'pending');
 });
 
 test('paused task holds fresh human input until explicit resume of the same conversation', async t => {

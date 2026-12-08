@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { Store } from '../src/store.js';
+import { ControlPlaneStore } from '../src/storage/index.js';
 
 const execute = promisify(execFile);
 const cli = resolve('node_modules/tsx/dist/cli.mjs');
@@ -132,11 +132,11 @@ for (const scenario of [
   assert.equal(requests[1], '/repos/example/project/issues?page=2');
   const repeated = await execute(process.execPath, [cli, entry, 'collect', '--config', 'config.json'], options);
   assert.deepEqual(JSON.parse(repeated.stdout), { collectedIssues: scenario.expectedNumbers.length, diagnostics: [] });
-  const store = new Store(join(root, 'data'), { readOnly: true });
-  const coordinator = store.tasks().find(task => task.source.kind === 'coordinator');
+  const store = new ControlPlaneStore(join(root, 'data'), { readOnly: true });
+  const coordinator = store.actors.tasks().find(task => task.source.kind === 'coordinator');
   assert.ok(coordinator);
-  const coordinatorInputs = store.inputs(coordinator.id).filter(item => item.provenance.kind === 'agent' && item.provenance.category === 'github_issue');
-  const reasons = store.sources().map(record => record.reason);
+  const coordinatorInputs = store.mailbox.inputs(coordinator.id).filter(item => item.provenance.kind === 'agent' && item.provenance.category === 'github_issue');
+  const reasons = store.projects.sources().map(record => record.reason);
   store.close();
   assert.equal(coordinatorInputs.length, scenario.expectedNumbers.length);
   if (scenario.expectedNumbers.length) assert.ok(reasons.every(reason => reason === 'project:example'));
@@ -246,15 +246,16 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) test(`actual CLI run serves
   assert.equal(snapshot.runtime.pid, fixture.child.pid); assert.equal(snapshot.runtime.status, 'running');
   assert.deepEqual(snapshot.tasks, []);
   await waitFor(async () => (await (await fetch(fixture.url + '/api/snapshot')).json()).runtime.lastSeenAt > snapshot.runtime.lastSeenAt);
-  assert.throws(() => new Store(join(fixture.root, 'data')), /已有 Agent Loop/);
+  assert.throws(() => new ControlPlaneStore(join(fixture.root, 'data')), /已有 Agent Loop/);
   fixture.child.kill(signal);
   assert.deepEqual(await fixture.exited, { code: 0, signal: null });
   assert.equal(fixture.stderr(), '');
   const rebound = await listen(fixture.port); await rebound.close();
-  const store = new Store(join(fixture.root, 'data'));
+  const store = new ControlPlaneStore(join(fixture.root, 'data'));
   try {
-    assert.equal(store.tasks().length, 0); assert.deepEqual(store.diagnostics(), []);
-    const heartbeat = JSON.parse(store.meta('runtime-heartbeat') ?? 'null');
+    assert.equal(store.actors.tasks().length, 0); assert.deepEqual(store.diagnostics(), []);
+    const heartbeat = store.heartbeat();
+    assert.ok(heartbeat);
     assert.equal(heartbeat.pid, fixture.child.pid); assert.equal(heartbeat.status, 'stopped');
   } finally { store.close(); }
 });
@@ -265,7 +266,7 @@ test('CLI run rejects an occupied dashboard port before starting Feishu and rele
   assert.deepEqual(await fixture.exited, { code: 1, signal: null });
   assert.match(fixture.stderr(), /EADDRINUSE/); assert.equal(fixture.stdout(), '');
   await assert.rejects(access(join(fixture.root, 'feishu-started')));
-  const store = new Store(join(fixture.root, 'data')); store.close();
+  const store = new ControlPlaneStore(join(fixture.root, 'data')); store.close();
 });
 
 for (const closeFails of [false, true]) test(`CLI startup failure closes dashboard even when runtime cleanup ${closeFails ? 'fails' : 'succeeds'}`, async t => {
@@ -274,7 +275,7 @@ for (const closeFails of [false, true]) test(`CLI startup failure closes dashboa
   assert.match(fixture.stderr(), /Fixture Feishu startup failed/); assert.equal(fixture.stdout(), '');
   if (closeFails) assert.match(fixture.stderr(), /Fixture Feishu cleanup failed/);
   const rebound = await listen(fixture.port); await rebound.close();
-  const store = new Store(join(fixture.root, 'data')); store.close();
+  const store = new ControlPlaneStore(join(fixture.root, 'data')); store.close();
 });
 
 test('CLI repeated signals during runtime startup close both services without announcing started', async t => {
@@ -288,8 +289,8 @@ test('CLI repeated signals during runtime startup close both services without an
   assert.deepEqual(await fixture.exited, { code: 0, signal: null });
   assert.equal(fixture.stdout(), ''); assert.equal(fixture.stderr(), '');
   const rebound = await listen(fixture.port); await rebound.close();
-  const store = new Store(join(fixture.root, 'data'));
-  try { assert.equal(JSON.parse(store.meta('runtime-heartbeat') ?? 'null').status, 'stopped'); }
+  const store = new ControlPlaneStore(join(fixture.root, 'data'));
+  try { assert.equal(store.heartbeat()?.status, 'stopped'); }
   finally { store.close(); }
 });
 
@@ -299,7 +300,7 @@ test('CLI signal while dashboard binding is pending still closes it and skips ru
   assert.equal(fixture.stdout(), ''); assert.equal(fixture.stderr(), '');
   await assert.rejects(access(join(fixture.root, 'feishu-started')));
   const rebound = await listen(fixture.port); await rebound.close();
-  const store = new Store(join(fixture.root, 'data')); store.close();
+  const store = new ControlPlaneStore(join(fixture.root, 'data')); store.close();
 });
 
 test('CLI help and accepted commands remove standalone dashboard', async () => {

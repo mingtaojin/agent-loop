@@ -61,7 +61,7 @@ async function settled(taskId: string) {
   const deadline = Date.now() + 240_000;
   while (Date.now() < deadline) {
     await loop.tick();
-    const task = loop.store.task(taskId);
+    const task = loop.store.actors.task(taskId);
     assert.deepEqual(task.requests, [], 'Read-only fixture must not require permission or user approval');
     if (task.status === 'idle') return task;
     if (task.status === 'failed' || task.status === 'paused') throw new Error(task.reason ?? task.status);

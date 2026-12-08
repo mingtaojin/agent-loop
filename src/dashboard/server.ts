@@ -2,26 +2,23 @@ import { createServer, type ServerResponse } from 'node:http';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { hostname, networkInterfaces } from 'node:os';
-import { z } from 'zod';
-import { Store } from '../store.js';
+import { ControlPlaneStore, type DiagnosticEntry } from '../storage/index.js';
 import { errorMessage } from '../domain.js';
 import { LiveExecution } from './live-execution.js';
 import { boundedDashboardText, ProjectDashboardReader } from './reader.js';
 import { dashboardHtml, dashboardCss, dashboardScript } from './page.js';
 
-const heartbeatSchema = z.object({ pid: z.number(), lastSeenAt: z.number(), intervalMs: z.number(), status: z.enum(['running', 'stopped']) });
-
 export async function startDashboard(options: { execution?: LiveExecution; dataDir: string; port: number; host?: '127.0.0.1' | '0.0.0.0' }) {
   const execution = options.execution ?? new LiveExecution();
   const listenHost = options.host ?? '0.0.0.0';
   const networkAddresses = () => Object.values(networkInterfaces()).flatMap(addresses => (addresses ?? []).filter(address => address.family === 'IPv4' && !address.internal).map(address => address.address));
-  let store: Store | null = null;
+  let store: ControlPlaneStore | null = null;
   const clients = new Set<ServerResponse>();
   let dashboardReader: ProjectDashboardReader | null = null;
-  const readerFor = (db: Store) => dashboardReader ??= new ProjectDashboardReader(db, execution);
-  let readModelCache: (ReturnType<ProjectDashboardReader['overview']> & { version: number; cursor: string; expiresAt: number; diagnostics: ReturnType<Store['diagnostics']> }) | null = null;
+  const readerFor = (db: ControlPlaneStore) => dashboardReader ??= new ProjectDashboardReader(db, execution);
+  let readModelCache: (ReturnType<ProjectDashboardReader['overview']> & { version: number; cursor: string; expiresAt: number; diagnostics: DiagnosticEntry[] }) | null = null;
   const readStore = () => {
-    if (!store && existsSync(join(options.dataDir, 'tasks.sqlite'))) store = new Store(options.dataDir, { readOnly: true });
+    if (!store && existsSync(join(options.dataDir, 'tasks.sqlite'))) store = new ControlPlaneStore(options.dataDir, { readOnly: true });
     return store;
   };
   readStore();
@@ -43,13 +40,11 @@ export async function startDashboard(options: { execution?: LiveExecution; dataD
     const now = Date.now();
     const db = readStore();
     const model = readModel();
-    const rawHeartbeat = db?.meta('runtime-heartbeat');
-    const heartbeat = rawHeartbeat ? heartbeatSchema.safeParse(JSON.parse(rawHeartbeat)) : null;
-    const value = {
-      dataDir: options.dataDir, now, runtime: heartbeat?.success ? heartbeat.data : null,
+    const heartbeat = db?.heartbeat() ?? null;
+    return {
+      dataDir: options.dataDir, now, runtime: heartbeat,
       tasks: model.tasks, projects: model.projects, businessTasks: model.businessTasks, unassociatedWorkers: model.unassociatedWorkers, diagnostics: model.diagnostics,
     };
-    return value;
   };
   const server = createServer(async (request, response) => {
     response.setHeader('cache-control', 'no-store');
@@ -88,13 +83,13 @@ export async function startDashboard(options: { execution?: LiveExecution; dataD
       if (taskMatch?.[1]) {
         const taskId = decodeURIComponent(taskMatch[1]);
         const db = readStore();
-        const tasks = db?.tasks() ?? [];
+        const tasks = db?.actors.tasks() ?? [];
         if (!db || !tasks.some(task => task.id === taskId)) { json(response, 404, { error: '任务不存在' }); return; }
         const detail = await readerFor(db).taskDetail(taskId, tasks);
         if (!detail) { json(response, 404, { error: '任务不存在' }); return; }
         json(response, 200, {
-          inputs: db.inputs(taskId).map(input => ({ id: input.id, text: boundedDashboardText(input.message.text), createdAt: input.message.createdAt, origin: input.origin, status: input.status, error: input.error ? boundedDashboardText(input.error) : null, attachments: input.message.attachments.map(attachment => ({ name: attachment.name, kind: attachment.kind })) })),
-          outputs: db.outputs(taskId).map(output => ({ ...output, text: boundedDashboardText(output.text), error: output.error ? boundedDashboardText(output.error) : null })), projectId: detail?.projectId ?? null, task: detail?.task ?? null,
+          inputs: db.mailbox.inputs(taskId).map(input => ({ id: input.id, text: boundedDashboardText(input.message.text), createdAt: input.message.createdAt, origin: input.origin, status: input.status, error: input.error ? boundedDashboardText(input.error) : null, attachments: input.message.attachments.map(attachment => ({ name: attachment.name, kind: attachment.kind })) })),
+          outputs: db.outbox.outputs(taskId).map(output => ({ id: output.id, task_id: output.task_id, text: boundedDashboardText(output.text), status: output.status, error: output.error ? boundedDashboardText(output.error) : null })), projectId: detail?.projectId ?? null, task: detail?.task ?? null,
           threadId: detail?.threadId ?? null, cursor: detail?.cursor ?? execution.cursor, history: detail?.history, timeline: detail?.timeline ?? [], diagnostics: detail?.diagnostics ?? [],
         }); return;
       }
@@ -103,12 +98,12 @@ export async function startDashboard(options: { execution?: LiveExecution; dataD
       const after = request.headers['last-event-id'] ?? url.searchParams.get('after') ?? execution.cursor;
       if (!taskId || typeof after !== 'string' || !/^[^:]+:\d+$/.test(after)) { json(response, 400, { error: '无效的任务或事件游标' }); return; }
       const db = readStore();
-      if (!db?.tasks().some(task => task.id === taskId)) { json(response, 404, { error: '任务不存在' }); return; }
+      if (!db?.actors.findTask(taskId)) { json(response, 404, { error: '任务不存在' }); return; }
       response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', connection: 'keep-alive', 'x-accel-buffering': 'no' });
       response.write('retry: 1000\n\n');
       clients.add(response);
       let cursor = after;
-      const threadId = url.searchParams.has('threadId') ? url.searchParams.get('threadId') || null : db.task(taskId).threadId;
+      const threadId = url.searchParams.has('threadId') ? url.searchParams.get('threadId') || null : db.actors.task(taskId).threadId;
       let blocked = false;
       let lastKeepAlive = Date.now();
       let closed = false;
@@ -128,7 +123,7 @@ export async function startDashboard(options: { execution?: LiveExecution; dataD
         if (blocked) { if (execution.since(cursor) === null || response.writableLength > 262144) end('event: reset\ndata: {}\n\n'); return; }
         try {
           const changes = execution.since(cursor);
-          const task = db.tasks().find(candidate => candidate.id === taskId);
+          const task = db.actors.findTask(taskId);
           if (changes === null || !task || task.threadId !== threadId) {
             end('event: reset\ndata: {}\n\n'); return;
           }

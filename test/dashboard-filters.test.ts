@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createContext, runInContext } from 'node:vm';
-import { businessTaskIdSchema } from '../src/business-task.js';
+import { businessTaskIdSchema } from '../src/domain.js';
 import type { BusinessTaskCard, BusinessWorkerRow } from '../src/dashboard/reader.js';
 import { dashboardScript } from '../src/dashboard/page.js';
 

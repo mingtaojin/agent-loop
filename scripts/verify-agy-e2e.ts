@@ -12,7 +12,7 @@ import { taskSchema, type ExecutionSnapshot, type PendingRequest } from '../src/
 import type { ExecutionEvent } from '../src/execution-events.js';
 import { LiveExecution } from '../src/dashboard/live-execution.js';
 import type { ExecutionHistoryPort, ProjectRequest } from '../src/ports.js';
-import { Store } from '../src/store.js';
+import { ControlPlaneStore } from '../src/storage/index.js';
 
 const MODEL = 'gemini-4-carbon-low';
 const EFFORT = 'low' as const;
@@ -243,7 +243,7 @@ async function main(): Promise<void> {
     'Follow each user prompt literally and keep final answers concise.',
   ].join(' ');
 
-  const store = new Store(dataDir);
+  const store = new ControlPlaneStore(dataDir);
   const taskId = 'e2e-agy-task-1';
   const liveExecution = new LiveExecution(undefined, 4096, store);
   const mcpBridge1 = new ObservingMcpBridge();
@@ -278,7 +278,7 @@ async function main(): Promise<void> {
     agy1.setEventHandler(event => {
       allEvents.push(event);
       if (threadId && event.threadId === threadId) {
-        store.recordExecutionEvent(taskId, 'agy', event);
+        store.actors.recordExecutionEvent(taskId, 'agy', event);
         liveExecution.publish(taskId, event);
       }
     });
@@ -308,40 +308,38 @@ async function main(): Promise<void> {
         reasoningEffort: EFFORT,
       });
 
-      const taskRecord = taskSchema.parse({
-        id: taskId,
-        sourceId: `e2e:${taskId}`,
-        source: {
-          kind: 'manual',
-          message: {
-            id: 'e2e-init-msg',
-            chatId: 'e2e-chat-1',
-            senderId: 'owner',
-            chatType: 'group',
-            text: 'E2E agy verification task',
-            attachments: [],
-            createdAt: Date.now(),
-          },
-        },
-        purpose: 'execution',
-        contextDirectory: join(dataDir, 'tasks', taskId),
-        resources: [],
-        status: 'running',
-        reason: null,
-        prompt: instructions,
-        promptHash: 'e2e',
-        skillPath: null,
-        chatId: 'e2e-chat-1',
-        threadId,
-        threadBackend: 'agy',
-        turnId: null,
-        executionStatus: 'running',
-        lastHandledTurnId: null,
-        requests: [],
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
+      const now = Date.now();
+      store.transaction(() => {
+        store.projects.ensureProjectRow({ id: 'e2e-project', name: 'E2E', directory: taskWorkspace, repositories: [], instructions: '' });
+        const coordinator = store.actors.createCoordinator({
+          id: `coord:${taskId}`,
+          projectId: 'e2e-project',
+          sourceId: `e2e:coord:${taskId}`,
+          prompt: 'E2E coordinator',
+          contextDirectory: join(dataDir, 'tasks', `coord:${taskId}`),
+          skillPath: null,
+          createdAt: now,
+        });
+        const worker = store.actors.createWorker({
+          id: taskId,
+          projectId: 'e2e-project',
+          sourceId: `e2e:${taskId}`,
+          prompt: 'E2E agy verification task',
+          dispatchedAt: now,
+          dispatchRequestId: 'e2e-dispatch',
+          dispatchedByActorId: coordinator.id,
+          contextDirectory: join(dataDir, 'tasks', taskId),
+          skillPath: null,
+          execution: { backend: 'agy', model: MODEL, reasoningEffort: EFFORT as 'default' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' },
+          createdAt: now,
+        });
+        worker.status = 'running';
+        worker.executionStatus = 'running';
+        worker.chatId = 'e2e-chat-1';
+        worker.threadId = threadId;
+        worker.threadBackend = 'agy';
+        store.actors.saveTask(worker);
       });
-      store.saveTask(taskRecord);
 
       const eventsBefore = allEvents.length;
       const handledReadApprovals = new Set<string>();
@@ -372,8 +370,8 @@ async function main(): Promise<void> {
         assert.ok(kinds.has(required), `Gate 1 missing streamed event kind "${required}". Observed: ${[...kinds].join(', ')}`);
       }
 
-      const persistedEvents = store.readExecutionEvents(taskId, { threadId });
-      assert.ok(persistedEvents.length > 0, 'Store must persist normalized execution_events');
+      const persistedEvents = store.actors.readExecutionEvents(taskId, { threadId });
+      assert.ok(persistedEvents.length > 0, 'ControlPlaneStore must persist normalized execution_events');
 
       let forbiddenRpcCount = 0;
       const forbiddenHistoryPort: ExecutionHistoryPort = {
@@ -382,7 +380,7 @@ async function main(): Promise<void> {
           throw new Error('Read-only dashboard must not invoke any backend RPC');
         },
       };
-      const readOnlyStore = new Store(dataDir, { readOnly: true });
+      const readOnlyStore = new ControlPlaneStore(dataDir, { readOnly: true });
       try {
         const readOnlyLive = new LiveExecution(forbiddenHistoryPort, 4096, readOnlyStore);
         const reader = new ProjectDashboardReader(readOnlyStore, readOnlyLive);

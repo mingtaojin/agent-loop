@@ -2,7 +2,7 @@ import { testExecution } from './test-config.js';
 import assert from 'node:assert/strict';
 import { z } from 'zod';
 import type { ControlPlaneRuntime } from '../src/control/runtime.js';
-import { projectConfigSchema } from '../src/project.js';
+import { projectConfigSchema } from '../src/domain.js';
 import type { CodexFake, FeishuFake } from './fakes.js';
 import type { Task } from '../src/domain.js';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -12,9 +12,9 @@ export function testProject(directory: string) {
 }
 
 export async function openDirectGroup(loop: ControlPlaneRuntime, taskId: string): Promise<string> {
-  const member = loop.projects.ledger.membership(taskId);
+  const member = loop.store.projects.membership(taskId);
   assert.ok(member, 'Task must belong to a project before opening a group');
-  const project = loop.projects.ledger.project(member.projectId);
+  const project = loop.store.projects.project(member.projectId);
   assert.ok(project, 'Project must exist before opening a group');
   const opened = z.object({ chatId: z.string() }).parse(await loop.projectAction(project.coordinatorTaskId, {
     action: 'open_group', requestId: `open-group-${taskId}`, taskId,
@@ -31,7 +31,7 @@ export async function dispatchWorker(
   await loop.tick();
   const project = loop.config.projects[0];
   assert.ok(project, 'The fixture must define a project');
-  const state = loop.projects.ledger.project(project.id);
+  const state = loop.store.projects.project(project.id);
   assert.ok(state, 'Project state must be initialized');
   const requestId = options.requestId ?? `dispatch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const receipt = z.object({ taskId: z.string() }).parse(await loop.projectAction(state.coordinatorTaskId, {
@@ -44,17 +44,17 @@ export async function dispatchWorker(
   }));
   if (options.openGroup) await openDirectGroup(loop, receipt.taskId);
   await tickWithCoordinator(loop);
-  return loop.store.task(receipt.taskId);
+  return loop.store.actors.task(receipt.taskId);
 }
 
 export async function tickWithCoordinator(loop: ControlPlaneRuntime) {
   await loop.projects.ensure();
   for (let attempt = 0; attempt < 200; attempt++) {
     await loop.tick();
-    const unsettled = loop.tasks().some(task => loop.projects.ledger.membership(task.id)?.role === 'worker'
+    const unsettled = loop.tasks().some(task => loop.store.projects.membership(task.id)?.role === 'worker'
       && task.status !== 'failed' && task.status !== 'paused'
       && (task.executionStatus === 'unbound'
-        || loop.store.inputs(task.id).some(input => input.status === 'pending' || input.status === 'delivering')));
+        || loop.store.mailbox.inputs(task.id).some(input => input.status === 'pending' || input.status === 'delivering')));
     if (!unsettled) break;
     await delay(2);
   }
@@ -63,7 +63,7 @@ export async function tickWithCoordinator(loop: ControlPlaneRuntime) {
 export async function tickWithDirectGroups(loop: ControlPlaneRuntime) {
   await tickWithCoordinator(loop);
   for (const task of loop.tasks()) {
-    if (loop.projects.ledger.membership(task.id)?.role === 'worker' && !task.chatId) {
+    if (loop.store.projects.membership(task.id)?.role === 'worker' && !task.chatId) {
       await openDirectGroup(loop, task.id);
     }
   }
@@ -71,19 +71,19 @@ export async function tickWithDirectGroups(loop: ControlPlaneRuntime) {
 }
 
 export function workerGroupCount(loop: ControlPlaneRuntime, feishu: FeishuFake) {
-  return [...feishu.groups.keys()].filter(taskId => loop.projects.ledger.membership(taskId)?.role === 'worker').length;
+  return [...feishu.groups.keys()].filter(taskId => loop.store.projects.membership(taskId)?.role === 'worker').length;
 }
 
 export async function instructWorker(loop: ControlPlaneRuntime, taskId: string, requestId: string, text: string) {
-  const member = loop.projects.ledger.membership(taskId);
+  const member = loop.store.projects.membership(taskId);
   assert.ok(member);
-  const project = loop.projects.ledger.project(member.projectId);
+  const project = loop.store.projects.project(member.projectId);
   assert.ok(project);
   const receipt = z.object({ inputId: z.string() }).parse(await loop.projectCall(project.coordinatorTaskId,
     { tool: 'send_agent_message', arguments: { requestId, taskId, text } }));
   for (let attempt = 0; attempt < 200; attempt++) {
     await loop.tick();
-    const status = loop.store.input(taskId, receipt.inputId)?.status;
+    const status = loop.store.mailbox.input(taskId, receipt.inputId)?.status;
     if (status && !['pending', 'delivering'].includes(status)) return;
     await delay(2);
   }
@@ -92,7 +92,7 @@ export async function instructWorker(loop: ControlPlaneRuntime, taskId: string, 
 
 export function workerCalls(loop: ControlPlaneRuntime, codex: CodexFake) {
   const tasks = loop.tasks();
-  const threads = new Set(tasks.filter(task => loop.projects.ledger.membership(task.id)?.role === 'worker').map(task => task.threadId));
+  const threads = new Set(tasks.filter(task => loop.store.projects.membership(task.id)?.role === 'worker').map(task => task.threadId));
   return {
     starts: codex.starts.filter(call => threads.has(call.threadId)),
     steers: codex.steers.filter(call => threads.has(call.threadId)),

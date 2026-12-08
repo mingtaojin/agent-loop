@@ -1,35 +1,25 @@
-import { z } from 'zod';
-import type { Config } from '../config.js';
-import { errorMessage, requestSchema, type AgentOutput, type ExecutionSnapshot, type Task } from '../domain.js';
+import { errorMessage, type AgentOutput, type ExecutionSnapshot, type Task } from '../domain.js';
 import type { ExecutionEvent } from '../execution-events.js';
 import { FeishuApiError, type FeishuPort, type RunningActivity } from '../ports.js';
-import type { ProjectLedger } from '../project.js';
-import type { Store } from '../store.js';
+import type { ControlPlaneStore } from '../storage/index.js';
 import { GroupManager, groupGeneration } from './group-manager.js';
 import type { KeyedLaneQueue, RuntimeLifecycle } from './lanes.js';
-import { sha256Hex, type PromptAssembler } from './prompt-assembler.js';
-
-export const approvalOutputSchema = z.object({
-  taskId: z.string(),
-  request: requestSchema,
-  chatId: z.string().optional(),
-  lastAttemptAt: z.number().optional(),
-});
+import type { PromptAssembler } from './prompt-assembler.js';
 
 export class WorkerChatTurn {
   private readonly turnKey: string;
   private readonly statusKey: string;
 
-  constructor(private readonly store: Store, private readonly task: Task, threadId: string, readonly turnId: string) {
+  constructor(private readonly store: ControlPlaneStore, private readonly task: Task, threadId: string, readonly turnId: string) {
     this.turnKey = JSON.stringify([task.id, threadId, turnId]);
     this.statusKey = JSON.stringify(['worker-chat', threadId, turnId, task.chatId]);
   }
 
   private status(kind: 'working' | 'ended', after?: string): void {
-    if (!this.task.chatId) return;
+    if (kind === 'working' && !this.task.chatId) return;
     const key = `${this.statusKey}:${kind}:${after ?? ''}`;
-    if (this.store.hasOutput(this.task.id, key)) return;
-    this.store.enqueueWorkerOutput(
+    if (this.store.outbox.hasOutput(this.task.id, key)) return;
+    this.store.outbox.enqueueWorkerOutput(
       this.task.id,
       kind === 'working' ? '处理中' : '本轮已结束',
       key,
@@ -38,7 +28,7 @@ export class WorkerChatTurn {
   }
 
   get ended(): boolean {
-    return this.store.meta(`worker-chat-ended:${this.turnKey}`) !== null;
+    return this.store.outbox.isWorkerTurnEnded(this.task.id, this.turnKey);
   }
 
   start(): void {
@@ -47,8 +37,8 @@ export class WorkerChatTurn {
 
   message(output: Pick<AgentOutput, 'id' | 'text' | 'phase'>, running: boolean): void {
     const key = `agent-output:${output.id}`;
-    if (!output.text.trim() || this.store.hasOutput(this.task.id, key)) return;
-    this.store.enqueueWorkerOutput(
+    if (!output.text.trim() || this.store.outbox.hasOutput(this.task.id, key)) return;
+    this.store.outbox.enqueueWorkerOutput(
       this.task.id,
       this.task.chatId || output.phase === 'final' ? output.text : '',
       key,
@@ -59,16 +49,13 @@ export class WorkerChatTurn {
 
   end(): void {
     this.status('ended');
-    this.store.setMeta(`worker-chat-ended:${this.turnKey}`, 'ended');
   }
 }
 
 export class OutboxDispatcher {
   constructor(
-    private readonly config: Config,
-    private readonly store: Store,
+    private readonly store: ControlPlaneStore,
     private readonly feishu: FeishuPort,
-    private readonly ledger: ProjectLedger,
     private readonly groups: GroupManager,
     private readonly prompts: PromptAssembler,
     private readonly lanes: KeyedLaneQueue,
@@ -77,14 +64,14 @@ export class OutboxDispatcher {
   ) {}
 
   workerChatTurn(task: Task, threadId: string, turnId: string | null): WorkerChatTurn | null {
-    if (!turnId || task.threadId !== threadId || this.ledger.membership(task.id)?.role !== 'worker') return null;
+    if (!turnId || task.threadId !== threadId || this.store.actors.membership(task.id)?.role !== 'worker') return null;
     return new WorkerChatTurn(this.store, task, threadId, turnId);
   }
 
   notify(task: Task, text: string, key: string): void {
-    const id = this.store.enqueue(task.id, text, key);
-    if (!task.chatId && this.store.outputs(task.id).find(output => output.id === id)?.status === 'pending') {
-      this.store.markOutput(id, 'dropped', '任务当前无群，不补发历史');
+    const id = this.store.outbox.enqueue(task.id, text, key);
+    if (!task.chatId && this.store.outbox.outputs(task.id).find(output => output.id === id)?.status === 'pending') {
+      this.store.outbox.markOutput(id, 'dropped', '任务当前无群，不补发历史');
     }
   }
 
@@ -105,14 +92,14 @@ export class OutboxDispatcher {
 
   onWorkerEvent(taskId: string, event: ExecutionEvent, inspect: (threadId: string) => Promise<ExecutionSnapshot>): void {
     if (this.lifecycle.isStopping() || !event.turnId || !['turn_start', 'agent_message', 'turn_end'].includes(event.kind)) return;
-    const task = this.store.task(taskId);
-    if (this.ledger.membership(taskId)?.role !== 'worker') return;
+    const task = this.store.actors.task(taskId);
+    if (this.store.actors.membership(taskId)?.role !== 'worker') return;
     if (event.kind === 'turn_end') {
       void this.lanes.run(taskId, async () => {
-        const latest = this.store.task(taskId);
+        const latest = this.store.actors.task(taskId);
         if (this.lifecycle.isStopping() || latest.threadId !== event.threadId || latest.turnId !== event.turnId) return;
         this.publishWorkerSnapshot(latest, await inspect(event.threadId));
-        await this.flush(this.store.task(taskId));
+        await this.flush(this.store.actors.task(taskId));
       }).catch(error => this.reportProblem(taskId, error));
       return;
     }
@@ -130,86 +117,85 @@ export class OutboxDispatcher {
       }
     });
     if (task.chatId && (event.kind === 'agent_message' || !this.lanes.has(taskId))) {
-      void this.lanes.run(taskId, () => this.flush(this.store.task(taskId))).catch(error => this.reportProblem(taskId, error));
+      void this.lanes.run(taskId, () => this.flush(this.store.actors.task(taskId))).catch(error => this.reportProblem(taskId, error));
     }
   }
 
   async flush(task: Task): Promise<void> {
-    for (const output of this.store.outputs(task.id, ['pending', 'sending', 'uncertain'])) {
-      const approval = this.store.meta(`approval-output:${output.id}`);
-      const native = approval ? approvalOutputSchema.parse(JSON.parse(approval)) : null;
+    for (const output of this.store.outbox.outputs(task.id, ['pending', 'sending', 'uncertain'])) {
+      const card = output.kind === 'approval_card' && output.interrupt_card_id
+        ? this.store.outbox.interruptCard(output.interrupt_card_id)
+        : null;
       if (output.status === 'uncertain' || output.status === 'sending') {
-        if (!native?.chatId) {
-          if (output.status === 'sending') this.store.markOutput(output.id, 'uncertain', '重启前发送结果未知');
+        if (!card?.chatId) {
+          if (output.status === 'sending') this.store.outbox.markOutput(output.id, 'uncertain', '重启前发送结果未知');
           continue;
         }
-        if (Date.now() - (native.lastAttemptAt ?? 0) < 30_000) continue;
+        if (Date.now() - (card.lastAttemptAt ?? 0) < 30_000) continue;
       }
-      task.chatId = this.store.task(task.id).chatId;
+      task.chatId = this.store.actors.task(task.id).chatId;
       const chatId = task.chatId;
       if (!chatId) {
-        if (!approval) this.store.markOutput(output.id, 'dropped', '任务当前无群，不补发历史');
+        if (output.kind !== 'approval_card') this.store.outbox.markOutput(output.id, 'dropped', '任务当前无群，不补发历史');
         continue;
       }
-      const explicit = this.store.groupMessage(output.id);
-      if (explicit && (explicit.chat_id !== chatId || explicit.generation !== groupGeneration(this.store, task.id))) {
-        this.store.markOutput(output.id, 'dropped', 'Explicit group destination binding changed');
+      if (output.kind === 'explicit_group' && (output.target_chat_id !== chatId || output.target_group_generation !== groupGeneration(this.store, task.id))) {
+        this.store.outbox.markOutput(output.id, 'dropped', 'Explicit group destination binding changed');
         continue;
       }
-      const worker = this.store.workerOutput(output.id);
-      if (worker && worker.chat_id !== chatId) {
-        this.store.markOutput(output.id, 'dropped', '任务群绑定已改变');
+      const isWorkerOutput = output.kind === 'worker_body' || output.kind === 'worker_working' || output.kind === 'worker_ended';
+      if (isWorkerOutput && output.target_chat_id !== chatId) {
+        this.store.outbox.markOutput(output.id, 'dropped', '任务群绑定已改变');
         continue;
       }
-      if (worker?.kind === 'ended' && this.store.hasUndeliveredWorkerBody(worker.turn_key, chatId)) continue;
-      this.store.markOutput(output.id, 'sending');
+      if (output.kind === 'worker_ended' && output.worker_turn_key && this.store.outbox.hasUndeliveredWorkerBody(output.worker_turn_key, chatId)) continue;
+      this.store.outbox.markOutput(output.id, 'sending');
       try {
-        if (native) {
+        if (output.kind === 'approval_card') {
+          if (!card) {
+            this.store.outbox.markOutput(output.id, 'dropped', '审批卡片记录缺失');
+            continue;
+          }
           this.prompts.requireMember(task);
-          const data = native;
-          if (data.chatId && data.chatId !== task.chatId) {
-            this.store.markOutput(output.id, 'dropped', '审批群绑定已改变');
-            continue;
-          }
-          if (!task.requests.some(request => request.id === data.request.id && request.connectionEpoch === data.request.connectionEpoch
-            && request.threadId === data.request.threadId && request.turnId === data.request.turnId)) {
-            this.store.markOutput(output.id, 'dropped', '原生请求已结束');
-            continue;
-          }
           const generation = groupGeneration(this.store, task.id);
-          this.store.setMeta(`approval-output:${output.id}`, JSON.stringify({ ...data, chatId, lastAttemptAt: Date.now() }));
-          const delivery = await this.feishu.sendApproval({ chatId, id: output.id, taskId: task.id, request: data.request });
+          if (card.chatId !== task.chatId || card.groupGeneration !== generation) {
+            this.store.outbox.markOutput(output.id, 'dropped', '审批群绑定已改变');
+            continue;
+          }
+          if (!task.requests.some(request => request.id === card.request.id && request.connectionEpoch === card.request.connectionEpoch
+            && request.threadId === card.request.threadId && request.turnId === card.request.turnId)) {
+            this.store.outbox.markOutput(output.id, 'dropped', '原生请求已结束');
+            continue;
+          }
+          const now = Date.now();
+          this.store.outbox.recordApprovalAttempt(card.id, now);
+          const delivery = await this.feishu.sendApproval({ chatId, id: output.id, taskId: task.id, request: card.request });
           if (delivery) {
-            this.store.saveFeishuCard({
-              id: `native:${task.id}:${data.request.connectionEpoch}:${data.request.id}:group:${generation}`,
-              kind: 'native_approval',
-              requestId: data.request.id,
-              taskId: task.id,
+            this.store.outbox.updateInterruptCard(card.id, {
               chatId,
-              ownerId: this.config.feishu.userOpenId,
               cardId: delivery.cardId,
               messageId: delivery.messageId,
               sequence: delivery.sequence,
               uuid: delivery.uuid,
               status: 'pending',
               expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
-              fingerprint: sha256Hex(JSON.stringify({ taskId: task.id, requestId: data.request.id, epoch: data.request.connectionEpoch, generation })),
-              receipt: null,
-              updatedAt: Date.now(),
+              lastAttemptAt: now,
             });
+          } else if (card.status === 'queued') {
+            this.store.outbox.updateInterruptCard(card.id, { status: 'pending', lastAttemptAt: now });
           }
         } else {
           const delivery = await this.feishu.send({ chatId, text: output.text, id: output.id });
-          if (delivery && explicit) {
+          if (delivery && output.kind === 'explicit_group') {
             this.store.transaction(() => {
-              this.store.confirmGroupMessage(output.id, delivery.messageId);
-              this.store.markOutput(output.id, 'sent');
+              this.store.outbox.confirmGroupMessage(output.id, delivery.messageId);
+              this.store.outbox.markOutput(output.id, 'sent');
             });
           }
         }
-        this.store.markOutput(output.id, 'sent');
+        this.store.outbox.markOutput(output.id, 'sent');
       } catch (error) {
-        this.store.markOutput(output.id, approval && error instanceof FeishuApiError ? 'pending' : 'uncertain', errorMessage(error));
+        this.store.outbox.markOutput(output.id, output.kind === 'approval_card' && error instanceof FeishuApiError ? 'pending' : 'uncertain', errorMessage(error));
         this.reportProblem(task.id, error);
         if (await this.groups.isUnavailable(task, error)) {
           this.groups.retire(task);

@@ -10,8 +10,8 @@ import { configSchema } from '../src/config.js';
 import { UncertainOperationError } from '../src/domain.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import type { ProjectRequest } from '../src/ports.js';
-import { coordinatorActionSchema, projectActionSchema, workerActionSchema, type ProjectRole } from '../src/project.js';
-import { Store } from '../src/store.js';
+import { coordinatorActionSchema, projectActionSchema, workerActionSchema, type ProjectRole } from '../src/tools.js';
+import { ControlPlaneStore } from '../src/storage/index.js';
 import { FeishuFake, GitHubFake } from './fakes.js';
 
 const fixture = String.raw`
@@ -257,7 +257,7 @@ test('worker thread opens its own group without taskId and rejects every coordin
     codex: f.server,
     feishu,
     github: new GitHubFake(),
-  }, new Store(dataDir));
+  }, new ControlPlaneStore(dataDir));
   t.after(() => loop.close());
 
   await loop.projects.ensure();
@@ -275,12 +275,12 @@ test('worker thread opens its own group without taskId and rejects every coordin
   assert.equal(actionBranches(coordTool.inputSchema).length, 8);
   assert.equal(actionBranches(workerTool.inputSchema).length, 5);
 
-  const project = loop.projects.ledger.project('app');
+  const project = loop.store.projects.project('app');
   assert.ok(project);
   assert.equal(project.members.length, 2);
   const workerMember = project.members.find(member => member.role === 'worker');
   assert.ok(workerMember);
-  const workerTask = loop.store.task(workerMember.taskId);
+  const workerTask = loop.store.actors.task(workerMember.taskId);
   assert.ok(workerTask.chatId);
 
   const replyFor = (rpcId: string) => {
@@ -300,8 +300,8 @@ test('worker thread opens its own group without taskId and rejects every coordin
     const rejected = replyFor(forbiddenId);
     assert.equal(rejected.success, false, `Expected ${forbiddenId} to be rejected for worker`);
   }
-  assert.equal(loop.projects.ledger.project('app')?.members.length, 2);
-  assert.equal(loop.completion.read(workerMember.taskId).lifecycle.kind, 'open');
+  assert.equal(loop.store.projects.project('app')?.members.length, 2);
+  assert.equal(loop.store.actors.readCompletion(workerMember.taskId).lifecycle.kind, 'open');
 });
 
 test('project role model remains attached when guidance updates resume its Thread', async t => {

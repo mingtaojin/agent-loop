@@ -1,11 +1,11 @@
 import { performance } from 'node:perf_hooks';
-import { Store } from '../src/store.js';
+import { ControlPlaneStore } from '../src/storage/index.js';
 import { ProjectDashboardReader } from '../src/dashboard/reader.js';
 
 const dataDir = process.argv[2];
 if (!dataDir) throw new Error('Usage: tsx scripts/profile-dashboard-snapshot.ts <data-dir>');
 
-const store = new Store(dataDir, { readOnly: true });
+const store = new ControlPlaneStore(dataDir, { readOnly: true });
 try {
   const startedAt = performance.now();
   const projects = new ProjectDashboardReader(store).projects();

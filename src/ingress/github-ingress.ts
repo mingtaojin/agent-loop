@@ -1,7 +1,7 @@
 import type { Config } from '../config.js';
 import { criteriaSchema } from '../domain.js';
 import type { GitHubPort } from '../ports.js';
-import type { Store } from '../store.js';
+import type { ControlPlaneStore } from '../storage/index.js';
 import type { ProjectCommandService } from '../control/project-commands.js';
 
 export class GitHubIngress {
@@ -9,7 +9,7 @@ export class GitHubIngress {
 
   constructor(
     private readonly config: Config,
-    private readonly store: Store,
+    private readonly store: ControlPlaneStore,
     private readonly github: GitHubPort,
     private readonly projects: ProjectCommandService,
     private readonly reportProblem: (scope: string, error: unknown) => void,
@@ -43,7 +43,7 @@ export class GitHubIngress {
 
   private async refreshTrackedIssues(observed: Set<string>): Promise<void> {
     for (const config of this.config.projects) {
-      const state = this.projects.ledger.routing(config.id);
+      const state = this.store.projects.routing(config.id);
       if (!state) continue;
       for (const issue of state.issues) {
         try {

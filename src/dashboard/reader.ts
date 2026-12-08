@@ -1,11 +1,7 @@
-import { z } from 'zod';
 import { LiveExecution, type ExecutionObservation } from './live-execution.js';
-import { readTaskCompletion } from '../task-completion.js';
-import { presentTaskSource, type Task } from '../domain.js';
-import { BusinessTaskLedger, type BusinessTask } from '../business-task.js';
-import { ProjectLedger, type ProjectState } from '../project.js';
-import { Store } from '../store.js';
+import { presentTaskSource, type BusinessTask, type ProjectState, type Task, type TaskCompletionLedger } from '../domain.js';
 import type { VisibleExecution } from '../execution-events.js';
+import type { ControlPlaneStore, DiagnosticEntry, Inbox, Outbox } from '../storage/index.js';
 
 export const visibleTextLimit = 32_768;
 
@@ -62,7 +58,7 @@ export interface ProjectTaskCard {
   status: Task['status'];
   executionStatus: Task['executionStatus'];
   reason: string | null;
-  lifecycle: ReturnType<typeof readTaskCompletion>['lifecycle'];
+  lifecycle: TaskCompletionLedger['lifecycle'];
   workSummary: DashboardWorkSummary;
   threadId: string | null;
   threadBackend: string | null;
@@ -75,8 +71,8 @@ export interface ProjectTaskCard {
   recovery: Task['recovery'];
   createdAt: number;
   updatedAt: number;
-  completion: ReturnType<typeof readTaskCompletion>['lifecycle'];
-  completionHistory: ReturnType<typeof readTaskCompletion>['completionHistory'];
+  completion: TaskCompletionLedger['lifecycle'];
+  completionHistory: TaskCompletionLedger['completionHistory'];
 }
 
 export interface ProjectDashboard {
@@ -141,13 +137,13 @@ export interface DashboardTaskDetail {
   threadId: string | null;
   task: ProjectTaskCard | null;
   projectId: string | null;
-  inputs: ReturnType<Store['inputs']>;
-  outputs: ReturnType<Store['outputs']>;
+  inputs: Inbox[];
+  outputs: Outbox[];
   cursor: string;
   history: ExecutionObservation['history'];
   events: DashboardExecutionEvent[];
   timeline: DashboardTimelineEntry[];
-  diagnostics: ReturnType<Store['diagnostics']>;
+  diagnostics: DiagnosticEntry[];
 }
 
 function eventType(event: Pick<VisibleExecution, 'kind' | 'label' | 'text'>): DashboardEventType {
@@ -172,39 +168,27 @@ function dashboardEvent(event: VisibleExecution): DashboardExecutionEvent | null
   return { ...event, type: eventType(event), text: boundedDashboardText(text) } as DashboardExecutionEvent;
 }
 
-type DashboardOwnership = { projectId: string; role: 'coordinator' | 'worker' };
+type DashboardOwnership = { projectId: string; role: 'coordinator' | 'worker'; issueId?: string };
 interface DashboardContext {
   tasks: Task[];
   states: Map<string, ProjectState>;
   ownership: Map<string, DashboardOwnership>;
 }
-const membershipMetadataSchema = z.strictObject({ projectId: z.string(), role: z.enum(['coordinator', 'worker']) });
 
 export class ProjectDashboardReader {
-  readonly ledger: ProjectLedger;
-  constructor(private readonly store: Store, private readonly execution = new LiveExecution()) { this.ledger = new ProjectLedger(store); }
-
-  private membershipMetadata(taskId: string): z.infer<typeof membershipMetadataSchema> | null {
-    const raw = this.store.meta(`project:${JSON.stringify(['member', taskId])}`);
-    return raw === null ? null : membershipMetadataSchema.parse(JSON.parse(raw));
-  }
+  constructor(private readonly store: ControlPlaneStore, private readonly execution = new LiveExecution()) {}
 
   private context(tasks: Task[]): DashboardContext {
     const states = new Map<string, ProjectState>();
     const ownership = new Map<string, DashboardOwnership>();
     for (const task of tasks) {
-      const member = this.membershipMetadata(task.id);
+      const member = this.store.actors.membership(task.id);
       if (!member) continue;
       ownership.set(task.id, member);
       if (!states.has(member.projectId)) {
-        const state = this.ledger.project(member.projectId);
+        const state = this.store.projects.project(member.projectId);
         if (state) states.set(member.projectId, state);
       }
-    }
-    for (const [taskId, owned] of ownership) {
-      const state = states.get(owned.projectId);
-      const member = state?.members.find(candidate => candidate.taskId === taskId);
-      if (!member || member.role !== owned.role) throw new Error('Inconsistent project membership');
     }
     return { tasks, states, ownership };
   }
@@ -220,7 +204,7 @@ export class ProjectDashboardReader {
     const workSummary: DashboardWorkSummary = visibleActivity ? { kind: 'event', event: visibleActivity }
       : waitingReason ? { kind: 'waiting', text: waitingReason, createdAt: null } : { kind: 'no-record' };
     const source = presentTaskSource(task.source, 200);
-    const completion = readTaskCompletion(this.store, task.id);
+    const completion = this.store.actors.readCompletion(task.id);
     return {
       completion: completion.lifecycle,
       completionHistory: completion.completionHistory,
@@ -236,20 +220,19 @@ export class ProjectDashboardReader {
     };
   }
 
-  overview(tasks = this.store.tasks()): DashboardOverview {
+  overview(tasks = this.store.actors.tasks()): DashboardOverview {
     const context = this.context(tasks);
     const projected = tasks.map(task => {
       const ownership = context.ownership.get(task.id);
-      const state = ownership ? context.states.get(ownership.projectId) : null;
-      return this.card(task, context, state?.members.find(member => member.taskId === task.id)?.issueId ?? null);
+      return this.card(task, context, ownership?.issueId ?? null);
     });
     const projects = [...context.states.values()].sort((a, b) => a.name.localeCompare(b.name)).map(state => ({
       id: state.id, name: state.name, directory: state.directory, coordinatorTaskId: state.coordinatorTaskId,
       members: state.members,
       tasks: projected.filter(task => task.projectId === state.id).sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)),
     }));
-    const ledger = new BusinessTaskLedger(this.store), byTask = new Map(projected.map(task => [task.id, task]));
-    const businessTasks = projects.flatMap(project => ledger.list(project.id).map((business): BusinessTaskCard => {
+    const byTask = new Map(projected.map(task => [task.id, task]));
+    const businessTasks = projects.flatMap(project => this.store.projects.listBusinessTasks(project.id).map((business): BusinessTaskCard => {
       const workers = business.workerTaskIds.map(id => {
         const task = byTask.get(id);
         if (!task || task.projectId !== project.id || task.role !== 'worker') throw new Error('Inconsistent business task Worker assignment');
@@ -272,17 +255,17 @@ export class ProjectDashboardReader {
     return { tasks: projected, projects, businessTasks, unassociatedWorkers: projected.filter(task => task.role === 'worker' && !assigned.has(task.id)) };
   }
 
-  projects(tasks = this.store.tasks()): ProjectDashboard[] { return this.overview(tasks).projects; }
+  projects(tasks = this.store.actors.tasks()): ProjectDashboard[] { return this.overview(tasks).projects; }
   project(projectId: string): ProjectDashboard | null { return this.projects().find(project => project.id === projectId) ?? null; }
 
   timeline(taskId: string, events: VisibleExecution[] = [], limit = 500): DashboardTimelineEntry[] {
-    const task = this.store.tasks().find(candidate => candidate.id === taskId);
+    const task = this.store.actors.findTask(taskId);
     if (!task) return [];
     const detailEvents: DashboardTimelineEntry[] = events.flatMap(raw => {
       const event = dashboardEvent(raw);
       return event ? [{ ...event, id: 'event:' + event.key, phase: null }] : [];
     });
-    const inputs = this.store.inputs(taskId).map((input, index): DashboardTimelineEntry => ({
+    const inputs = this.store.mailbox.inputs(taskId).map((input, index): DashboardTimelineEntry => ({
       id: 'input:' + input.id, seq: -(index + 1), taskId, threadId: null, turnId: null, itemId: null,
       type: 'INPUT', label: input.origin === 'user' ? '用户输入' : '任务输入', text: boundedDashboardText(input.message.text), createdAt: input.message.createdAt, phase: null,
     }));
@@ -295,18 +278,18 @@ export class ProjectDashboardReader {
       .slice(-limit);
   }
 
-  async taskDetail(taskId: string, tasks = this.store.tasks()): Promise<DashboardTaskDetail | null> {
+  async taskDetail(taskId: string, tasks = this.store.actors.tasks()): Promise<DashboardTaskDetail | null> {
     const task = tasks.find(candidate => candidate.id === taskId);
     if (!task) return null;
     const threadBackend = task.threadBackend ?? (task.threadId ? 'codex' : null);
     const observation: ExecutionObservation = task.threadId
       ? await this.execution.read(taskId, task.threadId, { backend: threadBackend ?? undefined, store: this.store })
       : { cursor: this.execution.cursor, canonicalTurnIds: [], history: { kind: 'available' }, entries: [] };
-    const current = this.store.tasks().find(candidate => candidate.id === taskId);
+    const current = this.store.actors.findTask(taskId);
     if (!current) return null;
     const currentBackend = current.threadBackend ?? (current.threadId ? 'codex' : null);
     if (current.threadId !== task.threadId || currentBackend !== threadBackend) return this.taskDetail(taskId);
-    const archived = this.store.readExecutionEvents(taskId)
+    const archived = this.store.actors.readExecutionEvents(taskId)
       .filter(event => event.threadId !== task.threadId)
       .map(event => event.kind === 'agent_start' ? { ...event, kind: 'agent_delta' as const } : event);
     const entries = archived.length
@@ -314,11 +297,10 @@ export class ProjectDashboardReader {
       : observation.entries;
     const context = this.context(tasks);
     const ownership = context.ownership.get(taskId);
-    const project = ownership ? context.states.get(ownership.projectId) : null;
     return {
-      task: this.card(task, context, project?.members.find(member => member.taskId === taskId)?.issueId ?? null),
+      task: this.card(task, context, ownership?.issueId ?? null),
       threadId: task.threadId, projectId: ownership?.projectId ?? null,
-      inputs: this.store.inputs(taskId), outputs: this.store.outputs(taskId), cursor: observation.cursor, history: observation.history,
+      inputs: this.store.mailbox.inputs(taskId), outputs: this.store.outbox.outputs(taskId), cursor: observation.cursor, history: observation.history,
       events: entries.flatMap(event => { const visible = dashboardEvent(event); return visible ? [visible] : []; }),
       timeline: this.timeline(taskId, entries),
       diagnostics: this.store.diagnostics().filter(row => row.scope === taskId || row.scope.endsWith(':' + taskId)),

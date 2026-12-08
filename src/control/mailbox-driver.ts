@@ -6,8 +6,7 @@ import { errorMessage, RejectedInputError, TurnChangedError, type AgentInput, ty
 import type { ExecutionBackend } from '../execution.js';
 import type { FeishuPort, RunningActivity } from '../ports.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
-import type { Store, Inbox } from '../store.js';
-import type { TaskCompletion } from '../task-completion.js';
+import type { ControlPlaneStore, Inbox } from '../storage/index.js';
 import { GroupManager, groupGeneration } from './group-manager.js';
 import type { KeyedLaneQueue, RuntimeLifecycle } from './lanes.js';
 import type { OutboxDispatcher } from './outbox-dispatcher.js';
@@ -23,10 +22,9 @@ export interface MailboxDrainHelpers {
 export class MailboxDriver {
   constructor(
     private readonly config: Config,
-    private readonly store: Store,
+    private readonly store: ControlPlaneStore,
     private readonly feishu: FeishuPort,
     private readonly executionRouter: ExecutionRouter,
-    private readonly completion: TaskCompletion,
     private readonly projects: ProjectCommandService,
     private readonly groups: GroupManager,
     private readonly prompts: PromptAssembler,
@@ -36,21 +34,25 @@ export class MailboxDriver {
   ) {}
 
   hasUnknownInput(task: Task): boolean {
-    return this.store.hasInputs(task.id, { statuses: ['delivering', 'uncertain'] });
+    return this.store.mailbox.hasInputs(task.id, { statuses: ['delivering', 'uncertain'] });
+  }
+
+  pendingInputs(taskId: string): Inbox[] {
+    return this.store.mailbox.pendingForActor(taskId);
   }
 
   async effect(task: Task, kind: string, reconcilable: boolean, run: () => Promise<string>): Promise<string> {
     const id = `${task.id}:${kind}`;
-    const prior = this.store.operation(id);
+    const prior = this.store.actors.operation(id);
     if (prior?.status === 'confirmed' && prior.result !== null) return prior.result;
     if (prior && !reconcilable) throw new Error(`${kind} 操作结果不确定，需核对原资源后恢复，未重复创建`);
-    if (!prior) this.store.beginOperation(id, task.id, kind);
+    if (!prior) this.store.actors.beginOperation(id, task.id, kind);
     try {
       const result = await run();
-      this.store.finishOperation(id, result);
+      this.store.actors.finishOperation(id, result);
       return result;
     } catch (error) {
-      this.store.uncertainOperation(id, errorMessage(error));
+      this.store.actors.uncertainOperation(id, errorMessage(error));
       throw error;
     }
   }
@@ -63,14 +65,14 @@ export class MailboxDriver {
       persist(task);
     }
     if (!task.threadId) {
-      task = this.store.task(task.id);
+      task = this.store.actors.task(task.id);
       const instructions = await this.prompts.instructions(task);
-      task = this.store.task(task.id);
-      const generation = this.store.meta(`project-generation:${task.id}`);
+      task = this.store.actors.task(task.id);
+      const generation = this.store.actors.sessionGeneration(task.id);
       const profile = this.prompts.executionProfile(task);
       const backend = profile.backend as ExecutionBackend;
       let createdThread = false;
-      task.threadId = await this.effect(task, generation ? `thread:${generation}` : 'thread', false, async () => {
+      task.threadId = await this.effect(task, generation > 0 ? `thread:${generation}` : 'thread', false, async () => {
         createdThread = true;
         return this.executionRouter.createThread({
           backend,
@@ -86,7 +88,7 @@ export class MailboxDriver {
       this.executionRouter.registerThreadBackend(task.threadId, backend);
       this.store.transaction(() => {
         persist(task);
-        if (createdThread && task.threadId) this.prompts.markInstructionsDelivered(task.id, task.threadId, sha256Hex(instructions));
+        if (createdThread && task.threadId) this.prompts.markInstructionsDelivered(task.id, sha256Hex(instructions));
       });
     }
     return true;
@@ -95,7 +97,7 @@ export class MailboxDriver {
   async drain(task: Task, helpers: MailboxDrainHelpers): Promise<void> {
     this.prompts.requireMember(task);
     const threadId = task.threadId;
-    const inputs = this.completion.pendingInputs(task.id);
+    const inputs = this.pendingInputs(task.id);
     for (const input of inputs) {
       if (this.lifecycle.isStopping()) break;
       if (input.status === 'delivered' || input.status === 'dropped' || input.status === 'failed') continue;
@@ -103,20 +105,20 @@ export class MailboxDriver {
       if (['delivering', 'uncertain'].includes(input.status)) {
         const snapshot = await helpers.inspect(threadId);
         if (snapshot.seenInputIds.includes(input.id)) {
-          this.store.markInput(input.id, 'delivered');
+          this.store.mailbox.markInput(input.id, 'delivered');
           continue;
         }
-        this.store.markInput(input.id, 'uncertain', '上次投递结果无法核对');
+        this.store.mailbox.markInput(input.id, 'uncertain', '上次投递结果无法核对');
         break;
       }
       if (task.status === 'paused' || task.status === 'failed') {
-        this.store.markInput(input.id, 'held');
+        this.store.mailbox.markInput(input.id, 'held');
         continue;
       }
       const snapshot = await helpers.observation(task);
       this.outbox.publishWorkerSnapshot(task, snapshot);
       const agentSender = input.provenance.kind === 'agent_message' ? input.provenance.fromTaskId : null;
-      const agentQuestion = agentSender !== null && this.projects.ledger.membership(agentSender)?.role === 'coordinator';
+      const agentQuestion = agentSender !== null && this.store.actors.membership(agentSender)?.role === 'coordinator';
       const userQuestion = input.provenance.kind === 'user' && input.provenance.message.chatId === task.chatId;
       const questions = userQuestion || agentQuestion ? snapshot.requests.filter(request => request.kind === 'question') : [];
       const isRunning = ('kind' in snapshot ? snapshot.kind : snapshot.status) === 'running' && Boolean(snapshot.turnId);
@@ -127,23 +129,23 @@ export class MailboxDriver {
       try {
         prepared = await this.prepare(task, input);
       } catch (error) {
-        this.store.markInput(input.id, 'failed', errorMessage(error));
+        this.store.mailbox.markInput(input.id, 'failed', errorMessage(error));
         this.outbox.notify(task, `附件准备失败，文字与原文件仍保留，消息尚未投递。\n${errorMessage(error)}`, `attachment:${input.id}`);
         break;
       }
       if (questions.length > 1) {
-        this.store.markInput(input.id, 'failed', '存在多个原生问题，无法唯一关联');
+        this.store.mailbox.markInput(input.id, 'failed', '存在多个原生问题，无法唯一关联');
         this.outbox.notify(task, '存在多个原生问题，回复已保存，需要明确关联后再投递。', `question-ambiguous:${input.id}`);
         break;
       }
       const question = questions[0];
-      const instructionsUpdate = question ? null : await this.prompts.pendingInstructionsUpdate(task, threadId);
+      const instructionsUpdate = question ? null : await this.prompts.pendingInstructionsUpdate(task);
       const deliveryInput = instructionsUpdate ? [...prepared, { kind: 'text' as const, text: instructionsUpdate.text }] : prepared;
       if (this.lifecycle.isStopping()) break;
-      this.store.markInput(input.id, 'delivering');
+      this.store.mailbox.markInput(input.id, 'delivering');
       try {
         if (question) {
-          this.store.associateRequest(input.id, task.id, question.id);
+          this.store.mailbox.associateRequest(input.id, task.id, question.id);
           if (input.message.attachments.length) {
             throw new RejectedInputError('请先用文字回答当前原生问题，附件与文字已保留，可在问题结束后重试。');
           }
@@ -161,8 +163,8 @@ export class MailboxDriver {
               this.outbox.publishWorkerSnapshot(task, current);
               if (current.seenInputIds.includes(input.id)) {
                 this.store.transaction(() => {
-                  this.store.markInput(input.id, 'delivered');
-                  if (instructionsUpdate) this.prompts.markInstructionsDelivered(task.id, threadId, instructionsUpdate.hash);
+                  this.store.mailbox.markInput(input.id, 'delivered');
+                  if (instructionsUpdate) this.prompts.markInstructionsDelivered(task.id, instructionsUpdate.hash);
                 });
                 continue;
               }
@@ -184,8 +186,8 @@ export class MailboxDriver {
         }
         this.store.transaction(() => {
           this.outbox.workerChatTurn(task, threadId, task.turnId)?.start();
-          this.store.markInput(input.id, 'delivered');
-          if (instructionsUpdate) this.prompts.markInstructionsDelivered(task.id, threadId, instructionsUpdate.hash);
+          this.store.mailbox.markInput(input.id, 'delivered');
+          if (instructionsUpdate) this.prompts.markInstructionsDelivered(task.id, instructionsUpdate.hash);
           task.status = 'running';
           task.executionStatus = 'running';
           task.reason = null;
@@ -193,11 +195,11 @@ export class MailboxDriver {
         });
       } catch (error) {
         if (error instanceof RejectedInputError) {
-          this.store.markInput(input.id, 'failed', errorMessage(error));
+          this.store.mailbox.markInput(input.id, 'failed', errorMessage(error));
           this.outbox.notify(task, `原生问题回复未被接受，消息已保留。\n${errorMessage(error)}`, `reply-error:${input.id}`);
           break;
         }
-        this.store.markInput(input.id, 'uncertain', errorMessage(error));
+        this.store.mailbox.markInput(input.id, 'uncertain', errorMessage(error));
         task.executionStatus = 'unknown';
         helpers.persist(task);
         this.outbox.notify(task, `消息 ${input.id} 的投递结果不确定，等待核对，未自动重发。\n${errorMessage(error)}`, `delivery:${input.id}`);
@@ -217,17 +219,18 @@ export class MailboxDriver {
     for (const attachment of input.message.attachments) {
       const suffix = attachment.kind === 'image' ? '.image' : extname(attachment.name).toLowerCase();
       const destination = join(directory, sha256Hex(attachment.key) + (/^\.[a-z0-9]{1,10}$/.test(suffix) ? suffix : '.bin'));
-      const metadataKey = `attachment:${task.id}:${input.id}:${attachment.key}`;
-      if (!this.store.meta(metadataKey)) {
+      if (!this.store.mailbox.attachmentDownload(input.id, attachment.key)) {
         const temporary = destination + '.partial';
         try {
           await this.feishu.download({ messageId, attachment, destination: temporary, maxBytes: this.config.maxAttachmentBytes });
           const file = await stat(temporary);
           if (!file.isFile() || file.size > this.config.maxAttachmentBytes || !file.size) throw new Error('附件为空或超出大小限制');
           await rename(temporary, destination);
-          this.store.setMeta(metadataKey, JSON.stringify({
-            path: destination, name: attachment.name, size: file.size, sha256: sha256Hex(await readFile(destination)), status: 'downloaded',
-          }));
+          this.store.mailbox.markAttachmentDownloaded(input.id, attachment.key, {
+            path: destination,
+            size: file.size,
+            sha256: sha256Hex(await readFile(destination)),
+          });
         } catch (error) {
           await rm(temporary, { force: true });
           throw error;
@@ -247,9 +250,9 @@ export class MailboxDriver {
 
   async retryAttachment(taskId: string, inputId: string, advance: (taskId: string) => Promise<void>): Promise<void> {
     await this.lanes.run(taskId, async () => {
-      const input = this.store.inputs(taskId).find(item => item.id === inputId);
+      const input = this.store.mailbox.inputs(taskId).find(item => item.id === inputId);
       if (!input || input.status !== 'failed') throw new Error('Only confirmed undelivered attachments can be retried');
-      this.store.markInput(inputId, 'pending');
+      this.store.mailbox.markInput(inputId, 'pending');
       await advance(taskId);
     });
   }

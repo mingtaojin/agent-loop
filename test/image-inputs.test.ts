@@ -71,8 +71,8 @@ test('follow-up images and retries use text paths while later text never reattac
   await f.loop.receive(failed);
   await f.loop.tick();
   assert.equal(workerCalls(f.loop, f.codex).steers.length, steersBefore);
-  assert.equal(f.loop.store.inputs(worker.id).at(-1)?.status, 'failed');
-  assert.deepEqual(f.loop.store.inputs(worker.id).at(-1)?.message, failed);
+  assert.equal(f.loop.store.mailbox.inputs(worker.id).at(-1)?.status, 'failed');
+  assert.deepEqual(f.loop.store.mailbox.inputs(worker.id).at(-1)?.message, failed);
   assert.ok(f.feishu.sent.some(output => output.chatId === chatId && output.text.includes('附件准备失败')));
   f.feishu.downloadFailures.delete('next');
   await f.loop.retryAttachment(worker.id, failed.id);
@@ -86,7 +86,7 @@ test('follow-up images and retries use text paths while later text never reattac
   const textOnly = workerCalls(f.loop, f.codex).steers.at(-1)?.input; assert.ok(textOnly);
   assert.deepEqual(references(textOnly), []);
   assert.ok(!JSON.stringify(textOnly).includes(ref.path));
-  const threadId = f.loop.store.task(worker.id).threadId!;
+  const threadId = f.loop.store.actors.task(worker.id).threadId!;
   f.codex.complete(threadId, 'Finished'); await tickSurface(f.loop);
   await f.loop.receive(f.message('next-turn', ['next'], chatId));
   await f.loop.tick();

@@ -1,15 +1,39 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
+import { join } from 'node:path';
 import { z } from 'zod';
 import type { Config } from '../config.js';
-import { BusinessTaskLedger, sameBusinessSource, businessSourceSchema, manualBusinessSource, type BusinessSource, type BusinessSourceSelector } from '../business-task.js';
-import { ProjectLedger, projectView, currentRecords, type ProjectConfig, type ProjectState } from '../project.js';
-import { coordinatorActionSchema, coordinatorToolCallSchema, workerActionSchema, workerToolCallSchema, type AgentMessageArgs, type CoordinatorAction, type ProjectAction, type ProjectToolCall } from '../tools.js';
+import {
+  businessSourceSchema,
+  currentRecords,
+  isContinuationProvenance,
+  manualBusinessSource,
+  matchSource,
+  projectView,
+  sameBusinessSource,
+  type BusinessSource,
+  type BusinessSourceSelector,
+  type InputProvenance,
+  type ProjectConfig,
+  type ProjectState,
+  type Source,
+  type SourceComment,
+  type Task,
+  type TaskCompletionLedger,
+} from '../domain.js';
 import { sameExecutionProfile, type ExecutionProfile } from '../execution.js';
-import { matchSource, type InputProvenance, type Source, type SourceComment, type Task } from '../domain.js';
 import type { TurnIdentity } from '../ports.js';
-import type { TaskCompletion } from '../task-completion.js';
-import type { Store, Inbox } from '../store.js';
+import type { ControlPlaneStore, Inbox } from '../storage/index.js';
+import {
+  coordinatorActionSchema,
+  coordinatorToolCallSchema,
+  workerActionSchema,
+  workerToolCallSchema,
+  type AgentMessageArgs,
+  type CoordinatorAction,
+  type ProjectAction,
+  type ProjectToolCall,
+} from '../tools.js';
 import { groupGeneration } from './group-manager.js';
 import { KeyedLaneQueue } from './lanes.js';
 
@@ -18,28 +42,25 @@ const stableId = (text: string) => {
   const h = hash(text);
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
 };
-const reminderId = (projectId: string, taskId: string, requestId: string) => stableId(JSON.stringify(['reminder', projectId, taskId, requestId]));
+const reminderId = (projectId: string, taskId: string, requestId: string) =>
+  stableId(JSON.stringify(['reminder', projectId, taskId, requestId]));
 
 export interface ProjectCommandHost {
-  completion: TaskCompletion;
-  makeCoordinatorTask(projectId: string, sourceId: string, prompt: string): Task;
-  makeWorkerTask(projectId: string, sourceId: string, prompt: string, allocationId?: string): Task;
   openGroup(taskId: string): Promise<string>;
   verifyGroup(taskId: string): Promise<void>;
 }
 
 export class ProjectCommandService {
-  readonly ledger: ProjectLedger;
-  readonly businessTasks: BusinessTaskLedger;
   coordinatorTurnLimit = 64;
   private readonly projectLanes = new KeyedLaneQueue();
   private readonly taskActionLanes = new KeyedLaneQueue();
   private closing = false;
 
-  constructor(private readonly settings: Config, private readonly store: Store, private readonly host: ProjectCommandHost) {
-    this.ledger = new ProjectLedger(store);
-    this.businessTasks = new BusinessTaskLedger(store);
-  }
+  constructor(
+    private readonly settings: Config,
+    private readonly store: ControlPlaneStore,
+    private readonly host: ProjectCommandHost,
+  ) {}
 
   private get configs(): ProjectConfig[] { return this.settings.projects; }
   projectConfig(projectId: string): ProjectConfig | null { return this.configs.find(item => item.id === projectId) ?? null; }
@@ -50,15 +71,15 @@ export class ProjectCommandService {
   }
 
   config(taskId: string): ProjectConfig | null {
-    const membership = this.ledger.membership(taskId);
+    const membership = this.store.actors.membership(taskId);
     return membership ? this.projectConfig(membership.projectId) : null;
   }
 
   executionProfile(taskId: string): ExecutionProfile | null {
-    const member = this.ledger.membership(taskId);
+    const member = this.store.actors.membership(taskId);
     if (!member) return null;
     if (member.role === 'coordinator') return this.settings.execution.coordinator;
-    return this.store.task(taskId).workerExecution?.profile ?? null;
+    return this.store.actors.task(taskId).workerExecution?.profile ?? null;
   }
 
   private workerExecutionProfile(selection: ExecutionProfile): ExecutionProfile {
@@ -68,15 +89,15 @@ export class ProjectCommandService {
   }
 
   private enqueue(taskId: string, key: string, text: string, provenance: InputProvenance): void {
-    const task = this.store.task(taskId);
-    this.store.receive(taskId, {
+    const task = this.store.actors.task(taskId);
+    this.store.mailbox.receive(taskId, {
       id: `project:${taskId}:${key}`, chatId: task.chatId ?? '', senderId: 'runtime:project',
       chatType: 'group', text, attachments: [], createdAt: Date.now(),
     }, 'source', provenance);
   }
 
   event(projectId: string, key: string, text: string, taskId: string, category: string): void {
-    const state = this.ledger.routing(projectId);
+    const state = this.store.projects.routing(projectId);
     if (!state) throw new Error('Project has not been initialized');
     this.enqueue(state.coordinatorTaskId, key, text, { kind: 'agent', projectId, taskId, eventId: key, category });
   }
@@ -90,40 +111,48 @@ export class ProjectCommandService {
   async initialize(config: ProjectConfig): Promise<void> {
     await this.projectLanes.run(config.id, async () => {
       const canonicalDirectory = await realpath(config.directory);
-      const existing = this.ledger.routing(config.id);
+      const existing = this.store.projects.routing(config.id);
       if (existing) {
         if (existing.directory !== canonicalDirectory) throw new Error(`Project directory identity changed: ${config.id}`);
         return;
       }
       const prompt = [`Coordinate project ${config.name}.`, 'Read project status and follow your coordinator instructions.', config.instructions.trim()].filter(Boolean).join(' ');
       const sourceId = `project:${config.id}:coordinator`;
-      const task = this.store.taskForSource(sourceId) ?? this.host.makeCoordinatorTask(config.id, sourceId, prompt);
       const canonical = { ...config, directory: canonicalDirectory };
       this.store.transaction(() => {
-        this.store.saveTask(task);
-        this.ledger.create(canonical, task.id);
-        this.enqueue(task.id, 'initial', prompt, { kind: 'agent', projectId: config.id, taskId: task.id, eventId: 'initial', category: 'project_start' });
+        this.store.projects.ensureProjectRow(canonical);
+        const existingCoordinator = this.store.actors.taskForSource(sourceId);
+        const coordinatorId = existingCoordinator?.id ?? randomUUID();
+        const coordinator = existingCoordinator ?? this.store.actors.createCoordinator({
+          id: coordinatorId,
+          projectId: config.id,
+          sourceId,
+          prompt,
+          contextDirectory: join(this.settings.dataDir, 'tasks', coordinatorId),
+          skillPath: this.settings.engineering?.skillPath ?? null,
+        });
+        this.enqueue(coordinator.id, 'initial', prompt, { kind: 'agent', projectId: config.id, taskId: coordinator.id, eventId: 'initial', category: 'project_start' });
       });
     });
   }
 
   async recordGitHubIssue(source: Source, project: ProjectConfig): Promise<void> {
-    const tracked = this.ledger.routing(project.id)?.issues.some(issue => issue.id === source.id) ?? false;
+    const tracked = this.store.projects.routing(project.id)?.issues.some(issue => issue.id === source.id) ?? false;
     const repository = project.repositories.find(candidate => candidate.name.toLowerCase() === source.repository.toLowerCase());
     if (!tracked) {
       if (!repository) return;
       const decision = matchSource(source, repository.criteria);
       if (!decision.matches) {
-        this.store.saveSource(source, decision.reason);
+        await this.initialize(project);
+        this.store.projects.recordFilteredIssue(project.id, source, decision.reason);
         return;
       }
     }
     await this.initialize(project);
-    const state = this.ledger.routing(project.id);
+    const state = this.store.projects.routing(project.id);
     if (!state) throw new Error('Project is not initialized');
     this.store.transaction(() => {
-      const update = this.ledger.issue(project.id, source);
-      this.store.saveSource(source, `project:${project.id}`);
+      const update = this.store.projects.issue(project.id, source, `project:${project.id}`);
       if (update.changed) {
         this.event(
           project.id,
@@ -137,10 +166,10 @@ export class ProjectCommandService {
   }
 
   recordGitHubComment(projectId: string, comment: SourceComment): void {
-    const state = this.ledger.routing(projectId);
+    const state = this.store.projects.routing(projectId);
     if (!state) return;
     this.store.transaction(() => {
-      const update = this.ledger.comment(projectId, comment);
+      const update = this.store.projects.comment(projectId, comment);
       if (update.changed) {
         this.event(
           projectId,
@@ -154,15 +183,15 @@ export class ProjectCommandService {
   }
 
   observe(task: Task, key: string, text: string, category: 'question' | 'native_request' | 'execution_status'): void {
-    const member = this.ledger.membership(task.id);
+    const member = this.store.actors.membership(task.id);
     if (!member || member.role === 'coordinator') return;
     this.event(member.projectId, `${task.id}:${key}`, `Worker ${task.id} ${category}. A turn ending is not proof of completion.\n${text}`, task.id, category);
   }
 
   instructions(taskId: string): string {
-    const member = this.ledger.membership(taskId);
+    const member = this.store.actors.membership(taskId);
     if (!member) return '';
-    const state = this.ledger.routing(member.projectId), config = this.config(taskId);
+    const state = this.store.projects.routing(member.projectId), config = this.config(taskId);
     if (!state || !config) throw new Error('Project configuration unavailable');
     return `\nProject role: ${member.role}. Project: ${state.id}. Your taskId: ${taskId}. Coordinator taskId: ${state.coordinatorTaskId}. Directory: ${state.directory}. Repositories: ${config.repositories.map(item => item.name).join(', ')}.
 Use project_action for role-allowed actions. Use send_agent_message({requestId,taskId,text,references?}) only for completed deliverables, blockers, decisions, scope changes, or explicit instructions (not routine progress or bare acknowledgements) to message your coordinator or your own Worker. Use send_group_message({requestId,text}) for people in your current group. Keep a stable requestId per operation and retry with identical content only. status section messages returns actual delivery state. References may be supporting text or actual owner message identifiers {messageId,chatId,senderId}; owner message references are verified against your saved input.
@@ -176,20 +205,20 @@ Project policy: ${config.instructions}`;
   }
 
   context(taskId: string): string {
-    const member = this.ledger.membership(taskId);
+    const member = this.store.actors.membership(taskId);
     if (!member) return '';
-    const state = this.ledger.project(member.projectId);
+    const state = this.store.projects.project(member.projectId);
     if (!state) throw new Error('Project unavailable');
     const visible = projectView(state, taskId).records;
     const records = member.role === 'coordinator'
       ? visible.filter(record => record.scope?.kind === 'project' || record.scope?.kind === 'coordinator'
         || (record.scope?.kind === 'task' && record.scope.taskId === taskId))
       : visible;
-    const completion = this.host.completion.read(taskId);
-    const reminders = this.store.reminders({ projectId: member.projectId, taskId, offset: 0, limit: 100 }).reminders
+    const completion = this.store.actors.readCompletion(taskId);
+    const reminders = this.store.mailbox.reminders({ projectId: member.projectId, taskId, offset: 0, limit: 100 }).reminders
       .filter(item => item.status === 'scheduled').map(({ id, dueAt, text }) => ({ id, dueAt, text }));
-    const rotatedGeneration = member.role === 'coordinator' ? this.store.meta(`project-rotated-generation:${taskId}`) : null;
-    const rotationNote = rotatedGeneration
+    const rotatedGeneration = member.role === 'coordinator' ? this.store.actors.lastRotatedGeneration(taskId) : null;
+    const rotationNote = rotatedGeneration !== null
       ? `Coordinator session generation: ${rotatedGeneration} (automatically rotated after reaching turn threshold; durable records, business tasks and status remain authoritative).\n` : '';
     const executionCandidates = member.role === 'coordinator'
       ? `Worker execution allowlist as data: ${JSON.stringify(this.settings.execution.worker)}\nDispatch must explicitly select one complete profile as execution. Existing Worker selections cannot change.\n` : '';
@@ -197,7 +226,7 @@ Project policy: ${config.instructions}`;
   }
 
   private recordAcknowledgement(projectId: string, callerId: string, requestId: string) {
-    const state = this.ledger.project(projectId);
+    const state = this.store.projects.project(projectId);
     const record = state?.records.find(record => record.authorTaskId === callerId && record.requestId === requestId);
     if (!record) throw new Error('Record receipt has no matching history');
     return { accepted: true, requestId: record.requestId, key: record.key, version: record.version, ...(record.scope ? { scope: record.scope } : {}) };
@@ -206,39 +235,41 @@ Project policy: ${config.instructions}`;
   async call(callerId: string, raw: unknown, assertActive?: () => void, identity?: TurnIdentity): Promise<unknown> {
     if (this.closing) throw new Error('Project runtime is stopping');
     assertActive?.();
-    const member = this.ledger.membership(callerId);
+    const member = this.store.actors.membership(callerId);
     if (!member || !this.config(callerId)) throw new Error('Task is not bound to an enabled project');
     const call = (member.role === 'coordinator' ? coordinatorToolCallSchema : workerToolCallSchema).parse(raw);
     if (call.tool === 'project_action') return this.action(callerId, call.arguments, assertActive, identity);
     let verifiedGroup: { chatId: string | null; generation: number } | null = null;
-    if (call.tool === 'send_group_message' && !this.ledger.receipt(member.projectId, callerId, call.arguments.requestId)) {
-      verifiedGroup = { chatId: this.store.task(callerId).chatId, generation: groupGeneration(this.store, callerId) };
+    const precheck = this.store.projects.receipt(member.projectId, callerId, call.arguments.requestId);
+    if (call.tool === 'send_group_message' && precheck?.status !== 'committed') {
+      verifiedGroup = { chatId: this.store.actors.task(callerId).chatId, generation: groupGeneration(this.store, callerId) };
       await this.host.verifyGroup(callerId);
       assertActive?.();
     }
     return this.projectLanes.run(member.projectId, async () => {
       assertActive?.();
       const fingerprint = hash(JSON.stringify(call));
-      const old = this.ledger.receipt(member.projectId, callerId, call.arguments.requestId);
-      const intent = this.store.meta(`project-action-intent:${JSON.stringify([member.projectId, callerId, call.arguments.requestId])}`);
-      if (intent !== null && intent !== fingerprint || old && old.fingerprint !== fingerprint) throw new Error('Project request ID already has different content');
-      if (old) return this.messageReceipt(old.value);
-      if (call.tool === 'send_group_message' && (!verifiedGroup || verifiedGroup.chatId !== this.store.task(callerId).chatId
-        || verifiedGroup.generation !== groupGeneration(this.store, callerId))) throw new Error('Task group binding changed');
+      const old = this.store.projects.receipt(member.projectId, callerId, call.arguments.requestId);
+      if (old && old.fingerprint !== fingerprint) throw new Error('Project request ID already has different content');
+      if (old?.status === 'committed') return this.messageReceipt(old.value);
+      if (call.tool === 'send_group_message' && (!verifiedGroup || verifiedGroup.chatId !== this.store.actors.task(callerId).chatId
+        || verifiedGroup.generation !== groupGeneration(this.store, callerId))) {
+        throw new Error('Task group binding changed');
+      }
       return this.store.transaction(() => {
         assertActive?.();
         const receipt = call.tool === 'send_agent_message'
           ? this.acceptAgentMessage(callerId, member, call.arguments)
           : this.acceptGroupMessage(callerId, member.projectId, call.arguments);
-        this.ledger.saveReceipt(member.projectId, callerId, call.arguments.requestId, fingerprint, receipt);
+        this.store.projects.saveReceipt(member.projectId, callerId, call.arguments.requestId, fingerprint, receipt, call.tool, null);
         return this.messageReceipt(receipt);
       });
     });
   }
 
-  private acceptAgentMessage(callerId: string, member: NonNullable<ReturnType<ProjectLedger['membership']>>, args: AgentMessageArgs) {
-    const target = this.ledger.membership(args.taskId);
-    const state = this.ledger.routing(member.projectId);
+  private acceptAgentMessage(callerId: string, member: { projectId: string; role: 'coordinator' | 'worker' }, args: AgentMessageArgs) {
+    const target = this.store.actors.membership(args.taskId);
+    const state = this.store.projects.routing(member.projectId);
     if (!state || !target || target.projectId !== member.projectId || target.role === member.role
       || (member.role === 'coordinator' ? state.coordinatorTaskId !== callerId : state.coordinatorTaskId !== args.taskId)) {
       throw new Error('Agent messages require this project coordinator and one of its Workers');
@@ -247,7 +278,7 @@ Project policy: ${config.instructions}`;
     const sources: Inbox['message'][] = [];
     for (const reference of args.references ?? []) {
       if (typeof reference === 'string') { references.push(reference); continue; }
-      const input = this.store.input(callerId, reference.messageId);
+      const input = this.store.mailbox.input(callerId, reference.messageId);
       if (!input || input.status === 'dropped' || input.origin !== 'user' || input.provenance.kind !== 'user'
         || input.provenance.message.chatType !== 'group' || input.provenance.message.senderId !== this.settings.feishu.userOpenId
         || input.provenance.message.senderId !== reference.senderId || input.provenance.message.chatId !== reference.chatId) {
@@ -256,8 +287,8 @@ Project policy: ${config.instructions}`;
       sources.push(input.provenance.message);
     }
     const inputId = `agent-message:${hash(JSON.stringify([member.projectId, callerId, args.requestId]))}`;
-    const recipient = this.store.task(args.taskId);
-    this.store.receive(args.taskId, {
+    const recipient = this.store.actors.task(args.taskId);
+    this.store.mailbox.receive(args.taskId, {
       id: inputId, chatId: recipient.chatId ?? '', senderId: `agent:${callerId}`,
       chatType: 'group', text: args.text, attachments: [], createdAt: Date.now(),
     }, 'source', {
@@ -268,9 +299,9 @@ Project policy: ${config.instructions}`;
   }
 
   private acceptGroupMessage(callerId: string, projectId: string, args: Extract<ProjectToolCall, { tool: 'send_group_message' }>['arguments']) {
-    const task = this.store.task(callerId);
+    const task = this.store.actors.task(callerId);
     if (!task.chatId) throw new Error('Task group is unavailable; use open_group first');
-    const outputId = this.store.enqueueGroupMessage(callerId, args.text, {
+    const outputId = this.store.outbox.enqueueGroupMessage(callerId, args.text, {
       project_id: projectId, request_id: args.requestId, chat_id: task.chatId, generation: groupGeneration(this.store, callerId),
     });
     return { kind: 'group' as const, outputId, fromTaskId: callerId, chatId: task.chatId };
@@ -282,37 +313,35 @@ Project policy: ${config.instructions}`;
       z.strictObject({ kind: z.literal('group'), outputId: z.string(), fromTaskId: z.string(), chatId: z.string() }),
     ]).parse(value);
     if (receipt.kind === 'agent') {
-      const input = this.store.input(receipt.toTaskId, receipt.inputId);
+      const input = this.store.mailbox.input(receipt.toTaskId, receipt.inputId);
       if (!input) throw new Error('Accepted message input is missing');
       return { accepted: true, ...receipt, status: input.status, error: input.error };
     }
-    const output = this.store.outputs(receipt.fromTaskId).find(row => row.id === receipt.outputId);
+    const output = this.store.outbox.outputs(receipt.fromTaskId).find(row => row.id === receipt.outputId);
     if (!output) throw new Error('Accepted group output is missing');
     return {
       accepted: true, ...receipt, status: output.status, error: output.error,
-      messageId: this.store.groupMessage(receipt.outputId)?.message_id ?? null,
+      messageId: this.store.outbox.groupMessage(receipt.outputId)?.message_id ?? null,
     };
   }
 
   async action(callerId: string, raw: unknown, assertActive?: () => void, _identity?: TurnIdentity): Promise<unknown> {
     if (this.closing) throw new Error('Project runtime is stopping');
     assertActive?.();
-    const member = this.ledger.membership(callerId);
+    const member = this.store.actors.membership(callerId);
     if (!member || !this.config(callerId)) throw new Error('Task is not bound to an enabled project');
     const action = (member.role === 'coordinator' ? coordinatorActionSchema : workerActionSchema).parse(raw);
     if (action.action === 'status') return this.status(member.projectId, callerId, action);
     const perform = async () => {
       assertActive?.();
       const fingerprint = hash(JSON.stringify(action));
-      const intentKey = `project-action-intent:${JSON.stringify([member.projectId, callerId, action.requestId])}`;
-      const intent = this.store.meta(intentKey);
-      const old = this.ledger.receipt(member.projectId, callerId, action.requestId);
-      if (intent !== null && intent !== fingerprint || old && old.fingerprint !== fingerprint) {
+      const old = this.store.projects.receipt(member.projectId, callerId, action.requestId);
+      if (old && old.fingerprint !== fingerprint) {
         throw new Error('Project request ID already has different content');
       }
-      if (old) {
+      if (old?.status === 'committed') {
         if (action.action === 'schedule_reminder' || action.action === 'cancel_reminder') {
-          const current = this.store.reminder({
+          const current = this.store.mailbox.reminder({
             projectId: member.projectId, taskId: callerId,
             reminderId: action.action === 'schedule_reminder' ? reminderId(member.projectId, callerId, action.requestId) : action.reminderId,
           });
@@ -323,36 +352,38 @@ Project policy: ${config.instructions}`;
         if (action.action === 'open_group') return this.perform(callerId, member, action);
         return old.value;
       }
-      if (action.action === 'schedule_reminder' || action.action === 'cancel_reminder') return this.store.transaction(() => {
-        this.store.setMeta(intentKey, fingerprint);
-        const owner = { projectId: member.projectId, taskId: callerId };
-        const reminder = action.action === 'schedule_reminder'
-          ? this.store.scheduleReminder({
-            ...owner, id: reminderId(member.projectId, callerId, action.requestId), requestId: action.requestId,
-            fingerprint, dueAt: action.dueAt, text: action.text, createdAt: Date.now(), status: 'scheduled',
-          })
-          : this.store.cancelReminder({ ...owner, reminderId: action.reminderId }, Date.now());
-        const result = { accepted: true, reminder };
-        this.ledger.saveReceipt(member.projectId, callerId, action.requestId, fingerprint, result);
-        return result;
-      });
-      if (action.action === 'set_business_task_lifecycle') return this.store.transaction(() => {
-        if (member.role !== 'coordinator') throw new Error('Only the coordinator can manage business tasks');
-        this.store.setMeta(intentKey, fingerprint);
-        const state = this.ledger.project(member.projectId);
-        if (!state) throw new Error('Project unavailable');
-        const businessTask = this.businessTasks.setLifecycle(state.id, action.businessTaskId, action.expectedVersion, action.lifecycle, callerId);
-        const result = { businessTask };
-        this.ledger.saveReceipt(state.id, callerId, action.requestId, fingerprint, result);
-        return result;
-      });
+      if (action.action === 'schedule_reminder' || action.action === 'cancel_reminder') {
+        return this.store.transaction(() => {
+          const owner = { projectId: member.projectId, taskId: callerId };
+          const reminder = action.action === 'schedule_reminder'
+            ? this.store.mailbox.scheduleReminder({
+              ...owner, id: reminderId(member.projectId, callerId, action.requestId), requestId: action.requestId,
+              dueAt: action.dueAt, text: action.text, createdAt: Date.now(), status: 'scheduled',
+            })
+            : this.store.mailbox.cancelReminder({ ...owner, reminderId: action.reminderId }, Date.now());
+          const result = { accepted: true, reminder };
+          this.store.projects.saveReceipt(member.projectId, callerId, action.requestId, fingerprint, result, 'project_action', action.action);
+          return result;
+        });
+      }
+      if (action.action === 'set_business_task_lifecycle') {
+        return this.store.transaction(() => {
+          if (member.role !== 'coordinator') throw new Error('Only the coordinator can manage business tasks');
+          const state = this.store.projects.project(member.projectId);
+          if (!state) throw new Error('Project unavailable');
+          const businessTask = this.store.projects.setBusinessTaskLifecycle(state.id, action.businessTaskId, action.expectedVersion, action.lifecycle, callerId);
+          const result = { businessTask };
+          this.store.projects.saveReceipt(state.id, callerId, action.requestId, fingerprint, result, 'project_action', action.action);
+          return result;
+        });
+      }
       if (action.action === 'dispatch' && (action.businessTaskId || action.source)) {
         if (member.role !== 'coordinator') throw new Error('Only the coordinator can dispatch workers');
-        return this.dispatchBusiness(callerId, member.projectId, action, intentKey, fingerprint);
+        return this.dispatchBusiness(callerId, member.projectId, action, fingerprint);
       }
-      this.store.setMeta(intentKey, fingerprint);
+      this.store.projects.recordIntent(member.projectId, callerId, action.requestId, 'project_action', action.action, fingerprint);
       const result = await this.perform(callerId, member, action);
-      this.ledger.saveReceipt(member.projectId, callerId, action.requestId, fingerprint, result);
+      this.store.projects.saveReceipt(member.projectId, callerId, action.requestId, fingerprint, result, 'project_action', action.action);
       return result;
     };
     return action.action === 'open_group'
@@ -374,7 +405,7 @@ Project policy: ${config.instructions}`;
         key: record.key, text: record.text, createdAt: record.createdAt,
       });
     }
-    const input = this.store.input(state.coordinatorTaskId, selector.inputId);
+    const input = this.store.mailbox.input(state.coordinatorTaskId, selector.inputId);
     if (!input || input.status === 'dropped' || input.requestId !== null) throw new Error('Business source requires an available original coordinator input');
     const provenance = input.provenance;
     if (provenance.kind === 'user' && input.origin === 'user' && provenance.message.id === input.id
@@ -395,18 +426,19 @@ Project policy: ${config.instructions}`;
     callerId: string,
     projectId: string,
     action: Extract<CoordinatorAction, { action: 'dispatch' }>,
-    intentKey: string,
     fingerprint: string,
   ): unknown {
     if (!action.businessTaskId && !action.source) throw new Error('Business task source or ID is required');
-    const state = this.ledger.project(projectId);
+    const state = this.store.projects.project(projectId);
     if (!state) throw new Error('Project unavailable');
     const resolvedSource = action.source ? this.businessSource(state, action.source) : undefined;
-    const existingById = action.businessTaskId ? this.businessTasks.get(projectId, action.businessTaskId) : undefined;
+    const existingById = action.businessTaskId ? this.store.projects.getBusinessTask(projectId, action.businessTaskId) : undefined;
     if (existingById && resolvedSource && !sameBusinessSource(existingById.source, resolvedSource)) {
       throw new Error('Business task conflicts with supplied source');
     }
-    const existingBySource = resolvedSource ? this.businessTasks.list(projectId).find(item => sameBusinessSource(item.source, resolvedSource)) : undefined;
+    const existingBySource = resolvedSource
+      ? this.store.projects.listBusinessTasks(projectId).find(item => sameBusinessSource(item.source, resolvedSource))
+      : undefined;
     const candidateBusiness = existingById ?? existingBySource;
     if (candidateBusiness && candidateBusiness.lifecycle.kind !== 'active') {
       throw new Error('Business task is historical; explicitly reopen it first');
@@ -415,28 +447,39 @@ Project policy: ${config.instructions}`;
     const issueId = targetSource.kind === 'issue' ? targetSource.issueId : undefined;
     if (action.issueId !== undefined && action.issueId !== issueId) throw new Error('Issue conflicts with business task source');
     const execution = this.workerExecutionProfile(action.execution);
-    const predecessor = action.predecessorTaskId ? this.host.completion.read(action.predecessorTaskId) : undefined;
+    const predecessor = action.predecessorTaskId ? this.store.actors.readCompletion(action.predecessorTaskId) : undefined;
     if (predecessor && (!state.members.some(member => member.taskId === predecessor.taskId && member.role === 'worker') || predecessor.lifecycle.kind !== 'completed')) {
       throw new Error('Predecessor must be a completed Worker in this project');
     }
     const sourceId = `project:${projectId}:dispatch:${callerId}:${action.requestId}`;
-    const existing = this.store.taskForSource(sourceId);
-    if (existing && (existing.source.kind !== 'dispatch' || existing.source.prompt !== action.prompt || this.ledger.membership(existing.id)
-      || existing.workerExecution || existing.threadId)) {
+    const existing = this.store.actors.taskForSource(sourceId);
+    if (existing) {
       throw new Error('Dispatch conflicts with an accepted task');
     }
-    const task = existing ?? this.host.makeWorkerTask(projectId, sourceId, action.prompt, stableId(sourceId));
+    const workerId = stableId(sourceId);
     return this.store.transaction(() => {
-      this.store.setMeta(intentKey, fingerprint);
       const business = action.businessTaskId
-        ? this.businessTasks.get(projectId, action.businessTaskId)
-        : this.businessTasks.create(projectId, callerId, targetSource);
+        ? this.store.projects.getBusinessTask(projectId, action.businessTaskId)
+        : this.store.projects.createBusinessTask(projectId, callerId, targetSource);
       if (business.lifecycle.kind !== 'active') throw new Error('Business task is historical; explicitly reopen it first');
-      task.workerExecution = { profile: execution, source: { kind: 'dispatch', coordinatorTaskId: callerId, requestId: action.requestId } };
-      this.store.saveTask(task);
-      this.ledger.addMember(projectId, task.id, 'worker', issueId);
-      this.businessTasks.assign(projectId, business.id, task.id, callerId);
-      if (predecessor) this.host.completion.link(task.id, predecessor.taskId);
+      const now = Date.now();
+      const task = this.store.actors.createWorker({
+        id: workerId,
+        projectId,
+        sourceId,
+        prompt: action.prompt,
+        dispatchedAt: now,
+        dispatchRequestId: action.requestId,
+        dispatchedByActorId: callerId,
+        contextDirectory: join(this.settings.dataDir, 'tasks', workerId),
+        skillPath: this.settings.engineering?.skillPath ?? null,
+        execution,
+        issueId: issueId ?? null,
+        businessTaskId: business.id,
+        predecessorActorId: predecessor?.taskId ?? null,
+        createdAt: now,
+      });
+      this.store.projects.assignBusinessTask(projectId, business.id, task.id, callerId);
       this.enqueue(
         task.id,
         'initial',
@@ -444,24 +487,24 @@ Project policy: ${config.instructions}`;
         { kind: 'agent', projectId, taskId: callerId, eventId: action.requestId, category: 'delegation' },
       );
       const result = { taskId: task.id, businessTaskId: business.id };
-      this.ledger.saveReceipt(projectId, callerId, action.requestId, fingerprint, result);
+      this.store.projects.saveReceipt(projectId, callerId, action.requestId, fingerprint, result, 'project_action', 'dispatch');
       return result;
     });
   }
 
   private status(projectId: string, callerId: string, action: Extract<ProjectAction, { action: 'status' }>): unknown {
-    const saved = this.ledger.project(projectId);
+    const saved = this.store.projects.project(projectId);
     if (!saved) throw new Error('Project unavailable');
     const state = projectView(saved, callerId);
     const offset = action.offset ?? 0, limit = action.limit ?? 20, section = action.section ?? 'overview';
     const tasks = state.members.map(member => {
-      const task = this.store.task(member.taskId);
+      const task = this.store.actors.task(member.taskId);
       return {
-        ...member, completion: this.host.completion.read(task.id), status: task.status, executionStatus: task.executionStatus, reason: task.reason,
+        ...member, completion: this.store.actors.readCompletion(task.id), status: task.status, executionStatus: task.executionStatus, reason: task.reason,
         chatId: task.chatId, threadId: task.threadId, execution: this.executionProfile(task.id),
         ...(task.workerExecution ? { executionSource: task.workerExecution.source } : {}),
         requests: task.requests.map(request => ({ id: request.id, kind: request.kind, prompt: request.prompt })),
-        outputs: this.store.outputs(task.id).slice(-3).map(output => ({ id: output.id, text: output.text.slice(0, 4000), truncated: output.text.length > 4000, status: output.status })),
+        outputs: this.store.outbox.outputs(task.id).slice(-3).map(output => ({ id: output.id, text: output.text.slice(0, 4000), truncated: output.text.length > 4000, status: output.status })),
       };
     });
     const counts = { tasks: tasks.length, issues: state.issues.length, comments: state.comments.length, records: state.records.length };
@@ -474,7 +517,7 @@ Project policy: ${config.instructions}`;
       nextOffset: offset + limit < items.length ? offset + limit : null,
     });
     if (section === 'business_tasks') {
-      const business = this.businessTasks.list(projectId);
+      const business = this.store.projects.listBusinessTasks(projectId);
       if (callerId === state.coordinatorTaskId) return page(business);
       return page(business.filter(task => task.workerTaskIds.includes(callerId)).map(task => ({
         id: task.id, projectId: task.projectId, coordinatorTaskId: task.coordinatorTaskId,
@@ -502,7 +545,7 @@ Project policy: ${config.instructions}`;
     const visible = (from: string, to: string) => callerId === state.coordinatorTaskId || callerId === from || callerId === to;
     const messages: unknown[] = [];
     for (const member of state.members) {
-      for (const input of this.store.inputs(member.taskId)) {
+      for (const input of this.store.mailbox.inputs(member.taskId)) {
         const origin = input.provenance;
         const from = origin.kind === 'agent_message' ? origin.fromTaskId : origin.kind === 'agent' ? origin.taskId : null;
         if (!from || !visible(from, member.taskId)) continue;
@@ -512,8 +555,8 @@ Project policy: ${config.instructions}`;
         });
       }
       if (callerId !== state.coordinatorTaskId && callerId !== member.taskId) continue;
-      for (const output of this.store.outputs(member.taskId)) {
-        const delivery = this.store.groupMessage(output.id);
+      for (const output of this.store.outbox.outputs(member.taskId)) {
+        const delivery = this.store.outbox.groupMessage(output.id);
         if (delivery) messages.push({
           kind: 'group', outputId: output.id, fromTaskId: member.taskId, chatId: delivery.chat_id,
           text: output.text, status: output.status, error: output.error, messageId: delivery.message_id,
@@ -525,39 +568,51 @@ Project policy: ${config.instructions}`;
 
   private async perform(
     callerId: string,
-    member: NonNullable<ReturnType<ProjectLedger['membership']>>,
+    member: { projectId: string; role: 'coordinator' | 'worker' },
     action: Exclude<ProjectAction, { action: 'status' | 'schedule_reminder' | 'cancel_reminder' | 'set_business_task_lifecycle' }>,
   ): Promise<unknown> {
-    const state = this.ledger.project(member.projectId);
+    const state = this.store.projects.project(member.projectId);
     if (!state) throw new Error('Project unavailable');
     switch (action.action) {
       case 'complete_task': {
         if (member.role !== 'coordinator') throw new Error('Only the coordinator can complete tasks');
-        const target = this.ledger.membership(action.taskId);
+        const target = this.store.actors.membership(action.taskId);
         if (!target || target.projectId !== state.id || target.role === 'coordinator') throw new Error('Target is not a worker in this project');
-        return this.host.completion.complete({ ...action, callerId, projectId: state.id, fingerprint: hash(JSON.stringify(action)) });
+        return this.store.actors.recordCompletion({
+          taskId: action.taskId,
+          callerId,
+          projectId: state.id,
+          requestId: action.requestId,
+          outcome: action.outcome,
+          summary: action.summary,
+          deliveryReferences: action.deliveryReferences,
+          inboxSequence: this.store.mailbox.inputSequence(action.taskId),
+          pendingInputIds: this.store.mailbox.pendingForActor(action.taskId)
+            .filter(input => isContinuationProvenance(input.provenance))
+            .map(item => item.id),
+        });
       }
       case 'dispatch': {
         if (member.role !== 'coordinator') throw new Error('Only the coordinator can dispatch workers');
         if (action.issueId && !state.issues.some(issue => issue.id === action.issueId)) throw new Error('Issue is not owned by this project');
         const config = this.config(callerId);
         if (!config) throw new Error('Project configuration unavailable');
-        let predecessor: ReturnType<TaskCompletion['read']> | undefined;
+        let predecessor: TaskCompletionLedger | undefined;
         if (action.predecessorTaskId) {
-          const previous = this.ledger.membership(action.predecessorTaskId);
-          predecessor = this.host.completion.read(action.predecessorTaskId);
+          const previous = this.store.actors.membership(action.predecessorTaskId);
+          predecessor = this.store.actors.readCompletion(action.predecessorTaskId);
           if (!previous || previous.projectId !== state.id || predecessor.lifecycle.kind !== 'completed') {
             throw new Error('Predecessor must be a completed task in this project');
           }
         }
         const existingMember = action.issueId ? state.members.find(candidate => candidate.issueId === action.issueId && candidate.role === 'worker') : undefined;
         if (existingMember) {
-          const original = this.store.task(existingMember.taskId).workerExecution;
+          const original = this.store.actors.task(existingMember.taskId).workerExecution;
           if (!original || !sameExecutionProfile(original.profile, action.execution)) throw new Error('An existing Worker execution identity cannot change');
           return { taskId: existingMember.taskId };
         }
         const sourceId = `project:${member.projectId}:dispatch:${callerId}:${action.requestId}`;
-        const existing = this.store.taskForSource(sourceId);
+        const existing = this.store.actors.taskForSource(sourceId);
         if (existing) {
           const saved = state.members.find(item => item.taskId === existing.id);
           if (existing.source.kind !== 'dispatch' || existing.source.prompt !== action.prompt || saved?.role !== action.role || saved.issueId !== action.issueId
@@ -567,12 +622,25 @@ Project policy: ${config.instructions}`;
           return { taskId: existing.id };
         }
         const execution = this.workerExecutionProfile(action.execution);
-        const task = this.host.makeWorkerTask(state.id, sourceId, action.prompt);
+        const workerId = randomUUID();
+        const now = Date.now();
         this.store.transaction(() => {
-          task.workerExecution = { profile: execution, source: { kind: 'dispatch', coordinatorTaskId: callerId, requestId: action.requestId } };
-          this.store.saveTask(task);
-          this.ledger.addMember(state.id, task.id, action.role, action.issueId);
-          if (predecessor) this.host.completion.link(task.id, predecessor.taskId);
+          const task = this.store.actors.createWorker({
+            id: workerId,
+            projectId: state.id,
+            sourceId,
+            prompt: action.prompt,
+            dispatchedAt: now,
+            dispatchRequestId: action.requestId,
+            dispatchedByActorId: callerId,
+            contextDirectory: join(this.settings.dataDir, 'tasks', workerId),
+            skillPath: this.settings.engineering?.skillPath ?? null,
+            execution,
+            issueId: action.issueId ?? null,
+            businessTaskId: null,
+            predecessorActorId: predecessor?.taskId ?? null,
+            createdAt: now,
+          });
           this.enqueue(
             task.id,
             'initial',
@@ -580,18 +648,18 @@ Project policy: ${config.instructions}`;
             { kind: 'agent', projectId: state.id, taskId: callerId, eventId: action.requestId, category: 'delegation' },
           );
         });
-        return { taskId: task.id };
+        return { taskId: workerId };
       }
       case 'open_group': {
         const targetTaskId = action.taskId ?? callerId;
         if (member.role === 'worker' && targetTaskId !== callerId) throw new Error('Workers can only open their own group');
-        const target = this.ledger.membership(targetTaskId);
+        const target = this.store.actors.membership(targetTaskId);
         if (!target || target.projectId !== state.id || target.role === 'coordinator') throw new Error('Target is not a worker in this project');
         const chatId = await this.host.openGroup(targetTaskId);
         return { taskId: targetTaskId, chatId };
       }
       case 'record': {
-        this.ledger.record(state.id, {
+        this.store.projects.record(state.id, {
           requestId: action.requestId, key: action.key, text: action.text,
           expectedVersion: action.expectedVersion, authorTaskId: callerId, ...(action.scope ? { scope: action.scope } : {}),
         });
@@ -602,37 +670,25 @@ Project policy: ${config.instructions}`;
   }
 
   recordCompletedTurn(taskId: string, turnId: string | null): void {
-    if (!turnId || this.ledger.membership(taskId)?.role !== 'coordinator') return;
-    const generation = Number(this.store.meta(`project-generation:${taskId}`) ?? 0);
-    const seenKey = `project-coordinator-turn-seen:${JSON.stringify([taskId, generation, turnId])}`;
-    if (this.store.meta(seenKey) !== null) return;
-    const countKey = `project-coordinator-turn-count:${JSON.stringify([taskId, generation])}`;
-    this.store.transaction(() => {
-      if (this.store.meta(seenKey) !== null) return;
-      this.store.setMeta(seenKey, '1');
-      this.store.setMeta(countKey, String(Number(this.store.meta(countKey) ?? 0) + 1));
-    });
+    if (!turnId || this.store.actors.membership(taskId)?.role !== 'coordinator') return;
+    this.store.actors.recordCoordinatorCompletedTurn(taskId, turnId);
   }
 
   rotateIfThresholdReached(task: Task): boolean {
-    if (!task.threadId || this.ledger.membership(task.id)?.role !== 'coordinator' || task.status !== 'idle' || task.requests.length
-      || this.store.approvals(task.id).some(item => ['pending', 'processing', 'uncertain'].includes(item.status))
-      || this.store.hasInputs(task.id, { statuses: ['pending', 'delivering', 'uncertain', 'held'] })) return false;
-    const generation = Number(this.store.meta(`project-generation:${task.id}`) ?? 0);
-    const completedTurns = Number(this.store.meta(`project-coordinator-turn-count:${JSON.stringify([task.id, generation])}`) ?? 0);
+    if (!task.threadId || this.store.actors.membership(task.id)?.role !== 'coordinator' || task.status !== 'idle' || task.requests.length
+      || this.store.outbox.approvals(task.id).some(item => ['pending', 'processing', 'uncertain'].includes(item.status))
+      || this.store.mailbox.hasInputs(task.id, { statuses: ['pending', 'delivering', 'uncertain', 'held'] })) return false;
+    const completedTurns = this.store.actors.coordinatorTurnCount(task.id);
     if (completedTurns < this.coordinatorTurnLimit) return false;
     const archivedThreadId = task.threadId;
-    const archivedThreadBackend = task.threadBackend ?? 'codex';
-    this.store.transaction(() => {
-      const nextGeneration = generation + 1;
-      this.store.setMeta(`project-archived-thread:${archivedThreadId}`, task.id);
-      this.store.setMeta(`project-archived-thread-backend:${archivedThreadId}`, archivedThreadBackend);
-      this.store.setMeta(`project-generation:${task.id}`, String(nextGeneration));
-      this.store.setMeta(`project-rotated-generation:${task.id}`, String(nextGeneration));
-      task.threadId = null; task.threadBackend = null; task.turnId = null; task.lastHandledTurnId = null;
-      task.executionStatus = 'completed'; task.updatedAt = Date.now();
-      this.store.saveTask(task);
-    });
+    const archivedThreadBackend = (task.threadBackend ?? 'codex') as 'codex' | 'agy';
+    this.store.actors.rotateCoordinatorSession(task.id, archivedThreadId, archivedThreadBackend);
+    task.threadId = null;
+    task.threadBackend = null;
+    task.turnId = null;
+    task.lastHandledTurnId = null;
+    task.executionStatus = 'completed';
+    task.updatedAt = Date.now();
     return true;
   }
 

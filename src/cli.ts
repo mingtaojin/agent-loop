@@ -9,7 +9,7 @@ import { FeishuAdapter } from './adapters/feishu.js';
 import { CodexAppServer } from './adapters/codex.js';
 import { AgyAppServer } from './adapters/agy.js';
 import { executionProfileSchema } from './execution.js';
-import { Store } from './store.js';
+import { ControlPlaneStore } from './storage/index.js';
 import { errorMessage } from './domain.js';
 import { startDashboard } from './dashboard/server.js';
 
@@ -92,13 +92,13 @@ async function main(): Promise<void> {
   const config = await loadConfig(configPath);
   if (command === 'status') {
     try { await stat(join(config.dataDir, 'tasks.sqlite')); } catch { output({ tasks: [], diagnostics: [], note: '尚未建立任务数据库' }); return; }
-    const store = new Store(config.dataDir, { readOnly: true });
+    const store = new ControlPlaneStore(config.dataDir, { readOnly: true });
     try {
       output({
-        tasks: store.tasks().map(task => ({
+        tasks: store.actors.tasks().map(task => ({
           id: task.id, source: task.sourceId, status: task.status, reason: task.reason, chatId: task.chatId, threadId: task.threadId,
-          messages: store.inputs(task.id).map(item => ({ id: item.id, status: item.status, error: item.error })),
-          outgoing: store.outputs(task.id).map(item => ({ id: item.id, status: item.status, error: item.error })),
+          messages: store.mailbox.inputs(task.id).map(item => ({ id: item.id, status: item.status, error: item.error })),
+          outgoing: store.outbox.outputs(task.id).map(item => ({ id: item.id, status: item.status, error: item.error })),
         })),
         diagnostics: store.diagnostics(),
       });
@@ -131,7 +131,7 @@ async function main(): Promise<void> {
   if (command === 'run' && config.feishu.userOpenId.startsWith('REPLACE_')) throw new Error('请先配置飞书用户 open_id');
   const appId = command === 'run' ? secret(config.feishu.appIdEnv) : '';
   const appSecret = command === 'run' ? secret(config.feishu.appSecretEnv) : '';
-  const store = new Store(config.dataDir);
+  const store = new ControlPlaneStore(config.dataDir);
   const loop = new ControlPlaneRuntime(config, {
     github: new GitHubAdapter({ token, apiUrl: config.github.apiUrl, requestTimeoutMs: config.github.requestTimeoutMs }),
     feishu: new FeishuAdapter({ appId, appSecret, userOpenId: config.feishu.userOpenId }),
@@ -157,7 +157,7 @@ async function main(): Promise<void> {
   if (command === 'collect') {
     try {
       await loop.collect();
-      const collectedIssues = config.projects.reduce((total, project) => total + (loop.projects.ledger.project(project.id)?.issues.length ?? 0), 0);
+      const collectedIssues = config.projects.reduce((total, project) => total + (loop.store.projects.project(project.id)?.issues.length ?? 0), 0);
       output({ collectedIssues, diagnostics: loop.store.diagnostics() });
       if (loop.store.diagnostics().length) process.exitCode = 1;
     } finally { await loop.close(); }

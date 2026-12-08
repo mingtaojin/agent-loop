@@ -1,5 +1,45 @@
 import { z } from 'zod';
-import { workerExecutionIdentitySchema } from './execution.js';
+import { type ExecutionBackend, type ExecutionProfile, workerExecutionIdentitySchema } from './execution.js';
+
+declare const brand: unique symbol;
+type Brand<T, Name extends string> = T & { readonly [brand]: Name };
+
+export type ProjectId = Brand<string, 'ProjectId'>;
+export type ActorId = Brand<string, 'ActorId'>;
+export type ThreadId = Brand<string, 'ThreadId'>;
+export type TurnId = Brand<string, 'TurnId'>;
+export type ChatId = Brand<string, 'ChatId'>;
+export type IssueId = Brand<string, 'IssueId'>;
+export type CommentId = Brand<string, 'CommentId'>;
+export type BusinessTaskId = Brand<string, 'BusinessTaskId'>;
+export type RequestId = Brand<string, 'RequestId'>;
+export type MailboxItemId = Brand<string, 'MailboxItemId'>;
+export type OutboxItemId = Brand<string, 'OutboxItemId'>;
+export type ReminderId = Brand<string, 'ReminderId'>;
+export type CardId = Brand<string, 'CardId'>;
+export type ConnectionEpoch = Brand<string, 'ConnectionEpoch'>;
+
+export const idSchema = z.string().min(1).max(512)
+  .refine(value => value.trim().length > 0 && !/[\u0000-\u001f\u007f]/u.test(value), 'Invalid identifier');
+export const textSchema = z.string().max(131_072).refine(value => value.trim().length > 0, 'Text must not be blank');
+export const versionSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+export const projectRoleSchema = z.enum(['coordinator', 'worker']);
+export type ProjectRole = z.infer<typeof projectRoleSchema>;
+
+export const recordScopeSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('project') }),
+  z.strictObject({ kind: z.literal('task'), taskId: idSchema }),
+  z.strictObject({ kind: z.literal('coordinator') }),
+]);
+export type RecordScope = z.infer<typeof recordScopeSchema>;
+
+export const recordRequestSchema = z.strictObject({
+  requestId: idSchema,
+  key: idSchema,
+  text: textSchema,
+  expectedVersion: versionSchema,
+  scope: recordScopeSchema.optional(),
+});
 
 export const criteriaSchema = z.object({
   states: z.array(z.enum(['open', 'closed'])).default(['open']),
@@ -18,6 +58,20 @@ export const collectionRepositorySchema = z.strictObject({
   criteria: criteriaSchema.default(() => criteriaSchema.parse({})),
 });
 export type CollectionRepository = z.infer<typeof collectionRepositorySchema>;
+
+const repositoryNameSchema = z.string().max(512).regex(/^[\w.-]+\/[\w.-]+$/);
+
+export const projectConfigSchema = z.strictObject({
+  id: idSchema,
+  name: z.string().trim().min(1).max(512),
+  directory: z.string().min(1).max(4_096).refine(value => value.trim().length > 0 && !value.includes('\0'), 'Invalid project directory'),
+  repositories: z.array(collectionRepositorySchema).max(1_000),
+  instructions: z.string().max(131_072).default(''),
+}).refine(
+  value => new Set(value.repositories.map(repository => repository.name.toLowerCase())).size === value.repositories.length,
+  'Duplicate project repository',
+);
+export type ProjectConfig = z.infer<typeof projectConfigSchema>;
 
 export const sourceSchema = z.object({
   id: z.string(), repository: z.string(), number: z.number().int().positive(), url: z.string(),
@@ -55,11 +109,90 @@ export function matchSource(source: Source, criteria: Criteria): { matches: bool
   return { matches: true, reason };
 }
 
+export function matchesProjectIssue(source: Source, project: ProjectConfig): boolean {
+  if (source.isPullRequest) return false;
+  const repository = project.repositories.find(candidate => candidate.name.toLowerCase() === source.repository.toLowerCase());
+  if (!repository) return false;
+  return matchSource(source, repository.criteria).matches;
+}
+
 export function sourceType(source: Source, criteria: Criteria): string | null {
   const labelTypes = new Set(source.labels.flatMap(label => criteria.typeLabels[label] ? [criteria.typeLabels[label]] : []));
   const native = source.nativeType === null ? undefined : criteria.nativeTypes[source.nativeType];
   if (labelTypes.size > 1 || (native && [...labelTypes].some(type => type !== native))) return null;
   return native ?? [...labelTypes][0] ?? null;
+}
+
+export const memberSchema = z.strictObject({ taskId: idSchema, role: projectRoleSchema, issueId: idSchema.optional() });
+export const recordSchema = z.strictObject({
+  requestId: idSchema, key: idSchema, text: textSchema, version: versionSchema.refine(value => value > 0),
+  authorTaskId: idSchema, createdAt: versionSchema, scope: recordScopeSchema.optional(),
+});
+export const ledgerSourceSchema = sourceSchema.strict().extend({
+  id: idSchema, repository: repositoryNameSchema, url: z.string().max(8_192),
+  title: z.string().max(4_096), body: z.string().max(1_048_576),
+  assignees: z.array(idSchema).max(1_000), labels: z.array(idSchema).max(1_000),
+  nativeType: idSchema.nullable(), updatedAt: z.string().min(1).max(128),
+});
+export const ledgerCommentSchema = sourceCommentSchema.strict().extend({
+  id: idSchema, sourceId: idSchema, url: z.string().max(8_192), author: idSchema,
+  body: z.string().max(1_048_576), createdAt: z.string().min(1).max(128), updatedAt: z.string().min(1).max(128),
+});
+
+export const projectStateSchema = z.strictObject({
+  id: projectConfigSchema.shape.id, name: projectConfigSchema.shape.name, directory: projectConfigSchema.shape.directory,
+  coordinatorTaskId: idSchema, members: z.array(memberSchema), issues: z.array(ledgerSourceSchema),
+  comments: z.array(ledgerCommentSchema), records: z.array(recordSchema), version: versionSchema,
+}).superRefine((state, context) => {
+  const invalid = (message: string) => context.addIssue({ code: 'custom', message });
+  const coordinators = state.members.filter(member => member.role === 'coordinator');
+  if (coordinators.length !== 1 || coordinators[0]?.taskId !== state.coordinatorTaskId || coordinators[0]?.issueId !== undefined)
+    invalid('The project must have exactly its designated coordinator');
+  if (new Set(state.members.map(member => member.taskId)).size !== state.members.length) invalid('Duplicate project member');
+  if (new Set(state.issues.map(issue => issue.id)).size !== state.issues.length) invalid('Duplicate project issue');
+  if (new Set(state.comments.map(comment => comment.id)).size !== state.comments.length) invalid('Duplicate project comment');
+  if (new Set(state.issues.map(issue => JSON.stringify([issue.repository.toLowerCase(), issue.number]))).size !== state.issues.length)
+    invalid('Duplicate repository issue identity');
+  const issueIds = new Set(state.issues.map(issue => issue.id));
+  const memberIds = new Set(state.members.map(member => member.taskId));
+  if (state.members.some(member => member.issueId !== undefined && !issueIds.has(member.issueId))) invalid('Unknown member issue');
+  if (state.comments.some(comment => !issueIds.has(comment.sourceId))) invalid('Unknown comment issue');
+  if (state.records.some(record => !memberIds.has(record.authorTaskId))) invalid('Unknown record author');
+  if (state.records.some(record => record.scope?.kind === 'task' && !memberIds.has(record.scope.taskId))) invalid('Unknown record target');
+  if (state.version !== state.records.length || state.records.some((record, index) => record.version !== index + 1))
+    invalid('Record versions must form a continuous history');
+  if (new Set(state.records.map(record => JSON.stringify([record.authorTaskId, record.requestId]))).size !== state.records.length)
+    invalid('Duplicate record request');
+});
+export type ProjectState = z.infer<typeof projectStateSchema>;
+export type ProjectRouting = Pick<ProjectState, 'id' | 'directory' | 'coordinatorTaskId'> & {
+  issues: Pick<ProjectState['issues'][number], 'id' | 'repository' | 'number'>[];
+  members: Pick<ProjectState['members'][number], 'taskId' | 'role' | 'issueId'>[];
+};
+
+export function projectView(state: ProjectState, callerTaskId: string): ProjectState {
+  const caller = state.members.find(member => member.taskId === callerTaskId);
+  if (!caller) throw new Error('Task does not belong to this project');
+  if (caller.role === 'coordinator') return state;
+  const issues = state.issues.filter(issue => issue.id === caller.issueId);
+  return {
+    ...state,
+    members: [caller],
+    issues,
+    comments: state.comments.filter(comment => comment.sourceId === caller.issueId),
+    records: state.records.filter(record => record.scope?.kind === 'project'
+      || (record.scope?.kind === 'task' && record.scope.taskId === callerTaskId)),
+  };
+}
+
+export function currentRecords(records: ProjectState['records']): ProjectState['records'] {
+  const latest = new Map<string, ProjectState['records'][number]>();
+  for (const record of records) {
+    const identity = JSON.stringify([record.scope?.kind ?? 'coordinator', record.scope?.kind === 'task' ? record.scope.taskId : null, record.key]);
+    latest.delete(identity);
+    latest.set(identity, record);
+  }
+  return [...latest.values()];
 }
 
 export const requestSchema = z.object({
@@ -90,9 +223,117 @@ export const incomingSchema = z.object({
 export type IncomingMessage = z.infer<typeof incomingSchema>;
 
 export const epochMillisecondsSchema = z.number().int().min(-8_640_000_000_000_000).max(8_640_000_000_000_000);
+
+export const businessTaskIdSchema = z.string().min(1).max(512).brand<'BusinessTaskId'>();
+export const businessSourceSelectorSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('issue'), issueId: z.string().min(1).max(512) }),
+  z.strictObject({ kind: z.literal('input'), inputId: z.string().min(1).max(512) }),
+  z.strictObject({ kind: z.literal('project-record'), version: z.number().int().positive(), key: z.string().min(1).max(512).optional() }),
+]);
+export type BusinessSourceSelector = z.infer<typeof businessSourceSelectorSchema>;
+
+const manualBusinessSourceSchema = z.strictObject({
+  kind: z.literal('manual'), messageId: z.string().min(1).max(512), chatId: z.string().min(1).max(512), senderId: z.string().min(1).max(512),
+  text: z.string().refine(value => value.trim().length <= 131_072, 'Text exceeds 131072 characters'),
+  attachments: z.array(attachmentSchema).optional(), createdAt: epochMillisecondsSchema,
+}).refine(source => source.text.trim().length > 0 || (source.attachments?.length ?? 0) > 0, 'Manual source requires text or attachments');
+const capturedManualBusinessSourceSchema = manualBusinessSourceSchema.safeExtend({ attachments: z.array(attachmentSchema) });
+
+export function manualBusinessSource(message: IncomingMessage) {
+  return capturedManualBusinessSourceSchema.parse({
+    kind: 'manual', messageId: message.id, chatId: message.chatId,
+    senderId: message.senderId, text: message.text, attachments: message.attachments, createdAt: message.createdAt,
+  });
+}
+
+const nonEmptyBusinessText = z.string().trim().min(1).max(131_072);
+const businessId = z.string().min(1).max(512);
+
+export const businessSourceSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('issue'), issueId: businessId, repository: businessId, number: z.number().int().positive(), url: z.string(), title: nonEmptyBusinessText }),
+  manualBusinessSourceSchema,
+  z.strictObject({ kind: z.literal('received-goal'), coordinatorTaskId: businessId, inputId: businessId, fromTaskId: businessId, text: nonEmptyBusinessText, createdAt: epochMillisecondsSchema }),
+  z.strictObject({ kind: z.literal('coordinator-goal'), coordinatorTaskId: businessId, version: z.number().int().positive(), key: businessId, text: nonEmptyBusinessText, createdAt: epochMillisecondsSchema }),
+]);
+export type BusinessSource = z.infer<typeof businessSourceSchema>;
+
+export const businessLifecycleChangeSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('active'), summary: nonEmptyBusinessText }),
+  z.strictObject({ kind: z.literal('historical'), outcome: z.enum(['delivered', 'terminated']), summary: nonEmptyBusinessText }),
+]);
+
+export const businessLifecycleSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('active'), summary: nonEmptyBusinessText, at: epochMillisecondsSchema, authorTaskId: businessId }),
+  z.strictObject({ kind: z.literal('historical'), outcome: z.enum(['delivered', 'terminated']), summary: nonEmptyBusinessText, at: epochMillisecondsSchema, authorTaskId: businessId }),
+]);
+
+export const businessChangeSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('created'), version: z.literal(1), at: epochMillisecondsSchema, authorTaskId: businessId }),
+  z.strictObject({ kind: z.literal('assigned'), version: z.number().int().positive(), taskId: businessId, at: epochMillisecondsSchema, authorTaskId: businessId }),
+  z.strictObject({ kind: z.literal('lifecycle'), version: z.number().int().positive(), lifecycle: businessLifecycleSchema, at: epochMillisecondsSchema, authorTaskId: businessId }),
+]);
+
+export const businessTaskSchema = z.strictObject({
+  id: businessTaskIdSchema, projectId: businessId, coordinatorTaskId: businessId, title: nonEmptyBusinessText, source: businessSourceSchema,
+  workerTaskIds: z.array(businessId), lifecycle: businessLifecycleSchema, version: z.number().int().positive(),
+  createdAt: epochMillisecondsSchema, updatedAt: epochMillisecondsSchema, history: z.array(businessChangeSchema),
+});
+export type BusinessTask = z.infer<typeof businessTaskSchema>;
+
+export function businessTaskTitle(source: BusinessSource): string {
+  const body = (source.kind === 'issue' ? source.title : source.text).trim();
+  if (source.kind === 'manual' && !body) {
+    const images = source.attachments?.filter(attachment => attachment.kind === 'image').length ?? 0;
+    const files = source.attachments?.filter(attachment => attachment.kind === 'file').length ?? 0;
+    if (images && files) return `附件请求 · ${images} 张图片 · ${files} 个文件`.slice(0, 200);
+    if (images) return `图片请求 · ${images} 张图片`.slice(0, 200);
+    const name = source.attachments?.find(attachment => attachment.kind === 'file')?.name.trim();
+    return `文件请求 · ${files === 1 && name ? name : `${files} 个文件`}`.slice(0, 200);
+  }
+  return body.slice(0, 200);
+}
+
+export function businessSourceIdentity(source: BusinessSource): string[] {
+  switch (source.kind) {
+    case 'issue': return [source.kind, source.issueId];
+    case 'manual': return [source.kind, source.chatId, source.messageId];
+    case 'received-goal': return [source.kind, source.coordinatorTaskId, source.inputId];
+    case 'coordinator-goal': return [source.kind, source.coordinatorTaskId, String(source.version)];
+  }
+}
+
+export function sameBusinessSource(a: BusinessSource, b: BusinessSource): boolean {
+  return JSON.stringify(businessSourceIdentity(a)) === JSON.stringify(businessSourceIdentity(b));
+}
+
+const completionSchema = z.strictObject({
+  kind: z.literal('completed'),
+  outcome: z.enum(['delivered', 'terminated']),
+  summary: z.string(),
+  deliveryReferences: z.array(z.string()),
+  at: z.number(),
+  operationId: z.string(),
+  inboxSequence: z.number().int().nonnegative().default(0),
+  pendingInputIds: z.array(z.string()).default([]),
+});
+
+const completionRecordSchema = completionSchema.extend({
+  requestId: z.string(),
+  callerId: z.string(),
+});
+
+export const taskCompletionSchema = z.strictObject({
+  taskId: z.string(),
+  projectId: z.string().nullable(),
+  lifecycle: z.discriminatedUnion('kind', [z.strictObject({ kind: z.literal('open') }), completionSchema]),
+  completionHistory: z.array(completionRecordSchema).default([]),
+  predecessorTaskId: z.string().nullable(),
+});
+export type TaskCompletionLedger = z.infer<typeof taskCompletionSchema>;
+
 const reminderFields = {
   id: z.string().min(1), projectId: z.string().min(1), taskId: z.string().min(1), requestId: z.string().min(1),
-  fingerprint: z.string().min(1), dueAt: epochMillisecondsSchema, text: z.string().min(1).max(131_072), createdAt: epochMillisecondsSchema,
+  dueAt: epochMillisecondsSchema, text: z.string().min(1).max(131_072), createdAt: epochMillisecondsSchema,
 };
 export const reminderSchema = z.discriminatedUnion('status', [
   z.strictObject({ ...reminderFields, status: z.literal('scheduled') }),
@@ -126,6 +367,89 @@ export const recoverySchema = z.object({
   lastError: z.string().nullable(), interruptedTurnId: z.string().nullable(),
   lastUserInputSeq: z.number().int().nonnegative().nullable().default(null),
 });
+
+export type ActorLifecycleStatus = 'pending' | 'running' | 'idle' | 'paused' | 'failed';
+export type ExecutionStatus = 'unbound' | 'idle' | 'running' | 'completed' | 'interrupted' | 'failed' | 'unknown';
+export type CompletionState = 'open' | 'delivered' | 'terminated';
+
+export interface GroupBinding {
+  readonly chatId: ChatId | null;
+  readonly generation: number;
+}
+
+export interface ThreadBinding {
+  readonly threadId: ThreadId | null;
+  readonly backend: ExecutionBackend | null;
+  readonly turnId: TurnId | null;
+  readonly lastHandledTurnId: TurnId | null;
+  readonly executionStatus: ExecutionStatus;
+  readonly sessionGeneration: number;
+  readonly lastRotatedGeneration: number | null;
+  readonly deliveredInstructionsHash: string | null;
+  readonly lastFinalSummary: string | null;
+}
+
+export interface RecoveryState {
+  readonly attempts: number;
+  readonly nextAttemptAt: number | null;
+  readonly lastError: string | null;
+  readonly interruptedTurnId: TurnId | null;
+  readonly lastContinuationSeq: number | null;
+}
+
+interface ActorBase {
+  readonly id: ActorId;
+  readonly projectId: ProjectId;
+  readonly lifecycleStatus: ActorLifecycleStatus;
+  readonly reason: string | null;
+  readonly group: GroupBinding;
+  readonly thread: ThreadBinding;
+  readonly recovery: RecoveryState;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface CoordinatorActor extends ActorBase {
+  readonly role: 'coordinator';
+  readonly completionState: 'open';
+}
+
+export interface WorkerActor extends ActorBase {
+  readonly role: 'worker';
+  readonly delegationPrompt: string;
+  readonly dispatchRequestId: RequestId;
+  readonly dispatchedByActorId: ActorId;
+  readonly issueId: IssueId | null;
+  readonly businessTaskId: BusinessTaskId | null;
+  readonly predecessorActorId: ActorId | null;
+  readonly executionProfile: ExecutionProfile;
+  readonly completionState: CompletionState;
+}
+
+export type Actor = CoordinatorActor | WorkerActor;
+
+export interface TurnFencingToken {
+  readonly actorId: ActorId;
+  readonly threadId: ThreadId;
+  readonly turnId: TurnId;
+  readonly connectionEpoch: ConnectionEpoch;
+}
+
+export interface GroupFencingToken {
+  readonly actorId: ActorId;
+  readonly chatId: ChatId;
+  readonly generation: number;
+}
+
+export interface ApprovalFencingToken {
+  readonly actorId: ActorId;
+  readonly requestId: RequestId;
+  readonly threadId: ThreadId;
+  readonly turnId: TurnId;
+  readonly connectionEpoch: ConnectionEpoch;
+  readonly chatId: ChatId;
+  readonly messageId?: string;
+}
 
 const taskObjectSchema = z.object({
   id: z.string(), sourceId: z.string(), source: taskSourceSchema,
@@ -183,6 +507,16 @@ export const inputProvenanceSchema = z.discriminatedUnion('kind', [
 ]);
 export type InputProvenance = z.infer<typeof inputProvenanceSchema>;
 
+export function mailboxOriginFromProvenance(kind: InputProvenance['kind']): 'user' | 'source' | 'resume' {
+  if (kind === 'user') return 'user';
+  if (kind === 'recovery') return 'resume';
+  return 'source';
+}
+
+export function isContinuationProvenance(provenance: InputProvenance): boolean {
+  return provenance.kind === 'user' || provenance.kind === 'agent_message' || provenance.kind === 'reminder';
+}
+
 export const approvalActionSchema = z.object({
   id: z.string(), taskId: z.string(), threadId: z.string(), turnId: z.string(), requestId: z.string(),
   decision: z.enum(['approve', 'reject']), chatId: z.string(), senderId: z.string(), epoch: z.string(),
@@ -190,17 +524,46 @@ export const approvalActionSchema = z.object({
 });
 export type ApprovalAction = z.infer<typeof approvalActionSchema>;
 
-export const feishuCardRecordSchema = z.strictObject({
-  id: z.string().min(1), kind: z.literal('native_approval'),
-  requestId: z.string().min(1), taskId: z.string().min(1),
-  chatId: z.string().min(1), ownerId: z.string().min(1),
-  cardId: z.string().min(1).nullable(), messageId: z.string().min(1).nullable(),
-  sequence: z.number().int().nonnegative(), uuid: z.string().min(1),
-  status: z.enum(['pending', 'processing', 'confirmed', 'rejected', 'expired', 'failed', 'uncertain', 'closed']),
-  expiresAt: z.number().int().nonnegative(), fingerprint: z.string().min(1),
-  receipt: z.string().nullable(), updatedAt: z.number().int().nonnegative(),
+export const interruptCardStatusSchema = z.enum([
+  'queued', 'pending', 'processing', 'confirmed', 'rejected', 'expired', 'failed', 'uncertain', 'closed',
+]);
+export type InterruptCardStatus = z.infer<typeof interruptCardStatusSchema>;
+
+export const interruptCardRecordSchema = z.strictObject({
+  id: z.string().min(1),
+  kind: z.literal('native_approval'),
+  requestId: z.string().min(1),
+  taskId: z.string().min(1),
+  connectionEpoch: z.string().min(1),
+  groupGeneration: z.number().int().nonnegative(),
+  threadId: z.string().min(1),
+  turnId: z.string().min(1),
+  chatId: z.string().min(1),
+  ownerId: z.string().min(1),
+  request: requestSchema,
+  cardId: z.string().min(1).nullable(),
+  messageId: z.string().min(1).nullable(),
+  sequence: z.number().int().nonnegative(),
+  uuid: z.string().min(1).nullable(),
+  status: interruptCardStatusSchema,
+  expiresAt: z.number().int().nonnegative(),
+  fingerprint: z.string().min(1),
+  receipt: z.string().nullable(),
+  lastAttemptAt: z.number().int().nonnegative().nullable(),
+  updatedAt: z.number().int().nonnegative(),
 });
-export type FeishuCardRecord = z.infer<typeof feishuCardRecordSchema>;
+export type InterruptCardRecord = z.infer<typeof interruptCardRecordSchema>;
+
+export class SchemaVersionMismatchError extends Error {
+  constructor(
+    message: string,
+    readonly foundVersion: number | null,
+    readonly expectedVersion: number,
+  ) {
+    super(message);
+    this.name = 'SchemaVersionMismatchError';
+  }
+}
 
 export class ExecutionBackendMismatchError extends Error {
   constructor(

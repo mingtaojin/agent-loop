@@ -179,18 +179,18 @@ test('socket private events admit nothing while project-group delivery persists 
     } };
     await dispatch(raw); await dispatch(raw); await loop.tick();
     assert.equal(groups.length, 0);
-    assert.equal(loop.store.taskForSource(`feishu:new:${input.id}`), null);
+    assert.equal(loop.store.actors.taskForSource(`feishu:new:${input.id}`), null);
   }
   assert.equal(downloads.length, 0); assert.equal(loop.tasks().length, 0);
   await loop.collect(); await loop.tick();
-  const coordinator = loop.tasks().find(task => loop.projects.ledger.membership(task.id)?.role === 'coordinator');
+  const coordinator = loop.tasks().find(task => loop.store.projects.membership(task.id)?.role === 'coordinator');
   assert.ok(coordinator?.threadId && coordinator.chatId); assert.equal(groups.length, 1);
   const raw = { sender: { sender_type: 'user', sender_id: { open_id: owner } }, message: {
     message_id: 'project-input', chat_id: coordinator.chatId, chat_type: 'group', create_time: String(Date.now()),
     message_type: 'text', content: JSON.stringify({ text: 'Investigate this project requirement' }),
   } };
   await dispatch(raw); await dispatch(raw); await loop.tick();
-  assert.equal(loop.store.inputs(coordinator.id).filter(input => input.id === 'project-input').length, 1);
+  assert.equal(loop.store.mailbox.inputs(coordinator.id).filter(input => input.id === 'project-input').length, 1);
   assert.ok((await codex.inspect(coordinator.threadId)).seenInputIds.includes('project-input'));
   assert.equal(loop.tasks().length, 1); assert.equal(downloads.length, 0);
   assert.ok(!historyChats.includes('oc_private')); assert.deepEqual(errors, []);

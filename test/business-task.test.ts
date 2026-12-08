@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
 import { configSchema } from '../src/config.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
-import { Store } from '../src/store.js';
-import { businessSourceSchema, businessTaskSchema, type BusinessSourceSelector, type BusinessTask } from '../src/business-task.js';
+import { ControlPlaneStore } from '../src/storage/index.js';
+import { businessSourceSchema, businessTaskSchema, type BusinessSourceSelector, type BusinessTask } from '../src/domain.js';
 import { parseFeishuEvent, parseFeishuHistory } from '../src/adapters/feishu.js';
-import { projectActionSchema, type ProjectAction } from '../src/project.js';
+import { projectActionSchema, type ProjectAction } from '../src/tools.js';
 import type { Attachment } from '../src/domain.js';
 import { CodexFake, FeishuFake, GitHubFake, issue } from './fakes.js';
 import { testExecution } from './test-config.js';
@@ -21,31 +21,33 @@ const lifecycleResult = z.object({ businessTask: businessTaskSchema });
 const dispatched = z.object({ taskId: z.string(), businessTaskId: businessTaskSchema.shape.id });
 async function fixture(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'business-task-')));
+  const otherDir = join(root, 'other');
+  await mkdir(otherDir, { recursive: true });
   const config = configSchema.parse({ execution: testExecution, dataDir: root, feishu: { userOpenId: 'owner' }, projects: [
     { id: 'app', name: 'Application', directory: root, repositories: [{ name: 'example/app', criteria: { labelsAny: ['coordinate'], taskTypes: null } }] },
-    { id: 'other', name: 'Other', directory: root, repositories: [] },
+    { id: 'other', name: 'Other', directory: otherDir, repositories: [] },
   ] });
   const codex = new CodexFake(), feishu = new FeishuFake(), github = new GitHubFake();
   const ports = { codex, feishu, github };
-  let loop = new ControlPlaneRuntime(config, ports, new Store(root));
+  let loop = new ControlPlaneRuntime(config, ports, new ControlPlaneStore(root));
   await loop.projects.ensure();
   const coordinator = (project = 'app') => {
-    const state = loop.projects.ledger.project(project); assert.ok(state); return state.coordinatorTaskId;
+    const state = loop.store.projects.project(project); assert.ok(state); return state.coordinatorTaskId;
   };
   const action = (value: ProjectAction, caller = coordinator()) => loop.projectAction(caller, projectActionSchema.parse(value));
   const rawAction = (value: unknown, caller = coordinator()) => loop.projects.action(caller, value);
   const original = (id = 'owner-goal', text = 'Build the original dashboard goal') => {
     const message = { id, text, chatId: 'project-chat', senderId: 'owner', chatType: 'group' as const, attachments: [], createdAt: 100 };
-    loop.store.receive(coordinator(), message, 'user'); return message;
+    loop.store.mailbox.receive(coordinator(), message, 'user'); return message;
   };
-  const businessTask = (businessTaskId: BusinessTask['id'], project = 'app') => loop.projects.businessTasks.get(project, businessTaskId);
+  const businessTask = (businessTaskId: BusinessTask['id'], project = 'app') => loop.store.projects.getBusinessTask(project, businessTaskId);
   const dispatchSource = async (requestId = 'register', source: BusinessSourceSelector = { kind: 'input', inputId: 'owner-goal' }, extra: Partial<Extract<ProjectAction, { action: 'dispatch' }>> = {}) =>
     dispatched.parse(await action({ action: 'dispatch', requestId, source, role: 'worker', prompt: `Work ${requestId}`, execution: testExecution.worker, ...extra }));
   const dispatch = async (businessTaskId: BusinessTask['id'], requestId: string, extra: Partial<Extract<ProjectAction, { action: 'dispatch' }>> = {}) =>
     dispatched.parse(await action({ action: 'dispatch', requestId, businessTaskId, role: 'worker', prompt: `Work ${requestId}`, execution: testExecution.worker, ...extra }));
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
   return { root, config, codex, feishu, github, coordinator, action, rawAction, original, businessTask, dispatchSource, dispatch, get loop() { return loop; },
-    async restart() { await loop.close(); loop = new ControlPlaneRuntime(config, ports, new Store(root)); await loop.projects.ensure(); } };
+    async restart() { await loop.close(); loop = new ControlPlaneRuntime(config, ports, new ControlPlaneStore(root)); await loop.projects.ensure(); } };
 }
 
 function feishuOriginal(chatId: string, id: string, kind: string, content: unknown) {
@@ -61,13 +63,13 @@ function feishuOriginal(chatId: string, id: string, kind: string, content: unkno
 for (const kind of ['image', 'file', 'text'] as const) {
   test(`Feishu ${kind} original registers through input dispatch and retains its first snapshot across restart`, async t => {
     const f = await fixture(t); await f.loop.tick();
-    const chatId = f.loop.store.task(f.coordinator()).chatId; assert.ok(chatId);
+    const chatId = f.loop.store.actors.task(f.coordinator()).chatId; assert.ok(chatId);
     const content = kind === 'image' ? { image_key: 'image-key' } : kind === 'file'
       ? { file_key: 'file-key', file_name: '需求说明.pdf' } : { text: ' \tOriginal text control\n ' };
     const message = feishuOriginal(chatId, `original-${kind}`, kind, content);
     for (const attachment of message.attachments) f.feishu.resources.set(attachment.key, new Uint8Array([1, 2, 3]));
     await f.loop.receive(message);
-    const input = f.loop.store.input(f.coordinator(), message.id); assert.ok(input);
+    const input = f.loop.store.mailbox.input(f.coordinator(), message.id); assert.ok(input);
     assert.equal(input.provenance.kind, 'user');
     if (input.provenance.kind === 'user') assert.deepEqual(input.provenance.message, message);
     const request: ProjectAction = { action: 'dispatch', requestId: 'first', source: { kind: 'input', inputId: message.id }, role: 'worker', prompt: 'Work first', execution: testExecution.worker };
@@ -81,12 +83,12 @@ for (const kind of ['image', 'file', 'text'] as const) {
     const secondReceipt = dispatched.parse(await f.action({ ...request, requestId: 'second' }));
     assert.equal(secondReceipt.businessTaskId, business.id);
     assert.notEqual(secondReceipt.taskId, firstReceipt.taskId);
-    const beforeRestart = f.loop.store.meta('business-tasks:"app"');
+    const beforeRestart = f.loop.store.projects.listBusinessTasks('app');
     await f.restart();
     assert.deepEqual(await f.action(request), firstReceipt);
     assert.deepEqual(await f.action({ ...request, requestId: 'second' }), secondReceipt);
     assert.deepEqual(f.businessTask(business.id).source, expectedSource);
-    assert.equal(f.loop.store.meta('business-tasks:"app"'), beforeRestart);
+    assert.deepEqual(f.loop.store.projects.listBusinessTasks('app'), beforeRestart);
     const distinct = { ...message, id: `${message.id}-distinct` };
     await f.loop.receive(distinct);
     assert.notEqual((await f.dispatchSource('distinct', { kind: 'input', inputId: distinct.id })).businessTaskId, business.id);
@@ -95,7 +97,7 @@ for (const kind of ['image', 'file', 'text'] as const) {
 
 test('rich-post attachment facts and whitespace survive registration and HTTP readback', async t => {
   const f = await fixture(t); await f.loop.tick();
-  const chatId = f.loop.store.task(f.coordinator()).chatId; assert.ok(chatId);
+  const chatId = f.loop.store.actors.task(f.coordinator()).chatId; assert.ok(chatId);
   const message = feishuOriginal(chatId, 'mixed-post', 'post', { content: [
     [{ tag: 'text', text: ' \t' }, { tag: 'img', image_key: 'image-a' }, { tag: 'file', file_key: 'file-a', file_name: '  ' }],
     [{ tag: 'file', file_key: 'file-b', file_name: ' 原始文件.txt ' }, { tag: 'img', image_key: 'image-b' }, { tag: 'text', text: '  ' }],
@@ -135,8 +137,8 @@ test('manual source content validation preserves raw bytes and the prior trimmed
   for (const body of ['', ' \t\n ']) {
     const message = f.original('blank-' + body.length, body);
     await assert.rejects(f.dispatchSource('blank-register-' + body.length, { kind: 'input', inputId: message.id }));
-    assert.deepEqual(f.loop.projects.businessTasks.list('app'), []);
-    assert.equal(f.loop.projects.ledger.project('app')?.members.length, 1);
+    assert.deepEqual(f.loop.store.projects.listBusinessTasks('app'), []);
+    assert.equal(f.loop.store.projects.project('app')?.members.length, 1);
   }
   const raw = ' '.repeat(250) + 'x'.repeat(131_072) + '\n ';
   const message = f.original('padded', raw);
@@ -146,17 +148,17 @@ test('manual source content validation preserves raw bytes and the prior trimmed
   if (business.source.kind === 'manual') assert.equal(business.source.text, raw);
   assert.equal(business.title, 'x'.repeat(200));
   f.original('oversized', 'x'.repeat(131_073));
-  const membersBeforeOversized = f.loop.projects.ledger.project('app')?.members.length;
+  const membersBeforeOversized = f.loop.store.projects.project('app')?.members.length;
   await assert.rejects(f.dispatchSource('oversized-register', { kind: 'input', inputId: 'oversized' }));
-  assert.equal(f.loop.projects.businessTasks.list('app').length, 1);
-  assert.equal(f.loop.projects.ledger.project('app')?.members.length, membersBeforeOversized);
+  assert.equal(f.loop.store.projects.listBusinessTasks('app').length, 1);
+  assert.equal(f.loop.store.projects.project('app')?.members.length, membersBeforeOversized);
   const attachment = { kind: 'file', key: 'unnamed', name: ' \t ' } satisfies Attachment;
   const file = { ...message, id: 'unnamed-file', text: '', attachments: [attachment] };
-  f.loop.store.receive(f.coordinator(), file, 'user');
+  f.loop.store.mailbox.receive(f.coordinator(), file, 'user');
   const unnamed = await f.dispatchSource('unnamed-register', { kind: 'input', inputId: file.id });
   assert.equal(f.businessTask(unnamed.businessTaskId).title, '文件请求 · 1 个文件');
   const named = { ...file, id: 'long-name', attachments: [{ ...attachment, name: '原'.repeat(300) }] };
-  f.loop.store.receive(f.coordinator(), named, 'user');
+  f.loop.store.mailbox.receive(f.coordinator(), named, 'user');
   const longNamed = await f.dispatchSource('long-name-register', { kind: 'input', inputId: named.id });
   assert.equal(f.businessTask(longNamed.businessTaskId).title.length, 200);
   for (const source of [
@@ -180,20 +182,20 @@ test('one original request owns independent Workers and an explicit versioned bu
   f.original('later-goal', 'A separate original request');
   const other = await f.dispatchSource('register-other', { kind: 'input', inputId: 'later-goal' });
   assert.notEqual(other.businessTaskId, business.id);
-  const memberCountBeforeConflict = f.loop.projects.ledger.project('app')?.members.length;
-  const taskCountBeforeConflict = f.loop.store.tasks().length;
+  const memberCountBeforeConflict = f.loop.store.projects.project('app')?.members.length;
+  const taskCountBeforeConflict = f.loop.store.actors.tasks().length;
   await assert.rejects(f.dispatch(business.id, 'conflict', { source: { kind: 'input', inputId: 'later-goal' } }), /conflicts with supplied source/);
-  assert.equal(f.loop.projects.ledger.project('app')?.members.length, memberCountBeforeConflict);
-  assert.equal(f.loop.store.tasks().length, taskCountBeforeConflict);
+  assert.equal(f.loop.store.projects.project('app')?.members.length, memberCountBeforeConflict);
+  assert.equal(f.loop.store.actors.tasks().length, taskCountBeforeConflict);
   const archived = lifecycleResult.parse(await f.action({ action: 'set_business_task_lifecycle', requestId: 'archive', businessTaskId: business.id,
     expectedVersion: 3, lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'User accepted this business goal' } })).businessTask;
   assert.equal(archived.lifecycle.kind, 'historical');
-  assert.equal(f.loop.completion.read(one.taskId).lifecycle.kind, 'open');
+  assert.equal(f.loop.store.actors.readCompletion(one.taskId).lifecycle.kind, 'open');
   assert.deepEqual(await f.dispatchSource('one'), one);
   await assert.rejects(f.dispatch(business.id, 'after-archive-id'), /historical/);
   await assert.rejects(f.dispatchSource('after-archive-source'), /historical/);
-  assert.equal(f.loop.projects.ledger.project('app')?.members.length, memberCountBeforeConflict);
-  assert.equal(f.loop.store.tasks().length, taskCountBeforeConflict);
+  assert.equal(f.loop.store.projects.project('app')?.members.length, memberCountBeforeConflict);
+  assert.equal(f.loop.store.actors.tasks().length, taskCountBeforeConflict);
   await assert.rejects(f.action({ action: 'set_business_task_lifecycle', requestId: 'stale', businessTaskId: business.id,
     expectedVersion: 3, lifecycle: { kind: 'active', summary: 'Reopen' } }), /version conflict/);
   await f.action({ action: 'set_business_task_lifecycle', requestId: 'reopen', businessTaskId: business.id,
@@ -209,29 +211,29 @@ test('one original request owns independent Workers and an explicit versioned bu
 test('source selectors preserve canonical original identity and reject synthetic, discarded and foreign inputs', async t => {
   const f = await fixture(t); const message = f.original();
   const first = await f.dispatchSource('register', { kind: 'input', inputId: message.id });
-  const businessCountBeforeRejects = f.loop.projects.businessTasks.list('app').length;
-  const membersBeforeRejects = f.loop.projects.ledger.project('app')?.members.length;
+  const businessCountBeforeRejects = f.loop.store.projects.listBusinessTasks('app').length;
+  const membersBeforeRejects = f.loop.store.projects.project('app')?.members.length;
   await assert.rejects(f.action({ action: 'dispatch', requestId: 'foreign', source: { kind: 'input', inputId: message.id },
     role: 'worker', prompt: 'Foreign work', execution: testExecution.worker }, f.coordinator('other')), /available original/);
-  assert.deepEqual(f.loop.projects.businessTasks.list('other'), []);
-  assert.equal(f.loop.projects.ledger.project('other')?.members.length, 1);
-  f.original('dropped'); f.loop.store.markInput('dropped', 'dropped');
+  assert.deepEqual(f.loop.store.projects.listBusinessTasks('other'), []);
+  assert.equal(f.loop.store.projects.project('other')?.members.length, 1);
+  f.original('dropped'); f.loop.store.mailbox.markInput('dropped', 'dropped');
   await assert.rejects(f.dispatchSource('dropped-register', { kind: 'input', inputId: 'dropped' }), /available original/);
   for (const [id, provenance] of [
     ['reminder', { kind: 'reminder', projectId: 'app', taskId: f.coordinator(), reminderId: 'wake', dueAt: 1 }],
     ['recovery', { kind: 'recovery', previousTurnId: 'old' }],
     ['wrapper', { kind: 'agent', projectId: 'app', taskId: first.taskId, eventId: 'evt', category: 'update' }],
   ] as const) {
-    f.loop.store.receive(f.coordinator(), { ...message, id }, 'source', provenance);
+    f.loop.store.mailbox.receive(f.coordinator(), { ...message, id }, 'source', provenance);
     await assert.rejects(f.dispatchSource('reject:' + id, { kind: 'input', inputId: id }), /not an original/);
   }
-  assert.equal(f.loop.projects.businessTasks.list('app').length, businessCountBeforeRejects);
-  assert.equal(f.loop.projects.ledger.project('app')?.members.length, membersBeforeRejects);
+  assert.equal(f.loop.store.projects.listBusinessTasks('app').length, businessCountBeforeRejects);
+  assert.equal(f.loop.store.projects.project('app')?.members.length, membersBeforeRejects);
   await f.action({ action: 'record', requestId: 'goal-record', key: 'goal', text: 'Coordinator authored a bounded goal', expectedVersion: 0, scope: { kind: 'coordinator' } });
   const recordDispatch = await f.dispatchSource('record-goal', { kind: 'project-record', version: 1, key: 'goal' });
   assert.equal(f.businessTask(recordDispatch.businessTaskId).source.kind, 'coordinator-goal');
   await f.loop.projectCall(first.taskId, { tool: 'send_agent_message', arguments: { requestId: 'received-goal', taskId: f.coordinator(), text: 'Worker proposes a follow-up goal' } });
-  const input = f.loop.store.inputs(f.coordinator()).find(input => input.provenance.kind === 'agent_message'); assert.ok(input);
+  const input = f.loop.store.mailbox.inputs(f.coordinator()).find(input => input.provenance.kind === 'agent_message'); assert.ok(input);
   const receivedDispatch = await f.dispatchSource('received', { kind: 'input', inputId: input.id });
   assert.equal(f.businessTask(receivedDispatch.businessTaskId).source.kind, 'received-goal');
 });
@@ -262,16 +264,16 @@ test('business writes are coordinator-only and Worker status exposes only its ow
 test('new issue dispatch creates multiple Workers while direct issueId dispatch reuses its first Worker', async t => {
   const f = await fixture(t);
   const source = issue(42, { id: 'github-node-42', repository: 'example/app', labels: ['coordinate'] });
-  f.loop.projects.ledger.issue('app', source);
+  f.loop.store.projects.issue('app', source);
   const one = await f.dispatchSource('issue-one', { kind: 'issue', issueId: source.id });
   const business = f.businessTask(one.businessTaskId);
   const two = await f.dispatch(business.id, 'issue-two');
   assert.notEqual(one.taskId, two.taskId);
-  assert.ok(f.loop.projects.ledger.project('app')?.members.filter(member => [one.taskId, two.taskId].includes(member.taskId)).every(member => member.issueId === source.id));
+  assert.ok(f.loop.store.projects.project('app')?.members.filter(member => [one.taskId, two.taskId].includes(member.taskId)).every(member => member.issueId === source.id));
   const reused = await f.action({ action: 'dispatch', requestId: 'reuse-issue', issueId: source.id, role: 'worker', prompt: 'Reuse request', execution: testExecution.worker });
   assert.deepEqual(reused, { taskId: one.taskId });
   await assert.rejects(f.dispatch(business.id, 'mismatch', { issueId: 'different' }), /conflicts/);
-  f.loop.projects.ledger.issue('app', { ...source, state: 'closed', title: 'Changed upstream title' });
+  f.loop.store.projects.issue('app', { ...source, state: 'closed', title: 'Changed upstream title' });
   assert.equal(f.businessTask(business.id).lifecycle.kind, 'active');
   const closedDedup = await f.dispatchSource('closed-dedup', { kind: 'issue', issueId: source.id });
   assert.equal(closedDedup.businessTaskId, business.id);
@@ -280,20 +282,20 @@ test('new issue dispatch creates multiple Workers while direct issueId dispatch 
 
 test('business dispatch and lifecycle failures roll back receipt and mutation together', async t => {
   const f = await fixture(t); f.original();
-  const save = f.loop.projects.ledger.saveReceipt.bind(f.loop.projects.ledger);
-  f.loop.projects.ledger.saveReceipt = (...args) => { save(...args); throw new Error('receipt failed'); };
+  const save = f.loop.store.projects.saveReceipt.bind(f.loop.store.projects);
+  f.loop.store.projects.saveReceipt = (...args) => { save(...args); throw new Error('receipt failed'); };
   await assert.rejects(f.dispatchSource(), /receipt failed/);
-  assert.deepEqual(f.loop.projects.businessTasks.list('app'), []);
-  assert.equal(f.loop.projects.ledger.project('app')?.members.length, 1);
-  f.loop.projects.ledger.saveReceipt = save;
+  assert.deepEqual(f.loop.store.projects.listBusinessTasks('app'), []);
+  assert.equal(f.loop.store.projects.project('app')?.members.length, 1);
+  f.loop.store.projects.saveReceipt = save;
   const first = await f.dispatchSource();
   const business = f.businessTask(first.businessTaskId);
-  f.loop.projects.ledger.saveReceipt = (...args) => { save(...args); throw new Error('receipt failed'); };
+  f.loop.store.projects.saveReceipt = (...args) => { save(...args); throw new Error('receipt failed'); };
   const action: ProjectAction = { action: 'set_business_task_lifecycle', requestId: 'end', businessTaskId: business.id, expectedVersion: 2,
     lifecycle: { kind: 'historical', outcome: 'terminated', summary: 'Work stopped' } };
   await assert.rejects(f.action(action), /receipt failed/);
   assert.equal(f.businessTask(business.id).lifecycle.kind, 'active');
-  f.loop.projects.ledger.saveReceipt = save;
+  f.loop.store.projects.saveReceipt = save;
   await f.action(action); assert.equal(f.businessTask(business.id).lifecycle.kind, 'historical');
 });
 
@@ -304,11 +306,11 @@ test('Runtime registration and multiple dispatches produce one HTTP business car
   const two = await f.dispatch(business.id, 'http-two'), three = await f.dispatch(business.id, 'http-three');
   const unassociated = z.object({ taskId: z.string() }).parse(await f.action({ action: 'dispatch', requestId: 'unassociated', role: 'worker', prompt: 'Independent worker', execution: testExecution.worker }));
   await f.loop.tick();
-  const first = f.loop.store.task(one.taskId), second = f.loop.store.task(two.taskId), third = f.loop.store.task(three.taskId);
+  const first = f.loop.store.actors.task(one.taskId), second = f.loop.store.actors.task(two.taskId), third = f.loop.store.actors.task(three.taskId);
   assert.ok(first.threadId);
-  first.status = 'running'; first.executionStatus = 'running'; f.loop.store.saveTask(first);
-  second.status = 'paused'; second.executionStatus = 'interrupted'; second.reason = 'Operator paused'; f.loop.store.saveTask(second);
-  third.status = 'idle'; third.executionStatus = 'completed'; f.loop.store.saveTask(third);
+  first.status = 'running'; first.executionStatus = 'running'; f.loop.store.actors.saveTask(first);
+  second.status = 'paused'; second.executionStatus = 'interrupted'; second.reason = 'Operator paused'; f.loop.store.actors.saveTask(second);
+  third.status = 'idle'; third.executionStatus = 'completed'; f.loop.store.actors.saveTask(third);
   const feed = new ExecutionFixture();
   feed.publish(first.id, { threadId: first.threadId, turnId: first.turnId, itemId: 'visible', kind: 'agent_message', label: 'Progress', text: 'Current visible work '.repeat(30), createdAt: 200 });
   const dashboard = await startDashboard({ dataDir: f.root, port: 0, host: '127.0.0.1', execution: feed.execution });
@@ -328,12 +330,12 @@ test('Runtime registration and multiple dispatches produce one HTTP business car
   assert.equal(snapshot.projects.length, 2); assert.ok(snapshot.projects.some(project => project.coordinatorTaskId === f.coordinator('other')));
   assert.ok(!('status' in card) && !('percentage' in card));
   assert.deepEqual(feed.reads, []);
-  const before = { tasks: f.loop.store.tasks(), metadata: f.loop.store.metadata('') };
+  const before = { tasks: f.loop.store.actors.tasks(), businessTasks: f.loop.store.projects.listBusinessTasks('app') };
   feed.unavailable = true;
   const detail = await (await fetch(dashboard.url + '/api/tasks/' + first.id)).json();
   assert.equal(detail.task.id, first.id); assert.equal(detail.history.kind, 'unavailable');
   assert.deepEqual((await read()).businessTasks, snapshot.businessTasks);
-  assert.deepEqual({ tasks: f.loop.store.tasks(), metadata: f.loop.store.metadata('') }, before);
+  assert.deepEqual({ tasks: f.loop.store.actors.tasks(), businessTasks: f.loop.store.projects.listBusinessTasks('app') }, before);
   assert.equal((await fetch(dashboard.url + '/api/snapshot', { method: 'POST', body: '{}' })).status, 405);
   await f.action({ action: 'set_business_task_lifecycle', requestId: 'http-archive', businessTaskId: business.id, expectedVersion: 4,
     lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Business delivery accepted independently' } });
@@ -350,9 +352,9 @@ test('business HTTP rows use live event, reason, and no-record facts without rea
   await f.loop.tick();
   const feed = new ExecutionFixture();
   for (const [index, worker] of workers.entries()) {
-    const task = f.loop.store.task(worker.taskId); assert.ok(task.threadId);
+    const task = f.loop.store.actors.task(worker.taskId); assert.ok(task.threadId);
     if (index === 0) feed.publish(task.id, { threadId: task.threadId, turnId: task.turnId, itemId: 'command', kind: 'tool_end', label: '命令 · completed', text: '$ npm test\nRAW_PRIVATE_OUTPUT', createdAt: 20 });
-    if (index === 1) { task.reason = 'Waiting for an explicit input'; f.loop.store.saveTask(task); }
+    if (index === 1) { task.reason = 'Waiting for an explicit input'; f.loop.store.actors.saveTask(task); }
   }
   const dashboard = await startDashboard({ dataDir: f.root, port: 0, execution: feed.execution }); t.after(() => dashboard.close());
   const snapshot: DashboardOverview = await (await fetch(dashboard.url + '/api/snapshot')).json();

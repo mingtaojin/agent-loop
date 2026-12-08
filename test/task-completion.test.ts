@@ -18,7 +18,7 @@ async function fixture(t: TestContext) {
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
   await loop.projects.ensure();
   await loop.tick();
-  const coordinatorId = loop.projects.ledger.project('fixture')!.coordinatorTaskId;
+  const coordinatorId = loop.store.projects.project('fixture')!.coordinatorTaskId;
   return { root, loop, codex, feishu, coordinatorId };
 }
 
@@ -50,7 +50,7 @@ test('complete_task is idempotent, rejects conflicting retries, and records hist
     summary: 'Different conclusion.',
     deliveryReferences: [],
   }), /different content/i);
-  const ledger = f.loop.completion.read(worker.id);
+  const ledger = f.loop.store.actors.readCompletion(worker.id);
   assert.equal(ledger.lifecycle.kind, 'completed');
   assert.equal(ledger.lifecycle.outcome, 'delivered');
   assert.equal(ledger.completionHistory.length, 1);
@@ -59,7 +59,7 @@ test('complete_task is idempotent, rejects conflicting retries, and records hist
 test('completed Worker reopens automatically on continuation input and supports predecessor dispatch', async t => {
   const f = await fixture(t);
   const worker = await dispatchWorker(f.loop, 'Finish phase one.', { openGroup: true });
-  const threadId = f.loop.store.task(worker.id).threadId!;
+  const threadId = f.loop.store.actors.task(worker.id).threadId!;
   f.codex.complete(threadId, 'Done phase one.');
   await f.loop.tick();
 
@@ -71,7 +71,7 @@ test('completed Worker reopens automatically on continuation input and supports 
     summary: 'Phase one complete.',
     deliveryReferences: ['commit-1'],
   });
-  assert.equal(f.loop.completion.completed(worker.id), true);
+  assert.equal(f.loop.store.actors.isCompleted(worker.id), true);
 
   const followUp = z.object({ taskId: z.string() }).parse(await f.loop.projectAction(f.coordinatorId, {
     action: 'dispatch',
@@ -81,12 +81,12 @@ test('completed Worker reopens automatically on continuation input and supports 
     role: 'worker',
     execution: testExecution.worker,
   }));
-  assert.equal(f.loop.completion.read(followUp.taskId).predecessorTaskId, worker.id);
+  assert.equal(f.loop.store.actors.readCompletion(followUp.taskId).predecessorTaskId, worker.id);
 
   await instructWorker(f.loop, worker.id, 'reopen-msg', 'One more follow-up check on phase one.');
-  assert.equal(f.loop.completion.completed(worker.id), false);
-  assert.equal(f.loop.store.task(worker.id).threadId, threadId);
-  assert.equal(f.loop.completion.read(worker.id).completionHistory.length, 1);
+  assert.equal(f.loop.store.actors.isCompleted(worker.id), false);
+  assert.equal(f.loop.store.actors.task(worker.id).threadId, threadId);
+  assert.equal(f.loop.store.actors.readCompletion(worker.id).completionHistory.length, 1);
 });
 
 test('Workers cannot invoke complete_task or cleanup_artifacts', async t => {

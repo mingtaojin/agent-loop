@@ -1,0 +1,193 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { configSchema } from '../src/config.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
+import type { PendingRequest } from '../src/domain.js';
+import { dispatchWorker } from './coordinated-runtime.js';
+import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
+import { testExecution } from './test-config.js';
+
+async function fixture(t: TestContext) {
+  const root = await mkdtemp(join(tmpdir(), 'agent-loop-interrupts-'));
+  const config = configSchema.parse({
+    execution: testExecution,
+    dataDir: root,
+    feishu: { userOpenId: 'owner' },
+    recovery: { maxAttempts: 2, retryDelayMs: 1 },
+    projects: [{ id: 'intr', name: 'Interrupt fixture', directory: root, repositories: [] }],
+  });
+  const github = new GitHubFake();
+  const feishu = new FeishuFake();
+  const codex = new CodexFake();
+  let loop = new ControlPlaneRuntime(config, { github, feishu, codex });
+  t.after(async () => {
+    await loop.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  return {
+    root,
+    config,
+    github,
+    feishu,
+    codex,
+    get loop() { return loop; },
+    async restart() {
+      await loop.close();
+      loop = new ControlPlaneRuntime(config, { github, feishu, codex });
+      await loop.recover();
+    },
+  };
+}
+
+function approvalRequest(threadId: string, turnId: string, overrides: Partial<PendingRequest> = {}): PendingRequest {
+  return {
+    id: 'req-approval-1',
+    threadId,
+    turnId,
+    connectionEpoch: 'fake-epoch',
+    kind: 'approval',
+    prompt: 'Allow executing git push?',
+    method: 'item/commandExecution/requestApproval',
+    payload: { command: 'git push' },
+    isBlocking: true,
+    ...overrides,
+  };
+}
+
+test('re-issuing a pending native approval after group retirement creates a new group_generation interrupt card without UNIQUE conflict', async t => {
+  const fx = await fixture(t);
+  const worker = await dispatchWorker(fx.loop, 'Run guarded command', { requestId: 'intr-w1', openGroup: true });
+  assert.ok(worker.threadId);
+  assert.ok(worker.chatId);
+  const oldChatId = worker.chatId;
+  const turnId = fx.codex.snapshot(worker.threadId).turnId!;
+
+  const req = approvalRequest(worker.threadId, turnId);
+  fx.codex.snapshot(worker.threadId).requests = [req];
+  await fx.loop.tick();
+
+  assert.equal(fx.feishu.approvals.length, 1);
+  assert.equal(fx.feishu.approvals[0]?.chatId, oldChatId);
+  const gen0Card = fx.loop.store.outbox.interruptCardForRequest(req.id, {
+    actorId: worker.id,
+    connectionEpoch: req.connectionEpoch,
+    groupGeneration: 0,
+  });
+  assert.ok(gen0Card);
+  assert.equal(gen0Card.chatId, oldChatId);
+
+  await fx.feishu.dissolveGroup(oldChatId);
+  await fx.restart();
+
+  const refreshedWorker = fx.loop.store.actors.task(worker.id);
+  assert.ok(refreshedWorker.chatId);
+  assert.notEqual(refreshedWorker.chatId, oldChatId);
+  assert.equal(fx.loop.store.actors.groupGeneration(worker.id), 1);
+
+  const gen1Card = fx.loop.store.outbox.interruptCardForRequest(req.id, {
+    actorId: worker.id,
+    connectionEpoch: req.connectionEpoch,
+    groupGeneration: 1,
+  });
+  assert.ok(gen1Card);
+  assert.equal(gen1Card.chatId, refreshedWorker.chatId);
+  assert.notEqual(gen1Card.id, gen0Card.id);
+  assert.equal(fx.feishu.approvals.length, 2);
+  assert.equal(fx.feishu.approvals[1]?.chatId, refreshedWorker.chatId);
+});
+
+test('actor_pending_requests full replace evicts stale-epoch requests so stale callbacks fail immediately', async t => {
+  const fx = await fixture(t);
+  const worker = await dispatchWorker(fx.loop, 'Check epoch fencing', { requestId: 'intr-w2', openGroup: true });
+  assert.ok(worker.threadId);
+  assert.ok(worker.chatId);
+  const turnId = fx.codex.snapshot(worker.threadId).turnId!;
+
+  fx.codex.snapshot(worker.threadId).requests = [
+    approvalRequest(worker.threadId, turnId, { id: 'req-epoch', connectionEpoch: 'epoch-old' }),
+  ];
+  await fx.loop.tick();
+
+  fx.codex.snapshot(worker.threadId).requests = [
+    approvalRequest(worker.threadId, turnId, { id: 'req-epoch', connectionEpoch: 'epoch-new' }),
+  ];
+  await fx.loop.tick();
+
+  const persisted = fx.loop.store.actors.task(worker.id).requests;
+  assert.equal(persisted.length, 1);
+  assert.equal(persisted[0]?.connectionEpoch, 'epoch-new');
+
+  await assert.rejects(
+    () => fx.loop.approve({
+      id: 'act-stale',
+      taskId: worker.id,
+      threadId: worker.threadId!,
+      turnId,
+      requestId: 'req-epoch',
+      epoch: 'epoch-old',
+      decision: 'approve',
+      chatId: worker.chatId!,
+      senderId: 'owner',
+    }),
+    /Approval task association expired/,
+  );
+
+  await fx.loop.approve({
+    id: 'act-live',
+    taskId: worker.id,
+    threadId: worker.threadId!,
+    turnId,
+    requestId: 'req-epoch',
+    epoch: 'epoch-new',
+    decision: 'approve',
+    chatId: worker.chatId!,
+    senderId: 'owner',
+  });
+  await fx.loop.tick();
+  assert.equal(fx.codex.approvals.length, 1);
+  assert.equal(fx.codex.approvals[0]?.request.connectionEpoch, 'epoch-new');
+});
+
+test('restart with a processing approval marks it uncertain without re-approving and transitions card status', async t => {
+  const fx = await fixture(t);
+  const worker = await dispatchWorker(fx.loop, 'Mid-approval crash', { requestId: 'intr-w3', openGroup: true });
+  assert.ok(worker.threadId);
+  assert.ok(worker.chatId);
+  const turnId = fx.codex.snapshot(worker.threadId).turnId!;
+
+  const req = approvalRequest(worker.threadId, turnId, { id: 'req-crash' });
+  fx.codex.snapshot(worker.threadId).requests = [req];
+  await fx.loop.tick();
+
+  const queued = fx.loop.store.outbox.queueApproval({
+    id: 'act-crash',
+    taskId: worker.id,
+    threadId: worker.threadId,
+    turnId,
+    requestId: req.id,
+    epoch: req.connectionEpoch,
+    decision: 'approve',
+    chatId: worker.chatId,
+    senderId: 'owner',
+  });
+  assert.equal(queued, true);
+  const approvalRow = fx.loop.store.outbox.approvals(worker.id).find(item => item.action.requestId === req.id);
+  assert.ok(approvalRow);
+  fx.loop.store.outbox.markApproval(approvalRow.id, 'processing');
+
+  await fx.restart();
+
+  assert.equal(fx.codex.approvals.length, 0, 'must never replay an in-flight approval across restart');
+  const afterApproval = fx.loop.store.outbox.approvals(worker.id).find(item => item.id === approvalRow.id);
+  assert.equal(afterApproval?.status, 'uncertain');
+  const card = fx.loop.store.outbox.interruptCardForRequest(req.id, {
+    actorId: worker.id,
+    connectionEpoch: req.connectionEpoch,
+    groupGeneration: 0,
+  });
+  assert.equal(card?.status, 'uncertain');
+  assert.equal(fx.feishu.sent.some(msg => msg.text.includes('工具审批结果不确定')), true);
+});

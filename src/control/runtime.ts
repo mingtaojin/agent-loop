@@ -3,8 +3,7 @@ import { errorMessage, type ApprovalAction, type IncomingMessage, type Task } fr
 import { supportedExecutionBackends, type ExecutionBackend } from '../execution.js';
 import type { ExecutionPort, FeishuPort, GitHubPort, TurnIdentity } from '../ports.js';
 import { ExecutionRouter } from '../adapters/execution-router.js';
-import { Store } from '../store.js';
-import { TaskCompletion } from '../task-completion.js';
+import { ControlPlaneStore } from '../storage/index.js';
 import type { ProjectAction, ProjectToolCall } from '../tools.js';
 import { LiveExecution } from '../dashboard/live-execution.js';
 import { FeishuIngress } from '../ingress/feishu-ingress.js';
@@ -17,7 +16,7 @@ import { MailboxDriver } from './mailbox-driver.js';
 import { OutboxDispatcher } from './outbox-dispatcher.js';
 import { ProjectCommandService } from './project-commands.js';
 import { PromptAssembler } from './prompt-assembler.js';
-import { ActorReconciler } from './reconciler.js';
+import { ActorReconciler, type ControlAction } from './reconciler.js';
 
 export interface ControlPlanePorts {
   github: GitHubPort;
@@ -29,10 +28,9 @@ export interface ControlPlanePorts {
 }
 
 export class ControlPlaneRuntime {
-  readonly store: Store;
+  readonly store: ControlPlaneStore;
   readonly executionRouter: ExecutionRouter;
   readonly execution: LiveExecution;
-  readonly completion: TaskCompletion;
   readonly projects: ProjectCommandService;
   readonly lanes = new KeyedLaneQueue();
   private readonly groups: GroupManager;
@@ -55,9 +53,9 @@ export class ControlPlaneRuntime {
   constructor(
     readonly config: Config,
     readonly ports: ControlPlanePorts,
-    store?: Store,
+    store?: ControlPlaneStore,
   ) {
-    this.store = store ?? new Store(config.dataDir);
+    this.store = store ?? new ControlPlaneStore(config.dataDir);
     if (ports.execution) {
       this.executionRouter = ports.execution;
     } else {
@@ -85,38 +83,32 @@ export class ControlPlaneRuntime {
     };
     const wakeup: ActorWakeup = {
       advance: actorId => this.lanes.run(actorId, () => this.reconciler.advance(actorId)),
-      flush: actorId => this.lanes.run(actorId, () => this.outbox.flush(this.store.task(actorId))),
+      flush: actorId => this.lanes.run(actorId, () => this.outbox.flush(this.store.actors.task(actorId))),
     };
 
     this.execution = new LiveExecution(this.executionRouter, 4096, this.store);
-    this.completion = new TaskCompletion(this.store);
     this.groups = new GroupManager(
       this.store,
       ports.feishu,
       task => this.prompts.groupTitle(task, () => this.stopping, this.titleAbort.signal),
     );
     this.projects = new ProjectCommandService(config, this.store, {
-      completion: this.completion,
-      makeCoordinatorTask: (projectId, sourceId, prompt) =>
-        this.reconciler.allocateTask(sourceId, { kind: 'coordinator', projectId, prompt }),
-      makeWorkerTask: (projectId, sourceId, prompt, allocationId) =>
-        this.reconciler.allocateTask(sourceId, { kind: 'dispatch', projectId, prompt, dispatchedAt: Date.now() }, allocationId),
       openGroup: taskId => this.reconciler.openGroup(taskId),
       verifyGroup: taskId => this.groups.verify(taskId),
     });
     this.prompts = new PromptAssembler(config, this.store, this.executionRouter, this.projects, reportProblem);
     this.outbox = new OutboxDispatcher(
-      config, this.store, ports.feishu, this.projects.ledger, this.groups, this.prompts, this.lanes, lifecycle, reportProblem,
+      this.store, ports.feishu, this.groups, this.prompts, this.lanes, lifecycle, reportProblem,
     );
     this.interrupts = new InterruptManager(
       config, this.store, this.executionRouter, this.projects, this.groups, this.prompts, this.outbox, lifecycle, wakeup, reportProblem,
     );
     this.mailbox = new MailboxDriver(
-      config, this.store, ports.feishu, this.executionRouter, this.completion, this.projects, this.groups, this.prompts, this.outbox, this.lanes, lifecycle,
+      config, this.store, ports.feishu, this.executionRouter, this.projects, this.groups, this.prompts, this.outbox, this.lanes, lifecycle,
     );
     this.migrator = new ExecutionMigrator(config, this.store, this.executionRouter, this.projects, this.lanes, lifecycle);
     this.reconciler = new ActorReconciler(
-      config, this.store, ports.feishu, this.executionRouter, this.completion, this.projects,
+      config, this.store, ports.feishu, this.executionRouter, this.projects,
       this.groups, this.prompts, this.outbox, this.interrupts, this.mailbox, this.lanes, lifecycle, reportProblem,
     );
     this.githubIngress = new GitHubIngress(config, this.store, ports.github, this.projects, reportProblem);
@@ -127,22 +119,22 @@ export class ControlPlaneRuntime {
     this.executionRouter.setObservationResetHandler(() => this.execution.reset());
     this.executionRouter.setEventHandler(event => {
       try {
-        const taskId = this.store.taskIdForThread(event.threadId);
+        const taskId = this.store.actors.taskIdForThread(event.threadId);
         if (!taskId) return;
-        const task = this.store.task(taskId);
+        const task = this.store.actors.task(taskId);
         const backend = task.threadBackend ?? this.prompts.resolveThreadBackend(event.threadId);
-        try { this.store.recordExecutionEvent(taskId, backend, event); }
+        try { this.store.actors.recordExecutionEvent(taskId, backend, event); }
         catch (error) { this.problem('execution-event:' + taskId, error); }
         this.execution.publish(taskId, event);
         this.outbox.onWorkerEvent(taskId, event, threadId => this.reconciler.inspect(threadId));
         if (event.kind === 'turn_end' && !this.stopping && (this.running || !this.started)
-          && this.store.hasInputs(taskId, { statuses: ['pending'] })) {
+          && this.store.mailbox.hasInputs(taskId, { statuses: ['pending'] })) {
           void this.lanes.run(taskId, () => this.reconciler.advance(taskId)).catch(error => this.problem(taskId, error));
         }
       } catch (error) { this.problem('debug:' + event.threadId, error); }
     });
     this.executionRouter.setProjectHandler(async request => {
-      const task = this.store.taskForThread(request.threadId);
+      const task = this.store.actors.taskForThread(request.threadId);
       if (!task) throw new Error('Project action requires an active task');
       return this.projectCall(task.id, request.call, () => this.reconciler.assertActiveTask(task.id, request), request);
     });
@@ -153,14 +145,11 @@ export class ControlPlaneRuntime {
   }
 
   private heartbeat(status: 'running' | 'stopped'): void {
-    this.store.setMeta(
-      'runtime-heartbeat',
-      JSON.stringify({ pid: process.pid, lastSeenAt: Date.now(), intervalMs: this.config.executionPollMs, status }),
-    );
+    this.store.saveHeartbeat(status, this.config.executionPollMs);
   }
 
   tasks(): Task[] {
-    return this.store.tasks();
+    return this.store.actors.tasks();
   }
 
   async projectAction(taskId: string, action: ProjectAction, assertActive?: () => void, identity?: TurnIdentity): Promise<unknown> {
@@ -174,7 +163,7 @@ export class ControlPlaneRuntime {
       void this.lanes.run(call.arguments.taskId, () => this.reconciler.advance(call.arguments.taskId))
         .catch(error => this.problem(call.arguments.taskId, error));
     } else if (call.tool === 'send_group_message') {
-      void this.lanes.run(taskId, () => this.outbox.flush(this.store.task(taskId)))
+      void this.lanes.run(taskId, () => this.outbox.flush(this.store.actors.task(taskId)))
         .catch(error => this.problem(taskId, error));
     }
     return result;
@@ -204,7 +193,7 @@ export class ControlPlaneRuntime {
     await this.interrupts.approve(action);
   }
 
-  async control(taskId: string, action: 'pause' | 'resume' | 'status'): Promise<void> {
+  async control(taskId: string, action: ControlAction): Promise<void> {
     await this.reconciler.control(taskId, action);
   }
 
