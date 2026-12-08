@@ -24,11 +24,11 @@ const deletedActions = [
   'rotate',
   'release_workspace',
   'control',
+  'cleanup_artifacts',
 ] as const;
 
 const expectedCoordinatorActions = [
   'cancel_reminder',
-  'cleanup_artifacts',
   'complete_task',
   'dispatch',
   'open_group',
@@ -69,7 +69,7 @@ for (const deleted of [...deletedActions, 'ensure_workspace', 'unassigned_intake
   assert.ok(!workerFullJson.includes(`"${deleted}"`), `Worker schema still exposes ${deleted}`);
 }
 
-for (const coordinatorOnly of ['dispatch', 'set_business_task_lifecycle', 'complete_task', 'cleanup_artifacts']) {
+for (const coordinatorOnly of ['dispatch', 'set_business_task_lifecycle', 'complete_task']) {
   assert.ok(!workerActionSchemaJson.includes(`"${coordinatorOnly}"`), `Worker schema leaked coordinator action ${coordinatorOnly}`);
 }
 

@@ -88,7 +88,12 @@ export class InterruptManager {
       actorId: task.id,
       connectionEpoch: action.epoch,
       groupGeneration: generation,
-    }) ?? this.store.outbox.interruptCardForRequest(action.requestId);
+    }) ?? this.store.outbox.interruptCardForRequest(action.requestId, {
+      actorId: task.id,
+      connectionEpoch: action.epoch,
+    }) ?? this.store.outbox.interruptCardForRequest(action.requestId, {
+      actorId: task.id,
+    });
     if (card?.kind === 'native_approval' && card.messageId && action.messageId && card.messageId !== action.messageId) {
       throw new Error('Approval card identity expired');
     }
@@ -108,7 +113,7 @@ export class InterruptManager {
     const findCard = (requestId: string, epoch: string) =>
       this.store.outbox.interruptCardForRequest(requestId, { actorId: task.id, connectionEpoch: epoch, groupGeneration: generation })
       ?? this.store.outbox.interruptCardForRequest(requestId, { actorId: task.id, connectionEpoch: epoch })
-      ?? this.store.outbox.interruptCardForRequest(requestId);
+      ?? this.store.outbox.interruptCardForRequest(requestId, { actorId: task.id });
 
     for (const queued of this.store.outbox.approvals(task.id)) {
       if (queued.status === 'processing') {

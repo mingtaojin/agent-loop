@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { promisify } from 'node:util';
 import { configSchema } from '../src/config.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import type { IncomingMessage } from '../src/domain.js';
@@ -10,6 +12,8 @@ import type { ExecutionCapabilities } from '../src/execution.js';
 import { dispatchWorker, tickWithCoordinator } from './coordinated-runtime.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
 import { testExecution } from './test-config.js';
+
+const execFileAsync = promisify(execFile);
 
 class NonSteeringAgyFake extends CodexFake {
   readonly capabilities: ExecutionCapabilities = {
@@ -203,4 +207,90 @@ test('attachment download writes relational mailbox_attachments row and supports
   assert.match(saved.path, /\.log$/);
   const metaTables = fx.loop.store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").all();
   assert.equal(metaTables.length, 0);
+});
+
+test('release_uncertain leaves failed actor untouched when no uncertain input exists and restores held inputs when releasing a barrier', async t => {
+  const fx = await createFixture(t);
+  const worker = await dispatchWorker(fx.loop, 'Barrier edge cases', { requestId: 'mb-w5', openGroup: true });
+  assert.ok(worker.threadId);
+  assert.ok(worker.chatId);
+  fx.codex.complete(worker.threadId, 'Done.');
+  await fx.loop.tick();
+
+  const failedActor = fx.loop.store.actors.task(worker.id);
+  failedActor.status = 'failed';
+  failedActor.reason = 'Directory mismatch';
+  fx.loop.store.actors.saveTask(failedActor);
+
+  await fx.loop.control(worker.id, 'release_uncertain');
+  const stillFailed = fx.loop.store.actors.task(worker.id);
+  assert.equal(stillFailed.status, 'failed');
+  assert.equal(stillFailed.reason, 'Directory mismatch');
+
+  fx.loop.store.mailbox.receive(worker.id, fx.message('msg-barrier', worker.chatId, 'Stuck input'));
+  fx.loop.store.mailbox.markInput('msg-barrier', 'uncertain', 'Lost transport ack');
+  fx.loop.store.mailbox.receive(worker.id, fx.message('msg-held', worker.chatId, 'Held follow-up'));
+  fx.loop.store.mailbox.markInput('msg-held', 'held');
+
+  await fx.loop.control(worker.id, 'release_uncertain');
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'msg-barrier')?.status, 'dropped');
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'msg-held')?.status, 'delivered');
+  assert.equal(fx.loop.store.actors.task(worker.id).status, 'running');
+});
+
+test('CLI release-uncertain drops uncertain barrier, restores held inputs, and requires --task-id while offline', async t => {
+  const fx = await createFixture(t);
+  const worker = await dispatchWorker(fx.loop, 'CLI release barrier', { requestId: 'mb-w6', openGroup: true });
+  assert.ok(worker.chatId);
+  fx.loop.store.mailbox.receive(worker.id, fx.message('cli-uncertain', worker.chatId, 'Blocked'));
+  fx.loop.store.mailbox.markInput('cli-uncertain', 'uncertain', 'Timed out');
+  fx.loop.store.mailbox.receive(worker.id, fx.message('cli-held', worker.chatId, 'Waiting'));
+  fx.loop.store.mailbox.markInput('cli-held', 'held');
+  const broken = fx.loop.store.actors.task(worker.id);
+  broken.status = 'failed';
+  broken.executionStatus = 'unknown';
+  fx.loop.store.actors.saveTask(broken);
+
+  const configPath = join(fx.root, 'cli-config.json');
+  await writeFile(configPath, JSON.stringify({
+    execution: testExecution,
+    dataDir: fx.root,
+    feishu: { userOpenId: 'owner' },
+    projects: [{ id: 'mb', name: 'Mailbox fixture', directory: fx.root, repositories: [] }],
+  }));
+
+  await fx.loop.close();
+
+  const tsxBin = resolve('node_modules/.bin/tsx');
+  const cliEntry = resolve('src/cli.ts');
+
+  await assert.rejects(
+    () => execFileAsync(tsxBin, [cliEntry, 'release-uncertain', '--config', configPath]),
+    /release-uncertain 需要提供 --task-id/,
+  );
+
+  const { stdout } = await execFileAsync(tsxBin, [
+    cliEntry,
+    'release-uncertain',
+    '--config',
+    configPath,
+    '--task-id',
+    worker.id,
+    '--reason',
+    'Verified externally skipped',
+  ]);
+  const receipt = JSON.parse(stdout) as {
+    taskId: string;
+    releasedCount: number;
+    resumedHeldCount: number;
+    status: string;
+    executionStatus: string;
+    reason: string;
+  };
+  assert.equal(receipt.taskId, worker.id);
+  assert.equal(receipt.releasedCount, 1);
+  assert.equal(receipt.resumedHeldCount, 1);
+  assert.equal(receipt.status, 'idle');
+  assert.equal(receipt.executionStatus, 'idle');
+  assert.equal(receipt.reason, 'Verified externally skipped');
 });

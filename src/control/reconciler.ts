@@ -415,14 +415,8 @@ export class ActorReconciler {
         await this.outbox.flush(task);
         return;
       } else if (action === 'release_uncertain') {
-        this.store.mailbox.releaseUncertainInputs(task.id, 'Operator released uncertain delivery barrier');
-        if (task.status === 'failed' || task.executionStatus === 'unknown') {
-          task.status = task.threadId ? 'idle' : 'pending';
-          task.executionStatus = task.threadId ? 'idle' : 'unbound';
-          task.reason = null;
-          task.recovery = recoveryState();
-          this.persist(task);
-        }
+        const released = this.store.mailbox.releaseUncertainBarrier(task.id);
+        if (released.releasedCount === 0) return;
       } else if (['paused', 'failed'].includes(task.status)) {
         task.status = task.threadId ? 'idle' : 'pending';
         task.reason = null;

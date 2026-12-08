@@ -26,12 +26,14 @@ const usage = `Agent Loop
   npm start -- status --config config.json
   npm start -- run --config config.json
   npm start -- migrate-execution --config config.json --task-id <id> --backend <codex|agy> --model <model> --effort <effort> [--request-id <id>] [--force-offline-abandon]
+  npm start -- release-uncertain --config config.json --task-id <id> [--reason <text>]
 
 doctor validates local configuration without starting execution.
 collect persists matching GitHub issues into project coordinators.
 status reads saved project, actor and diagnostic information.
 run starts the resident service and read-only debug dashboard.
 migrate-execution explicitly migrates a paused or offline failed actor to a target execution profile.
+release-uncertain explicitly drops uncertain/delivering mailbox barriers for an actor while the service is stopped.
 `;
 
 async function doctor(config: Config): Promise<void> {
@@ -82,11 +84,14 @@ async function main(): Promise<void> {
   });
   const command = args.positionals[0];
   if (args.values.help || !command) { process.stdout.write(usage); return; }
-  if (!['doctor', 'collect', 'status', 'run', 'migrate-execution'].includes(command)) throw new Error(`未知命令 ${command}`);
+  if (!['doctor', 'collect', 'status', 'run', 'migrate-execution', 'release-uncertain'].includes(command)) throw new Error(`未知命令 ${command}`);
   if (args.positionals.length !== 1) throw new Error('多余的位置参数');
   if (args.values['request-id'] && command !== 'migrate-execution') throw new Error('--request-id 只适用于 migrate-execution');
-  if (command !== 'migrate-execution' && (args.values['task-id'] || args.values.backend || args.values.model || args.values.effort || args.values.reason || args.values['force-offline-abandon'])) {
-    throw new Error('--task-id/--backend/--model/--effort/--reason/--force-offline-abandon 只适用于 migrate-execution');
+  if (command !== 'migrate-execution' && (args.values.backend || args.values.model || args.values.effort || args.values['force-offline-abandon'])) {
+    throw new Error('--backend/--model/--effort/--force-offline-abandon 只适用于 migrate-execution');
+  }
+  if (!['migrate-execution', 'release-uncertain'].includes(command) && (args.values['task-id'] || args.values.reason)) {
+    throw new Error('--task-id/--reason 只适用于 migrate-execution 或 release-uncertain');
   }
   const configPath = resolve(args.values.config);
   const config = await loadConfig(configPath);
@@ -102,6 +107,17 @@ async function main(): Promise<void> {
         })),
         diagnostics: store.diagnostics(),
       });
+    } finally { store.close(); }
+    return;
+  }
+  if (command === 'release-uncertain') {
+    const taskId = args.values['task-id']?.trim();
+    if (!taskId) throw new Error('release-uncertain 需要提供 --task-id');
+    const reason = args.values.reason?.trim() || 'Operator released uncertain delivery barrier';
+    const store = new ControlPlaneStore(config.dataDir);
+    try {
+      const result = store.mailbox.releaseUncertainBarrier(taskId, reason);
+      output({ taskId: result.actorId, ...result, reason });
     } finally { store.close(); }
     return;
   }

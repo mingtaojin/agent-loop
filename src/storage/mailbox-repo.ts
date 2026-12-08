@@ -10,6 +10,7 @@ import {
   type IncomingMessage,
   type InputProvenance,
   type Reminder,
+  type Task,
 } from '../domain.js';
 import type { ActorRepository } from './actor-repo.js';
 import type { ControlPlaneDatabase } from './database.js';
@@ -30,6 +31,14 @@ export interface Inbox {
 }
 
 export type InboxFilter = { statuses?: readonly MailboxStatus[]; origin?: MailboxOrigin };
+
+export interface UncertainBarrierReleaseResult {
+  actorId: string;
+  releasedCount: number;
+  resumedHeldCount: number;
+  status: Task['status'];
+  executionStatus: Task['executionStatus'];
+}
 
 const mailboxRowSchema = z.object({
   seq: z.number(),
@@ -276,8 +285,44 @@ export class MailboxRepository {
 
   releaseUncertainInputs(actorId: string, reason: string): number {
     return Number(this.db.prepare(
-      "UPDATE actor_mailbox SET status = 'dropped', error = ?, updated_at = ? WHERE actor_id = ? AND status = 'uncertain'",
+      "UPDATE actor_mailbox SET status = 'dropped', error = ?, updated_at = ? WHERE actor_id = ? AND status IN ('delivering', 'uncertain')",
     ).run(reason, Date.now(), actorId).changes);
+  }
+
+  releaseUncertainBarrier(actorId: string, reason = 'Operator released uncertain delivery barrier'): UncertainBarrierReleaseResult {
+    return this.db.transaction(() => {
+      const task = this.actors.task(actorId);
+      const releasedCount = this.releaseUncertainInputs(task.id, reason);
+      if (releasedCount === 0) {
+        return {
+          actorId: task.id,
+          releasedCount: 0,
+          resumedHeldCount: 0,
+          status: task.status,
+          executionStatus: task.executionStatus,
+        };
+      }
+      if (task.status === 'failed' || task.executionStatus === 'unknown') {
+        task.status = task.threadId ? 'idle' : 'pending';
+        task.executionStatus = task.threadId ? 'idle' : 'unbound';
+        task.reason = null;
+        task.recovery = { attempts: 0, nextAttemptAt: null, lastError: null, interruptedTurnId: null, lastUserInputSeq: null };
+        task.updatedAt = Date.now();
+        this.actors.saveTask(task);
+      }
+      const resumedHeldCount = task.status === 'paused'
+        ? 0
+        : Number(this.db.prepare(
+          "UPDATE actor_mailbox SET status = 'pending', error = NULL, updated_at = ? WHERE actor_id = ? AND status = 'held'",
+        ).run(Date.now(), task.id).changes);
+      return {
+        actorId: task.id,
+        releasedCount,
+        resumedHeldCount,
+        status: task.status,
+        executionStatus: task.executionStatus,
+      };
+    });
   }
 
   attachmentDownload(mailboxItemId: string, attachmentKey: string): DownloadedAttachmentRecord | null {

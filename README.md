@@ -40,12 +40,16 @@ npm start -- doctor --config config.json
 npm start -- collect --config config.json
 npm start -- status --config config.json
 npm start -- run --config config.json
+npm start -- migrate-execution --config config.json --task-id <id> --backend <codex|agy> --model <model> --effort <effort>
+npm start -- release-uncertain --config config.json --task-id <id> [--reason <text>]
 ```
 
 - `doctor`：检查配置文件、项目目录、角色提示词和必要环境变量是否存在，不访问远端服务。
 - `collect`：按项目仓库配置拉取 GitHub Issue 与评论，建立项目协调者并写入信箱，不自动派发 Worker。
 - `status`：以只读方式输出当前持久代理、输入输出和诊断记录。
 - `run`：取得数据目录排他锁，启动常驻控制平面、飞书长连接、对账循环以及内嵌只读看板。
+- `migrate-execution`：停服释放目录锁后，将暂停或离线失败的协调者或 Worker 显式迁移到目标执行配置。
+- `release-uncertain`：停服释放目录锁后，显式将某代理处于 `uncertain` 或 `delivering` 的阻塞信箱项标为 `dropped` 并恢复被暂存的后续输入。
 
 本机常驻服务若由 `launchd` 托管，前台调试 `run` 之前请先停止常驻服务。
 
@@ -71,7 +75,7 @@ npm start -- run --config config.json
 ## 故障恢复与运维控制
 
 - 服务重启后自动核对群状态、线程绑定与未确认输入，不会为同一代理创建第二个执行者。
-- 消息投递若因断连进入 `uncertain` 状态，会阻断后续输入等待远端对账；确需人工跳过时，可通过控制平面 `control(actorId, 'release_uncertain')` 显式释放障碍。
+- 消息投递若因断连进入 `uncertain` 状态，会阻断后续输入等待远端对账；若远端无法确认且确需人工跳过，停服后执行 `npm start -- release-uncertain --config config.json --task-id <id> [--reason <text>]` 即可原子解除障碍并恢复后续输入（嵌入式运行时也可调用 `control(actorId, 'release_uncertain')`）。
 - 暂停态的协调者与 Worker 均支持通过显式执行迁移切换到新的允许配置（包括 Codex 与 AGY 跨底座迁移），旧线程归档留痕。
 
 ## 验证

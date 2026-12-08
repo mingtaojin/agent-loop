@@ -1,6 +1,6 @@
 import { ControlPlaneDatabase, diagnosticRetentionLimit, REQUIRED_V4_TABLES, SCHEMA_VERSION, type DiagnosticEntry, type RuntimeHeartbeat } from './database.js';
 import { ActorRepository, executionEventRetentionLimit, type ArchivedThreadRecord, type BackfillFailureState, type BackfillState, type CreateCoordinatorInput, type CreateWorkerInput, type DurableOperation, type SavedMigrationRecord } from './actor-repo.js';
-import { MailboxRepository, type DownloadedAttachmentRecord, type Inbox, type InboxFilter, type MailboxOrigin, type MailboxStatus } from './mailbox-repo.js';
+import { MailboxRepository, type DownloadedAttachmentRecord, type Inbox, type InboxFilter, type MailboxOrigin, type MailboxStatus, type UncertainBarrierReleaseResult } from './mailbox-repo.js';
 import { OutboxRepository, type ApprovalActionRow, type GroupDelivery, type Outbox, type OutboxKind, type OutboxStatus, type WorkerDelivery } from './outbox-repo.js';
 import { ProjectRepository, type ActionReceipt } from './project-repo.js';
 
@@ -34,6 +34,7 @@ export {
   type OutboxStatus,
   type RuntimeHeartbeat,
   type SavedMigrationRecord,
+  type UncertainBarrierReleaseResult,
   type WorkerDelivery,
 };
 

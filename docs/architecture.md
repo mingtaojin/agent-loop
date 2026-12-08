@@ -80,6 +80,6 @@ CLI (src/cli.ts)
 ## 投递、审批与恢复语义
 
 - **异构投递**：Codex 活跃回合内使用 `steer`（遇到回合已结束竞态时重查 `inspect` 并回退 `startTurn`）；AGY 声明 `supportsMidTurnSteer = false`，活跃回合内新输入保持 `pending`，待 `turn_end` 事件到达后自动拉起下一回合。
-- **不确定障碍与显式解除**：输入投递响应丢失后置为 `uncertain` 并阻断后续输入，下次对账若在远端 `seenInputIds` 找到该投递 ID 则自动收敛为 `delivered`；若远端无法确认，操作员可显式调用 `control(actorId, 'release_uncertain')` 记为 `dropped` 并恢复队列。
-- **人工中断卡片**：原生审批或权限请求自动打开任务群并通知项目协调群。按钮回调需同时匹配授权用户、`actor_id`、`chat_id`、`thread_id`、`turn_id`、`connection_epoch`、`request_id` 与卡片消息标识；若重启时审批停留在 `processing`，直接转入 `uncertain` 而不重复批准。
+- **不确定障碍与显式解除**：输入投递响应丢失后置为 `uncertain` 并阻断后续输入，下次对账若在远端 `seenInputIds` 找到该投递 ID 则自动收敛为 `delivered`；若远端无法确认，操作员可在停服释放数据目录锁后执行 `npm start -- release-uncertain --config config.json --task-id <id> [--reason <text>]`（或在嵌入式运行时调用 `control(actorId, 'release_uncertain')`），将阻塞项记为 `dropped`、恢复暂存的 `held` 输入并继续投递队列。
+- **人工中断卡片**：原生审批或权限请求自动打开任务群并通知项目协调群。回调入队阶段按当前 Actor 范围校验授权用户、群/线程/回合/连接纪元绑定与持久化待决请求快照；执行前由 `processApprovals` 结合执行器实时快照与连接纪元二次核验；若重启时审批停留在 `processing`，直接转入 `uncertain` 而不重复批准。
 - **跨底座迁移**：暂停态的协调者或 Worker 均可通过 `migrateExecution` 迁移到合法目标执行配置；旧线程归档入 `actor_thread_history`，`session_generation` 递增并写入迁移上下文输入，恢复后在目标底座新建线程续跑。

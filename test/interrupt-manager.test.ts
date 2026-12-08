@@ -191,3 +191,43 @@ test('restart with a processing approval marks it uncertain without re-approving
   assert.equal(card?.status, 'uncertain');
   assert.equal(fx.feishu.sent.some(msg => msg.text.includes('工具审批结果不确定')), true);
 });
+
+test('interrupt card lookup never leaks across actors sharing the same requestId', async t => {
+  const fx = await fixture(t);
+  const workerA = await dispatchWorker(fx.loop, 'Actor A', { requestId: 'intr-iso-a', openGroup: true });
+  const workerB = await dispatchWorker(fx.loop, 'Actor B', { requestId: 'intr-iso-b', openGroup: true });
+  assert.ok(workerA.threadId && workerA.chatId);
+  assert.ok(workerB.threadId && workerB.chatId);
+  const turnA = fx.codex.snapshot(workerA.threadId).turnId!;
+  const turnB = fx.codex.snapshot(workerB.threadId).turnId!;
+
+  const reqA = approvalRequest(workerA.threadId, turnA, { id: 'shared-req-1', connectionEpoch: 'fake-epoch' });
+  const reqB = approvalRequest(workerB.threadId, turnB, { id: 'shared-req-1', connectionEpoch: 'fake-epoch' });
+  fx.codex.snapshot(workerA.threadId).requests = [reqA];
+  await fx.loop.tick();
+
+  const cardA = fx.loop.store.outbox.interruptCardForRequest('shared-req-1', { actorId: workerA.id });
+  assert.ok(cardA);
+  fx.loop.store.outbox.updateInterruptCard(cardA.id, { messageId: 'msg-card-a' });
+
+  const updatedB = fx.loop.store.actors.task(workerB.id);
+  updatedB.requests = [reqB];
+  fx.loop.store.actors.saveTask(updatedB);
+  fx.codex.snapshot(workerB.threadId).requests = [reqB];
+
+  await fx.loop.approve({
+    id: 'act-actor-b',
+    taskId: workerB.id,
+    threadId: workerB.threadId,
+    turnId: turnB,
+    requestId: 'shared-req-1',
+    epoch: 'fake-epoch',
+    decision: 'approve',
+    chatId: workerB.chatId,
+    senderId: 'owner',
+    messageId: 'msg-card-b',
+  });
+  await fx.loop.tick();
+  assert.equal(fx.codex.approvals.some(item => item.request.threadId === workerB.threadId), true);
+  assert.equal(fx.loop.store.outbox.interruptCard(cardA.id)?.status, 'pending');
+});
