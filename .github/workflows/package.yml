@@ -1,28 +1,74 @@
 name: Package Agent Loop
 
 on:
-  pull_request_target:
+  push:
     branches: [main]
-    types: [closed]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit SHA or branch to package (defaults to current main commit)
+        required: false
+        type: string
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
-  group: package-${{ github.event.pull_request.merge_commit_sha || github.run_id }}
-
-env:
-  PACKAGE_NAME: agent-loop-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.merge_commit_sha }}.tar.gz
+  group: package-${{ inputs.ref || github.sha }}
 
 jobs:
   package:
-    if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
+    outputs:
+      package_name: ${{ steps.metadata.outputs.package_name }}
+      target_sha: ${{ steps.metadata.outputs.target_sha }}
+      release_title: ${{ steps.metadata.outputs.release_title }}
+      release_notes: ${{ steps.metadata.outputs.release_notes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
+
+      - name: Resolve package metadata
+        id: metadata
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          target_sha="$(git rev-parse HEAD)"
+          short_sha="${target_sha:0:7}"
+          pr_json=""
+          for attempt in 1 2 3; do
+            pr_json="$(gh api "repos/${GH_REPO}/commits/${target_sha}/pulls" \
+              --jq '([.[] | select(.merged_at != null)] | first) // empty' 2>/dev/null || true)"
+            if [ -n "$pr_json" ]; then
+              break
+            fi
+            sleep 2
+          done
+
+          if [ -n "$pr_json" ]; then
+            pr_number="$(jq -r '.number' <<< "$pr_json")"
+            pr_url="$(jq -r '.html_url' <<< "$pr_json")"
+            package_name="agent-loop-pr-${pr_number}-${target_sha}.tar.gz"
+            release_title="Agent Loop build from PR #${pr_number}"
+            release_notes="Verified package built from ${pr_url} at commit ${target_sha}."
+          else
+            package_name="agent-loop-main-${target_sha}.tar.gz"
+            release_title="Agent Loop build from main (${short_sha})"
+            release_notes="Verified package built from commit ${target_sha}."
+          fi
+
+          {
+            echo "package_name=${package_name}"
+            echo "target_sha=${target_sha}"
+            echo "release_title=${release_title}"
+            echo "release_notes=${release_notes}"
+          } >> "$GITHUB_OUTPUT"
+
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
@@ -34,6 +80,8 @@ jobs:
 
       - name: Package and verify
         shell: bash
+        env:
+          PACKAGE_NAME: ${{ steps.metadata.outputs.package_name }}
         run: |
           stage="$RUNNER_TEMP/package/agent-loop"
           mkdir -p "$stage/dist" "$stage/config" "$RUNNER_TEMP/unpacked"
@@ -56,8 +104,8 @@ jobs:
       - name: Upload package
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ env.PACKAGE_NAME }}
-          path: ${{ runner.temp }}/${{ env.PACKAGE_NAME }}
+          name: ${{ steps.metadata.outputs.package_name }}
+          path: ${{ runner.temp }}/${{ steps.metadata.outputs.package_name }}
           archive: false
           if-no-files-found: error
           overwrite: true
@@ -71,7 +119,7 @@ jobs:
       - name: Download verified package
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ env.PACKAGE_NAME }}
+          name: ${{ needs.package.outputs.package_name }}
           path: ${{ runner.temp }}
 
       - name: Publish GitHub prerelease
@@ -79,9 +127,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          PACKAGE_NAME: ${{ needs.package.outputs.package_name }}
+          TARGET_SHA: ${{ needs.package.outputs.target_sha }}
+          RELEASE_TITLE: ${{ needs.package.outputs.release_title }}
+          RELEASE_NOTES: ${{ needs.package.outputs.release_notes }}
         run: |
           tag="${PACKAGE_NAME%.tar.gz}"
           package="$RUNNER_TEMP/$PACKAGE_NAME"
@@ -95,9 +144,9 @@ jobs:
               exit 0
             fi
           else
-            gh release create "$tag" --target "$MERGE_SHA" --draft --prerelease \
-              --title "Agent Loop build from PR #$PR_NUMBER" \
-              --notes "Verified package built from $PR_URL at commit $MERGE_SHA."
+            gh release create "$tag" --target "$TARGET_SHA" --draft --prerelease \
+              --title "$RELEASE_TITLE" \
+              --notes "$RELEASE_NOTES"
           fi
 
           gh release upload "$tag" "$package" --clobber
