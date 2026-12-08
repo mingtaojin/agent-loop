@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
 import { configSchema } from '../src/config.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { type IncomingMessage } from '../src/domain.js';
 import type { CodexPort } from '../src/ports.js';
 import { parseTaskTitle, taskTitleMaxWidth } from '../src/task-title.js';
@@ -28,7 +28,7 @@ async function fixture(t: TestContext, summarize?: (input: TitleRequest) => Prom
   const groups: Parameters<FeishuFake['ensureGroup']>[0][] = [];
   const ensureGroup = feishu.ensureGroup.bind(feishu);
   feishu.ensureGroup = async input => { groups.push(input); return ensureGroup(input); };
-  const loop = new AgentLoop(config, { github: new GitHubFake(), feishu, codex });
+  const loop = new ControlPlaneRuntime(config, { github: new GitHubFake(), feishu, codex });
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
   const message = (id: string, text: string): IncomingMessage => ({ id, text, chatId: 'private', chatType: 'p2p', senderId: 'owner', attachments: [], createdAt: Date.now() });
   const workerTitle = () => groups.find(input => input.title !== 'Fixture 项目协调者')?.title;

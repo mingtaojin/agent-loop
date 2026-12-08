@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { configSchema, ExecutionConfigWatcher } from '../src/config.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { CodexAppServer } from './helpers/codex.js';
 import { FeishuFake, GitHubFake } from './fakes.js';
 
@@ -73,7 +73,7 @@ test('real Codex adapter sends the saved pair on start, resume and every turn af
   watcher.start();
   t.after(() => watcher.close());
   const github = new GitHubFake(), feishu = new FeishuFake();
-  const create = () => new AgentLoop(config, { github, feishu,
+  const create = () => new ControlPlaneRuntime(config, { github, feishu,
     codex: new CodexAppServer({ command: [process.execPath, '-e', provider, log, state], approvalPolicy: 'never', sandbox: 'read-only', requestTimeoutMs: 2000 }) });
   let loop = create();
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });

@@ -11,7 +11,7 @@ import { observedCodexConnection } from './codex-connection.js';
 import { CodexAppServer } from '../src/adapters/codex.js';
 import { configSchema } from '../src/config.js';
 import type { IncomingMessage } from '../src/domain.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { FeishuFake, GitHubFake } from '../test/fakes.js';
 
 const root = await realpath(await mkdtemp('/tmp/agent-loop-image-paths-'));
@@ -26,10 +26,10 @@ const config = configSchema.parse({ execution: { ...testExecution, backends: { c
 });
 const server = new CodexAppServer({ ...config.execution.backends.codex, env: process.env }, observedCodexConnection({ recordPath: protocolPath }).connector);
 const feishu = new FeishuFake();
-const loop = new AgentLoop(config, { codex: server, feishu, github: new GitHubFake() });
+const loop = new ControlPlaneRuntime(config, { codex: server, feishu, github: new GitHubFake() });
 const evidence: Record<string, unknown> = {
   root, protocolPath, startedAt: new Date().toISOString(),
-  scope: 'Real Codex App Server through AgentLoop, SQLite and WorkspaceProvider. Synthetic PNGs. Feishu and GitHub are local fakes.',
+  scope: 'Real Codex App Server through ControlPlaneRuntime, SQLite and WorkspaceProvider. Synthetic PNGs. Feishu and GitHub are local fakes.',
   limitations: ['No real Feishu transport tested.', 'Request assembly is inspected; upstream model request bytes, token use and timeouts are not measured.'],
 };
 function pngChunk(type: string, data: Buffer): Buffer {

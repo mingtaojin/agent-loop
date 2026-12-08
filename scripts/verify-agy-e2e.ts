@@ -7,10 +7,10 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AgyAppServer } from '../src/adapters/agy.js';
 import { AgyMcpBridge, type AgyMcpServerConfig } from '../src/adapters/agy-mcp.js';
-import { ProjectDashboardReader } from '../src/dashboard-reader.js';
+import { ProjectDashboardReader } from '../src/dashboard/reader.js';
 import { taskSchema, type ExecutionSnapshot, type PendingRequest } from '../src/domain.js';
 import type { ExecutionEvent } from '../src/execution-events.js';
-import { LiveExecution } from '../src/live-execution.js';
+import { LiveExecution } from '../src/dashboard/live-execution.js';
 import type { ExecutionHistoryPort, ProjectRequest } from '../src/ports.js';
 import { Store } from '../src/store.js';
 

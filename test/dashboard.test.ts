@@ -12,9 +12,9 @@ import { request } from 'node:http';
 import { createConnection } from 'node:net';
 import { test } from 'node:test';
 import { z } from 'zod';
-import { startDashboard } from '../src/dashboard.js';
-import { dashboardScript } from '../src/dashboard-page.js';
-import { AgentLoop } from '../src/loop.js';
+import { startDashboard } from '../src/dashboard/server.js';
+import { dashboardScript } from '../src/dashboard/page.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { configSchema } from '../src/config.js';
 import { CodexAppServer } from './helpers/codex.js';
 import { Store } from '../src/store.js';
@@ -26,7 +26,7 @@ test('dashboard projects configured project coordinator and worker actors cleanl
   const projectDir = join(root, 'projects', 'local'); await mkdir(projectDir, { recursive: true });
   const config = configSchema.parse({ execution: testExecution, dataDir: join(root, 'data'), projects: [testProject(projectDir)], feishu: { userOpenId: 'owner' } });
   const codex = new SurfaceCodex();
-  const loop = new AgentLoop(config, { codex, feishu: new FeishuFake(), github: new GitHubFake() });
+  const loop = new ControlPlaneRuntime(config, { codex, feishu: new FeishuFake(), github: new GitHubFake() });
   const dashboard = await startDashboard({ execution: loop.execution, dataDir: config.dataDir, port: 0 });
   t.after(async () => { await dashboard.close(); await loop.close(); await rm(root, { recursive: true, force: true }); });
   await restoreSurface(loop, { id: 'dashboard-project-input', chatId: 'private', chatType: 'p2p', senderId: 'owner',
@@ -79,7 +79,7 @@ test('group and dashboard titles share normalization while persisted dispatch pr
   const groupTitles = new Map<string, string>();
   const ensureGroup = feishu.ensureGroup.bind(feishu);
   feishu.ensureGroup = async input => { groupTitles.set(input.taskId, input.title); return ensureGroup(input); };
-  const loop = new AgentLoop(config, { codex: new SurfaceCodex(), feishu, github: new GitHubFake() });
+  const loop = new ControlPlaneRuntime(config, { codex: new SurfaceCodex(), feishu, github: new GitHubFake() });
   const dashboard = await startDashboard({ dataDir: root, port: 0 });
   t.after(async () => { await dashboard.close(); await loop.close(); await rm(root, { recursive: true, force: true }); });
   const cases = [
@@ -108,7 +108,7 @@ test('real adapter through transient feed to SSE streams partial text, tools and
   const config = configSchema.parse({ execution: testExecution, dataDir: root, projects: [testProject(root)], feishu: { userOpenId: 'owner' } });
   const codex = new CodexAppServer({ command: [process.execPath, resolve('test/fixtures/debug-codex.mjs')], approvalPolicy: 'never', sandbox: 'read-only', requestTimeoutMs: 2000 });
   const feishu = new FeishuFake();
-  const loop = new AgentLoop(config, { codex, feishu, github: new GitHubFake() });
+  const loop = new ControlPlaneRuntime(config, { codex, feishu, github: new GitHubFake() });
   const dashboard = await startDashboard({ execution: loop.execution, dataDir: root, port: 0 });
   const abort = new AbortController();
   t.after(async () => { abort.abort(); await dashboard.close(); await loop.close(); await rm(root, { recursive: true, force: true }); });
@@ -167,7 +167,7 @@ test('debug event projection excludes untrusted protocol configuration and priva
 test('dashboard close is idempotent and terminates active SSE and incomplete HTTP connections', { timeout: 5000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-dashboard-close-'));
   const config = configSchema.parse({ execution: testExecution, dataDir: root, projects: [testProject(root)], feishu: { userOpenId: 'owner' } });
-  const loop = new AgentLoop(config, { codex: new SurfaceCodex(), feishu: new FeishuFake(), github: new GitHubFake() });
+  const loop = new ControlPlaneRuntime(config, { codex: new SurfaceCodex(), feishu: new FeishuFake(), github: new GitHubFake() });
   const dashboard = await startDashboard({ dataDir: root, port: 0 });
   t.after(async () => { await dashboard.close(); await loop.close(); await rm(root, { recursive: true, force: true }); });
   await restoreSurface(loop, { id: 'shutdown-task', chatId: 'private', chatType: 'p2p', senderId: 'owner', text: 'Inspect shutdown', attachments: [], createdAt: Date.now() });

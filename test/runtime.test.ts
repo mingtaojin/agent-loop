@@ -8,7 +8,7 @@ import { setTimeout } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
 import { configSchema } from '../src/config.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { FeishuAdapter, type FeishuDependencies } from '../src/adapters/feishu.js';
 import type { EventDispatcher } from '@larksuiteoapi/node-sdk';
 import type { ApprovalAction, IncomingMessage, PendingRequest } from '../src/domain.js';
@@ -28,7 +28,7 @@ async function fixture(t: TestContext) {
   });
   const github = new GitHubFake(), feishu = new FeishuFake(), codex = new CodexFake();
   const ports = { github, feishu, codex };
-  let loop = new AgentLoop(config, ports);
+  let loop = new ControlPlaneRuntime(config, ports);
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
   const message = (id: string, text: string, chatId = 'private', chatType: 'p2p' | 'group' = 'p2p'): IncomingMessage => ({
     id, text, chatId, chatType, senderId: 'owner', attachments: [], createdAt: Date.now(),
@@ -47,7 +47,7 @@ async function fixture(t: TestContext) {
       workerSeq++;
       return dispatchWorker(loop, prompt, { requestId: `runtime-worker-${workerSeq}`, openGroup: true });
     },
-    async restart() { await loop.close(); loop = new AgentLoop(config, ports); await loop.recover(); },
+    async restart() { await loop.close(); loop = new ControlPlaneRuntime(config, ports); await loop.recover(); },
     async githubTask() {
       github.sources = [issue(1)];
       await loop.collect();

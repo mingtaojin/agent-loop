@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
 import { configSchema } from '../src/config.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
 import { testExecution } from './test-config.js';
 import { dispatchWorker, instructWorker, testProject } from './coordinated-runtime.js';
@@ -14,7 +14,7 @@ async function fixture(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'agent-completion-'));
   const config = configSchema.parse({ execution: testExecution, dataDir: root, projects: [testProject(root)], feishu: { userOpenId: 'owner' } });
   const codex = new CodexFake(), feishu = new FeishuFake(), github = new GitHubFake();
-  const loop = new AgentLoop(config, { codex, feishu, github });
+  const loop = new ControlPlaneRuntime(config, { codex, feishu, github });
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
   await loop.projects.ensure();
   await loop.tick();

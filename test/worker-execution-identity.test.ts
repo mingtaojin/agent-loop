@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test, type TestContext } from 'node:test';
 import { configSchema } from '../src/config.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import type { ExecutionProfile } from '../src/execution.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
 import type { CodexPort } from '../src/ports.js';
@@ -41,14 +41,14 @@ async function fixture(t: TestContext, profiles = [workerA, workerB]) {
   });
   const codex = new IdentityCodex();
   const ports = { github: new GitHubFake(), feishu: new FeishuFake(), codex };
-  let loop = new AgentLoop(config, ports, new Store(root));
+  let loop = new ControlPlaneRuntime(config, ports, new Store(root));
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
   await loop.collect(); await loop.tick();
   const project = loop.projects.ledger.project('app');
   assert.ok(project);
   const coordinatorTask = loop.store.task(project.coordinatorTaskId);
   return { root, config, get loop() { return loop; }, codex, coordinatorTask,
-    async restart() { await loop.close(); loop = new AgentLoop(config, ports, new Store(root)); await loop.recover(); } };
+    async restart() { await loop.close(); loop = new ControlPlaneRuntime(config, ports, new Store(root)); await loop.recover(); } };
 }
 
 async function dispatch(f: Awaited<ReturnType<typeof fixture>>, execution?: ExecutionProfile) {

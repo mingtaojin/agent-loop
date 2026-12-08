@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
 import { configSchema } from '../src/config.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { Store } from '../src/store.js';
 import { businessSourceSchema, businessTaskSchema, type BusinessSourceSelector, type BusinessTask } from '../src/business-task.js';
 import { parseFeishuEvent, parseFeishuHistory } from '../src/adapters/feishu.js';
@@ -13,8 +13,8 @@ import { projectActionSchema, type ProjectAction } from '../src/project.js';
 import type { Attachment } from '../src/domain.js';
 import { CodexFake, FeishuFake, GitHubFake, issue } from './fakes.js';
 import { testExecution } from './test-config.js';
-import { startDashboard } from '../src/dashboard.js';
-import type { DashboardOverview } from '../src/dashboard-reader.js';
+import { startDashboard } from '../src/dashboard/server.js';
+import type { DashboardOverview } from '../src/dashboard/reader.js';
 import { ExecutionFixture } from './execution-fixture.js';
 
 const lifecycleResult = z.object({ businessTask: businessTaskSchema });
@@ -27,7 +27,7 @@ async function fixture(t: TestContext) {
   ] });
   const codex = new CodexFake(), feishu = new FeishuFake(), github = new GitHubFake();
   const ports = { codex, feishu, github };
-  let loop = new AgentLoop(config, ports, new Store(root));
+  let loop = new ControlPlaneRuntime(config, ports, new Store(root));
   await loop.projects.ensure();
   const coordinator = (project = 'app') => {
     const state = loop.projects.ledger.project(project); assert.ok(state); return state.coordinatorTaskId;
@@ -45,7 +45,7 @@ async function fixture(t: TestContext) {
     dispatched.parse(await action({ action: 'dispatch', requestId, businessTaskId, role: 'worker', prompt: `Work ${requestId}`, execution: testExecution.worker, ...extra }));
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
   return { root, config, codex, feishu, github, coordinator, action, rawAction, original, businessTask, dispatchSource, dispatch, get loop() { return loop; },
-    async restart() { await loop.close(); loop = new AgentLoop(config, ports, new Store(root)); await loop.projects.ensure(); } };
+    async restart() { await loop.close(); loop = new ControlPlaneRuntime(config, ports, new Store(root)); await loop.projects.ensure(); } };
 }
 
 function feishuOriginal(chatId: string, id: string, kind: string, content: unknown) {

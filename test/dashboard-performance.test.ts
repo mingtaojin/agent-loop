@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { taskSchema } from '../src/domain.js';
 import type { ExecutionEvent } from '../src/execution-events.js';
-import { startDashboard } from '../src/dashboard.js';
+import { startDashboard } from '../src/dashboard/server.js';
 import { Store, diagnosticRetentionLimit } from '../src/store.js';
 
 function task(root: string) {

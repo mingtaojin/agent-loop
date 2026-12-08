@@ -10,7 +10,7 @@ import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
 import { configSchema, type Config } from '../src/config.js';
 import { criteriaSchema, matchSource, type IncomingMessage, type Task } from '../src/domain.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { type LegacyReport, CodexFake, FeishuFake, GitHubFake, issue } from './fakes.js';
 
 const execute = promisify(execFile);
@@ -45,7 +45,7 @@ async function fixture(t: TestContext) {
   const feishu = new FeishuFake();
   const codex = new CodexFake();
   const ports = { github, feishu, codex };
-  let loop = new AgentLoop(config, ports);
+  let loop = new ControlPlaneRuntime(config, ports);
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
   return {
     root, repository, config, github, feishu, codex,
@@ -54,7 +54,7 @@ async function fixture(t: TestContext) {
     workers() { return loop.tasks().filter(task => loop.projects.ledger.membership(task.id)?.role === 'worker'); },
     async restart(nextConfig: Config = config) {
       await loop.close();
-      loop = new AgentLoop(nextConfig, ports);
+      loop = new ControlPlaneRuntime(nextConfig, ports);
       await loop.recover();
     },
     task(number = 1): Task {
@@ -419,7 +419,7 @@ test('lost input acknowledgement reconciles after restart without duplication or
 test('one data directory admits only one scheduler and restart reconnects the active executor', async t => {
   const f = await fixture(t);
   await f.launch();
-  assert.throws(() => new AgentLoop(f.config, { github: f.github, feishu: f.feishu, codex: f.codex }), /进程/);
+  assert.throws(() => new ControlPlaneRuntime(f.config, { github: f.github, feishu: f.feishu, codex: f.codex }), /进程/);
   await Promise.all([f.loop.tick(), f.loop.tick(), f.loop.collect()]);
   await f.restart();
   assert.equal(workerCalls(f.loop, f.codex).created.length, 1);

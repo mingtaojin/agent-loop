@@ -9,14 +9,14 @@ import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
 import { configSchema } from '../src/config.js';
 import type { AgentInput, IncomingMessage } from '../src/domain.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { FeishuFake, GitHubFake } from './fakes.js';
 
 async function fixture(t: TestContext) {
   const root = await mkdtemp(join(tmpdir(), 'agent-image-inputs-'));
   const config = configSchema.parse({ execution: testExecution, dataDir: root, projects: [testProject(root)], feishu: { userOpenId: 'owner' } });
   const codex = new SurfaceCodex(), feishu = new FeishuFake();
-  const loop = new AgentLoop(config, { codex, feishu, github: new GitHubFake() });
+  const loop = new ControlPlaneRuntime(config, { codex, feishu, github: new GitHubFake() });
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
   const message = (id: string, keys: string[], chatId: string): IncomingMessage => ({
     id, chatId, chatType: 'group', senderId: 'owner',

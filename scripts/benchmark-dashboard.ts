@@ -1,5 +1,5 @@
 import { performance } from 'node:perf_hooks';
-import { startDashboard } from '../src/dashboard.js';
+import { startDashboard } from '../src/dashboard/server.js';
 
 type Sample = { elapsedMs: number; bytes: number; status: number };
 

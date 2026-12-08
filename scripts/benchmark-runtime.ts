@@ -35,7 +35,7 @@ assert.ok(Number.isInteger(pollMs) && pollMs > 0, 'poll must be positive millise
 assert.ok(values.shape === 'live' || values.shape === 'unicode' || values.shape === 'revisions', 'shape must be live, unicode or revisions');
 const sourceRoot = await realpath(values.source);
 const sourceFile = (name: string) => join(sourceRoot, values.compiled ? 'dist/src' : 'src', `${name}.${values.compiled ? 'js' : 'ts'}`);
-const { AgentLoop }: typeof import('../src/loop.js') = await import(pathToFileURL(sourceFile('loop')).href);
+const { ControlPlaneRuntime }: typeof import('../src/control/runtime.js') = await import(pathToFileURL(sourceFile('control/runtime')).href);
 const { Store }: typeof import('../src/store.js') = await import(pathToFileURL(sourceFile('store')).href);
 const { ProjectLedger }: typeof import('../src/project.js') = await import(pathToFileURL(sourceFile('project')).href);
 const { configSchema }: typeof import('../src/config.js') = await import(pathToFileURL(sourceFile('config')).href);
@@ -152,7 +152,7 @@ const config = configSchema.parse({
   execution: { coordinator: { backend: 'codex', model: 'benchmark-fake', reasoningEffort: 'high' },
     worker: { backend: 'codex', model: 'benchmark-fake', reasoningEffort: 'high' } },
 });
-const loop = new AgentLoop(config, { codex, feishu, github: new GitHubFake() }, store);
+const loop = new ControlPlaneRuntime(config, { codex, feishu, github: new GitHubFake() }, store);
 const ledger = new ProjectLedger(store);
 const epoch = Date.parse('2026-11-01T00:00:00Z');
 const allTasks: Task[] = [];
@@ -364,7 +364,7 @@ try {
     limitations: [
       'Single local run. Use at least five alternating unprofiled runs per side before a comparison claim.',
       'Generated data follows observed shape; revisions mode is extra stress, not a production-data replay.',
-      'Real AgentLoop, Store/SQLite, ProjectLedger, prompt files, Unix capability socket and output flush; only external ports are faked.',
+      'Real ControlPlaneRuntime, Store/SQLite, ProjectLedger, prompt files, Unix capability socket and output flush; only external ports are faked.',
       'The driver calls public tick on the configured interval; it does not start live collection, progress publishers, or native Codex.',
       'CPU includes the local fake ports, event-loop monitor and counters. Setup, warmup, verification and cleanup are excluded.',
       'Native completion takes 50ms plus timer delay; discovery and final flush retain the configured poll delay.',

@@ -16,7 +16,7 @@ import type { CodexConnector } from '../src/adapters/codex-daemon.js';
 import { FeishuAdapter } from '../src/adapters/feishu.js';
 import { configSchema } from '../src/config.js';
 import type { ExecutionEvent } from '../src/execution-events.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import type { CodexPort, FeishuPort, ProjectRequest } from '../src/ports.js';
 import { FeishuFake, GitHubFake } from '../test/fakes.js';
 
@@ -75,7 +75,7 @@ const timeline: { at: number; event: string; detail: unknown }[] = [];
 const cleanup: { resource: string; result: string }[] = [];
 const children: ChildProcessWithoutNullStreams[] = [];
 const secrets = new Set<string>();
-let loop: AgentLoop | undefined;
+let loop: ControlPlaneRuntime | undefined;
 let codex: CodexAppServer | undefined;
 let sdk: Client | undefined;
 let fakeFeishu: FeishuFake | undefined;
@@ -110,7 +110,7 @@ async function bounded<T>(label: string, work: Promise<T>, until = deadline): Pr
     })]);
   } finally { if (timer) clearTimeout(timer); }
 }
-function currentLoop(): AgentLoop { assert.ok(loop); return loop; }
+function currentLoop(): ControlPlaneRuntime { assert.ok(loop); return loop; }
 function project() {
   const state = currentLoop().projects.ledger.project(projectId);
   assert.ok(state, 'The isolated project must exist');
@@ -403,7 +403,7 @@ If a later input explicitly identifies itself as a synthetic direct user questio
   }
   codex = new ObservedCodex({ ...config.execution.backends.codex, env: codexEnv },
     isolatedConnector(config.execution.backends.codex.executable, codexEnv));
-  loop = new AgentLoop(config, { codex, feishu, github: new GitHubFake() });
+  loop = new ControlPlaneRuntime(config, { codex, feishu, github: new GitHubFake() });
   await bounded('isolated project initialization', loop.collect());
   const coordinatorId = project().coordinatorTaskId;
   let directInputId: string | null = null;
@@ -436,7 +436,7 @@ If a later input explicitly identifies itself as a synthetic direct user questio
       assert.ok(coordinator.chatId);
       directInputId = `synthetic-direct-question-${runId}`;
       note('synthetic_direct_question', { inputId: directInputId, chatId: coordinator.chatId,
-        provenance: 'Injected through AgentLoop.receive. No human message or webhook receipt is claimed.' });
+        provenance: 'Injected through ControlPlaneRuntime.receive. No human message or webhook receipt is claimed.' });
       await bounded('synthetic direct question', loop.receive({ id: directInputId, chatId: coordinator.chatId,
         senderId: needed.feishu.userOpenId, chatType: 'group', createdAt: Date.now(), attachments: [],
         text: `This is the synthetic direct user question for this acceptance. Reply visibly with ${markers.direct} using send_group_message, then end with ${markers.hidden}.`,
@@ -586,8 +586,8 @@ try {
   await writeFile(join(evidenceDirectory, 'summary.json'), sanitized({ ...outcome, runId, startedAt, finishedAt: Date.now(),
     timeoutMs: options.timeoutMs, artifact, executionProfiles, root, directory, dataDir, evidenceDirectory, proof, timeline, cleanup,
     childStderr, retained: { groups, fixture: root, codexThreads: loop ? 'See runtime.json task thread IDs' : [] },
-    scope: options.realFeishu ? 'Real CodexAppServer models, AgentLoop, SQLite, WorkspaceProvider, FeishuAdapter and provider message readback.'
-      : 'Real CodexAppServer models, AgentLoop, SQLite and WorkspaceProvider. Feishu is fake and real group acceptance remains unverified.',
+    scope: options.realFeishu ? 'Real CodexAppServer models, ControlPlaneRuntime, SQLite, WorkspaceProvider, FeishuAdapter and provider message readback.'
+      : 'Real CodexAppServer models, ControlPlaneRuntime, SQLite and WorkspaceProvider. Feishu is fake and real group acceptance remains unverified.',
     limits: ['The direct question is synthetic, not a human webhook.', 'No production service, production data or remote repository was used.',
       'No Feishu WebSocket was connected. Bot group metadata listing is used only by the production adapter to reconcile unique fixture task IDs.',
       'This probe does not cover old-data migration, pause/restart races, task continuation or cleanup. Their integration tests remain required.'],

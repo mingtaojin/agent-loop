@@ -1,4 +1,4 @@
-import { LiveExecution } from '../src/live-execution.js';
+import { LiveExecution } from '../src/dashboard/live-execution.js';
 import { executionKey, type ExecutionEvent, type ExecutionHistory } from '../src/execution-events.js';
 
 export class ExecutionFixture {

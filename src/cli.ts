@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { access, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { ExecutionConfigWatcher, loadConfig, type Config } from './config.js';
-import { AgentLoop } from './loop.js';
+import { ControlPlaneRuntime } from './control/runtime.js';
 import { GitHubAdapter } from './adapters/github.js';
 import { FeishuAdapter } from './adapters/feishu.js';
 import { CodexAppServer } from './adapters/codex.js';
@@ -11,7 +11,7 @@ import { AgyAppServer } from './adapters/agy.js';
 import { executionProfileSchema } from './execution.js';
 import { Store } from './store.js';
 import { errorMessage } from './domain.js';
-import { startDashboard } from './dashboard.js';
+import { startDashboard } from './dashboard/server.js';
 
 function output(value: unknown): void { process.stdout.write(`${JSON.stringify(value, null, 2)}\n`); }
 function secret(name: string): string { const value = process.env[name]; if (!value) throw new Error(`缺少环境变量 ${name}`); return value; }
@@ -132,7 +132,7 @@ async function main(): Promise<void> {
   const appId = command === 'run' ? secret(config.feishu.appIdEnv) : '';
   const appSecret = command === 'run' ? secret(config.feishu.appSecretEnv) : '';
   const store = new Store(config.dataDir);
-  const loop = new AgentLoop(config, {
+  const loop = new ControlPlaneRuntime(config, {
     github: new GitHubAdapter({ token, apiUrl: config.github.apiUrl, requestTimeoutMs: config.github.requestTimeoutMs }),
     feishu: new FeishuAdapter({ appId, appSecret, userOpenId: config.feishu.userOpenId }),
     codex: new CodexAppServer(config.execution.backends.codex),

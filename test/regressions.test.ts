@@ -10,7 +10,7 @@ import { setTimeout } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { configSchema } from '../src/config.js';
 import { RejectedInputError, type IncomingMessage } from '../src/domain.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { type LegacyReport, CodexFake, FeishuFake, GitHubFake, issue } from './fakes.js';
 
 const execute = promisify(execFile);
@@ -50,7 +50,7 @@ async function fixture(t: TestContext) {
   const github = new GitHubFake();
   const feishu = new FeishuFake();
   const codex = new CodexFake();
-  const loop = new AgentLoop(config, { github, feishu, codex });
+  const loop = new ControlPlaneRuntime(config, { github, feishu, codex });
   let closed = false;
   async function close() { closed = true; await loop.close(); }
   t.after(async () => {
@@ -323,7 +323,7 @@ test('a history outage spanning a restart is announced once and its recovery is 
   await f.loop.collect();
   await f.loop.collect();
   await f.close();
-  const restarted = new AgentLoop(f.config, { github: f.github, feishu: f.feishu, codex: f.codex });
+  const restarted = new ControlPlaneRuntime(f.config, { github: f.github, feishu: f.feishu, codex: f.codex });
   t.after(() => restarted.close());
   await restarted.recover();
   assert.equal(sentForTask().length, before + 1, 'restart during the same outage does not repeat the notice');
@@ -536,7 +536,7 @@ for (const previous of ['running', 'waiting_user', 'paused'] as const) {
     remote.status = 'interrupted'; remote.requests = []; remote.error = null;
     const replacement = new CodexFake();
     replacement.threads.set(threadId, remote);
-    const restored = new AgentLoop(f.config, { github: f.github, feishu: f.feishu, codex: replacement });
+    const restored = new ControlPlaneRuntime(f.config, { github: f.github, feishu: f.feishu, codex: replacement });
     try {
       await restored.recover();
       const restoredWorker = restored.store.task(taskId);

@@ -1,11 +1,11 @@
-import { LiveExecution, type ExecutionObservation } from './live-execution.js';
-import { readTaskCompletion } from './task-completion.js';
-import { presentTaskSource, type Task } from './domain.js';
-import { BusinessTaskLedger, type BusinessTask } from './business-task.js';
-import { ProjectLedger, type ProjectState } from './project.js';
-import { Store } from './store.js';
-import type { VisibleExecution } from './execution-events.js';
 import { z } from 'zod';
+import { LiveExecution, type ExecutionObservation } from './live-execution.js';
+import { readTaskCompletion } from '../task-completion.js';
+import { presentTaskSource, type Task } from '../domain.js';
+import { BusinessTaskLedger, type BusinessTask } from '../business-task.js';
+import { ProjectLedger, type ProjectState } from '../project.js';
+import { Store } from '../store.js';
+import type { VisibleExecution } from '../execution-events.js';
 
 export const visibleTextLimit = 32_768;
 

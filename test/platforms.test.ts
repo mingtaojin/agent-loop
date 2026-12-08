@@ -11,7 +11,7 @@ import { GitHubAdapter } from '../src/adapters/github.js';
 import { FeishuAdapter, parseFeishuEvent, parseFeishuHistory, type FeishuDependencies } from '../src/adapters/feishu.js';
 import { collectionRepositorySchema, UncertainOperationError, type ApprovalAction, type PendingRequest } from '../src/domain.js';
 import { configSchema } from '../src/config.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { CodexAppServer } from './helpers/codex.js';
 import { GitHubFake } from './fakes.js';
 import { FeishuApiError, GroupCreationRejected, TaskGroupUnavailable } from '../src/ports.js';
@@ -157,7 +157,7 @@ test('socket private events admit nothing while project-group delivery persists 
   } });
   const codex = new CodexAppServer({ command: [process.execPath, resolve('test/fixtures/debug-codex.mjs')],
     approvalPolicy: 'never', sandbox: 'read-only', requestTimeoutMs: 2000 });
-  const loop = new AgentLoop(configSchema.parse({ execution: testExecution, dataDir: root, projects: [testProject(root)], feishu: { userOpenId: owner } }), {
+  const loop = new ControlPlaneRuntime(configSchema.parse({ execution: testExecution, dataDir: root, projects: [testProject(root)], feishu: { userOpenId: owner } }), {
     codex, feishu, github: new GitHubFake(),
   });
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });

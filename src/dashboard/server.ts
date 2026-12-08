@@ -1,13 +1,13 @@
-import { LiveExecution } from './live-execution.js';
 import { createServer, type ServerResponse } from 'node:http';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { hostname, networkInterfaces } from 'node:os';
 import { z } from 'zod';
-import { Store } from './store.js';
-import { boundedDashboardText, ProjectDashboardReader } from './dashboard-reader.js';
-import { errorMessage } from './domain.js';
-import { dashboardHtml, dashboardCss, dashboardScript } from './dashboard-page.js';
+import { Store } from '../store.js';
+import { errorMessage } from '../domain.js';
+import { LiveExecution } from './live-execution.js';
+import { boundedDashboardText, ProjectDashboardReader } from './reader.js';
+import { dashboardHtml, dashboardCss, dashboardScript } from './page.js';
 
 const heartbeatSchema = z.object({ pid: z.number(), lastSeenAt: z.number(), intervalMs: z.number(), status: z.enum(['running', 'stopped']) });
 

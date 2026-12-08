@@ -6,8 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../src/store.js';
 import { taskSchema } from '../src/domain.js';
-import { startDashboard } from '../src/dashboard.js';
-import { LiveExecution } from '../src/live-execution.js';
+import { startDashboard } from '../src/dashboard/server.js';
+import { LiveExecution } from '../src/dashboard/live-execution.js';
 import { executionKey } from '../src/execution-events.js';
 import { ExecutionFixture } from './execution-fixture.js';
 

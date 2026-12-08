@@ -1,7 +1,7 @@
 import { createHash, randomUUID, type Hash } from 'node:crypto';
-import { executionKey, type ExecutionEvent, type VisibleExecution } from './execution-events.js';
-import type { ExecutionHistoryPort } from './ports.js';
-import type { Store } from './store.js';
+import { executionKey, type ExecutionEvent, type VisibleExecution } from '../execution-events.js';
+import type { ExecutionHistoryPort } from '../ports.js';
+import type { Store } from '../store.js';
 
 export interface ExecutionReadOptions {
   backend?: string;

@@ -9,9 +9,9 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import { configSchema, ExecutionConfigWatcher } from '../src/config.js';
 import { sourceCommentSchema, taskSchema, type IncomingMessage, type PendingRequest, type Source } from '../src/domain.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { FeishuApiError, GroupCreationRejected, type CodexPort } from '../src/ports.js';
-import { groupGeneration, retireTaskGroup, TaskGroups } from '../src/task-groups.js';
+import { groupGeneration, retireTaskGroup, GroupManager } from '../src/control/group-manager.js';
 import { ProjectLedger, projectStateSchema, type ProjectAction, type ProjectToolCall } from '../src/project.js';
 import type { ReasoningEffort } from '../src/project.js';
 import { Store } from '../src/store.js';
@@ -214,7 +214,7 @@ test('definitive create rejection permits retry but a reconciliation read failur
   await assert.rejects(f.openGroup(another.id), /acknowledgement/);
   f.feishu.ensureGroup = async input => { assert.equal(input.reconcileOnly, true); throw new FeishuApiError(99991672, 'list denied'); };
   await assert.rejects(f.openGroup(another.id), /list denied/);
-  const groups = new TaskGroups(f.loop.store, f.feishu);
+  const groups = new GroupManager(f.loop.store, f.feishu);
   f.feishu.ensureGroup = async input => { assert.equal(input.reconcileOnly, true); return ensure(input); };
   await groups.open(another.id);
   assert.equal(f.feishu.groups.size, 3);
@@ -224,20 +224,20 @@ test('an interrupted retry after a rejected group create must reconcile before a
   const f = await fixture(t); await f.initialize();
   const worker = await f.dispatch('rejected-create-crash', 'Create safely.');
   f.feishu.ensureGroup = async () => { throw new GroupCreationRejected(232017, 'known no-create'); };
-  await assert.rejects(new TaskGroups(f.loop.store, f.feishu).open(worker.id), /known no-create/);
+  await assert.rejects(new GroupManager(f.loop.store, f.feishu).open(worker.id), /known no-create/);
   await f.loop.close();
   const child = join(f.root, 'group-crash-child.mjs');
   await writeFile(child, `
     import { writeSync } from 'node:fs';
     import { Store } from ${JSON.stringify(new URL('../src/store.ts', import.meta.url).href)};
-    import { TaskGroups } from ${JSON.stringify(new URL('../src/task-groups.ts', import.meta.url).href)};
+    import { GroupManager } from ${JSON.stringify(new URL('../src/control/group-manager.ts', import.meta.url).href)};
     import { FeishuFake } from ${JSON.stringify(new URL('./fakes.ts', import.meta.url).href)};
     const store = new Store(process.argv[2]), transport = new FeishuFake();
     transport.ensureGroup = async input => {
       writeSync(1, JSON.stringify({ reconcileOnly: input.reconcileOnly, operation: store.operation(process.argv[3] + ':group') }));
       process.exit(42);
     };
-    await new TaskGroups(store, transport).open(process.argv[3]);
+    await new GroupManager(store, transport).open(process.argv[3]);
   `);
   await assert.rejects(promisify(execFile)(process.execPath, ['--import', 'tsx', child, f.root, worker.id]), error => {
     const failure = z.object({ code: z.literal(42), stdout: z.string() }).parse(error);
@@ -250,7 +250,7 @@ test('an interrupted retry after a rejected group create must reconcile before a
     assert.equal(recovered.operation(`${worker.id}:group`)?.status, 'attempting');
     assert.equal(recovered.operation(`${worker.id}:group`)?.error, null);
     f.feishu.ensureGroup = async input => { assert.equal(input.reconcileOnly, true); throw new Error('unknown result remains unresolved'); };
-    await assert.rejects(new TaskGroups(recovered, f.feishu).open(worker.id), /unknown result/);
+    await assert.rejects(new GroupManager(recovered, f.feishu).open(worker.id), /unknown result/);
   } finally { recovered.close(); }
 });
 
@@ -332,7 +332,7 @@ async function fixture(t: TestContext, options: { secondProject?: boolean; coord
   });
   const github = new GitHubFake(), feishu = new FeishuFake(), codex = new ProjectCodexFake();
   const ports = { github, feishu, codex };
-  let loop = new AgentLoop(config, ports, new Store(root));
+  let loop = new ControlPlaneRuntime(config, ports, new Store(root));
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
   const state = (projectId = 'app') => {
     const value = new ProjectLedger(loop.store).project(projectId);
@@ -371,7 +371,7 @@ async function fixture(t: TestContext, options: { secondProject?: boolean; coord
       await loop.tick();
       assert.equal(coordinator(projectId).status, 'idle');
     },
-    async restart() { await loop.close(); loop = new AgentLoop(config, ports, new Store(root)); await loop.recover(); },
+    async restart() { await loop.close(); loop = new ControlPlaneRuntime(config, ports, new Store(root)); await loop.recover(); },
   };
 }
 
@@ -1071,11 +1071,11 @@ test('Agent acceptance and operation receipt roll back together, then recover a 
   await assert.rejects(nativeMessage(f, worker.id, command), /Crash before receipt commit/);
   assert.equal(f.messages(f.coordinator().id).length, 0);
   f.loop.projects.ledger.saveReceipt = receiptWrite;
-  const serial = f.loop['serial'];
-  f.loop['serial'] = async () => {};
+  const run = f.loop.lanes.run;
+  f.loop.lanes.run = async () => undefined as never;
   const accepted = agentReceipt.parse(await nativeMessage(f, worker.id, command));
   assert.equal(f.loop.store.input(f.coordinator().id, accepted.inputId)?.status, 'pending');
-  f.loop['serial'] = serial;
+  f.loop.lanes.run = run;
   const threadId = f.coordinator().threadId, starts = f.codex.starts.length;
   await f.restart();
   assert.equal(f.coordinator().threadId, threadId);

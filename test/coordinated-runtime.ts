@@ -1,7 +1,7 @@
 import { testExecution } from './test-config.js';
 import assert from 'node:assert/strict';
 import { z } from 'zod';
-import type { AgentLoop } from '../src/loop.js';
+import type { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { projectConfigSchema } from '../src/project.js';
 import type { CodexFake, FeishuFake } from './fakes.js';
 import type { Task } from '../src/domain.js';
@@ -11,7 +11,7 @@ export function testProject(directory: string) {
   return projectConfigSchema.parse({ id: 'fixture', name: 'Fixture', directory, repositories: [] });
 }
 
-export async function openDirectGroup(loop: AgentLoop, taskId: string): Promise<string> {
+export async function openDirectGroup(loop: ControlPlaneRuntime, taskId: string): Promise<string> {
   const member = loop.projects.ledger.membership(taskId);
   assert.ok(member, 'Task must belong to a project before opening a group');
   const project = loop.projects.ledger.project(member.projectId);
@@ -23,7 +23,7 @@ export async function openDirectGroup(loop: AgentLoop, taskId: string): Promise<
 }
 
 export async function dispatchWorker(
-  loop: AgentLoop,
+  loop: ControlPlaneRuntime,
   prompt: string,
   options: { requestId?: string; issueId?: string; openGroup?: boolean } = {},
 ): Promise<Task> {
@@ -47,7 +47,7 @@ export async function dispatchWorker(
   return loop.store.task(receipt.taskId);
 }
 
-export async function tickWithCoordinator(loop: AgentLoop) {
+export async function tickWithCoordinator(loop: ControlPlaneRuntime) {
   await loop.projects.ensure();
   for (let attempt = 0; attempt < 200; attempt++) {
     await loop.tick();
@@ -60,7 +60,7 @@ export async function tickWithCoordinator(loop: AgentLoop) {
   }
 }
 
-export async function tickWithDirectGroups(loop: AgentLoop) {
+export async function tickWithDirectGroups(loop: ControlPlaneRuntime) {
   await tickWithCoordinator(loop);
   for (const task of loop.tasks()) {
     if (loop.projects.ledger.membership(task.id)?.role === 'worker' && !task.chatId) {
@@ -70,11 +70,11 @@ export async function tickWithDirectGroups(loop: AgentLoop) {
   await loop.tick();
 }
 
-export function workerGroupCount(loop: AgentLoop, feishu: FeishuFake) {
+export function workerGroupCount(loop: ControlPlaneRuntime, feishu: FeishuFake) {
   return [...feishu.groups.keys()].filter(taskId => loop.projects.ledger.membership(taskId)?.role === 'worker').length;
 }
 
-export async function instructWorker(loop: AgentLoop, taskId: string, requestId: string, text: string) {
+export async function instructWorker(loop: ControlPlaneRuntime, taskId: string, requestId: string, text: string) {
   const member = loop.projects.ledger.membership(taskId);
   assert.ok(member);
   const project = loop.projects.ledger.project(member.projectId);
@@ -90,7 +90,7 @@ export async function instructWorker(loop: AgentLoop, taskId: string, requestId:
   throw new Error('Worker message did not settle');
 }
 
-export function workerCalls(loop: AgentLoop, codex: CodexFake) {
+export function workerCalls(loop: ControlPlaneRuntime, codex: CodexFake) {
   const tasks = loop.tasks();
   const threads = new Set(tasks.filter(task => loop.projects.ledger.membership(task.id)?.role === 'worker').map(task => task.threadId));
   return {

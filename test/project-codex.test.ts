@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { CodexAppServer } from './helpers/codex.js';
 import { configSchema } from '../src/config.js';
 import { UncertainOperationError } from '../src/domain.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import type { ProjectRequest } from '../src/ports.js';
 import { coordinatorActionSchema, projectActionSchema, workerActionSchema, type ProjectRole } from '../src/project.js';
 import { Store } from '../src/store.js';
@@ -253,7 +253,7 @@ test('worker thread opens its own group without taskId and rejects every coordin
     projects: [{ id: 'app', name: 'Application', directory, repositories: [] }],
   });
   const feishu = new FeishuFake();
-  const loop = new AgentLoop(config, {
+  const loop = new ControlPlaneRuntime(config, {
     codex: f.server,
     feishu,
     github: new GitHubFake(),

@@ -16,7 +16,7 @@ import {
 import type { AgyMcpServerConfig } from '../src/adapters/agy-mcp.js';
 import { CodexAppServer } from '../src/adapters/codex.js';
 import { configSchema } from '../src/config.js';
-import { ProjectDashboardReader } from '../src/dashboard-reader.js';
+import { ProjectDashboardReader } from '../src/dashboard/reader.js';
 import {
   ExecutionBackendMismatchError,
   UncertainOperationError,
@@ -32,8 +32,8 @@ import {
   type ExecutionProfile,
 } from '../src/execution.js';
 import type { ExecutionEvent, ExecutionHistory } from '../src/execution-events.js';
-import { LiveExecution } from '../src/live-execution.js';
-import { AgentLoop } from '../src/loop.js';
+import { LiveExecution } from '../src/dashboard/live-execution.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import type {
   ExecutionHistoryPort,
   ExecutionPort,
@@ -450,7 +450,7 @@ async function waitFor(check: () => boolean, timeoutMs = 2000): Promise<void> {
   assert.fail(`Condition not satisfied within ${timeoutMs}ms`);
 }
 
-async function tickUntil(loop: AgentLoop, check: () => boolean, timeoutMs = 2000): Promise<void> {
+async function tickUntil(loop: ControlPlaneRuntime, check: () => boolean, timeoutMs = 2000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (check()) return;
@@ -487,7 +487,7 @@ async function setupSingleBackendFixture(t: TestContext, backend: ExecutionBacke
     codex,
     agy,
   };
-  let loop = new AgentLoop(config, ports, new Store(root));
+  let loop = new ControlPlaneRuntime(config, ports, new Store(root));
   t.after(async () => {
     await loop.close();
     await rm(root, { recursive: true, force: true });
@@ -532,7 +532,7 @@ async function setupSingleBackendFixture(t: TestContext, backend: ExecutionBacke
     workerTaskId,
     async restart() {
       await loop.close();
-      loop = new AgentLoop(config, ports, new Store(root));
+      loop = new ControlPlaneRuntime(config, ports, new Store(root));
       await loop.recover();
     },
   };
@@ -770,7 +770,7 @@ for (const backend of ['codex', 'agy'] as const) {
     }
   });
 
-  test(`[${backend}] contract: stale turn and rotated connectionEpoch are fenced through full AgentLoop`, async t => {
+  test(`[${backend}] contract: stale turn and rotated connectionEpoch are fenced through full ControlPlaneRuntime`, async t => {
     const f = await setupSingleBackendFixture(t, backend);
     const worker = f.loop.store.task(f.workerTaskId);
     assert.ok(worker.threadId && worker.chatId);
@@ -911,7 +911,7 @@ test('contract: disconnect/restart state reconciliation & backend fault isolatio
   );
   const feishu = new CardFeishuFake();
   const ports = { github: new GitHubFake(), feishu, codex, agy };
-  let loop = new AgentLoop(config, ports, new Store(root));
+  let loop = new ControlPlaneRuntime(config, ports, new Store(root));
   t.after(async () => {
     await loop.close();
     await rm(root, { recursive: true, force: true });
@@ -949,7 +949,7 @@ test('contract: disconnect/restart state reconciliation & backend fault isolatio
     { anchorCwd: root, requestTimeoutMs: 500, promptAckDelayMs: 5, permissionMode: 'default' },
     { transportFactory: agyHarness.transportFactory, titleRunner: stubTitleRunner },
   );
-  loop = new AgentLoop(config, { ...ports, agy: agy2 }, new Store(root));
+  loop = new ControlPlaneRuntime(config, { ...ports, agy: agy2 }, new Store(root));
   await loop.recover();
 
   const agyWorker = loop.store.task(agyWorkerId);
@@ -1050,7 +1050,7 @@ test('cross-backend mismatch rejects observing a codex-bound thread under agy co
     { anchorCwd: root, requestTimeoutMs: 500, promptAckDelayMs: 5 },
     { transportFactory: agyHarness.transportFactory, titleRunner: stubTitleRunner },
   );
-  const loop = new AgentLoop(config, {
+  const loop = new ControlPlaneRuntime(config, {
     github: new GitHubFake(),
     feishu: new CardFeishuFake(),
     codex,
@@ -1195,7 +1195,7 @@ test('AgyAppServer and CodexAppServer inherit full host and .env credentials wit
   }
 });
 
-test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, and legacy codex worker in one AgentLoop with offline-safe dashboard', async t => {
+test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, and legacy codex worker in one ControlPlaneRuntime with offline-safe dashboard', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'agent-heterogeneous-')));
   const config = configSchema.parse({
     dataDir: root,
@@ -1215,7 +1215,7 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
   );
   const feishu = new CardFeishuFake();
 
-  let loop = new AgentLoop(config, { github: new GitHubFake(), feishu, codex, agy: agy1 }, new Store(root));
+  let loop = new ControlPlaneRuntime(config, { github: new GitHubFake(), feishu, codex, agy: agy1 }, new Store(root));
   t.after(async () => {
     await loop.close();
     await rm(root, { recursive: true, force: true });
@@ -1256,7 +1256,7 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
     { anchorCwd: root, requestTimeoutMs: 500, promptAckDelayMs: 5, permissionMode: 'default' },
     { transportFactory: agyHarness.transportFactory, titleRunner: stubTitleRunner },
   );
-  loop = new AgentLoop(config, { github: new GitHubFake(), feishu, codex, agy: agy2 }, new Store(root));
+  loop = new ControlPlaneRuntime(config, { github: new GitHubFake(), feishu, codex, agy: agy2 }, new Store(root));
   await loop.recover();
 
   const restoredLegacy = loop.store.task(legacyWorkerId);
@@ -1406,7 +1406,7 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
     { transportFactory: agyHarness.transportFactory, titleRunner: stubTitleRunner },
   );
   const feishu = new CardFeishuFake();
-  const loop = new AgentLoop(config, {
+  const loop = new ControlPlaneRuntime(config, {
     github: new GitHubFake(),
     feishu,
     codex,

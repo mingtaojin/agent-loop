@@ -7,7 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
 import { configSchema } from '../src/config.js';
 import { reminderSchema, UncertainOperationError } from '../src/domain.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import type { CodexPort } from '../src/ports.js';
 import type { ProjectAction } from '../src/project.js';
 import { Store } from '../src/store.js';
@@ -43,7 +43,7 @@ async function fixture(t: TestContext, secondProject = false) {
     async ensure(): Promise<string> { throw new Error('This reminder fixture does not allocate workspaces'); },
     async head() { return 'fixture-head'; },
   } };
-  let loop = new AgentLoop(config, ports, new Store(root));
+  let loop = new ControlPlaneRuntime(config, ports, new Store(root));
   t.after(async () => { await loop.close(); t.mock.timers.reset(); await rm(root, { recursive: true, force: true }); });
   await loop.projects.ensure(); await loop.tick();
   const coordinator = (projectId = 'app') => {
@@ -82,7 +82,7 @@ async function fixture(t: TestContext, secondProject = false) {
       return codex.starts.filter(input => input.deliveryId === inputId || input.additionalDeliveryIds?.includes(inputId)).length
         + codex.steers.filter(input => input.deliveryId === inputId).length;
     },
-    async restart() { await loop.close(); loop = new AgentLoop(config, ports, new Store(root)); await loop.recover(); },
+    async restart() { await loop.close(); loop = new ControlPlaneRuntime(config, ports, new Store(root)); await loop.recover(); },
   };
 }
 
