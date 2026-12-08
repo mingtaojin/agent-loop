@@ -555,6 +555,93 @@ test('Feishu approval cards require native approvals and preserve uncertain deli
   assert.equal(sends, 1);
 });
 
+test('Feishu CardKit callback marks waiting for executor confirmation and does not prematurely close the card', async () => {
+  const api = fakeApi();
+  let createdCardPayload = '';
+  const elementUpdates: Array<{ cardId: string; content: string; sequence: number }> = [];
+  const settingsCalls: unknown[] = [];
+  const cardkit: NonNullable<FeishuDependencies['cardkit']> = {
+    card: {
+      create: async input => {
+        createdCardPayload = String(input?.data?.data ?? '');
+        return { code: 0, data: { card_id: 'ck_card_1' } };
+      },
+      settings: async input => {
+        settingsCalls.push(input);
+        return { code: 0, data: {} };
+      },
+      idConvert: async () => ({ code: 0, data: { card_id: 'ck_card_1' } }),
+    },
+    cardElement: {
+      content: async input => {
+        elementUpdates.push({
+          cardId: input?.path?.card_id ?? '',
+          content: input?.data?.content ?? '',
+          sequence: input?.data?.sequence ?? -1,
+        });
+        return { code: 0, data: {} };
+      },
+    },
+  };
+  const sender = new FeishuAdapter(options, { api, cardkit, cardkitNative: true });
+  await sender.sendApproval({ chatId: 'oc_1', id: 'approval-cardkit', taskId: 'task-1', request: nativeApproval });
+  const parsed = JSON.parse(createdCardPayload) as { body: { elements: Array<{ tag: string; actions?: Array<{ value: { agent_loop_approval: string } }> }> } };
+  const approveValue = parsed.body.elements.find(el => el.tag === 'action')?.actions?.[0]?.value;
+  assert.ok(approveValue);
+
+  const received: ApprovalAction[] = [];
+  const listener = new FeishuAdapter(options, {
+    api,
+    cardkit,
+    cardkitNative: true,
+    socket: {
+      start: async ({ eventDispatcher }) => {
+        await eventDispatcher.invoke({
+          schema: '2.0',
+          header: { event_type: 'card.action.trigger' },
+          event: click(approveValue),
+        }, { needCheck: false });
+      },
+      close: () => {},
+    },
+  });
+  await listener.start(async () => {}, error => { throw error; }, async action => { received.push(action); });
+  assert.equal(received.length, 1);
+  assert.equal(elementUpdates.length, 1);
+  assert.equal(elementUpdates[0]?.sequence, 1);
+  assert.match(elementUpdates[0]?.content ?? '', /等待执行器确认/);
+  assert.doesNotMatch(elementUpdates[0]?.content ?? '', /已确认|已关闭/);
+  assert.equal(settingsCalls.length, 0, 'callback must not close CardKit card before executor confirmation');
+
+  const conflictCardkit: NonNullable<FeishuDependencies['cardkit']> = {
+    card: cardkit.card,
+    cardElement: {
+      content: async () => ({ code: 200810, msg: 'sequence out of order' }),
+    },
+  };
+  let raceResponse: unknown;
+  const raceErrors: unknown[] = [];
+  const raceListener = new FeishuAdapter(options, {
+    api,
+    cardkit: conflictCardkit,
+    cardkitNative: true,
+    socket: {
+      start: async ({ eventDispatcher }) => {
+        raceResponse = await eventDispatcher.invoke({
+          schema: '2.0',
+          header: { event_type: 'card.action.trigger' },
+          event: click(approveValue),
+        }, { needCheck: false });
+      },
+      close: () => {},
+    },
+  });
+  await raceListener.start(async () => {}, error => { raceErrors.push(error); }, async () => {});
+  const parsedRace = approvalResponseSchema.parse(raceResponse);
+  assert.match(parsedRace.toast.content, /已接收.*等待执行器确认/);
+  assert.equal(raceErrors.length, 0, 'stale callback sequence conflict after accepted onAction must not fail click');
+});
+
 const comment = { node_id: 'IC_1', html_url: 'https://github.com/owner/repo/issues/1#issuecomment-1',
   body: 'The new evidence', user: { login: 'reviewer' }, created_at: '2026-11-04T01:00:00Z', updated_at: '2026-11-04T02:00:00Z' };
 async function collectComments(github: GitHubAdapter) {

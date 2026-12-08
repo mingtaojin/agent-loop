@@ -250,9 +250,7 @@ export class MailboxDriver {
 
   async retryAttachment(taskId: string, inputId: string, advance: (taskId: string) => Promise<void>): Promise<void> {
     await this.lanes.run(taskId, async () => {
-      const input = this.store.mailbox.inputs(taskId).find(item => item.id === inputId);
-      if (!input || input.status !== 'failed') throw new Error('Only confirmed undelivered attachments can be retried');
-      this.store.mailbox.markInput(inputId, 'pending');
+      this.store.mailbox.retryFailedInput(taskId, inputId);
       await advance(taskId);
     });
   }

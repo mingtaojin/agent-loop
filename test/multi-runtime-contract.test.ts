@@ -219,6 +219,7 @@ class ContractAcpHarness {
           fail(-32002, 'Session not found');
           return;
         }
+        if (typeof params.cwd === 'string' && params.cwd) session.cwd = params.cwd;
         session.mcpServers = (params.mcpServers as AgyMcpServerConfig[] | undefined) ?? [];
         session.closed = false;
         session.currentModel = 'gemini-4-carbon';
@@ -1649,4 +1650,53 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
   assert.equal(afterForce.threadId, null);
   assert.deepEqual(afterForce.workerExecution?.profile, agyWorkerProfile);
   assert.ok(loop.store.actors.readExecutionEvents(offlineWorkerId).some(e => e.label === '执行底座迁移' && e.text.includes('forceOfflineAbandon')));
+});
+
+test('AGY restart recovery restores project cwd across fresh adapter instance and defaults permissionMode to default', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'agent-agy-restart-cwd-')));
+  const projectDir = await realpath(await mkdtemp(join(tmpdir(), 'agent-agy-project-dir-')));
+  const anchorDir = join(root, 'agy-runtime-cwd');
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+    await rm(projectDir, { recursive: true, force: true });
+  });
+
+  const config = configSchema.parse({
+    dataDir: root,
+    execution: { coordinator: agyCoordinatorProfile, worker: [agyWorkerProfile] },
+    feishu: { userOpenId: 'owner' },
+    projects: [{ id: 'app', name: 'App', directory: projectDir, repositories: [] }],
+  });
+  assert.equal(config.execution.backends.agy.permissionMode, 'default');
+
+  const agyHarness = new ContractAcpHarness();
+  const feishu = new CardFeishuFake();
+  const github = new GitHubFake();
+  let agy = new AgyAppServer(
+    { anchorCwd: anchorDir, requestTimeoutMs: 400, promptAckDelayMs: 5 },
+    { transportFactory: agyHarness.transportFactory, titleRunner: stubTitleRunner },
+  );
+  let loop = new ControlPlaneRuntime(config, { github, feishu, agy }, new ControlPlaneStore(root));
+  t.after(async () => { await loop.close(); });
+
+  await loop.collect();
+  await loop.tick();
+  const coordId = loop.store.projects.project('app')!.coordinatorTaskId;
+  await tickUntil(loop, () => {
+    const task = loop.store.actors.task(coordId);
+    return task.threadId !== null && task.status === 'idle';
+  });
+  const threadId = loop.store.actors.task(coordId).threadId!;
+  assert.equal(agyHarness.sessions.get(threadId)?.cwd, projectDir);
+
+  await loop.close();
+  agy = new AgyAppServer(
+    { anchorCwd: anchorDir, requestTimeoutMs: 400, promptAckDelayMs: 5 },
+    { transportFactory: agyHarness.transportFactory, titleRunner: stubTitleRunner },
+  );
+  loop = new ControlPlaneRuntime(config, { github, feishu, agy }, new ControlPlaneStore(root));
+  await loop.recover();
+
+  assert.equal(agyHarness.sessions.get(threadId)?.cwd, projectDir);
+  assert.notEqual(agyHarness.sessions.get(threadId)?.cwd, anchorDir);
 });

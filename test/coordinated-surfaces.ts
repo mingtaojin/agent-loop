@@ -1,6 +1,6 @@
 import type { ControlPlaneRuntime } from '../src/control/runtime.js';
 import type { IncomingMessage } from '../src/domain.js';
-import type { CodexPort } from '../src/ports.js';
+import type { ExecutionPort } from '../src/ports.js';
 import { CodexFake } from './fakes.js';
 import { dispatchWorker, testProject, tickWithDirectGroups } from './coordinated-runtime.js';
 
@@ -8,12 +8,12 @@ export { testProject };
 
 export class SurfaceCodex extends CodexFake {
   private readonly coordinators = new Set<string>();
-  override async createThread(input: Parameters<CodexPort['createThread']>[0]) {
+  override async createThread(input: Parameters<ExecutionPort['createThread']>[0]) {
     const id = await super.createThread(input);
     if (input.instructions.includes('\nProject role: coordinator.')) this.coordinators.add(id);
     return id;
   }
-  override async startTurn(input: Parameters<CodexPort['startTurn']>[0]) {
+  override async startTurn(input: Parameters<ExecutionPort['startTurn']>[0]) {
     const id = await super.startTurn(input);
     if (this.coordinators.has(input.threadId)) this.complete(input.threadId, null);
     return id;

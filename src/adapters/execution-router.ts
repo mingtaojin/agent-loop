@@ -1,5 +1,5 @@
 import { errorMessage, type ExecutionSnapshot, type PendingRequest } from '../domain.js';
-import { supportedExecutionBackends, type ExecutionBackend, type ExecutionCapabilities, type ReasoningEffort } from '../execution.js';
+import { defaultExecutionCapabilities, isSupportedExecutionBackend, supportedExecutionBackends, type ExecutionBackend, type ExecutionCapabilities, type ReasoningEffort } from '../execution.js';
 import type { ExecutionEvent, ExecutionHistory } from '../execution-events.js';
 import type { Activity, ExecutionPort, TurnIdentity } from '../ports.js';
 import type { ProjectRole } from '../tools.js';
@@ -14,29 +14,6 @@ export interface ExecutionRouterOptions {
 export type CreateRoutedThreadInput = Parameters<ExecutionPort['createThread']>[0] & {
   backend?: ExecutionBackend;
 };
-
-const defaultCapabilitiesByBackend: Record<ExecutionBackend, ExecutionCapabilities> = {
-  codex: {
-    backend: 'codex',
-    supportsMidTurnSteer: true,
-    supportsNativeApprovals: true,
-    supportsNativeQuestions: true,
-    supportsStatelessTitle: true,
-    ownsCanonicalHistory: true,
-  },
-  agy: {
-    backend: 'agy',
-    supportsMidTurnSteer: false,
-    supportsNativeApprovals: true,
-    supportsNativeQuestions: true,
-    supportsStatelessTitle: true,
-    ownsCanonicalHistory: false,
-  },
-};
-
-function isSupportedExecutionBackend(value: string | undefined): value is ExecutionBackend {
-  return value !== undefined && (supportedExecutionBackends as readonly string[]).includes(value);
-}
 
 export class ExecutionRouter implements ExecutionPort {
   private readonly backends = new Map<ExecutionBackend, ExecutionPort>();
@@ -63,7 +40,21 @@ export class ExecutionRouter implements ExecutionPort {
 
   capabilitiesFor(backend: ExecutionBackend): ExecutionCapabilities {
     const port = this.backendFor(backend);
-    return port.capabilities ?? defaultCapabilitiesByBackend[backend];
+    return port.capabilities ?? defaultExecutionCapabilities(backend);
+  }
+
+  promptGuidanceFor(backend: ExecutionBackend): string | undefined {
+    return this.backends.get(backend)?.promptGuidance;
+  }
+
+  titleTimeoutMsFor(backend: ExecutionBackend): number | undefined {
+    return this.backends.get(backend)?.titleTimeoutMs;
+  }
+
+  ownsCanonicalHistory(backend?: string): boolean {
+    if (!isSupportedExecutionBackend(backend)) return true;
+    const port = this.backends.get(backend);
+    return (port?.capabilities ?? defaultExecutionCapabilities(backend)).ownsCanonicalHistory;
   }
 
   capabilitiesForThread(threadId: string): ExecutionCapabilities {
@@ -90,8 +81,9 @@ export class ExecutionRouter implements ExecutionPort {
     reasoningEffort?: ReasoningEffort,
     taskId?: string,
     role?: ProjectRole,
+    cwd?: string,
   ): Promise<ExecutionSnapshot> {
-    return this.portForThread(threadId).inspect(threadId, instructions, model, reasoningEffort, taskId, role);
+    return this.portForThread(threadId).inspect(threadId, instructions, model, reasoningEffort, taskId, role, cwd);
   }
 
   activity(
@@ -101,8 +93,9 @@ export class ExecutionRouter implements ExecutionPort {
     reasoningEffort?: ReasoningEffort,
     taskId?: string,
     role?: ProjectRole,
+    cwd?: string,
   ): Promise<Activity> {
-    return this.portForThread(threadId).activity(threadId, instructions, model, reasoningEffort, taskId, role);
+    return this.portForThread(threadId).activity(threadId, instructions, model, reasoningEffort, taskId, role, cwd);
   }
 
   async executionUse(threadId: string): Promise<'idle' | 'busy' | 'unknown'> {

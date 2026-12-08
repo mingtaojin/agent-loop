@@ -2,7 +2,7 @@ import { executionKey, type ExecutionEvent, type ExecutionHistory } from '../src
 import { writeFile } from 'node:fs/promises';
 import { TurnChangedError, UncertainOperationError, type ApprovalAction, type ExecutionSnapshot, type IncomingMessage, type PendingRequest, type Source, type SourceComment } from '../src/domain.js';
 export interface LegacyReport { status: 'waiting_user' | 'awaiting_review' | 'failed'; summary: string; question: string | null; prUrl: string | null; validation: string[]; limitations: string[] }
-import { TaskGroupUnavailable, type Activity, type TurnIdentity, type CodexPort, type FeishuPort, type GitHubPort, type FeishuReconnectEvent } from '../src/ports.js';
+import { TaskGroupUnavailable, type Activity, type TurnIdentity, type ExecutionPort, type FeishuPort, type GitHubPort, type FeishuReconnectEvent } from '../src/ports.js';
 
 export function issue(number: number, changes: Partial<Source> = {}): Source {
   return {
@@ -42,7 +42,9 @@ export class FeishuFake implements FeishuPort {
   readonly groups = new Map<string, string>();
   readonly sent: Parameters<FeishuPort['send']>[0][] = [];
   readonly approvals: Parameters<FeishuPort['sendApproval']>[0][] = [];
-  async sendApproval(input: Parameters<FeishuPort['sendApproval']>[0]): Promise<void> { this.approvals.push(structuredClone(input)); }
+  readonly cardUpdates: Parameters<NonNullable<FeishuPort['updateCard']>>[0][] = [];
+  async sendApproval(input: Parameters<FeishuPort['sendApproval']>[0]): ReturnType<FeishuPort['sendApproval']> { this.approvals.push(structuredClone(input)); }
+  async updateCard(input: Parameters<NonNullable<FeishuPort['updateCard']>>[0]): Promise<void> { this.cardUpdates.push(structuredClone(input)); }
   readonly downloads: Parameters<FeishuPort['download']>[0][] = [];
   readonly resources = new Map<string, Uint8Array>();
   readonly downloadFailures = new Set<string>();
@@ -88,7 +90,7 @@ export class FeishuFake implements FeishuPort {
   async close(): Promise<void> { this.receiver = null; }
 }
 
-export class CodexFake implements CodexPort {
+export class CodexFake implements ExecutionPort {
   onEvent?: (event: ExecutionEvent) => void;
   setEventHandler(handler: (event: ExecutionEvent) => void): void { this.onEvent = handler; }
   async readHistory(threadId: string): Promise<ExecutionHistory> {
@@ -105,18 +107,18 @@ export class CodexFake implements CodexPort {
     if (this.snapshot(threadId).requests.length) throw new Error('Reconcile unresolved native requests before completion');
   }
   readonly threads = new Map<string, ExecutionSnapshot>();
-  readonly created: Parameters<CodexPort['createThread']>[0][] = [];
-  readonly starts: Parameters<CodexPort['startTurn']>[0][] = [];
-  readonly steers: Parameters<CodexPort['steer']>[0][] = [];
-  readonly replies: Parameters<CodexPort['reply']>[0][] = [];
-  readonly interrupts: Parameters<CodexPort['interrupt']>[0][] = [];
-  readonly approvals: Parameters<CodexPort['respondApproval']>[0][] = [];
+  readonly created: Parameters<ExecutionPort['createThread']>[0][] = [];
+  readonly starts: Parameters<ExecutionPort['startTurn']>[0][] = [];
+  readonly steers: Parameters<ExecutionPort['steer']>[0][] = [];
+  readonly replies: Parameters<ExecutionPort['reply']>[0][] = [];
+  readonly interrupts: Parameters<ExecutionPort['interrupt']>[0][] = [];
+  readonly approvals: Parameters<ExecutionPort['respondApproval']>[0][] = [];
   recoveries = 0;
   recoveryError: Error | null = null;
   inspectError: Error | null = null;
   readonly inspectErrors = new Map<string, Error>();
   async recover(): Promise<void> { this.recoveries++; if (this.recoveryError) throw this.recoveryError; }
-  async respondApproval(input: Parameters<CodexPort['respondApproval']>[0]): Promise<'confirmed' | 'uncertain'> {
+  async respondApproval(input: Parameters<ExecutionPort['respondApproval']>[0]): Promise<'confirmed' | 'uncertain'> {
     this.approvals.push(structuredClone(input));
     const snapshot = this.snapshot(input.request.threadId);
     snapshot.requests = snapshot.requests.filter(request => request.id !== input.request.id);
@@ -137,7 +139,7 @@ export class CodexFake implements CodexPort {
     if (text && snapshot.turnId) snapshot.outputs.push({ id: `${threadId}:${snapshot.turnId}:final`, threadId, turnId: snapshot.turnId, phase: 'final', text });
     Object.assign(snapshot, { status: 'completed', requests: [], error: null });
   }
-  async createThread(input: Parameters<CodexPort['createThread']>[0]): Promise<string> {
+  async createThread(input: Parameters<ExecutionPort['createThread']>[0]): Promise<string> {
     this.created.push(input);
     const id = `thread-${this.created.length}`;
     this.threads.set(id, { threadId: id, turnId: null, status: 'idle', requests: [], outputs: [], seenInputIds: [], error: null });
@@ -151,12 +153,12 @@ export class CodexFake implements CodexPort {
     if (snapshot.requests.length || snapshot.status === 'running') return 'busy';
     return ['idle', 'completed', 'interrupted', 'failed'].includes(snapshot.status) ? 'idle' : 'unknown';
   }
-  async inspect(...[threadId]: Parameters<CodexPort['inspect']>): Promise<ExecutionSnapshot> {
+  async inspect(...[threadId]: Parameters<ExecutionPort['inspect']>): Promise<ExecutionSnapshot> {
     const error = this.inspectErrors.get(threadId) ?? this.inspectError;
     if (error) throw error;
     return structuredClone(this.snapshot(threadId));
   }
-  async activity(...args: Parameters<CodexPort['activity']>): Promise<Activity> {
+  async activity(...args: Parameters<ExecutionPort['activity']>): Promise<Activity> {
     const [threadId] = args;
     const snapshot = await this.inspect(...args);
     if (snapshot.status !== 'running' || !snapshot.turnId) return { kind: 'reconcile' };
@@ -167,7 +169,7 @@ export class CodexFake implements CodexPort {
     const snapshot = this.snapshot(identity.threadId);
     return identity.connectionEpoch === 'fake-epoch' && snapshot.status === 'running' && snapshot.turnId === identity.turnId;
   }
-  async startTurn(input: Parameters<CodexPort['startTurn']>[0]): Promise<string> {
+  async startTurn(input: Parameters<ExecutionPort['startTurn']>[0]): Promise<string> {
     this.starts.push(structuredClone(input));
     const snapshot = this.snapshot(input.threadId);
     const turn = `turn-${++this.nextTurn}`;
@@ -176,7 +178,7 @@ export class CodexFake implements CodexPort {
     this.acknowledge();
     return turn;
   }
-  async steer(input: Parameters<CodexPort['steer']>[0]): Promise<void> {
+  async steer(input: Parameters<ExecutionPort['steer']>[0]): Promise<void> {
     const snapshot = this.snapshot(input.threadId);
     if (this.raceOnSteer) {
       this.raceOnSteer = false;
@@ -191,13 +193,13 @@ export class CodexFake implements CodexPort {
   private acknowledge(): void {
     if (this.loseInputAck) { this.loseInputAck = false; throw new UncertainOperationError('Input accepted; acknowledgement lost'); }
   }
-  async reply(input: Parameters<CodexPort['reply']>[0]): Promise<void> {
+  async reply(input: Parameters<ExecutionPort['reply']>[0]): Promise<void> {
     const snapshot = this.snapshot(input.request.threadId);
     if (!snapshot.requests.some(request => request.id === input.request.id)) throw new Error('Request expired');
     this.replies.push(structuredClone(input));
     snapshot.requests = snapshot.requests.filter(request => request.id !== input.request.id);
   }
-  async interrupt(input: Parameters<CodexPort['interrupt']>[0]): Promise<void> {
+  async interrupt(input: Parameters<ExecutionPort['interrupt']>[0]): Promise<void> {
     this.interrupts.push(input);
     Object.assign(this.snapshot(input.threadId), { status: 'interrupted', requests: [] });
   }

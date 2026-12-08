@@ -1,6 +1,6 @@
 import type { Config } from '../config.js';
-import { errorMessage, type ApprovalAction, type ExecutionSnapshot, type Task } from '../domain.js';
-import type { RunningActivity } from '../ports.js';
+import { errorMessage, type ApprovalAction, type ExecutionSnapshot, type InterruptCardRecord, type Task } from '../domain.js';
+import type { FeishuPort, RunningActivity } from '../ports.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
 import type { ControlPlaneStore } from '../storage/index.js';
 import { assertGroupBinding, GroupManager, groupGeneration } from './group-manager.js';
@@ -13,6 +13,7 @@ export class InterruptManager {
   constructor(
     private readonly config: Config,
     private readonly store: ControlPlaneStore,
+    private readonly feishu: FeishuPort,
     private readonly executionRouter: ExecutionRouter,
     private readonly projects: ProjectCommandService,
     private readonly groups: GroupManager,
@@ -22,6 +23,41 @@ export class InterruptManager {
     private readonly wakeup: ActorWakeup,
     private readonly reportProblem: (scope: string, error: unknown) => void,
   ) {}
+
+  private async syncRemoteCard(card: InterruptCardRecord | null, content: string, closed: boolean): Promise<void> {
+    if (!card?.cardId || !this.feishu.updateCard) return;
+    try {
+      await this.feishu.updateCard({
+        cardId: card.cardId,
+        sequence: card.sequence,
+        uuid: card.uuid ?? card.id,
+        content,
+        closed,
+      });
+    } catch (error) {
+      this.reportProblem(`card-update:${card.id}`, error);
+    }
+  }
+
+  private async expireCard(card: InterruptCardRecord, reason: string, remoteContent: string): Promise<void> {
+    const baseUuid = card.uuid ?? card.id;
+    const nextSeq = Math.max(card.sequence + 1, 2);
+    const updated = this.store.outbox.updateInterruptCard(card.id, {
+      status: 'expired',
+      sequence: nextSeq,
+      uuid: `${baseUuid}:expired:${nextSeq}`,
+    });
+    this.store.outbox.dropApprovalOutboxForCard(card.id, reason);
+    await this.syncRemoteCard(updated, remoteContent, true);
+  }
+
+  private async rejectExpiredNativeRequest(taskId: string, request: ExecutionSnapshot['requests'][number]): Promise<void> {
+    try {
+      await this.executionRouter.respondApproval({ request, decision: 'reject' });
+    } catch (error) {
+      this.reportProblem(`expired-approval:${taskId}:${request.id}`, error);
+    }
+  }
 
   async syncRequests(
     task: Task,
@@ -41,7 +77,36 @@ export class InterruptManager {
     }
     persist(task);
     const approvals = snapshot.requests.filter(request => request.kind === 'approval' || request.kind === 'permissions');
-    if (approvals.length && task.status !== 'paused') {
+    const now = Date.now();
+    const activeApprovalsByKey = new Map(
+      approvals.map(request => [JSON.stringify([request.id, request.connectionEpoch, request.threadId, request.turnId]), request]),
+    );
+    const expiredKeys = new Set<string>();
+    for (const openCard of this.store.outbox.openInterruptCardsForActor(task.id)) {
+      const cardKey = JSON.stringify([openCard.requestId, openCard.connectionEpoch, openCard.threadId, openCard.turnId]);
+      const expiredByTime = now > openCard.expiresAt;
+      const activeRequest = activeApprovalsByKey.get(cardKey);
+      const missingRequest = !activeRequest;
+      if (expiredByTime || missingRequest) {
+        const hasInFlightApproval = this.store.outbox.approvals(task.id).some(item =>
+          item.action.requestId === openCard.requestId
+          && item.action.epoch === openCard.connectionEpoch
+          && item.status === 'processing');
+        if (hasInFlightApproval) continue;
+        if (expiredByTime && activeRequest) {
+          expiredKeys.add(cardKey);
+          await this.rejectExpiredNativeRequest(task.id, activeRequest);
+        }
+        await this.expireCard(
+          openCard,
+          expiredByTime ? '审批卡片已过期' : '原生审批请求已失效',
+          expiredByTime ? '审批请求已过期，卡片已关闭' : '原生审批请求已失效，卡片已关闭',
+        );
+      }
+    }
+    const openApprovals = approvals.filter(request =>
+      !expiredKeys.has(JSON.stringify([request.id, request.connectionEpoch, request.threadId, request.turnId])));
+    if (openApprovals.length && task.status !== 'paused') {
       try {
         task.chatId = await this.groups.open(task.id);
         if (status === 'running') {
@@ -50,7 +115,7 @@ export class InterruptManager {
         }
         assertGroupBinding(this.store, task.id, task.chatId);
         const generation = groupGeneration(this.store, task.id);
-        for (const request of approvals) {
+        for (const request of openApprovals) {
           this.store.outbox.enqueueApprovalCard({
             actorId: task.id,
             request,
@@ -97,12 +162,24 @@ export class InterruptManager {
     if (card?.kind === 'native_approval' && card.messageId && action.messageId && card.messageId !== action.messageId) {
       throw new Error('Approval card identity expired');
     }
+    if (card && Date.now() > card.expiresAt) {
+      const liveRequest = task.requests.find(item =>
+        item.id === action.requestId && item.connectionEpoch === action.epoch && ['approval', 'permissions'].includes(item.kind));
+      if (liveRequest) await this.rejectExpiredNativeRequest(task.id, liveRequest);
+      if (card.status === 'queued' || card.status === 'pending') {
+        await this.expireCard(card, '审批卡片已过期', '审批请求已过期，卡片已关闭');
+      }
+      throw new Error('Approval card expired');
+    }
     const request = task.requests.find(item => item.id === action.requestId && item.connectionEpoch === action.epoch);
     if (task.status === 'paused' || task.status === 'failed' || task.chatId !== action.chatId || task.threadId !== action.threadId
       || task.turnId !== action.turnId || !request || !['approval', 'permissions'].includes(request.kind)) {
       throw new Error('Approval task association expired');
     }
     if (!this.store.outbox.queueApproval(action)) throw new Error('Approval action was already received');
+    if (card && card.status === 'pending' && card.sequence < 1) {
+      this.store.outbox.updateInterruptCard(card.id, { sequence: 1 });
+    }
     if (this.lifecycle.isRunning() || !this.lifecycle.isStarted()) {
       void this.wakeup.advance(task.id).catch(error => this.reportProblem(task.id, error));
     }
@@ -119,26 +196,44 @@ export class InterruptManager {
       if (queued.status === 'processing') {
         this.store.outbox.markApproval(queued.id, 'uncertain', 'Approval acknowledgement was lost across restart');
         const card = findCard(queued.action.requestId, queued.action.epoch);
-        if (card) this.store.outbox.updateInterruptCard(card.id, { status: 'uncertain' });
+        if (card) {
+          const nextSeq = Math.max(card.sequence + 1, 2);
+          const updated = this.store.outbox.updateInterruptCard(card.id, {
+            status: 'uncertain',
+            sequence: nextSeq,
+            uuid: `${card.uuid ?? card.id}:uncertain:${nextSeq}`,
+          });
+          await this.syncRemoteCard(updated, '工具审批结果不确定，未自动再次批准，卡片已关闭', true);
+        }
         this.outbox.notify(task, '工具审批结果不确定，已保留操作记录，未自动再次批准。', queued.id);
         continue;
       }
       if (queued.status !== 'pending') continue;
       const action = queued.action;
+      const card = findCard(action.requestId, action.epoch);
+      const cardExpired = card !== null && Date.now() > card.expiresAt;
       const request = snapshot.requests.find(item =>
         item.id === action.requestId && item.threadId === action.threadId && item.turnId === action.turnId
         && item.connectionEpoch === action.epoch && ['approval', 'permissions'].includes(item.kind));
-      if (!request || task.status === 'paused' || task.status === 'failed') {
-        this.store.outbox.markApproval(queued.id, 'rejected', 'Native approval request expired');
-        const expiredCard = findCard(action.requestId, action.epoch);
-        if (expiredCard) this.store.outbox.updateInterruptCard(expiredCard.id, { status: 'expired' });
+      if (!request || task.status === 'paused' || task.status === 'failed' || cardExpired) {
+        this.store.outbox.markApproval(queued.id, 'rejected', cardExpired ? 'Approval card expired' : 'Native approval request expired');
+        if (cardExpired && request) {
+          await this.rejectExpiredNativeRequest(task.id, request);
+        }
+        if (card && (card.status === 'queued' || card.status === 'pending')) {
+          await this.expireCard(
+            card,
+            cardExpired ? '审批卡片已过期' : '原生审批请求已失效',
+            cardExpired ? '审批请求已过期，卡片已关闭' : '原生审批请求已失效，卡片已关闭',
+          );
+        }
         continue;
       }
       this.store.outbox.markApproval(queued.id, 'processing');
-      const card = findCard(action.requestId, action.epoch);
       if (card) {
+        const nextSeq = Math.max(card.sequence + 1, 2);
         const baseUuid = card.uuid ?? card.id;
-        this.store.outbox.updateInterruptCard(card.id, { status: 'processing', sequence: card.sequence + 1, uuid: `${baseUuid}:processing` });
+        this.store.outbox.updateInterruptCard(card.id, { status: 'processing', sequence: nextSeq, uuid: `${baseUuid}:processing` });
       }
       try {
         const result = await this.executionRouter.respondApproval({ request, decision: action.decision });
@@ -146,12 +241,19 @@ export class InterruptManager {
         if (card) {
           const current = this.store.outbox.interruptCard(card.id);
           const baseUuid = current?.uuid ?? card.uuid ?? card.id;
-          this.store.outbox.updateInterruptCard(card.id, {
+          const nextSeq = (current?.sequence ?? card.sequence) + 1;
+          const updated = this.store.outbox.updateInterruptCard(card.id, {
             status: result === 'uncertain' ? 'uncertain' : action.decision === 'approve' ? 'confirmed' : 'rejected',
             receipt: queued.id,
-            sequence: (current?.sequence ?? card.sequence) + 1,
+            sequence: nextSeq,
             uuid: `${baseUuid}:final`,
           });
+          const remoteText = result === 'uncertain'
+            ? '工具审批结果不确定，未自动再次批准，卡片已关闭'
+            : action.decision === 'approve'
+              ? '已批准，执行器已确认，卡片已关闭'
+              : '已拒绝，执行器已确认，卡片已关闭';
+          await this.syncRemoteCard(updated, remoteText, true);
         }
         if (result === 'uncertain') this.outbox.notify(task, '工具审批结果不确定，已保留操作记录，未自动再次批准。', queued.id);
       } catch (error) {
@@ -160,11 +262,13 @@ export class InterruptManager {
         if (card) {
           const current = this.store.outbox.interruptCard(card.id);
           const baseUuid = current?.uuid ?? card.uuid ?? card.id;
-          this.store.outbox.updateInterruptCard(card.id, {
+          const nextSeq = (current?.sequence ?? card.sequence) + 1;
+          const updated = this.store.outbox.updateInterruptCard(card.id, {
             status: 'uncertain',
-            sequence: (current?.sequence ?? card.sequence) + 1,
+            sequence: nextSeq,
             uuid: `${baseUuid}:uncertain`,
           });
+          await this.syncRemoteCard(updated, '工具审批结果不确定，未自动再次批准，卡片已关闭', true);
         }
         this.outbox.notify(task, '工具审批结果不确定，已保留操作记录，未自动再次批准。', queued.id);
       }

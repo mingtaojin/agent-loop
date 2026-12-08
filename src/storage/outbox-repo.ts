@@ -40,6 +40,7 @@ export interface GroupDelivery {
 
 export interface WorkerDelivery {
   chat_id: string | null;
+  generation?: number | null;
   turn_key: string;
   kind: 'body' | 'working' | 'ended';
 }
@@ -208,12 +209,13 @@ export class OutboxRepository {
     const kind: OutboxKind = delivery.kind === 'body' ? 'worker_body' : delivery.kind === 'working' ? 'worker_working' : 'worker_ended';
     const status: OutboxStatus = delivery.chat_id ? 'pending' : 'dropped';
     const error = delivery.chat_id ? null : '任务当前无群，不补发历史';
+    const generation = delivery.chat_id ? (delivery.generation ?? null) : null;
     const now = Date.now();
     this.db.prepare(`
       INSERT OR IGNORE INTO actor_outbox (
-        id, actor_id, kind, text, status, error, target_chat_id, worker_turn_key, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, actorId, kind, text, status, error, delivery.chat_id, delivery.turn_key, now, now);
+        id, actor_id, kind, text, status, error, target_chat_id, target_group_generation, worker_turn_key, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, actorId, kind, text, status, error, delivery.chat_id, generation, delivery.turn_key, now, now);
   }
 
   isWorkerTurnEnded(actorId: string, turnKey: string): boolean {
@@ -316,6 +318,25 @@ export class OutboxRepository {
     ).get(actorId, ...statuses) !== undefined;
   }
 
+  hasActionableOutputs(actorId: string, now = Date.now(), approvalBackoffMs = 30_000): boolean {
+    if (!this.db.isAvailable()) return false;
+    const pendingOrSending = this.db.prepare(
+      "SELECT 1 FROM actor_outbox WHERE actor_id = ? AND status IN ('pending', 'sending') LIMIT 1",
+    ).get(actorId);
+    if (pendingOrSending !== undefined) return true;
+    const retryableApproval = this.db.prepare(`
+      SELECT 1
+      FROM actor_outbox o
+      JOIN interrupt_cards c ON c.id = o.interrupt_card_id
+      WHERE o.actor_id = ?
+        AND o.kind = 'approval_card'
+        AND o.status = 'uncertain'
+        AND (? - COALESCE(c.last_attempt_at, 0)) >= ?
+      LIMIT 1
+    `).get(actorId, now, approvalBackoffMs);
+    return retryableApproval !== undefined;
+  }
+
   markOutput(id: string, status: OutboxStatus, error: string | null = null): void {
     this.db.prepare('UPDATE actor_outbox SET status = ?, error = ?, updated_at = ? WHERE id = ?')
       .run(status, error, Date.now(), id);
@@ -359,6 +380,19 @@ export class OutboxRepository {
   interruptCards(): InterruptCardRecord[] {
     if (!this.db.isAvailable()) return [];
     return this.db.prepare('SELECT * FROM interrupt_cards ORDER BY rowid ASC').all().map(hydrateCard);
+  }
+
+  openInterruptCardsForActor(actorId: string): InterruptCardRecord[] {
+    if (!this.db.isAvailable()) return [];
+    return this.db.prepare(
+      "SELECT * FROM interrupt_cards WHERE actor_id = ? AND status IN ('queued', 'pending') ORDER BY rowid ASC",
+    ).all(actorId).map(hydrateCard);
+  }
+
+  dropApprovalOutboxForCard(cardId: string, reason: string): void {
+    this.db.prepare(
+      "UPDATE actor_outbox SET status = 'dropped', error = ?, updated_at = ? WHERE interrupt_card_id = ? AND status IN ('pending', 'uncertain')",
+    ).run(reason, Date.now(), cardId);
   }
 
   recordApprovalAttempt(cardId: string, attemptAt: number): void {

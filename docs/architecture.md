@@ -25,7 +25,7 @@ CLI (src/cli.ts)
 
 | 层级 | 模块 | 职责 |
 | --- | --- | --- |
-| 核心领域 | `domain.ts`、`tools.ts`、`execution.ts`、`ports.ts`、`config.ts` | Branded ID、Actor 联合类型、三工具 Schema、后端能力表、外部端口接口与配置校验 |
+| 核心领域 | `domain.ts`、`tools.ts`、`execution.ts`、`ports.ts`、`config.ts` | 核心任务/项目/信箱/发件箱/中断卡片领域模型、三工具 Schema、后端能力表、外部端口接口与配置校验 |
 | 存储层 | `storage/database.ts` | SQLite v4 25 张 STRICT 表初始化、排他锁、savepoint 事务、心跳与诊断聚合、`SchemaVersionMismatchError` fail-fast 守卫 |
 | 存储层 | `storage/actor-repo.ts` | Actor 生命周期、待决原生请求全量同步、任务结束账本、线程归档、执行迁移记录、群退场与回补游标、执行事件 |
 | 存储层 | `storage/mailbox-repo.ts` | 顺序持久信箱、附件落盘单源记录、定时提醒触发与不确定障碍释放 |
@@ -43,7 +43,7 @@ CLI (src/cli.ts)
 | 控制平面 | `control/runtime.ts` | 组合所有控制平面模块、入口与只读实时事件流，管理启停与定时器 |
 | 入口层 | `ingress/github-ingress.ts` | 按项目配置仓库轮询 Issue 与评论，记录过滤原因，仅将变化事件送入协调者信箱 |
 | 入口层 | `ingress/feishu-ingress.ts` | 飞书长连接消息路由、审批卡片回调分发、断线重连后的有效群历史回补 |
-| 数据平面 | `adapters/execution-router.ts`、`adapters/codex.ts`、`adapters/agy.ts`、`adapters/agy-mcp-bridge.ts` | 异构代理防腐层：Codex App Server 与 AGY ACP 会话管理、按角色注入三工具面、能力探测与本地回环鉴权桥 |
+| 数据平面 | `adapters/execution-router.ts`、`adapters/codex.ts`、`adapters/codex-events.ts`、`adapters/agy.ts`、`adapters/agy-mcp.ts` | 异构代理防腐层：Codex App Server（含 Codex RPC 事件解析）与 AGY ACP 会话管理、按角色注入三工具面、能力探测与本地回环鉴权桥 |
 | 只读看板 | `dashboard/live-execution.ts`、`dashboard/reader.ts`、`dashboard/page.ts`、`dashboard/server.ts` | 本机 HTTP/SSE 只读看板与有界实时执行事件缓冲 |
 
 ## 最小工具面与星型拓扑
@@ -80,6 +80,6 @@ CLI (src/cli.ts)
 ## 投递、审批与恢复语义
 
 - **异构投递**：Codex 活跃回合内使用 `steer`（遇到回合已结束竞态时重查 `inspect` 并回退 `startTurn`）；AGY 声明 `supportsMidTurnSteer = false`，活跃回合内新输入保持 `pending`，待 `turn_end` 事件到达后自动拉起下一回合。
-- **不确定障碍与显式解除**：输入投递响应丢失后置为 `uncertain` 并阻断后续输入，下次对账若在远端 `seenInputIds` 找到该投递 ID 则自动收敛为 `delivered`；若远端无法确认，操作员可在停服释放数据目录锁后执行 `npm start -- release-uncertain --config config.json --task-id <id> [--reason <text>]`（或在嵌入式运行时调用 `control(actorId, 'release_uncertain')`），将阻塞项记为 `dropped`、恢复暂存的 `held` 输入并继续投递队列。
-- **人工中断卡片**：原生审批或权限请求自动打开任务群并通知项目协调群。回调入队阶段按当前 Actor 范围校验授权用户、群/线程/回合/连接纪元绑定与持久化待决请求快照；执行前由 `processApprovals` 结合执行器实时快照与连接纪元二次核验；若重启时审批停留在 `processing`，直接转入 `uncertain` 而不重复批准。
+- **不确定障碍与离线运维控制**：输入投递响应丢失后置为 `uncertain` 并阻断后续输入，下次对账若在远端 `seenInputIds` 找到该投递 ID 则自动收敛为 `delivered`；若远端无法确认，操作员可在停服释放数据目录锁后执行 `npm start -- release-uncertain --config config.json --task-id <id> [--reason <text>]`（或在嵌入式运行时调用 `control(actorId, 'release_uncertain')`），将阻塞项记为 `dropped`、恢复暂存的 `held` 输入并继续投递队列。CLI 同时提供停服后的 `pause`、`resume` 与 `retry-attachment` 运维指令。
+- **人工中断卡片**：原生审批或权限请求自动打开任务群并通知项目协调群。飞书卡片回调仅回执已接收决定而不提前关闭卡片；回调入队阶段按当前 Actor 范围校验授权用户、群/线程/回合/连接纪元绑定、过期时间与持久化待决请求快照；执行前由 `processApprovals` 结合执行器实时快照与连接纪元二次核验，并在确认、拒绝、不确定、过期或底层请求消失后由控制平面远端更新并关闭卡片；若重启时审批停留在 `processing`，直接转入 `uncertain` 而不重复批准。
 - **跨底座迁移**：暂停态的协调者或 Worker 均可通过 `migrateExecution` 迁移到合法目标执行配置；旧线程归档入 `actor_thread_history`，`session_generation` 递增并写入迁移上下文输入，恢复后在目标底座新建线程续跑。

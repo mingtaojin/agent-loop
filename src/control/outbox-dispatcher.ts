@@ -9,10 +9,12 @@ import type { PromptAssembler } from './prompt-assembler.js';
 export class WorkerChatTurn {
   private readonly turnKey: string;
   private readonly statusKey: string;
+  private readonly generation: number;
 
   constructor(private readonly store: ControlPlaneStore, private readonly task: Task, threadId: string, readonly turnId: string) {
+    this.generation = groupGeneration(store, task.id);
     this.turnKey = JSON.stringify([task.id, threadId, turnId]);
-    this.statusKey = JSON.stringify(['worker-chat', threadId, turnId, task.chatId]);
+    this.statusKey = JSON.stringify(['worker-chat', threadId, turnId, task.chatId, this.generation]);
   }
 
   private status(kind: 'working' | 'ended', after?: string): void {
@@ -23,7 +25,7 @@ export class WorkerChatTurn {
       this.task.id,
       kind === 'working' ? '处理中' : '本轮已结束',
       key,
-      { turn_key: this.turnKey, chat_id: this.task.chatId, kind },
+      { turn_key: this.turnKey, chat_id: this.task.chatId, generation: this.task.chatId ? this.generation : null, kind },
     );
   }
 
@@ -42,7 +44,7 @@ export class WorkerChatTurn {
       this.task.id,
       this.task.chatId || output.phase === 'final' ? output.text : '',
       key,
-      { turn_key: this.turnKey, chat_id: this.task.chatId, kind: 'body' },
+      { turn_key: this.turnKey, chat_id: this.task.chatId, generation: this.task.chatId ? this.generation : null, kind: 'body' },
     );
     if (running) this.status('working', output.id);
   }
@@ -92,33 +94,38 @@ export class OutboxDispatcher {
 
   onWorkerEvent(taskId: string, event: ExecutionEvent, inspect: (threadId: string) => Promise<ExecutionSnapshot>): void {
     if (this.lifecycle.isStopping() || !event.turnId || !['turn_start', 'agent_message', 'turn_end'].includes(event.kind)) return;
-    const task = this.store.actors.task(taskId);
     if (this.store.actors.membership(taskId)?.role !== 'worker') return;
+    const turnId = event.turnId;
     if (event.kind === 'turn_end') {
       void this.lanes.run(taskId, async () => {
         const latest = this.store.actors.task(taskId);
-        if (this.lifecycle.isStopping() || latest.threadId !== event.threadId || latest.turnId !== event.turnId) return;
+        if (this.lifecycle.isStopping() || latest.threadId !== event.threadId || latest.turnId !== turnId) return;
         this.publishWorkerSnapshot(latest, await inspect(event.threadId));
         await this.flush(this.store.actors.task(taskId));
       }).catch(error => this.reportProblem(taskId, error));
       return;
     }
-    if (task.lastHandledTurnId === event.turnId) return;
-    const turn = this.workerChatTurn(task, event.threadId, event.turnId);
-    if (!turn || turn.ended) return;
-    this.store.transaction(() => {
-      turn.start();
-      if (event.kind === 'agent_message' && event.itemId) {
-        turn.message({
-          id: `${event.threadId}:${event.turnId}:${event.itemId}`,
-          text: event.text,
-          phase: event.isFinalAnswer ? 'final' : 'progress',
-        }, true);
+    if (event.kind === 'turn_start' && this.lanes.has(taskId)) return;
+    void this.lanes.run(taskId, async () => {
+      if (this.lifecycle.isStopping()) return;
+      const latest = this.store.actors.task(taskId);
+      if (latest.lastHandledTurnId === turnId) return;
+      const turn = this.workerChatTurn(latest, event.threadId, turnId);
+      if (!turn || turn.ended) return;
+      this.store.transaction(() => {
+        turn.start();
+        if (event.kind === 'agent_message' && event.itemId) {
+          turn.message({
+            id: `${event.threadId}:${turnId}:${event.itemId}`,
+            text: event.text,
+            phase: event.isFinalAnswer ? 'final' : 'progress',
+          }, true);
+        }
+      });
+      if (latest.chatId) {
+        await this.flush(this.store.actors.task(taskId));
       }
-    });
-    if (task.chatId && (event.kind === 'agent_message' || !this.lanes.has(taskId))) {
-      void this.lanes.run(taskId, () => this.flush(this.store.actors.task(taskId))).catch(error => this.reportProblem(taskId, error));
-    }
+    }).catch(error => this.reportProblem(taskId, error));
   }
 
   async flush(task: Task): Promise<void> {
@@ -139,12 +146,14 @@ export class OutboxDispatcher {
         if (output.kind !== 'approval_card') this.store.outbox.markOutput(output.id, 'dropped', '任务当前无群，不补发历史');
         continue;
       }
-      if (output.kind === 'explicit_group' && (output.target_chat_id !== chatId || output.target_group_generation !== groupGeneration(this.store, task.id))) {
+      const currentGeneration = groupGeneration(this.store, task.id);
+      if (output.kind === 'explicit_group' && (output.target_chat_id !== chatId || output.target_group_generation !== currentGeneration)) {
         this.store.outbox.markOutput(output.id, 'dropped', 'Explicit group destination binding changed');
         continue;
       }
       const isWorkerOutput = output.kind === 'worker_body' || output.kind === 'worker_working' || output.kind === 'worker_ended';
-      if (isWorkerOutput && output.target_chat_id !== chatId) {
+      if (isWorkerOutput && (output.target_chat_id !== chatId
+        || (output.target_group_generation !== null && output.target_group_generation !== currentGeneration))) {
         this.store.outbox.markOutput(output.id, 'dropped', '任务群绑定已改变');
         continue;
       }
@@ -191,6 +200,7 @@ export class OutboxDispatcher {
               this.store.outbox.confirmGroupMessage(output.id, delivery.messageId);
               this.store.outbox.markOutput(output.id, 'sent');
             });
+            continue;
           }
         }
         this.store.outbox.markOutput(output.id, 'sent');

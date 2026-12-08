@@ -84,6 +84,10 @@ export class ControlPlaneRuntime {
     const wakeup: ActorWakeup = {
       advance: actorId => this.lanes.run(actorId, () => this.reconciler.advance(actorId)),
       flush: actorId => this.lanes.run(actorId, () => this.outbox.flush(this.store.actors.task(actorId))),
+      retireGroup: (actorId, chatId) => this.lanes.run(actorId, async () => {
+        const current = this.store.actors.task(actorId);
+        if (current.chatId === chatId) this.groups.retire(current);
+      }),
     };
 
     this.execution = new LiveExecution(this.executionRouter, 4096, this.store);
@@ -101,7 +105,7 @@ export class ControlPlaneRuntime {
       this.store, ports.feishu, this.groups, this.prompts, this.lanes, lifecycle, reportProblem,
     );
     this.interrupts = new InterruptManager(
-      config, this.store, this.executionRouter, this.projects, this.groups, this.prompts, this.outbox, lifecycle, wakeup, reportProblem,
+      config, this.store, ports.feishu, this.executionRouter, this.projects, this.groups, this.prompts, this.outbox, lifecycle, wakeup, reportProblem,
     );
     this.mailbox = new MailboxDriver(
       config, this.store, ports.feishu, this.executionRouter, this.projects, this.groups, this.prompts, this.outbox, this.lanes, lifecycle,

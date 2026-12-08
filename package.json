@@ -17,8 +17,7 @@
     "verify:agy": "tsx scripts/verify-agy-e2e.ts",
     "verify:inputs": "tsx scripts/verify-inputs.ts",
     "pair:feishu": "tsx scripts/pair-feishu.ts",
-    "verify:feishu": "tsx scripts/verify-feishu.ts",
-    "verify:runtime": "tsx scripts/verify-runtime.ts"
+    "verify:feishu": "tsx scripts/verify-feishu.ts"
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "1.76.0",

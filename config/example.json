@@ -75,8 +75,7 @@
   "executionPollMs": 2000,
   "maxAttachmentBytes": 20971520,
   "engineering": {
-    "coordinatorPromptPath": "./prompts/coordinator.md",
-    "skillPath": "/Users/developer/.codex/packages/pstack/skills/poteto-mode/SKILL.md"
+    "coordinatorPromptPath": "./prompts/coordinator.md"
   },
   "recovery": {
     "maxAttempts": 3,

@@ -231,3 +231,99 @@ test('interrupt card lookup never leaks across actors sharing the same requestId
   assert.equal(fx.codex.approvals.some(item => item.request.threadId === workerB.threadId), true);
   assert.equal(fx.loop.store.outbox.interruptCard(cardA.id)?.status, 'pending');
 });
+
+test('approval confirmation, expiration, and stale-epoch disappearance push remote Feishu card updates and close cards', async t => {
+  const fx = await fixture(t);
+  let cardSeq = 0;
+  fx.feishu.sendApproval = async input => {
+    fx.feishu.approvals.push(structuredClone(input));
+    const n = ++cardSeq;
+    return {
+      kind: 'native_approval',
+      requestId: input.request.id,
+      cardId: `card-${n}`,
+      messageId: `msg-${n}`,
+      sequence: 0,
+      uuid: `uuid-${n}`,
+    };
+  };
+
+  const worker = await dispatchWorker(fx.loop, 'Test card closure lifecycle', { requestId: 'intr-card-close', openGroup: true });
+  assert.ok(worker.threadId && worker.chatId);
+  const turnId = fx.codex.snapshot(worker.threadId).turnId!;
+
+  const req1 = approvalRequest(worker.threadId, turnId, { id: 'req-confirm' });
+  fx.codex.snapshot(worker.threadId).requests = [req1];
+  await fx.loop.tick();
+
+  const card1 = fx.loop.store.outbox.interruptCardForRequest(req1.id, { actorId: worker.id });
+  assert.ok(card1?.cardId && card1.messageId);
+  await fx.loop.approve({
+    id: 'act-confirm',
+    taskId: worker.id,
+    threadId: worker.threadId,
+    turnId,
+    requestId: req1.id,
+    epoch: req1.connectionEpoch,
+    decision: 'approve',
+    chatId: worker.chatId,
+    senderId: 'owner',
+    messageId: card1.messageId,
+  });
+  await fx.loop.tick();
+
+  assert.equal(fx.loop.store.outbox.interruptCard(card1.id)?.status, 'confirmed');
+  const confirmUpdate = fx.feishu.cardUpdates.find(update => update.cardId === card1.cardId);
+  assert.ok(confirmUpdate);
+  assert.equal(confirmUpdate.closed, true);
+  assert.match(confirmUpdate.content, /已批准.*已确认/);
+  assert.ok(confirmUpdate.sequence > 1);
+
+  const req2 = approvalRequest(worker.threadId, turnId, { id: 'req-vanish', connectionEpoch: 'epoch-before-restart' });
+  fx.codex.snapshot(worker.threadId).requests = [req2];
+  await fx.loop.tick();
+  const card2 = fx.loop.store.outbox.interruptCardForRequest(req2.id, { actorId: worker.id });
+  assert.ok(card2?.cardId);
+  assert.equal(card2.status, 'pending');
+
+  fx.codex.snapshot(worker.threadId).requests = [];
+  await fx.loop.tick();
+  assert.equal(fx.loop.store.outbox.interruptCard(card2.id)?.status, 'expired');
+  const vanishUpdate = fx.feishu.cardUpdates.find(update => update.cardId === card2.cardId);
+  assert.ok(vanishUpdate);
+  assert.equal(vanishUpdate.closed, true);
+  assert.match(vanishUpdate.content, /已失效/);
+
+  const req3 = approvalRequest(worker.threadId, turnId, { id: 'req-ttl' });
+  fx.codex.snapshot(worker.threadId).requests = [req3];
+  await fx.loop.tick();
+  const card3 = fx.loop.store.outbox.interruptCardForRequest(req3.id, { actorId: worker.id });
+  assert.ok(card3?.cardId && card3.messageId);
+  fx.loop.store.outbox.updateInterruptCard(card3.id, { expiresAt: Date.now() - 1_000 });
+
+  await assert.rejects(
+    () => fx.loop.approve({
+      id: 'act-ttl',
+      taskId: worker.id,
+      threadId: worker.threadId!,
+      turnId,
+      requestId: req3.id,
+      epoch: req3.connectionEpoch,
+      decision: 'approve',
+      chatId: worker.chatId!,
+      senderId: 'owner',
+      messageId: card3.messageId!,
+    }),
+    /Approval card expired/,
+  );
+  assert.equal(fx.loop.store.outbox.interruptCard(card3.id)?.status, 'expired');
+  const ttlUpdate = fx.feishu.cardUpdates.find(update => update.cardId === card3.cardId);
+  assert.ok(ttlUpdate);
+  assert.equal(ttlUpdate.closed, true);
+  assert.match(ttlUpdate.content, /已过期/);
+  assert.ok(
+    fx.codex.approvals.some(item => item.request.id === req3.id && item.decision === 'reject'),
+    'expired live native approval request must be explicitly rejected so the turn does not stay blocked',
+  );
+  assert.equal(fx.codex.snapshot(worker.threadId).requests.length, 0);
+});

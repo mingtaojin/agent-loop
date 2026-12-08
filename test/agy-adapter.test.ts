@@ -1291,3 +1291,111 @@ test('transport crash during session/prompt dispatch rejects startTurn with Unce
     UncertainOperationError,
   );
 });
+
+test('session/load replay detects interrupted turns for unfinished or failed tools while preserving completed tool-only turns', async t => {
+  const harness = new FakeAcpHarness();
+  const { server, anchorCwd } = await createServer(t, harness);
+
+  harness.sessions.set('unfinished-tool-session', {
+    sessionId: 'unfinished-tool-session',
+    cwd: anchorCwd,
+    systemPromptAppend: '',
+    mcpServers: [],
+    currentModel: 'gemini-4-carbon',
+    currentThoughtLevel: 'low',
+    currentMode: 'default',
+    closed: false,
+    historyUpdates: [
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '[agent-loop-delivery:d-unfinished]\nCheck repo' } },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Let me inspect the repo first.' } },
+      { sessionUpdate: 'tool_call', toolCallId: 'tc-1', kind: 'execute', name: 'run_command', status: 'in_progress', title: 'git status' },
+    ],
+  });
+  const unfinished = await server.inspect('unfinished-tool-session', 'Inst', 'gemini-4-carbon', 'low', 'task-1', 'worker', anchorCwd);
+  assert.equal(unfinished.status, 'interrupted');
+  assert.equal(unfinished.outputs[0]?.phase, 'progress');
+  assert.equal(unfinished.outputs[0]?.text, 'Let me inspect the repo first.');
+
+  harness.sessions.set('failed-tool-session', {
+    sessionId: 'failed-tool-session',
+    cwd: anchorCwd,
+    systemPromptAppend: '',
+    mcpServers: [],
+    currentModel: 'gemini-4-carbon',
+    currentThoughtLevel: 'low',
+    currentMode: 'default',
+    closed: false,
+    historyUpdates: [
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '[agent-loop-delivery:d-failed]\nRun check' } },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Running command now...' } },
+      { sessionUpdate: 'tool_call', toolCallId: 'tc-2', kind: 'execute', name: 'run_command', status: 'failed', title: 'npm test' },
+    ],
+  });
+  const failed = await server.inspect('failed-tool-session', 'Inst', 'gemini-4-carbon', 'low', 'task-2', 'worker', anchorCwd);
+  assert.equal(failed.status, 'interrupted');
+  assert.equal(failed.outputs[0]?.phase, 'progress');
+  assert.equal(failed.outputs[0]?.text, 'Running command now...');
+
+  harness.sessions.set('completed-tool-only-session', {
+    sessionId: 'completed-tool-only-session',
+    cwd: anchorCwd,
+    systemPromptAppend: '',
+    mcpServers: [],
+    currentModel: 'gemini-4-carbon',
+    currentThoughtLevel: 'low',
+    currentMode: 'default',
+    closed: false,
+    historyUpdates: [
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '[agent-loop-delivery:d-tool-only]\nDispatch worker' } },
+      { sessionUpdate: 'tool_call', toolCallId: 'tc-2b', kind: 'mcp', name: 'project_action', status: 'completed', title: 'dispatch' },
+    ],
+  });
+  const toolOnly = await server.inspect('completed-tool-only-session', 'Inst', 'gemini-4-carbon', 'low', 'task-2b', 'coordinator', anchorCwd);
+  assert.equal(toolOnly.status, 'completed');
+
+  harness.sessions.set('completed-turn-session', {
+    sessionId: 'completed-turn-session',
+    cwd: anchorCwd,
+    systemPromptAppend: '',
+    mcpServers: [],
+    currentModel: 'gemini-4-carbon',
+    currentThoughtLevel: 'low',
+    currentMode: 'default',
+    closed: false,
+    historyUpdates: [
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '[agent-loop-delivery:d-complete]\nRun check' } },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Running command...' } },
+      { sessionUpdate: 'tool_call', toolCallId: 'tc-3', kind: 'execute', name: 'run_command', status: 'completed', title: 'npm test' },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'All tests passed.' } },
+    ],
+  });
+  const completed = await server.inspect('completed-turn-session', 'Inst', 'gemini-4-carbon', 'low', 'task-3', 'worker', anchorCwd);
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.outputs.length, 1);
+  assert.equal(completed.outputs[0]?.phase, 'final');
+  assert.equal(completed.outputs[0]?.text, 'All tests passed.');
+});
+
+test('fresh AgyAppServer after restart passes project cwd to session/load instead of falling back to anchorCwd', async t => {
+  const harness = new FakeAcpHarness();
+  const projectDir = await mkdtemp(join(tmpdir(), 'agy-project-cwd-'));
+  t.after(() => rm(projectDir, { recursive: true, force: true }));
+  const { server: first } = await createServer(t, harness);
+  const sessionId = await first.createThread({
+    taskId: 'task-restart-cwd',
+    role: 'worker',
+    cwd: projectDir,
+    instructions: 'Initial instructions',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'low',
+  });
+  await first.close();
+
+  const { server: restarted, anchorCwd } = await createServer(t, harness);
+  assert.notEqual(projectDir, anchorCwd);
+  await restarted.inspect(sessionId, 'Initial instructions', 'gemini-4-carbon', 'low', 'task-restart-cwd', 'worker', projectDir);
+
+  const loadCall = harness.calls.findLast(call => call.method === 'session/load');
+  assert.equal(loadCall?.params?.cwd, projectDir);
+  assert.equal(harness.sessions.get(sessionId)?.cwd, projectDir);
+});

@@ -19,8 +19,8 @@ cp config/example.json config.json
 - `feishu.userOpenId`：改为当前飞书应用下的所有者 Open ID。
 - `execution.coordinator`：为项目协调者配置一套完整执行参数（`backend`、`model`、`reasoningEffort`）。
 - `execution.worker`：列出允许派发给 Worker 的完整执行参数组合。Worker 创建后保留自身选定的执行身份，后续修改允许列表不影响已有 Worker，变更需通过显式执行迁移完成。
-- `execution.backends`：配置 `codex` 与可选 `agy` 后端连接参数。
-- `engineering.coordinatorPromptPath` 与 `engineering.skillPath`：配置协调者提示词文件路径及技能路径。
+- `execution.backends`：配置 `codex` 与可选 `agy` 后端连接参数（`agy.permissionMode` 默认为 `default`，需经中断审批卡片确认高风险权限，避免默认放行）。
+- `engineering.coordinatorPromptPath` 与可选的 `engineering.skillPath`：配置协调者提示词文件路径及技能路径。
 
 凭证仅通过环境变量提供，默认变量名为 `GITHUB_TOKEN`、`FEISHU_APP_ID`、`FEISHU_APP_SECRET`。程序自动加载当前目录的 `.env`（已有进程环境变量优先），也可通过 `--env-file` 指定其他文件。不要将真实密钥写入 JSON 或提示词文件。
 
@@ -41,14 +41,19 @@ npm start -- collect --config config.json
 npm start -- status --config config.json
 npm start -- run --config config.json
 npm start -- migrate-execution --config config.json --task-id <id> --backend <codex|agy> --model <model> --effort <effort>
+npm start -- pause --config config.json --task-id <id>
+npm start -- resume --config config.json --task-id <id>
+npm start -- retry-attachment --config config.json --task-id <id> --input-id <inputId>
 npm start -- release-uncertain --config config.json --task-id <id> [--reason <text>]
 ```
 
 - `doctor`：检查配置文件、项目目录、角色提示词和必要环境变量是否存在，不访问远端服务。
 - `collect`：按项目仓库配置拉取 GitHub Issue 与评论，建立项目协调者并写入信箱，不自动派发 Worker。
-- `status`：以只读方式输出当前持久代理、输入输出和诊断记录。
+- `status`：以只读方式输出当前持久代理、输入输出、待决审批卡片和诊断记录。
 - `run`：取得数据目录排他锁，启动常驻控制平面、飞书长连接、对账循环以及内嵌只读看板。
 - `migrate-execution`：停服释放目录锁后，将暂停或离线失败的协调者或 Worker 显式迁移到目标执行配置。
+- `pause` / `resume`：停服释放目录锁后，显式暂停指定代理或恢复已暂停/失败的代理以便重启后继续对账。
+- `retry-attachment`：停服释放目录锁后，将某条下载失败的信箱附件重新置为待下载重试状态。
 - `release-uncertain`：停服释放目录锁后，显式将某代理处于 `uncertain` 或 `delivering` 的阻塞信箱项标为 `dropped` 并恢复被暂存的后续输入。
 
 本机常驻服务若由 `launchd` 托管，前台调试 `run` 之前请先停止常驻服务。

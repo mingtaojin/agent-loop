@@ -3,8 +3,7 @@ import { constants, watch, type FSWatcher } from 'node:fs';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
 import { projectConfigSchema } from './domain.js';
-import { daemonSettingsSchema, normalizeDaemonSettings } from './adapters/codex-daemon.js';
-import { assertSupportedExecutionBackends, executionConfigSchema } from './execution.js';
+import { assertSupportedExecutionBackends, daemonSettingsSchema, executionConfigSchema, normalizeDaemonSettings } from './execution.js';
 
 const environmentName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'Use an environment variable name, not a credential');
 const positiveMilliseconds = z.number().int().positive();
@@ -59,7 +58,7 @@ export const configSchema = z.strictObject({
       }).prefault({}),
       agy: z.strictObject({
         executable: z.string().min(1).default('agy'),
-        permissionMode: z.enum(['bypass', 'default', 'accept-edits', 'auto']).default('bypass'),
+        permissionMode: z.enum(['bypass', 'default', 'accept-edits', 'auto']).default('default'),
         sandbox: z.boolean().default(false),
         includeDefaultCustomizations: z.boolean().default(true),
         appDataDir: z.string().min(1).refine(

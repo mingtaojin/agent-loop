@@ -21,6 +21,7 @@ export class ActorReconciler {
   private readonly sweeps = new Map<string, Promise<void>>();
   private readonly sweepConcurrency = 4;
   private readonly settledCompletedAt = new Map<string, number>();
+  private urgentCursor = 0;
   private sweepCursor = 0;
 
   constructor(
@@ -66,7 +67,8 @@ export class ActorReconciler {
     const profile = this.prompts.executionProfile(task);
     this.prompts.assertThreadBackendMatches(task, profile);
     const role = this.store.actors.membership(task.id)?.role;
-    return this.executionRouter.inspect(threadId, instructions, profile.model, profile.reasoningEffort, task.id, role);
+    const cwd = this.prompts.executionDirectory(task);
+    return this.executionRouter.inspect(threadId, instructions, profile.model, profile.reasoningEffort, task.id, role, cwd);
   }
 
   async observation(task: Task, reconcile = false): Promise<ExecutionSnapshot | RunningActivity> {
@@ -76,6 +78,7 @@ export class ActorReconciler {
       const profile = this.prompts.executionProfile(task);
       this.prompts.assertThreadBackendMatches(task, profile);
       const role = this.store.actors.membership(task.id)?.role;
+      const cwd = this.prompts.executionDirectory(task);
       const activity = await this.executionRouter.activity(
         task.threadId,
         await this.prompts.instructions(task),
@@ -83,6 +86,7 @@ export class ActorReconciler {
         profile.reasoningEffort,
         task.id,
         role,
+        cwd,
       );
       if (activity.kind === 'running') return activity;
     }
@@ -283,7 +287,7 @@ export class ActorReconciler {
       if (this.store.actors.isCompleted(taskId) && this.store.actors.task(taskId).executionStatus !== 'running') {
         const now = Date.now();
         const hasInput = this.store.mailbox.hasInputs(taskId, { statuses: ['pending', 'delivering', 'uncertain', 'failed', 'held'] });
-        const hasOutput = this.store.outbox.hasOutputs(taskId, ['pending', 'sending', 'uncertain']);
+        const hasOutput = this.store.outbox.hasActionableOutputs(taskId, now);
         if (!hasInput && !hasOutput && now - (this.settledCompletedAt.get(taskId) ?? 0) < 10_000) return;
         if (!hasInput && !hasOutput) {
           this.settledCompletedAt.set(taskId, now);
@@ -293,13 +297,14 @@ export class ActorReconciler {
       }
       if (this.lifecycle.isStopping() || this.lanes.has(taskId)) return;
       const task = this.store.actors.task(taskId);
+      const now = Date.now();
       if (task.status === 'failed'
         && !this.store.mailbox.inputs(taskId, { statuses: ['pending'] }).some(input => isContinuationProvenance(input.provenance)
           && (task.recovery.lastUserInputSeq === null ? input.message.createdAt > task.updatedAt : input.seq > task.recovery.lastUserInputSeq))
-        && !this.store.outbox.hasOutputs(taskId, ['pending', 'sending', 'uncertain'])) return;
+        && !this.store.outbox.hasActionableOutputs(taskId, now)) return;
       if (task.status === 'idle' && task.executionStatus === 'completed'
         && !this.store.mailbox.hasInputs(taskId, { statuses: ['pending', 'delivering', 'uncertain', 'held'] })
-        && !this.store.outbox.hasOutputs(taskId, ['pending', 'sending', 'uncertain'])
+        && !this.store.outbox.hasActionableOutputs(taskId, now)
         && !this.store.outbox.approvals(taskId).some(item => ['processing', 'uncertain', 'pending'].includes(item.status))) return;
       await this.lanes.run(taskId, () => this.advance(taskId));
     });
@@ -317,14 +322,22 @@ export class ActorReconciler {
       return member?.role === 'coordinator' || this.store.mailbox.hasInputs(task.id, { statuses: ['pending', 'delivering', 'uncertain'] });
     });
     const workers = running.filter(task => !urgent.includes(task));
-    const selectedUrgent = urgent.slice(0, this.sweepConcurrency);
-    const slots = Math.max(0, this.sweepConcurrency - selectedUrgent.length);
-    const selected = [
-      ...selectedUrgent,
-      ...Array.from({ length: Math.min(slots, workers.length) }, (_, offset) => workers[(this.sweepCursor + offset) % workers.length]!),
-    ];
-    this.sweepCursor = workers.length ? (this.sweepCursor + Math.max(1, slots)) % workers.length : 0;
-    const selectedIds = new Set(selected.map(task => task.id));
+    const maxUrgentSlots = workers.length > 0 && urgent.length >= this.sweepConcurrency
+      ? Math.max(1, this.sweepConcurrency - 1)
+      : this.sweepConcurrency;
+    const urgentCount = Math.min(maxUrgentSlots, urgent.length);
+    const selectedUrgent = Array.from(
+      { length: urgentCount },
+      (_, offset) => urgent[(this.urgentCursor + offset) % urgent.length]!,
+    );
+    this.urgentCursor = urgent.length ? (this.urgentCursor + Math.max(1, urgentCount)) % urgent.length : 0;
+    const workerSlots = Math.max(0, this.sweepConcurrency - selectedUrgent.length);
+    const selectedWorkers = Array.from(
+      { length: Math.min(workerSlots, workers.length) },
+      (_, offset) => workers[(this.sweepCursor + offset) % workers.length]!,
+    );
+    this.sweepCursor = workers.length ? (this.sweepCursor + Math.max(1, selectedWorkers.length)) % workers.length : 0;
+    const selectedIds = new Set([...selectedUrgent, ...selectedWorkers].map(task => task.id));
     return tasks.filter(task => task.status !== 'running' || !task.threadId || selectedIds.has(task.id));
   }
 

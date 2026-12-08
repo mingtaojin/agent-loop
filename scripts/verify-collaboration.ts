@@ -17,7 +17,7 @@ import { FeishuAdapter } from '../src/adapters/feishu.js';
 import { configSchema } from '../src/config.js';
 import type { ExecutionEvent } from '../src/execution-events.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
-import type { CodexPort, FeishuPort, ProjectRequest } from '../src/ports.js';
+import type { ExecutionPort, FeishuPort, ProjectRequest } from '../src/ports.js';
 import { FeishuFake, GitHubFake } from '../test/fakes.js';
 
 const { values } = parseArgs({ options: {
@@ -240,7 +240,7 @@ class ObservedCodex extends CodexAppServer {
       }
     });
   }
-  private observeDelivery(method: Delivery['method'], input: Parameters<CodexPort['startTurn']>[0], turnId: string): void {
+  private observeDelivery(method: Delivery['method'], input: Parameters<ExecutionPort['startTurn']>[0], turnId: string): void {
     inputReceipts.push({ method, threadId: input.threadId, turnId, inputIds: [input.deliveryId, ...input.additionalDeliveryIds ?? []], at: Date.now() });
     const progress = calls.find(call => call.request.call.tool === 'send_agent_message');
     if (!progress || !input.input.some(item => item.kind === 'text' && item.text.includes(marker))) return;
@@ -250,12 +250,12 @@ class ObservedCodex extends CodexAppServer {
     deliveries.push(delivery);
     note('coordinator_input_confirmed', delivery);
   }
-  override async startTurn(input: Parameters<CodexPort['startTurn']>[0]): Promise<string> {
+  override async startTurn(input: Parameters<ExecutionPort['startTurn']>[0]): Promise<string> {
     const turnId = await super.startTurn(input);
     this.observeDelivery('startTurn', input, turnId);
     return turnId;
   }
-  override async steer(input: Parameters<CodexPort['steer']>[0]): Promise<void> {
+  override async steer(input: Parameters<ExecutionPort['steer']>[0]): Promise<void> {
     await super.steer(input);
     this.observeDelivery('steer', input, input.turnId);
   }

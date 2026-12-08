@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { configSchema } from '../src/config.js';
 import { reminderSchema, UncertainOperationError } from '../src/domain.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
-import type { CodexPort } from '../src/ports.js';
+import type { ExecutionPort } from '../src/ports.js';
 import type { ProjectAction } from '../src/tools.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
@@ -18,9 +18,9 @@ const receiptSchema = z.object({ accepted: z.literal(true), reminder: reminderSc
 const contextRemindersSchema = z.array(z.strictObject({ id: z.string(), dueAt: z.number(), text: z.string() }));
 
 class ReminderCodexFake extends CodexFake {
-  projectHandler: Parameters<NonNullable<CodexPort['setProjectHandler']>>[0] | null = null;
+  projectHandler: Parameters<NonNullable<ExecutionPort['setProjectHandler']>>[0] | null = null;
   loseToolAck = false;
-  setProjectHandler(handler: Parameters<NonNullable<CodexPort['setProjectHandler']>>[0]): void { this.projectHandler = handler; }
+  setProjectHandler(handler: Parameters<NonNullable<ExecutionPort['setProjectHandler']>>[0]): void { this.projectHandler = handler; }
   async projectAction(threadId: string, action: ProjectAction): Promise<unknown> {
     const snapshot = this.snapshot(threadId);
     assert.ok(this.projectHandler && snapshot.turnId);
