@@ -10,7 +10,7 @@ import { z } from 'zod';
 import { configSchema, ExecutionConfigWatcher } from '../src/config.js';
 import { sourceCommentSchema, taskSchema, type IncomingMessage, type PendingRequest, type Source } from '../src/domain.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
-import { FeishuApiError, GroupCreationRejected, type CodexPort } from '../src/ports.js';
+import { FeishuApiError, GroupCreationRejected, type ExecutionPort } from '../src/ports.js';
 import { groupGeneration, retireTaskGroup, GroupManager } from '../src/control/group-manager.js';
 import { type ProjectAction, type ProjectToolCall } from '../src/tools.js';
 import { projectStateSchema } from '../src/domain.js';
@@ -19,9 +19,9 @@ import { ControlPlaneStore } from '../src/storage/index.js';
 import { CodexFake, FeishuFake, GitHubFake, issue } from './fakes.js';
 
 class ProjectCodexFake extends CodexFake {
-  projectHandler: Parameters<NonNullable<CodexPort['setProjectHandler']>>[0] | null = null;
+  projectHandler: Parameters<NonNullable<ExecutionPort['setProjectHandler']>>[0] | null = null;
   readonly instructionUpdates: { threadId: string; instructions: string; model?: string; reasoningEffort?: ReasoningEffort }[] = [];
-  setProjectHandler(handler: Parameters<NonNullable<CodexPort['setProjectHandler']>>[0]): void {
+  setProjectHandler(handler: Parameters<NonNullable<ExecutionPort['setProjectHandler']>>[0]): void {
     this.projectHandler = handler;
   }
   override async inspect(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort) {

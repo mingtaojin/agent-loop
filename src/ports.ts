@@ -42,6 +42,7 @@ export interface FeishuPort {
     onReconnect?: (event: FeishuReconnectEvent) => void,
   ): Promise<void>;
   sendApproval(input: { chatId: string; id: string; taskId: string; request: PendingRequest }): Promise<FeishuCardDelivery | void>;
+  updateCard?(input: { cardId: string; sequence: number; uuid: string; content: string; closed?: boolean }): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -69,19 +70,22 @@ export class TaskGroupBindingChanged extends Error {}
 
 export interface ExecutionHistoryPort {
   readHistory(threadId: string, options?: { taskId?: string; backend?: string }): Promise<ExecutionHistory>;
+  ownsCanonicalHistory?(backend?: string): boolean;
 }
 
 export interface ExecutionPort extends ExecutionHistoryPort {
   readonly backend?: ExecutionBackend;
   readonly capabilities?: ExecutionCapabilities;
+  readonly promptGuidance?: string;
+  readonly titleTimeoutMs?: number;
   summarizeTitle?(input: { taskId: string; cwd: string; text: string; signal?: AbortSignal }): Promise<string>;
   setObservationResetHandler?(handler: () => void): void;
   setEventHandler?(handler: (event: ExecutionEvent) => void): void;
   createThread(input: { taskId?: string; cwd: string; instructions: string; role?: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort }): Promise<string>;
-  inspect(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort, taskId?: string, role?: ProjectRole): Promise<ExecutionSnapshot>;
+  inspect(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort, taskId?: string, role?: ProjectRole, cwd?: string): Promise<ExecutionSnapshot>;
   executionUse?(threadId: string): Promise<'idle' | 'busy' | 'unknown'>;
   assertThreadCompletionAllowed?(threadId: string): void;
-  activity(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort, taskId?: string, role?: ProjectRole): Promise<Activity>;
+  activity(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort, taskId?: string, role?: ProjectRole, cwd?: string): Promise<Activity>;
   releaseThread?(threadId: string): Promise<void>;
   isActiveTurn(identity: TurnIdentity): boolean;
   startTurn(input: { threadId: string; input: AgentInput[]; deliveryId: string; additionalDeliveryIds?: string[]; additionalContext?: string }): Promise<string>;
@@ -92,12 +96,4 @@ export interface ExecutionPort extends ExecutionHistoryPort {
   recover(): Promise<void>;
   interrupt(input: { threadId: string; turnId: string }): Promise<void>;
   close(): Promise<void>;
-}
-
-export type CodexPort = ExecutionPort;
-
-export class CodexProviderMismatchError extends Error {
-  constructor(readonly threadProvider: string, readonly currentProvider: string) {
-    super(`Codex Thread provider ${threadProvider} does not match current provider ${currentProvider}`);
-  }
 }

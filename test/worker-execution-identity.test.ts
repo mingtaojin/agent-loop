@@ -10,7 +10,7 @@ import { configSchema } from '../src/config.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import type { ExecutionProfile } from '../src/execution.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
-import type { CodexPort } from '../src/ports.js';
+import type { ExecutionPort } from '../src/ports.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 
 const workerA: ExecutionProfile = { backend: 'codex', model: 'worker-a', reasoningEffort: 'high' };
@@ -19,12 +19,12 @@ const coordinator: ExecutionProfile = { backend: 'codex', model: 'coordinator', 
 
 class IdentityCodex extends CodexFake {
   readonly observations: { threadId: string; model?: string; reasoningEffort?: string }[] = [];
-  override async inspect(...args: Parameters<CodexPort['inspect']>) {
+  override async inspect(...args: Parameters<ExecutionPort['inspect']>) {
     const [threadId, _instructions, model, reasoningEffort] = args;
     this.observations.push({ threadId, model, reasoningEffort });
     return super.inspect(threadId);
   }
-  override async activity(...args: Parameters<CodexPort['activity']>) {
+  override async activity(...args: Parameters<ExecutionPort['activity']>) {
     const [threadId, _instructions, model, reasoningEffort] = args;
     this.observations.push({ threadId, model, reasoningEffort });
     return super.activity(...args);

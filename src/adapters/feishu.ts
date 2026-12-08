@@ -390,9 +390,8 @@ export class FeishuAdapter implements FeishuPort {
           if (!action) return { toast: { type: 'warning', content: '此操作仅限任务所有者' } };
           if (!onAction) throw new Error('Feishu approval actions have no registered handler');
           await onAction(action);
-          await this.updateCallbackCard(raw, action, '已接收，正在处理', false, 1);
           const receipt = `${action.decision === 'approve' ? '批准' : '拒绝'}决定已接收，等待执行器确认`;
-          await this.updateCallbackCard(raw, action, '已确认，卡片已关闭', true, 2);
+          await this.tryUpdateCallbackCard(raw, action, receipt, false, 1);
           return {
             toast: { type: 'info', content: receipt },
             card: { type: 'raw', data: {
@@ -454,15 +453,17 @@ export class FeishuAdapter implements FeishuPort {
       void this.socket.start({ eventDispatcher }).catch(error => { clearTimeout(timer); reject(error); });
     });
   }
-  private async updateCallbackCard(raw: unknown, action: ApprovalAction, content: string, closed: boolean, sequence: number): Promise<void> {
+  private async tryUpdateCallbackCard(raw: unknown, action: ApprovalAction, content: string, closed: boolean, sequence: number): Promise<void> {
     if (!this.cardkitNative) return;
-    const event = actionEventSchema.parse(raw);
-    const messageId = event.context?.open_message_id;
-    if (!messageId) return;
-    await this.paceCardRequest();
-    const converted = check(await this.cardkit.card.idConvert({ data: { message_id: messageId } }));
-    const cardId = id.parse(converted.card_id);
-    await this.updateCard({ cardId, sequence, uuid: stableUuid(`callback:${messageId}:${action.requestId}:${sequence}`), content, closed });
+    try {
+      const event = actionEventSchema.parse(raw);
+      const messageId = event.context?.open_message_id;
+      if (!messageId) return;
+      await this.paceCardRequest();
+      const converted = check(await this.cardkit.card.idConvert({ data: { message_id: messageId } }));
+      const cardId = id.parse(converted.card_id);
+      await this.updateCard({ cardId, sequence, uuid: stableUuid(`callback:${messageId}:${action.requestId}:${sequence}`), content, closed });
+    } catch {}
   }
   async close(): Promise<void> { this.socket?.close({ force: true }); }
 }

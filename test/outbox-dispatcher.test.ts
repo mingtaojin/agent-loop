@@ -203,3 +203,34 @@ test('approval card retry honors 30-second backoff on uncertain failure and keep
   assert.equal(fx.loop.store.outbox.outputs(worker.id).find(item => item.id === enqueued.outputId)?.status, 'sent');
   assert.equal(fx.loop.store.outbox.interruptCard(enqueued.cardId)?.status, 'pending');
 });
+
+test('worker outputs bind target_group_generation and permanent uncertain notices do not spin idle reconciler', async t => {
+  const fx = await fixture(t);
+  const worker = await dispatchWorker(fx.loop, 'Check generation fence and idle uncertain', { requestId: 'ob-w5', openGroup: true });
+  assert.ok(worker.chatId && worker.threadId);
+  const turnId = worker.turnId ?? 'turn-1';
+
+  const turn = new WorkerChatTurn(fx.loop.store, worker, worker.threadId, turnId);
+  turn.message({ id: 'gen-body-1', text: 'Gen 0 output', phase: 'final' }, false);
+  const bodyRow = fx.loop.store.outbox.outputs(worker.id).find(item => item.text === 'Gen 0 output');
+  assert.ok(bodyRow);
+  assert.equal(bodyRow.target_group_generation, 0);
+
+  fx.codex.complete(worker.threadId, 'Done');
+  await fx.loop.tick();
+  assert.equal(fx.loop.store.actors.task(worker.id).status, 'idle');
+
+  const uncertainId = fx.loop.store.outbox.enqueue(worker.id, 'Transient lost notice', 'uncertain-notice-1');
+  fx.loop.store.outbox.markOutput(uncertainId, 'uncertain', 'network reset');
+  assert.equal(fx.loop.store.outbox.hasActionableOutputs(worker.id), false);
+
+  let inspectCalls = 0;
+  const originalInspect = fx.codex.inspect.bind(fx.codex);
+  fx.codex.inspect = async (...args) => {
+    if (args[0] === worker.threadId) inspectCalls++;
+    return originalInspect(...args);
+  };
+  await fx.loop.tick();
+  await fx.loop.tick();
+  assert.equal(inspectCalls, 0, 'idle actor with only permanent uncertain non-approval outbox must not spin inspect');
+});

@@ -25,6 +25,9 @@ const usage = `Agent Loop
   npm start -- collect --config config.json
   npm start -- status --config config.json
   npm start -- run --config config.json
+  npm start -- pause --config config.json --task-id <id> [--reason <text>]
+  npm start -- resume --config config.json --task-id <id>
+  npm start -- retry-attachment --config config.json --task-id <id> --input-id <id>
   npm start -- migrate-execution --config config.json --task-id <id> --backend <codex|agy> --model <model> --effort <effort> [--request-id <id>] [--force-offline-abandon]
   npm start -- release-uncertain --config config.json --task-id <id> [--reason <text>]
 
@@ -32,6 +35,9 @@ doctor validates local configuration without starting execution.
 collect persists matching GitHub issues into project coordinators.
 status reads saved project, actor and diagnostic information.
 run starts the resident service and read-only debug dashboard.
+pause marks an actor paused while the service is stopped and holds pending inputs.
+resume restores a paused or failed actor while the service is stopped and releases held inputs.
+retry-attachment requeues a failed attachment input while the service is stopped.
 migrate-execution explicitly migrates a paused or offline failed actor to a target execution profile.
 release-uncertain explicitly drops uncertain/delivering mailbox barriers for an actor while the service is stopped.
 `;
@@ -74,6 +80,7 @@ async function main(): Promise<void> {
       help: { type: 'boolean', short: 'h' },
       'request-id': { type: 'string' },
       'task-id': { type: 'string' },
+      'input-id': { type: 'string' },
       backend: { type: 'string' },
       model: { type: 'string' },
       effort: { type: 'string' },
@@ -84,14 +91,18 @@ async function main(): Promise<void> {
   });
   const command = args.positionals[0];
   if (args.values.help || !command) { process.stdout.write(usage); return; }
-  if (!['doctor', 'collect', 'status', 'run', 'migrate-execution', 'release-uncertain'].includes(command)) throw new Error(`未知命令 ${command}`);
+  if (!['doctor', 'collect', 'status', 'run', 'pause', 'resume', 'retry-attachment', 'migrate-execution', 'release-uncertain'].includes(command)) throw new Error(`未知命令 ${command}`);
   if (args.positionals.length !== 1) throw new Error('多余的位置参数');
   if (args.values['request-id'] && command !== 'migrate-execution') throw new Error('--request-id 只适用于 migrate-execution');
+  if (args.values['input-id'] && command !== 'retry-attachment') throw new Error('--input-id 只适用于 retry-attachment');
   if (command !== 'migrate-execution' && (args.values.backend || args.values.model || args.values.effort || args.values['force-offline-abandon'])) {
     throw new Error('--backend/--model/--effort/--force-offline-abandon 只适用于 migrate-execution');
   }
-  if (!['migrate-execution', 'release-uncertain'].includes(command) && (args.values['task-id'] || args.values.reason)) {
-    throw new Error('--task-id/--reason 只适用于 migrate-execution 或 release-uncertain');
+  if (!['pause', 'resume', 'retry-attachment', 'migrate-execution', 'release-uncertain'].includes(command) && args.values['task-id']) {
+    throw new Error('--task-id 只适用于 pause、resume、retry-attachment、migrate-execution 或 release-uncertain');
+  }
+  if (!['pause', 'migrate-execution', 'release-uncertain'].includes(command) && args.values.reason) {
+    throw new Error('--reason 只适用于 pause、migrate-execution 或 release-uncertain');
   }
   const configPath = resolve(args.values.config);
   const config = await loadConfig(configPath);
@@ -104,9 +115,42 @@ async function main(): Promise<void> {
           id: task.id, source: task.sourceId, status: task.status, reason: task.reason, chatId: task.chatId, threadId: task.threadId,
           messages: store.mailbox.inputs(task.id).map(item => ({ id: item.id, status: item.status, error: item.error })),
           outgoing: store.outbox.outputs(task.id).map(item => ({ id: item.id, status: item.status, error: item.error })),
+          approvals: store.outbox.approvals(task.id).map(item => ({ id: item.id, requestId: item.action.requestId, decision: item.action.decision, status: item.status, error: item.error })),
         })),
         diagnostics: store.diagnostics(),
       });
+    } finally { store.close(); }
+    return;
+  }
+  if (command === 'pause') {
+    const taskId = args.values['task-id']?.trim();
+    if (!taskId) throw new Error('pause 需要提供 --task-id');
+    const reason = args.values.reason?.trim() || 'Operator paused';
+    const store = new ControlPlaneStore(config.dataDir);
+    try {
+      const result = store.actors.pauseActorOffline(taskId, reason);
+      output({ taskId: result.actorId, ...result });
+    } finally { store.close(); }
+    return;
+  }
+  if (command === 'resume') {
+    const taskId = args.values['task-id']?.trim();
+    if (!taskId) throw new Error('resume 需要提供 --task-id');
+    const store = new ControlPlaneStore(config.dataDir);
+    try {
+      const result = store.actors.resumeActorOffline(taskId);
+      output({ taskId: result.actorId, ...result });
+    } finally { store.close(); }
+    return;
+  }
+  if (command === 'retry-attachment') {
+    const taskId = args.values['task-id']?.trim();
+    const inputId = args.values['input-id']?.trim();
+    if (!taskId || !inputId) throw new Error('retry-attachment 需要提供 --task-id 与 --input-id');
+    const store = new ControlPlaneStore(config.dataDir);
+    try {
+      const retried = store.mailbox.retryFailedInput(taskId, inputId);
+      output({ taskId, inputId: retried.id, status: retried.status });
     } finally { store.close(); }
     return;
   }

@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { configSchema } from '../src/config.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { type IncomingMessage } from '../src/domain.js';
-import type { CodexPort } from '../src/ports.js';
+import type { ExecutionPort } from '../src/ports.js';
 import { parseTaskTitle, taskTitleMaxWidth } from '../src/task-title.js';
 import { testExecution } from './test-config.js';
 import { restoreSurface, testProject, SurfaceCodex } from './coordinated-surfaces.js';
@@ -16,7 +16,7 @@ import { workerCalls } from './coordinated-runtime.js';
 import { CodexAppServer } from './helpers/codex.js';
 import { FeishuFake, GitHubFake } from './fakes.js';
 
-type TitleRequest = Parameters<NonNullable<CodexPort['summarizeTitle']>>[0];
+type TitleRequest = Parameters<NonNullable<ExecutionPort['summarizeTitle']>>[0];
 
 async function fixture(t: TestContext, summarize?: (input: TitleRequest) => Promise<string>) {
   const root = await mkdtemp(join(tmpdir(), 'agent-title-'));

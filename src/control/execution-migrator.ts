@@ -97,7 +97,8 @@ export class ExecutionMigrator {
       if (this.hasUnknownInput(task.id)) throw new Error('Execution migration blocked: task has unresolved in-flight inputs');
 
       if (task.threadId !== null) {
-        const oldBackend = (task.threadBackend ?? 'codex') as ExecutionBackend;
+        if (!task.threadBackend) throw new Error(`Thread ${task.threadId} on task ${task.id} is missing persisted threadBackend`);
+        const oldBackend = task.threadBackend as ExecutionBackend;
         if (this.executionRouter.hasBackend(oldBackend)) {
           try {
             const use = await this.executionRouter.executionUse(task.threadId);
@@ -134,7 +135,8 @@ export class ExecutionMigrator {
         }
 
         const oldThreadId = latest.threadId;
-        const oldThreadBackend = oldThreadId ? ((latest.threadBackend ?? 'codex') as ExecutionBackend) : null;
+        if (oldThreadId && !latest.threadBackend) throw new Error(`Thread ${oldThreadId} on task ${latest.id} is missing persisted threadBackend`);
+        const oldThreadBackend = oldThreadId ? (latest.threadBackend as ExecutionBackend) : null;
         const fromProfile = member.role === 'worker' ? (latest.workerExecution?.profile ?? null) : null;
 
         const generation = this.store.actors.commitExecutionMigration({

@@ -294,3 +294,70 @@ test('CLI release-uncertain drops uncertain barrier, restores held inputs, and r
   assert.equal(receipt.executionStatus, 'idle');
   assert.equal(receipt.reason, 'Verified externally skipped');
 });
+
+test('CLI pause, resume, and retry-attachment complete offline operator control workflow', async t => {
+  const fx = await createFixture(t);
+  const worker = await dispatchWorker(fx.loop, 'CLI operator controls', { requestId: 'mb-w7', openGroup: true });
+  assert.ok(worker.chatId);
+  fx.loop.store.mailbox.receive(worker.id, fx.message('cli-pending', worker.chatId, 'Hold me while paused'));
+  fx.loop.store.mailbox.receive(worker.id, fx.message('cli-failed-att', worker.chatId, 'Retry failed attachment'));
+  fx.loop.store.mailbox.markInput('cli-failed-att', 'failed', 'Download interrupted');
+
+  const configPath = join(fx.root, 'cli-ops-config.json');
+  await writeFile(configPath, JSON.stringify({
+    execution: testExecution,
+    dataDir: fx.root,
+    feishu: { userOpenId: 'owner' },
+    projects: [{ id: 'mb', name: 'Mailbox fixture', directory: fx.root, repositories: [] }],
+  }));
+  await fx.loop.close();
+
+  const tsxBin = resolve('node_modules/.bin/tsx');
+  const cliEntry = resolve('src/cli.ts');
+
+  const paused = JSON.parse((await execFileAsync(tsxBin, [cliEntry, 'pause', '--config', configPath, '--task-id', worker.id, '--reason', 'Maintenance window'])).stdout) as {
+    status: string; heldInputs: number; reason: string;
+  };
+  assert.equal(paused.status, 'paused');
+  assert.equal(paused.heldInputs, 1);
+  assert.equal(paused.reason, 'Maintenance window');
+
+  const resumed = JSON.parse((await execFileAsync(tsxBin, [cliEntry, 'resume', '--config', configPath, '--task-id', worker.id])).stdout) as {
+    previousStatus: string; status: string; resumedInputs: number;
+  };
+  assert.equal(resumed.previousStatus, 'paused');
+  assert.equal(resumed.status, 'idle');
+  assert.equal(resumed.resumedInputs, 1);
+
+  const retried = JSON.parse((await execFileAsync(tsxBin, [cliEntry, 'retry-attachment', '--config', configPath, '--task-id', worker.id, '--input-id', 'cli-failed-att'])).stdout) as {
+    taskId: string; inputId: string; status: string;
+  };
+  assert.equal(retried.taskId, worker.id);
+  assert.equal(retried.inputId, 'cli-failed-att');
+  assert.equal(retried.status, 'pending');
+});
+
+test('reconciler sweepBatch rotates urgent and worker running actors fairly without starvation', async t => {
+  const fx = await createFixture(t);
+  const workers = [];
+  for (let i = 0; i < 6; i++) {
+    workers.push(await dispatchWorker(fx.loop, `Fairness worker ${i}`, { requestId: `fair-w-${i}`, openGroup: true }));
+  }
+  for (let i = 0; i < 4; i++) {
+    const w = workers[i]!;
+    fx.loop.store.mailbox.receive(w.id, fx.message(`urgent-msg-${i}`, w.chatId!, `Urgent ${i}`));
+    fx.loop.store.mailbox.markInput(`urgent-msg-${i}`, 'uncertain', 'Keep urgent');
+  }
+  const observedThreads = new Set<string>();
+  const origActivity = fx.codex.activity.bind(fx.codex);
+  const origInspect = fx.codex.inspect.bind(fx.codex);
+  fx.codex.activity = async (...args) => { observedThreads.add(args[0]); return origActivity(...args); };
+  fx.codex.inspect = async (...args) => { observedThreads.add(args[0]); return origInspect(...args); };
+
+  for (let tick = 0; tick < 4; tick++) {
+    await fx.loop.tick();
+  }
+  for (const w of workers) {
+    assert.ok(w.threadId && observedThreads.has(w.threadId), `Worker ${w.id} must not starve in sweepBatch`);
+  }
+});

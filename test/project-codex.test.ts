@@ -129,8 +129,8 @@ async function adapter(t: TestContext, settings: object = {}) {
     throw new Error('Project fixture did not receive the expected tool replies');
   };
   const create = (role?: ProjectRole) => server.createThread({ cwd: root, instructions: 'Use poteto-mode for the assigned work.', ...(role ? { role } : {}) });
-  const start = async (existingThreadId?: string) => {
-    const threadId = existingThreadId ?? await create();
+  const start = async (existingThreadId?: string, role?: ProjectRole) => {
+    const threadId = existingThreadId ?? await create(role);
     const turnId = await server.startTurn({ threadId, input: [{ kind: 'text', text: 'Project coordination' }], deliveryId: 'delivery' });
     return { threadId, turnId };
   };
@@ -183,7 +183,7 @@ test('coordinator and worker threads receive distinct role-scoped dynamic tool s
   assert.equal(starts.length, 3);
   const [defaultTools, coordinatorTools, workerTools] = starts;
   assert.ok(defaultTools && coordinatorTools && workerTools);
-  assert.deepEqual(defaultTools, coordinatorTools);
+  assert.deepEqual(defaultTools, workerTools);
 
   const coordinatorProjectTool = coordinatorTools.find(tool => tool.name === 'project_action');
   const workerProjectTool = workerTools.find(tool => tool.name === 'project_action');
@@ -328,7 +328,7 @@ test('role reasoning is sent on Thread creation, resume and every new Turn', asy
   for (const row of turns) assert.equal(z.object({ effort: z.string() }).parse(row.params).effort, 'high');
 });
 
-const validActions = [
+const coordinatorValidActions = [
   { action: 'status' },
   ...['overview', 'issues', 'comments', 'records', 'tasks', 'messages', 'business_tasks'].map(section => ({ action: 'status', section, offset: 2, limit: 10 })),
   { action: 'schedule_reminder', requestId: 'rem-1', dueAt: 1_700_000_000_000, text: 'Follow up on review.' },
@@ -338,23 +338,39 @@ const validActions = [
   { action: 'set_business_task_lifecycle', requestId: 'biz-archive', businessTaskId: 'bt-1', expectedVersion: 1, lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Shipped.' } },
   { action: 'complete_task', requestId: 'complete-1', taskId: 'task-1', outcome: 'delivered', summary: 'Completed.', deliveryReferences: ['commit:abc'] },
   { action: 'open_group', requestId: 'open-worker', taskId: 'task-1' },
-  { action: 'open_group', requestId: 'open-self' },
   { action: 'record', requestId: 'record-1', key: 'decision', text: 'Confirmed scope', expectedVersion: 0 },
 ];
 
-test('every project action reaches only its handler with validated caller scope and returns its result', async t => {
-  const f = await adapter(t, { calls: validActions.map(arguments_ => ({ arguments: arguments_ })), expectedReplies: validActions.length });
+test('every coordinator project action reaches only its handler with validated caller scope and returns its result', async t => {
+  const f = await adapter(t, { calls: coordinatorValidActions.map(arguments_ => ({ arguments: arguments_ })), expectedReplies: coordinatorValidActions.length });
   const requests: ProjectRequest[] = [];
   f.server.setProjectHandler(async request => {
     requests.push(request);
     assert.equal((await f.server.inspect(request.threadId)).status, 'running');
     return { accepted: request.call.tool === 'project_action' ? request.call.arguments.action : request.call.tool, callId: request.callId };
   });
-  const active = await f.start();
-  const replies = await f.results(validActions.length);
-  assert.deepEqual(requests, validActions.map((action, index) => ({ ...active, connectionEpoch: requests[0]?.connectionEpoch, callId: 'call-' + index, call: { tool: 'project_action', arguments: projectActionSchema.parse(action) } })));
+  const active = await f.start(undefined, 'coordinator');
+  const replies = await f.results(coordinatorValidActions.length);
+  assert.deepEqual(requests, coordinatorValidActions.map((action, index) => ({ ...active, connectionEpoch: requests[0]?.connectionEpoch, callId: 'call-' + index, call: { tool: 'project_action', arguments: projectActionSchema.parse(action) } })));
   assert.ok(replies.every(reply => reply.success));
-  assert.deepEqual(replies.map(reply => JSON.parse(reply.contentItems[0]?.text ?? 'null')), validActions.map((action, index) => ({ accepted: action.action, callId: 'call-' + index })));
+  assert.deepEqual(replies.map(reply => JSON.parse(reply.contentItems[0]?.text ?? 'null')), coordinatorValidActions.map((action, index) => ({ accepted: action.action, callId: 'call-' + index })));
+});
+
+test('worker thread accepts self open_group and rejects coordinator-only actions at adapter ingress before handler', async t => {
+  const calls = [
+    { rpcId: 'allow-open', arguments: { action: 'open_group', requestId: 'open-self' } },
+    { rpcId: 'forbid-dispatch', arguments: { action: 'dispatch', execution: testExecution.worker, requestId: 'forbid-d', prompt: 'Nope' } },
+  ];
+  const f = await adapter(t, { calls, expectedReplies: 2 });
+  const handled: ProjectRequest[] = [];
+  f.server.setProjectHandler(async request => { handled.push(request); return { accepted: true }; });
+  await f.start(undefined, 'worker');
+  await f.results(2);
+  const rows = await f.records();
+  const replyFor = (id: string) => toolResultSchema.parse(rows.find(row => row.id === id && !row.method)?.result);
+  assert.equal(replyFor('allow-open').success, true);
+  assert.equal(replyFor('forbid-dispatch').success, false);
+  assert.equal(handled.length, 1, 'adapter ingress must reject coordinator-only action on worker thread before invoking handler');
 });
 
 const invalidCalls = [
@@ -459,7 +475,7 @@ test('project action bounds accept the largest valid identifiers, text, and stat
   const f = await adapter(t, { calls: actions.map(action => ({ arguments: action })), expectedReplies: actions.length });
   const requests: ProjectRequest[] = [];
   f.server.setProjectHandler(async request => { requests.push(request); return null; });
-  await f.start();
+  await f.start(undefined, 'coordinator');
   assert.ok((await f.results(actions.length)).every(reply => reply.success));
   assert.deepEqual(requests.map(request => request.call.arguments), actions.map(action => projectActionSchema.parse(action)));
 });

@@ -4,18 +4,9 @@ import { z } from 'zod';
 import {
   requestSchema,
   taskCompletionSchema,
-  type Actor,
-  type ActorId,
-  type BusinessTaskId,
-  type ChatId,
-  type IssueId,
   type PendingRequest,
-  type ProjectId,
-  type RequestId,
   type Task,
   type TaskCompletionLedger,
-  type ThreadId,
-  type TurnId,
 } from '../domain.js';
 import {
   supportedExecutionBackends,
@@ -382,58 +373,6 @@ export class ActorRepository {
     };
   }
 
-  private hydrateDomainActor(row: ActorRow): Actor {
-    const base = {
-      id: row.id as ActorId,
-      projectId: row.project_id as ProjectId,
-      lifecycleStatus: row.lifecycle_status,
-      reason: row.reason,
-      group: {
-        chatId: row.chat_id as ChatId | null,
-        generation: row.group_generation,
-      },
-      thread: {
-        threadId: row.thread_id as ThreadId | null,
-        backend: row.thread_backend,
-        turnId: row.turn_id as TurnId | null,
-        lastHandledTurnId: row.last_handled_turn_id as TurnId | null,
-        executionStatus: row.execution_status,
-        sessionGeneration: row.session_generation,
-        lastRotatedGeneration: row.last_rotated_generation,
-        deliveredInstructionsHash: row.delivered_instructions_hash,
-        lastFinalSummary: row.last_final_summary,
-      },
-      recovery: {
-        attempts: row.recovery_attempts,
-        nextAttemptAt: row.recovery_next_attempt_at,
-        lastError: row.recovery_last_error,
-        interruptedTurnId: row.recovery_interrupted_turn_id as TurnId | null,
-        lastContinuationSeq: row.recovery_last_continuation_seq,
-      },
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    };
-    if (row.role === 'coordinator') {
-      return { ...base, role: 'coordinator', completionState: 'open' };
-    }
-    return {
-      ...base,
-      role: 'worker',
-      delegationPrompt: row.delegation_prompt!,
-      dispatchRequestId: row.dispatch_request_id! as RequestId,
-      dispatchedByActorId: row.dispatched_by_actor_id! as ActorId,
-      issueId: row.issue_id as IssueId | null,
-      businessTaskId: row.business_task_id as BusinessTaskId | null,
-      predecessorActorId: row.predecessor_actor_id as ActorId | null,
-      executionProfile: {
-        backend: row.execution_backend!,
-        model: row.execution_model!,
-        reasoningEffort: row.execution_effort!,
-      },
-      completionState: row.completion_state,
-    };
-  }
-
   createCoordinator(input: CreateCoordinatorInput): Task {
     const now = input.createdAt ?? Date.now();
     this.db.prepare(`
@@ -568,12 +507,6 @@ export class ActorRepository {
     return this.db.prepare('SELECT * FROM actors ORDER BY created_at ASC, rowid ASC')
       .all()
       .map(row => this.hydrateTask(actorRowSchema.parse(row)));
-  }
-
-  domainActor(id: string): Actor | null {
-    if (!this.db.isAvailable()) return null;
-    const row = this.db.prepare('SELECT * FROM actors WHERE id = ?').get(id);
-    return row ? this.hydrateDomainActor(actorRowSchema.parse(row)) : null;
   }
 
   task(id: string): Task {
@@ -1026,6 +959,42 @@ export class ActorRepository {
 
   reopenCompletion(actorId: string): void {
     this.db.prepare("UPDATE actors SET completion_state = 'open', updated_at = ? WHERE id = ?").run(Date.now(), actorId);
+  }
+
+  pauseActorOffline(actorId: string, reason = 'Operator paused'): { actorId: string; status: Task['status']; heldInputs: number; reason: string } {
+    return this.db.transaction(() => {
+      const task = this.task(actorId);
+      const now = Date.now();
+      task.status = 'paused';
+      task.reason = reason;
+      task.recovery.nextAttemptAt = null;
+      task.updatedAt = now;
+      this.saveTask(task);
+      const heldInputs = Number(this.db.prepare(
+        "UPDATE actor_mailbox SET status = 'held', updated_at = ? WHERE actor_id = ? AND status = 'pending'",
+      ).run(now, task.id).changes);
+      return { actorId: task.id, status: task.status, heldInputs, reason };
+    });
+  }
+
+  resumeActorOffline(actorId: string): { actorId: string; previousStatus: Task['status']; status: Task['status']; resumedInputs: number } {
+    return this.db.transaction(() => {
+      const task = this.task(actorId);
+      const previousStatus = task.status;
+      if (previousStatus !== 'paused' && previousStatus !== 'failed') {
+        return { actorId: task.id, previousStatus, status: task.status, resumedInputs: 0 };
+      }
+      const now = Date.now();
+      task.status = task.threadId ? 'idle' : 'pending';
+      task.reason = null;
+      task.recovery = { attempts: 0, nextAttemptAt: null, lastError: null, interruptedTurnId: null, lastUserInputSeq: null };
+      task.updatedAt = now;
+      this.saveTask(task);
+      const resumedInputs = Number(this.db.prepare(
+        "UPDATE actor_mailbox SET status = 'pending', error = NULL, updated_at = ? WHERE actor_id = ? AND status = 'held'",
+      ).run(now, task.id).changes);
+      return { actorId: task.id, previousStatus, status: task.status, resumedInputs };
+    });
   }
 
   recordCompletion(input: {

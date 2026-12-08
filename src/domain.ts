@@ -1,23 +1,5 @@
 import { z } from 'zod';
-import { type ExecutionBackend, type ExecutionProfile, workerExecutionIdentitySchema } from './execution.js';
-
-declare const brand: unique symbol;
-type Brand<T, Name extends string> = T & { readonly [brand]: Name };
-
-export type ProjectId = Brand<string, 'ProjectId'>;
-export type ActorId = Brand<string, 'ActorId'>;
-export type ThreadId = Brand<string, 'ThreadId'>;
-export type TurnId = Brand<string, 'TurnId'>;
-export type ChatId = Brand<string, 'ChatId'>;
-export type IssueId = Brand<string, 'IssueId'>;
-export type CommentId = Brand<string, 'CommentId'>;
-export type BusinessTaskId = Brand<string, 'BusinessTaskId'>;
-export type RequestId = Brand<string, 'RequestId'>;
-export type MailboxItemId = Brand<string, 'MailboxItemId'>;
-export type OutboxItemId = Brand<string, 'OutboxItemId'>;
-export type ReminderId = Brand<string, 'ReminderId'>;
-export type CardId = Brand<string, 'CardId'>;
-export type ConnectionEpoch = Brand<string, 'ConnectionEpoch'>;
+import { workerExecutionIdentitySchema } from './execution.js';
 
 export const idSchema = z.string().min(1).max(512)
   .refine(value => value.trim().length > 0 && !/[\u0000-\u001f\u007f]/u.test(value), 'Invalid identifier');
@@ -367,89 +349,6 @@ export const recoverySchema = z.object({
   lastError: z.string().nullable(), interruptedTurnId: z.string().nullable(),
   lastUserInputSeq: z.number().int().nonnegative().nullable().default(null),
 });
-
-export type ActorLifecycleStatus = 'pending' | 'running' | 'idle' | 'paused' | 'failed';
-export type ExecutionStatus = 'unbound' | 'idle' | 'running' | 'completed' | 'interrupted' | 'failed' | 'unknown';
-export type CompletionState = 'open' | 'delivered' | 'terminated';
-
-export interface GroupBinding {
-  readonly chatId: ChatId | null;
-  readonly generation: number;
-}
-
-export interface ThreadBinding {
-  readonly threadId: ThreadId | null;
-  readonly backend: ExecutionBackend | null;
-  readonly turnId: TurnId | null;
-  readonly lastHandledTurnId: TurnId | null;
-  readonly executionStatus: ExecutionStatus;
-  readonly sessionGeneration: number;
-  readonly lastRotatedGeneration: number | null;
-  readonly deliveredInstructionsHash: string | null;
-  readonly lastFinalSummary: string | null;
-}
-
-export interface RecoveryState {
-  readonly attempts: number;
-  readonly nextAttemptAt: number | null;
-  readonly lastError: string | null;
-  readonly interruptedTurnId: TurnId | null;
-  readonly lastContinuationSeq: number | null;
-}
-
-interface ActorBase {
-  readonly id: ActorId;
-  readonly projectId: ProjectId;
-  readonly lifecycleStatus: ActorLifecycleStatus;
-  readonly reason: string | null;
-  readonly group: GroupBinding;
-  readonly thread: ThreadBinding;
-  readonly recovery: RecoveryState;
-  readonly createdAt: number;
-  readonly updatedAt: number;
-}
-
-export interface CoordinatorActor extends ActorBase {
-  readonly role: 'coordinator';
-  readonly completionState: 'open';
-}
-
-export interface WorkerActor extends ActorBase {
-  readonly role: 'worker';
-  readonly delegationPrompt: string;
-  readonly dispatchRequestId: RequestId;
-  readonly dispatchedByActorId: ActorId;
-  readonly issueId: IssueId | null;
-  readonly businessTaskId: BusinessTaskId | null;
-  readonly predecessorActorId: ActorId | null;
-  readonly executionProfile: ExecutionProfile;
-  readonly completionState: CompletionState;
-}
-
-export type Actor = CoordinatorActor | WorkerActor;
-
-export interface TurnFencingToken {
-  readonly actorId: ActorId;
-  readonly threadId: ThreadId;
-  readonly turnId: TurnId;
-  readonly connectionEpoch: ConnectionEpoch;
-}
-
-export interface GroupFencingToken {
-  readonly actorId: ActorId;
-  readonly chatId: ChatId;
-  readonly generation: number;
-}
-
-export interface ApprovalFencingToken {
-  readonly actorId: ActorId;
-  readonly requestId: RequestId;
-  readonly threadId: ThreadId;
-  readonly turnId: TurnId;
-  readonly connectionEpoch: ConnectionEpoch;
-  readonly chatId: ChatId;
-  readonly messageId?: string;
-}
 
 const taskObjectSchema = z.object({
   id: z.string(), sourceId: z.string(), source: taskSourceSchema,

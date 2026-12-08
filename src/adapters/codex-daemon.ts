@@ -3,27 +3,15 @@ import { connect } from 'node:net';
 import { promisify } from 'node:util';
 import WebSocket from 'ws';
 import { z } from 'zod';
+import { daemonSettingsSchema, normalizeDaemonSettings, type DaemonSettings } from '../execution.js';
+
+export { daemonSettingsSchema, normalizeDaemonSettings, type DaemonSettings };
 
 export interface CodexConnection {
   send(message: string): Promise<void>;
   close(): Promise<void>;
 }
 export type CodexConnector = (handlers: { message: (message: string) => void; error: (error: Error) => void }) => Promise<CodexConnection>;
-export const daemonSettingsSchema = z.object({
-  command: z.array(z.string().min(1)).min(1).optional(),
-  executable: z.string().min(1).optional(),
-  socketPath: z.string().min(1).optional(),
-});
-export function normalizeDaemonSettings(input: z.infer<typeof daemonSettingsSchema>) {
-  const { command, ...settings } = daemonSettingsSchema.parse(input);
-  const executable = settings.executable ?? command?.[0] ?? 'codex';
-  if (command && settings.executable && command[0] !== settings.executable) throw new Error('execution.backends.codex.command and executable disagree.');
-  if (command && command.length > 2) {
-    throw new Error('execution.backends.codex.command cannot contain model overrides; configure role execution profiles instead.');
-  }
-  return { executable, socketPath: settings.socketPath };
-}
-export type DaemonSettings = ReturnType<typeof normalizeDaemonSettings>;
 const execute = promisify(execFile);
 const statusSchema = z.object({ status: z.string(), socketPath: z.string().nullish() });
 const starts = new Map<string, Promise<void>>();

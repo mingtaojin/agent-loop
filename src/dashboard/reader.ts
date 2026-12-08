@@ -213,7 +213,7 @@ export class ProjectDashboardReader {
       sourceUrl: issue?.url ?? source.url, repository: issue?.repository ?? null, issueId,
       status: task.status, executionStatus: task.executionStatus, currentTurn: task.turnId,
       reason: task.reason ? boundedDashboardText(task.reason) : null, lifecycle: completion.lifecycle, workSummary,
-      threadId: task.threadId, threadBackend: task.threadBackend ?? (task.threadId ? 'codex' : null), turnId: task.turnId, chatId: task.chatId,
+      threadId: task.threadId, threadBackend: task.threadBackend ?? null, turnId: task.turnId, chatId: task.chatId,
       latestActivity: visibleActivity, waitingReason,
       requests: task.requests.map(request => ({ kind: request.kind, prompt: boundedDashboardText(request.prompt) })),
       recovery: task.recovery, createdAt: task.createdAt, updatedAt: task.updatedAt,
@@ -281,13 +281,13 @@ export class ProjectDashboardReader {
   async taskDetail(taskId: string, tasks = this.store.actors.tasks()): Promise<DashboardTaskDetail | null> {
     const task = tasks.find(candidate => candidate.id === taskId);
     if (!task) return null;
-    const threadBackend = task.threadBackend ?? (task.threadId ? 'codex' : null);
+    const threadBackend = task.threadBackend ?? null;
     const observation: ExecutionObservation = task.threadId
       ? await this.execution.read(taskId, task.threadId, { backend: threadBackend ?? undefined, store: this.store })
       : { cursor: this.execution.cursor, canonicalTurnIds: [], history: { kind: 'available' }, entries: [] };
     const current = this.store.actors.findTask(taskId);
     if (!current) return null;
-    const currentBackend = current.threadBackend ?? (current.threadId ? 'codex' : null);
+    const currentBackend = current.threadBackend ?? null;
     if (current.threadId !== task.threadId || currentBackend !== threadBackend) return this.taskDetail(taskId);
     const archived = this.store.actors.readExecutionEvents(taskId)
       .filter(event => event.threadId !== task.threadId)

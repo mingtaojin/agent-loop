@@ -295,7 +295,7 @@ const embeddedEffortSuffixPattern = /^.+-(low|medium|high|xhigh)$/;
 
 export function buildAgyAcpArgs(options: Pick<AgyOptions, 'permissionMode' | 'sandbox' | 'includeDefaultCustomizations' | 'appDataDir'>): string[] {
   const args = ['acp', '--process-per-session'];
-  const permissionMode = options.permissionMode ?? 'bypass';
+  const permissionMode = options.permissionMode ?? 'default';
   if (permissionMode === 'bypass') args.push('--dangerously-skip-permissions');
   if (options.sandbox === true) args.push('--sandbox');
   if (options.includeDefaultCustomizations === false) args.push('--include-default-customizations=false');
@@ -670,24 +670,34 @@ export function reconcileReplayedUpdates(
     .slice(0, 16);
   const reconciledTurnId = `reconciled:${userTurnCount}:${digest}`;
 
-  let lastFailedToolIndex = -1;
+  let lastFailedOrCancelledToolIndex = -1;
   let lastToolIndex = -1;
   let lastAgentIndex = -1;
+  let syntheticToolSeq = 0;
+  const toolStatuses = new Map<string, string>();
 
   for (let index = 0; index < tail.length; index++) {
     const update = tail[index]!;
     if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
       lastToolIndex = index;
-      if (update.status === 'failed') lastFailedToolIndex = index;
+      const toolKey = typeof update.toolCallId === 'string' && update.toolCallId
+        ? update.toolCallId
+        : (update.sessionUpdate === 'tool_call' ? `anon:${++syntheticToolSeq}` : `anon:${syntheticToolSeq}`);
+      const status = typeof update.status === 'string' ? update.status : 'in_progress';
+      toolStatuses.set(toolKey, status);
+      if (status === 'failed' || status === 'cancelled') lastFailedOrCancelledToolIndex = index;
     } else if (update.sessionUpdate === 'agent_message_chunk' && extractUpdateText(update).length > 0) {
       lastAgentIndex = index;
     }
   }
 
+  const hasUnfinishedTool = [...toolStatuses.values()].some(status => !isTerminalToolStatus(status));
   const outputs: AgentOutput[] = [];
-  if (lastFailedToolIndex >= 0 && lastFailedToolIndex > lastAgentIndex) {
+  const interruptedByTool = hasUnfinishedTool
+    || (lastFailedOrCancelledToolIndex >= 0 && lastFailedOrCancelledToolIndex > lastAgentIndex);
+
+  if (interruptedByTool) {
     const progressText = tail
-      .slice(0, lastFailedToolIndex)
       .filter(update => update.sessionUpdate === 'agent_message_chunk')
       .map(extractUpdateText)
       .join('');
@@ -714,8 +724,8 @@ export function reconcileReplayedUpdates(
     };
   }
 
-  if (lastAgentIndex >= 0) {
-    const finalStart = lastToolIndex >= 0 && lastToolIndex < lastAgentIndex ? lastToolIndex + 1 : 0;
+  if (lastAgentIndex >= 0 || toolStatuses.size > 0) {
+    const finalStart = lastToolIndex >= 0 ? lastToolIndex + 1 : 0;
     const finalText = tail
       .slice(finalStart)
       .filter(update => update.sessionUpdate === 'agent_message_chunk')
@@ -1050,6 +1060,8 @@ export class AgyAppServer implements ExecutionPort {
     supportsStatelessTitle: true,
     ownsCanonicalHistory: false,
   };
+  readonly promptGuidance = 'The orchestrator provides project_action, send_agent_message, and send_group_message directly as MCP tools; invoke them directly rather than shell fallback scripts. Do not create background daemon schedules that outlive the current turn.';
+  readonly titleTimeoutMs: number;
   readonly mcpBridge: AgyMcpBridge;
 
   private readonly permissionMode: AgyPermissionMode;
@@ -1092,7 +1104,8 @@ export class AgyAppServer implements ExecutionPort {
       throw new Error('Non-negative agy promptAckDelayMs is required');
     }
 
-    this.permissionMode = options.permissionMode ?? 'bypass';
+    this.permissionMode = options.permissionMode ?? 'default';
+    this.titleTimeoutMs = options.titleTimeoutMs ?? defaultTitleTimeoutMs;
     this.promptAckDelayMs = options.promptAckDelayMs ?? defaultPromptAckDelayMs;
     this.transportFactory = deps.transportFactory ?? createSpawnAgyTransportFactory(options);
     this.titleRunner = deps.titleRunner ?? createDefaultTitleRunner(options);
@@ -1103,29 +1116,6 @@ export class AgyAppServer implements ExecutionPort {
   setObservationResetHandler(handler: () => void): void { this.observationReset = handler; }
   setEventHandler(handler: (event: ExecutionEvent) => void): void { this.eventHandler = handler; }
   setProjectHandler(handler: Parameters<NonNullable<ExecutionPort['setProjectHandler']>>[0]): void { this.projectHandler = handler; }
-  setSessionCwd(threadId: string, cwd: string): void {
-    const existing = this.sessions.get(threadId);
-    if (existing) {
-      existing.cwd = cwd;
-      return;
-    }
-    this.sessions.set(threadId, {
-      sessionId: threadId,
-      cwd,
-      taskId: undefined,
-      role: undefined,
-      instructions: undefined,
-      model: undefined,
-      reasoningEffort: undefined,
-      mcpToken: null,
-      load: { kind: 'unloaded' },
-      untouched: false,
-      activeTurn: null,
-      lastSnapshot: null,
-      seenInputIds: new Set(),
-      outputs: new Map(),
-    });
-  }
 
   async readHistory(_threadId: string, _options?: { taskId?: string; backend?: string }): Promise<ExecutionHistory> {
     return [];
@@ -1240,6 +1230,7 @@ export class AgyAppServer implements ExecutionPort {
     reasoningEffort?: ReasoningEffort,
     taskId?: string,
     role?: ProjectRole,
+    cwd?: string,
   ): Promise<ExecutionSnapshot> {
     await this.ready();
     const existing = this.sessions.get(threadId);
@@ -1261,6 +1252,7 @@ export class AgyAppServer implements ExecutionPort {
       && existing.load.kind === 'ready'
       && this.matchesRequestedConfig(existing, instructions, model, reasoningEffort)
       && (role === undefined || existing.role === role)
+      && (cwd === undefined || existing.cwd === cwd)
       && existing.lastSnapshot !== null
     ) {
       if (taskId !== undefined && existing.taskId !== taskId) {
@@ -1275,7 +1267,7 @@ export class AgyAppServer implements ExecutionPort {
       };
     }
 
-    const reconciled = await this.attachSession(threadId, 'load', { instructions, model, reasoningEffort, taskId, role });
+    const reconciled = await this.attachSession(threadId, 'load', { instructions, model, reasoningEffort, taskId, role, cwd });
     return reconciled!;
   }
 
@@ -1286,6 +1278,7 @@ export class AgyAppServer implements ExecutionPort {
     reasoningEffort?: ReasoningEffort,
     taskId?: string,
     role?: ProjectRole,
+    cwd?: string,
   ): Promise<Activity> {
     await this.ready();
     const existing = this.sessions.get(threadId);
@@ -1308,7 +1301,8 @@ export class AgyAppServer implements ExecutionPort {
       existing
       && existing.load.kind === 'ready'
       && (!this.matchesRequestedConfig(existing, instructions, model, reasoningEffort)
-        || (role !== undefined && existing.role !== role))
+        || (role !== undefined && existing.role !== role)
+        || (cwd !== undefined && existing.cwd !== cwd))
     ) {
       existing.load = { kind: 'unloaded' };
     }
@@ -1897,6 +1891,7 @@ export class AgyAppServer implements ExecutionPort {
       reasoningEffort?: ReasoningEffort;
       taskId?: string;
       role?: ProjectRole;
+      cwd?: string;
     },
   ): Promise<ExecutionSnapshot | null> {
     await this.ready();
@@ -1911,6 +1906,7 @@ export class AgyAppServer implements ExecutionPort {
       && current.load.kind === 'ready'
       && this.matchesRequestedConfig(current, overrides.instructions, overrides.model, overrides.reasoningEffort)
       && (overrides.role === undefined || current.role === overrides.role)
+      && (overrides.cwd === undefined || current.cwd === overrides.cwd)
     ) {
       if (overrides.taskId !== undefined && current.taskId !== overrides.taskId) {
         current.taskId = overrides.taskId;
@@ -1936,7 +1932,7 @@ export class AgyAppServer implements ExecutionPort {
       resolveRequestedProfile(model, reasoningEffort);
     }
 
-    const cwd = current?.cwd ?? this.options.anchorCwd;
+    const cwd = overrides.cwd ?? current?.cwd ?? this.options.anchorCwd;
     const epoch = this.epoch;
     const entry: SessionEntry = current ?? {
       sessionId: threadId,

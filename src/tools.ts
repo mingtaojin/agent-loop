@@ -157,11 +157,17 @@ export const projectActionDescriptions: Record<ProjectRole, string> = {
   worker: 'Query your visible project status, open your own task group, record task facts, or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
 };
 
-export const messageToolDescriptions: Record<Exclude<HostToolName, 'project_action'>, string> = {
-  send_agent_message: 'Send concise, actionable text and optional factual references to your own coordinator or one of your Workers for completed deliverables, blockers, decisions, scope changes, or explicit instructions—not routine progress or bare acknowledgements. taskId is the recipient. Delivery is durable and starts promptly, without waiting for your turn to end. Returns the original input ID and its current delivery state. Keep requestId stable for identical retries.',
-  send_group_message: 'Send text for people to your currently bound group. This does not deliver an Agent input. Coordinator replies to users require this tool. Worker ordinary replies already appear in its group. Returns the original output ID and its current delivery state. Keep requestId stable for identical retries.',
+export const messageToolDescriptions: Record<ProjectRole, Record<Exclude<HostToolName, 'project_action'>, string>> = {
+  coordinator: {
+    send_agent_message: 'Send concise, actionable text and optional factual references to one of your Workers for explicit instructions, decisions, scope changes, or answers to blockers—not routine progress or bare acknowledgements. taskId is the recipient Worker. Delivery is durable and starts promptly, without waiting for your turn to end. Returns the original input ID and its current delivery state. Keep requestId stable for identical retries.',
+    send_group_message: 'Send text for people to your currently bound project group. This does not deliver an Agent input. Coordinator replies to users require this tool. Returns the original output ID and its current delivery state. Keep requestId stable for identical retries.',
+  },
+  worker: {
+    send_agent_message: 'Send concise, actionable text and optional factual references to your project coordinator for completed deliverables, blockers, decisions, or scope changes—not routine progress or bare acknowledgements. taskId must be your coordinator taskId. Delivery is durable and starts promptly, without waiting for your turn to end. Returns the original input ID and its current delivery state. Keep requestId stable for identical retries.',
+    send_group_message: 'Send explicit text for people to your currently bound task group. This does not deliver an Agent input. Ordinary Worker replies already appear in its task group. Returns the original output ID and its current delivery state. Keep requestId stable for identical retries.',
+  },
 };
 
 export function toolDescription(role: ProjectRole, tool: HostToolName): string {
-  return tool === 'project_action' ? projectActionDescriptions[role] : messageToolDescriptions[tool];
+  return tool === 'project_action' ? projectActionDescriptions[role] : messageToolDescriptions[role][tool];
 }

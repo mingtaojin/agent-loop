@@ -283,6 +283,17 @@ export class MailboxRepository {
       .run(status, error, Date.now(), id);
   }
 
+  retryFailedInput(actorId: string, inputId: string): Inbox {
+    return this.db.transaction(() => {
+      const item = this.input(actorId, inputId);
+      if (!item || item.status !== 'failed') {
+        throw new Error('Only confirmed undelivered attachments can be retried');
+      }
+      this.markInput(inputId, 'pending');
+      return this.input(actorId, inputId)!;
+    });
+  }
+
   releaseUncertainInputs(actorId: string, reason: string): number {
     return Number(this.db.prepare(
       "UPDATE actor_mailbox SET status = 'dropped', error = ?, updated_at = ? WHERE actor_id = ? AND status IN ('delivering', 'uncertain')",

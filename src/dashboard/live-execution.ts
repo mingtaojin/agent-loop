@@ -1,4 +1,5 @@
 import { createHash, randomUUID, type Hash } from 'node:crypto';
+import { defaultExecutionCapabilities, isSupportedExecutionBackend } from '../execution.js';
 import { executionKey, type ExecutionEvent, type VisibleExecution } from '../execution-events.js';
 import type { ExecutionHistoryPort } from '../ports.js';
 import type { ControlPlaneStore } from '../storage/index.js';
@@ -103,7 +104,10 @@ export class LiveExecution {
     let entries: VisibleExecution[] = [], history: ExecutionObservation['history'];
     const projectionStore = options?.store ?? this.store;
     try {
-      const useProjection = Boolean(projectionStore && (projectionStore.actors.hasExecutionEvents(taskId, threadId) || options?.backend === 'agy'));
+      const ownsCanonicalHistory = this.history?.ownsCanonicalHistory
+        ? this.history.ownsCanonicalHistory(options?.backend)
+        : (isSupportedExecutionBackend(options?.backend) ? defaultExecutionCapabilities(options.backend).ownsCanonicalHistory : true);
+      const useProjection = Boolean(projectionStore && (projectionStore.actors.hasExecutionEvents(taskId, threadId) || !ownsCanonicalHistory));
       if (useProjection && projectionStore) {
         entries = projectionStore.actors.readExecutionEvents(taskId, { threadId })
           .map(event => ({ ...normalizeProjected(event), taskId, seq: startedAtSequence }));

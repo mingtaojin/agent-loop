@@ -106,3 +106,52 @@ test('Workers cannot invoke complete_task or cleanup_artifacts', async t => {
     taskId: worker.id,
   } as never));
 });
+
+test('local project actions leave no stale intent on validation failure and commit complete_task atomically', async t => {
+  const f = await fixture(t);
+  await assert.rejects(
+    f.loop.projectAction(f.coordinatorId, {
+      action: 'record',
+      requestId: 'rec-conflict-1',
+      key: 'decision',
+      text: 'Wrong version write',
+      expectedVersion: 99,
+    }),
+    /version conflict/,
+  );
+  assert.equal(f.loop.store.projects.receipt('fixture', f.coordinatorId, 'rec-conflict-1'), null);
+
+  await assert.rejects(
+    f.loop.projectAction(f.coordinatorId, {
+      action: 'dispatch',
+      requestId: 'bad-dispatch-1',
+      role: 'worker',
+      prompt: 'Unknown issue fails before intent',
+      issueId: 'missing-issue',
+      execution: testExecution.worker,
+    }),
+    /Issue is not owned/,
+  );
+  assert.equal(f.loop.store.projects.receipt('fixture', f.coordinatorId, 'bad-dispatch-1'), null);
+
+  const worker = await dispatchWorker(f.loop, 'Atomic complete target');
+  const originalSave = f.loop.store.projects.saveReceipt.bind(f.loop.store.projects);
+  f.loop.store.projects.saveReceipt = (...args) => {
+    originalSave(...args);
+    throw new Error('simulated receipt commit failure');
+  };
+  await assert.rejects(
+    f.loop.projectAction(f.coordinatorId, {
+      action: 'complete_task',
+      requestId: 'atomic-complete-1',
+      taskId: worker.id,
+      outcome: 'delivered',
+      summary: 'Should roll back on receipt error',
+      deliveryReferences: [],
+    }),
+    /simulated receipt commit failure/,
+  );
+  f.loop.store.projects.saveReceipt = originalSave;
+  assert.equal(f.loop.store.actors.isCompleted(worker.id), false);
+  assert.equal(f.loop.store.projects.receipt('fixture', f.coordinatorId, 'atomic-complete-1'), null);
+});

@@ -2,9 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { RejectedInputError, TurnChangedError, UncertainOperationError, type AgentInput, type AgentOutput, type ExecutionSnapshot, type PendingRequest } from '../domain.js';
-import { CodexProviderMismatchError, type Activity, type CodexPort, type TurnIdentity } from '../ports.js';
-import { executionEvent, executionKey, type ExecutionHistory, type ExecutionEvent } from '../execution-events.js';
-import { coordinatorToolCallSchema, projectToolCallSchema, toolDescription, workerToolCallSchema, type ProjectRole } from '../tools.js';
+import { type Activity, type ExecutionPort, type TurnIdentity } from '../ports.js';
+import { executionKey, type ExecutionHistory, type ExecutionEvent } from '../execution-events.js';
+import { codexExecutionEvent } from './codex-events.js';
+import { coordinatorToolCallSchema, toolDescription, workerToolCallSchema, type ProjectRole } from '../tools.js';
 import { InvalidExecutionProfileError, type ExecutionCapabilities, type ReasoningEffort } from '../execution.js';
 import { normalizeDaemonSettings, sharedDaemonConnector, type CodexConnection, type CodexConnector, type DaemonSettings } from './codex-daemon.js';
 import { taskTitleInput, taskTitleInstructions, taskTitleOutputSchema } from '../task-title.js';
@@ -18,7 +19,14 @@ export interface CodexOptions {
   approvalPolicy: 'untrusted' | 'on-request' | 'never';
   sandbox: 'read-only' | 'workspace-write' | 'danger-full-access';
   requestTimeoutMs: number;
+  titleTimeoutMs?: number;
   env?: NodeJS.ProcessEnv;
+}
+
+export class CodexProviderMismatchError extends Error {
+  constructor(readonly threadProvider: string, readonly currentProvider: string) {
+    super(`Codex Thread provider ${threadProvider} does not match current provider ${currentProvider}`);
+  }
 }
 
 const rpcIdSchema = z.union([z.string(), z.number().int()]);
@@ -110,7 +118,7 @@ type PendingCall = { kind: 'pending'; method: string; resolve: (value: unknown) 
   | { kind: 'timed-out'; method: string; settled: (outcome: RpcOutcome) => void };
 type ThreadLoad = { kind: 'unloaded' } | { kind: 'ready' } | { kind: 'pending'; request: Promise<void> }
   | { kind: 'uncertain'; error: Error } | { kind: 'failed'; error: Error };
-type ThreadEntry = { load: ThreadLoad; untouched: boolean; instructions: string | undefined; model?: string; reasoningEffort?: ReasoningEffort };
+type ThreadEntry = { load: ThreadLoad; untouched: boolean; instructions: string | undefined; role: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort };
 class RpcTimeoutError extends UncertainOperationError {}
 type NativeResponse = { kind: 'result'; value: unknown } | { kind: 'error'; value: { code: number; message: string } };
 type CompletedHistory = { turnId: string; status: 'completed'; error: string | null; seenInputIds: string[]; digest: string };
@@ -152,7 +160,7 @@ function wireInput(input: AgentInput[], deliveryId: string, additionalDeliveryId
   ];
 }
 
-export class CodexAppServer implements CodexPort {
+export class CodexAppServer implements ExecutionPort {
   readonly backend = 'codex' as const;
   readonly capabilities: ExecutionCapabilities = {
     backend: 'codex',
@@ -162,6 +170,7 @@ export class CodexAppServer implements CodexPort {
     supportsStatelessTitle: true,
     ownsCanonicalHistory: true,
   };
+  readonly titleTimeoutMs: number;
   private epoch = randomUUID();
   private readonly calls = new Map<RpcId, PendingCall>();
   private readonly requests = new Map<string, LiveRequest>();
@@ -183,7 +192,7 @@ export class CodexAppServer implements CodexPort {
   private recovery: Promise<void> | undefined;
   private connectionClosed: Promise<void> | undefined;
   private closed = false;
-  private projectHandler: Parameters<NonNullable<CodexPort['setProjectHandler']>>[0] | undefined;
+  private projectHandler: Parameters<NonNullable<ExecutionPort['setProjectHandler']>>[0] | undefined;
   private readonly outputs = new Map<string, AgentOutput>();
   private sequence = 0;
   private observationReset: (() => void) | undefined;
@@ -201,7 +210,7 @@ export class CodexAppServer implements CodexPort {
       if (turns.has(turn.id)) throw new Error('Codex history repeated a turn');
       turns.add(turn.id);
       for (const item of turn.items) {
-        const event = executionEvent('item/completed', { threadId, turnId: turn.id, item });
+        const event = codexExecutionEvent('item/completed', { threadId, turnId: turn.id, item });
         if (!event) {
           if (['agentMessage', 'commandExecution', 'fileChange', 'mcpToolCall', 'dynamicToolCall', 'webSearch'].includes(item.type)) throw new Error('Codex visible history item is incomplete');
           continue;
@@ -210,7 +219,7 @@ export class CodexAppServer implements CodexPort {
         entries.push({ ...event, kind: event.kind === 'agent_message' && turn.status === 'inProgress' && timing.completedAtMs == null ? 'agent_delta' : event.kind,
           key: executionKey(event), createdAt: timing.startedAtMs ?? (turn.startedAt === null ? null : turn.startedAt * 1000) });
       }
-      const event = executionEvent(turn.status === 'inProgress' ? 'turn/started' : 'turn/completed', { threadId, turn });
+      const event = codexExecutionEvent(turn.status === 'inProgress' ? 'turn/started' : 'turn/completed', { threadId, turn });
       if (event) entries.push({ ...event, key: executionKey(event), createdAt: (turn.completedAt ?? turn.startedAt) === null ? null : (turn.completedAt ?? turn.startedAt)! * 1000 });
     }
     if (epoch !== this.epoch) throw new Error('Codex connection changed during history read');
@@ -226,6 +235,7 @@ export class CodexAppServer implements CodexPort {
   constructor(private readonly options: CodexOptions, connector?: CodexConnector) {
     if (!Number.isFinite(options.requestTimeoutMs) || options.requestTimeoutMs <= 0) throw new Error('Positive Codex requestTimeoutMs is required');
     if (options.reasoningEffort === 'default') throw new InvalidExecutionProfileError('Codex backend does not support reasoningEffort "default"');
+    this.titleTimeoutMs = options.titleTimeoutMs ?? 60_000;
     this.settings = normalizeDaemonSettings(options);
     this.connector = connector ?? sharedDaemonConnector(this.settings, options.requestTimeoutMs, options.env);
   }
@@ -319,7 +329,7 @@ export class CodexAppServer implements CodexPort {
       else if (message.id !== undefined || /^(thread|turn|item|serverRequest|error)(\/|$)/.test(message.method)) this.historyObservations.clear();
     }
     if (message.method !== undefined && message.id === undefined && this.eventHandler) {
-      const event = executionEvent(message.method, message.params);
+      const event = codexExecutionEvent(message.method, message.params);
       if (event) this.eventHandler(event);
     }
     if (message.method !== undefined) {
@@ -451,27 +461,31 @@ export class CodexAppServer implements CodexPort {
   async createThread(input: { taskId?: string; cwd: string; instructions: string; role?: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort }): Promise<string> {
     if (input.reasoningEffort === 'default') throw new InvalidExecutionProfileError('Codex backend does not support reasoningEffort "default"');
     await this.ready();
-    const dynamicTools = !this.projectHandler ? [] : (input.role === 'worker' ? workerProjectTools : coordinatorProjectTools);
+    const role: ProjectRole = input.role ?? 'worker';
+    const dynamicTools = !this.projectHandler ? [] : (role === 'coordinator' ? coordinatorProjectTools : workerProjectTools);
     const { thread } = threadResponseSchema.parse(await this.rpc('thread/start', { ...this.config(), ...(input.model ? { model: input.model } : {}),
       ...(input.reasoningEffort ? { config: { model_reasoning_effort: input.reasoningEffort } } : {}),
       allowProviderModelFallback: false, cwd: input.cwd, developerInstructions: input.instructions, dynamicTools, ephemeral: false }));
     if (thread.status.type !== 'idle' || thread.turns.length) throw new UncertainOperationError('New Codex thread was not empty and idle');
-    this.threads.set(thread.id, { load: { kind: 'ready' }, untouched: true, instructions: input.instructions, model: input.model, reasoningEffort: input.reasoningEffort });
+    this.threads.set(thread.id, { load: { kind: 'ready' }, untouched: true, instructions: input.instructions, role, model: input.model, reasoningEffort: input.reasoningEffort });
     return thread.id;
   }
 
-  private async resume(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort): Promise<void> {
+  private async resume(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort, role?: ProjectRole): Promise<void> {
     if (reasoningEffort === 'default') throw new InvalidExecutionProfileError('Codex backend does not support reasoningEffort "default"');
     await this.ready();
     const entry = this.threads.get(threadId);
     if (entry?.load.kind === 'pending') await entry.load.request;
     if (entry?.load.kind === 'uncertain') throw entry.load.error;
     if (entry?.load.kind === 'ready' && (instructions === undefined || instructions === entry.instructions)
-      && (model === undefined || model === entry.model) && (reasoningEffort === undefined || reasoningEffort === entry.reasoningEffort)) return;
+      && (model === undefined || model === entry.model) && (reasoningEffort === undefined || reasoningEffort === entry.reasoningEffort)) {
+      if (role !== undefined) entry.role = role;
+      return;
+    }
     this.historyObservations.delete(threadId);
     this.activeTurns.delete(threadId);
     const current: ThreadEntry = { load: { kind: 'unloaded' }, untouched: false,
-      instructions: instructions ?? entry?.instructions, model: model ?? entry?.model, reasoningEffort: reasoningEffort ?? entry?.reasoningEffort };
+      instructions: instructions ?? entry?.instructions, role: role ?? entry?.role ?? 'worker', model: model ?? entry?.model, reasoningEffort: reasoningEffort ?? entry?.reasoningEffort };
     this.threads.set(threadId, current);
     const epoch = this.epoch;
     const matches = () => epoch === this.epoch && this.threads.get(threadId) === current;
@@ -506,8 +520,8 @@ export class CodexAppServer implements CodexPort {
       && this.activeTurns.get(identity.threadId) === identity.turnId;
   }
 
-  async activity(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort): Promise<Activity> {
-    await this.resume(threadId, instructions, model, reasoningEffort);
+  async activity(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort, _taskId?: string, role?: ProjectRole, _cwd?: string): Promise<Activity> {
+    await this.resume(threadId, instructions, model, reasoningEffort, role);
     const epoch = this.epoch;
     const starting = this.startingTurns.get(threadId);
     if (starting && !this.activeTurns.has(threadId)) await starting;
@@ -548,8 +562,8 @@ export class CodexAppServer implements CodexPort {
     return 'idle';
   }
 
-  async inspect(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort): Promise<ExecutionSnapshot> {
-    await this.resume(threadId, instructions, model, reasoningEffort);
+  async inspect(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort, _taskId?: string, role?: ProjectRole, _cwd?: string): Promise<ExecutionSnapshot> {
+    await this.resume(threadId, instructions, model, reasoningEffort, role);
     const deadline = Date.now() + this.options.requestTimeoutMs;
     do {
       try { return await this.inspectSnapshot(threadId, true); }
@@ -653,7 +667,7 @@ export class CodexAppServer implements CodexPort {
     return { threadId, turnId: latest?.id ?? null, status, requests, outputs: [...this.outputs.values()].filter(output => output.threadId === threadId), seenInputIds: [...seenInputIds], error: latest?.error?.message ?? (status === 'failed' ? 'Codex thread system error' : null) };
   }
 
-  async startTurn(input: Parameters<CodexPort['startTurn']>[0]): Promise<string> {
+  async startTurn(input: Parameters<ExecutionPort['startTurn']>[0]): Promise<string> {
     this.historyObservations.delete(input.threadId);
     await this.resume(input.threadId);
     const entry = this.threads.get(input.threadId);
@@ -680,7 +694,7 @@ export class CodexAppServer implements CodexPort {
     }
   }
 
-  async steer(input: Parameters<CodexPort['steer']>[0]): Promise<void> {
+  async steer(input: Parameters<ExecutionPort['steer']>[0]): Promise<void> {
     this.historyObservations.delete(input.threadId);
     await this.resume(input.threadId);
     try {
@@ -714,7 +728,7 @@ export class CodexAppServer implements CodexPort {
     if (!await this.respond(live, { kind: 'result', value: result })) throw new UncertainOperationError('Codex question response has no native resolution acknowledgement');
   }
 
-  async respondApproval(input: Parameters<CodexPort['respondApproval']>[0]): Promise<'confirmed' | 'uncertain'> {
+  async respondApproval(input: Parameters<ExecutionPort['respondApproval']>[0]): Promise<'confirmed' | 'uncertain'> {
     this.historyObservations.delete(input.request.threadId);
     await this.ready();
     const live = this.liveRequest(input.request);
@@ -793,7 +807,7 @@ export class CodexAppServer implements CodexPort {
       developerInstructions: taskTitleInstructions, dynamicTools: [], ephemeral: true,
     }));
     if (thread.status.type !== 'idle' || thread.turns.length) throw new Error('Title summary did not start in an empty idle thread');
-    this.threads.set(thread.id, { load: { kind: 'ready' }, untouched: true, instructions: taskTitleInstructions, model: this.options.model, reasoningEffort: 'low' });
+    this.threads.set(thread.id, { load: { kind: 'ready' }, untouched: true, instructions: taskTitleInstructions, role: 'worker', model: this.options.model, reasoningEffort: 'low' });
     const completed = new Promise<z.infer<typeof completedTurnSchema>>((resolve, reject) => {
       this.ephemeralRuns.set(thread.id, { turnId: '', resolve, reject });
     });
@@ -811,16 +825,19 @@ export class CodexAppServer implements CodexPort {
     return taskTitleOutputSchema.parse(JSON.parse(answer.text)).title;
   }
 
-  setProjectHandler(handler: Parameters<NonNullable<CodexPort['setProjectHandler']>>[0]): void { this.projectHandler = handler; }
+  setProjectHandler(handler: Parameters<NonNullable<ExecutionPort['setProjectHandler']>>[0]): void { this.projectHandler = handler; }
 
   private async projectCall(rpcId: RpcId, payload: unknown, epoch: string): Promise<void> {
     const call = z.object({ threadId: z.string(), turnId: z.string(), callId: z.string(), tool: z.string(), namespace: z.string().nullish(), arguments: z.unknown() }).parse(payload);
     let result: { success: boolean; contentItems: { type: 'inputText'; text: string }[] };
     try {
-      if (call.namespace || !coordinatorProjectTools.some(definition => definition.name === call.tool)) throw new Error(`Unsupported dynamic tool ${call.tool}`);
-      if (!this.threads.has(call.threadId)) throw new Error('Project request belongs to an unknown thread');
+      const entry = this.threads.get(call.threadId);
+      const role: ProjectRole = entry?.role ?? 'worker';
+      const allowedTools = role === 'coordinator' ? coordinatorProjectTools : workerProjectTools;
+      if (call.namespace || !allowedTools.some(definition => definition.name === call.tool)) throw new Error(`Unsupported dynamic tool ${call.tool}`);
+      if (!entry) throw new Error('Project request belongs to an unknown thread');
       if (!this.projectHandler) throw new Error('Project coordination is unavailable');
-      const command = projectToolCallSchema.parse({ tool: call.tool, arguments: call.arguments });
+      const command = (role === 'coordinator' ? coordinatorToolCallSchema : workerToolCallSchema).parse({ tool: call.tool, arguments: call.arguments });
       const activity = await this.activity(call.threadId);
       if (epoch !== this.epoch || activity.kind !== 'running' || activity.turnId !== call.turnId || !this.isActiveTurn(activity)) throw new Error('Project request belongs to an inactive turn');
       const value = await this.projectHandler({ threadId: call.threadId, turnId: call.turnId, callId: call.callId, call: command, connectionEpoch: epoch });

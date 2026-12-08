@@ -621,9 +621,8 @@ async function main(): Promise<void> {
         env: agyEnv,
       });
       agyServers.push(agy2);
-      agy2.setSessionCwd(threadId, taskWorkspace);
 
-      const reconciled = await agy2.inspect(threadId, instructions, MODEL, EFFORT, taskId);
+      const reconciled = await agy2.inspect(threadId, instructions, MODEL, EFFORT, taskId, 'worker', taskWorkspace);
       assert.ok(
         reconciled.seenInputIds.includes('e2e-kill-turn-1'),
         `Reconciled seenInputIds missing e2e-kill-turn-1: ${JSON.stringify(reconciled.seenInputIds)}`,

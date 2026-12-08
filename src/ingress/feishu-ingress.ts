@@ -92,7 +92,7 @@ export class FeishuIngress {
       });
     } catch (error) {
       if (await this.groups.isUnavailable(task, error)) {
-        this.groups.retire(task);
+        await this.wakeup.retireGroup(task.id, task.chatId);
         return;
       }
       this.reportProblem(`history:${task.id}`, error);
@@ -111,7 +111,7 @@ export class FeishuIngress {
     }
     if (recovered > 0) {
       await this.wakeup.advance(task.id);
-    } else if (this.store.outbox.hasOutputs(task.id, ['pending', 'sending', 'uncertain'])) {
+    } else if (this.store.outbox.hasActionableOutputs(task.id)) {
       await this.wakeup.flush(task.id);
     }
   }

@@ -349,7 +349,7 @@ Project policy: ${config.instructions}`;
           return { accepted: true, reminder: current };
         }
         if (action.action === 'record') return this.recordAcknowledgement(member.projectId, callerId, action.requestId);
-        if (action.action === 'open_group') return this.perform(callerId, member, action);
+        if (action.action === 'open_group') return this.performOpenGroup(callerId, member, action);
         return old.value;
       }
       if (action.action === 'schedule_reminder' || action.action === 'cancel_reminder') {
@@ -381,10 +381,24 @@ Project policy: ${config.instructions}`;
         if (member.role !== 'coordinator') throw new Error('Only the coordinator can dispatch workers');
         return this.dispatchBusiness(callerId, member.projectId, action, fingerprint);
       }
-      this.store.projects.recordIntent(member.projectId, callerId, action.requestId, 'project_action', action.action, fingerprint);
-      const result = await this.perform(callerId, member, action);
-      this.store.projects.saveReceipt(member.projectId, callerId, action.requestId, fingerprint, result, 'project_action', action.action);
-      return result;
+      if (action.action === 'open_group') {
+        this.store.projects.recordIntent(member.projectId, callerId, action.requestId, 'project_action', action.action, fingerprint);
+        const result = await this.performOpenGroup(callerId, member, action);
+        this.store.projects.saveReceipt(member.projectId, callerId, action.requestId, fingerprint, result, 'project_action', action.action);
+        return result;
+      }
+      if (action.action === 'dispatch') {
+        const prepared = this.prepareDirectDispatch(callerId, member, action);
+        this.store.projects.recordIntent(member.projectId, callerId, action.requestId, 'project_action', action.action, fingerprint);
+        const result = this.commitDirectDispatch(callerId, member.projectId, action, prepared);
+        this.store.projects.saveReceipt(member.projectId, callerId, action.requestId, fingerprint, result, 'project_action', action.action);
+        return result;
+      }
+      return this.store.transaction(() => {
+        const result = this.performLocal(callerId, member, action);
+        this.store.projects.saveReceipt(member.projectId, callerId, action.requestId, fingerprint, result, 'project_action', action.action);
+        return result;
+      });
     };
     return action.action === 'open_group'
       ? this.taskActionLanes.run(JSON.stringify([member.projectId, callerId, action.requestId]), perform)
@@ -566,11 +580,101 @@ Project policy: ${config.instructions}`;
     return messages;
   }
 
-  private async perform(
+  private async performOpenGroup(
     callerId: string,
     member: { projectId: string; role: 'coordinator' | 'worker' },
-    action: Exclude<ProjectAction, { action: 'status' | 'schedule_reminder' | 'cancel_reminder' | 'set_business_task_lifecycle' }>,
-  ): Promise<unknown> {
+    action: Extract<ProjectAction, { action: 'open_group' }>,
+  ): Promise<{ taskId: string; chatId: string }> {
+    const state = this.store.projects.project(member.projectId);
+    if (!state) throw new Error('Project unavailable');
+    const targetTaskId = action.taskId ?? callerId;
+    if (member.role === 'worker' && targetTaskId !== callerId) throw new Error('Workers can only open their own group');
+    const target = this.store.actors.membership(targetTaskId);
+    if (!target || target.projectId !== state.id || target.role === 'coordinator') throw new Error('Target is not a worker in this project');
+    const chatId = await this.host.openGroup(targetTaskId);
+    return { taskId: targetTaskId, chatId };
+  }
+
+  private prepareDirectDispatch(
+    callerId: string,
+    member: { projectId: string; role: 'coordinator' | 'worker' },
+    action: Extract<CoordinatorAction, { action: 'dispatch' }>,
+  ): { kind: 'existing'; taskId: string } | { kind: 'create'; sourceId: string; execution: ExecutionProfile; predecessor?: TaskCompletionLedger } {
+    if (member.role !== 'coordinator') throw new Error('Only the coordinator can dispatch workers');
+    const state = this.store.projects.project(member.projectId);
+    if (!state) throw new Error('Project unavailable');
+    if (action.issueId && !state.issues.some(issue => issue.id === action.issueId)) throw new Error('Issue is not owned by this project');
+    const config = this.config(callerId);
+    if (!config) throw new Error('Project configuration unavailable');
+    let predecessor: TaskCompletionLedger | undefined;
+    if (action.predecessorTaskId) {
+      const previous = this.store.actors.membership(action.predecessorTaskId);
+      predecessor = this.store.actors.readCompletion(action.predecessorTaskId);
+      if (!previous || previous.projectId !== state.id || predecessor.lifecycle.kind !== 'completed') {
+        throw new Error('Predecessor must be a completed task in this project');
+      }
+    }
+    const existingMember = action.issueId ? state.members.find(candidate => candidate.issueId === action.issueId && candidate.role === 'worker') : undefined;
+    if (existingMember) {
+      const original = this.store.actors.task(existingMember.taskId).workerExecution;
+      if (!original || !sameExecutionProfile(original.profile, action.execution)) throw new Error('An existing Worker execution identity cannot change');
+      return { kind: 'existing', taskId: existingMember.taskId };
+    }
+    const sourceId = `project:${member.projectId}:dispatch:${callerId}:${action.requestId}`;
+    const existing = this.store.actors.taskForSource(sourceId);
+    if (existing) {
+      const saved = state.members.find(item => item.taskId === existing.id);
+      if (existing.source.kind !== 'dispatch' || existing.source.prompt !== action.prompt || saved?.role !== action.role || saved.issueId !== action.issueId
+        || !existing.workerExecution || !sameExecutionProfile(existing.workerExecution.profile, action.execution)) {
+        throw new Error('Dispatch conflicts with an accepted task');
+      }
+      return { kind: 'existing', taskId: existing.id };
+    }
+    const execution = this.workerExecutionProfile(action.execution);
+    return { kind: 'create', sourceId, execution, ...(predecessor ? { predecessor } : {}) };
+  }
+
+  private commitDirectDispatch(
+    callerId: string,
+    projectId: string,
+    action: Extract<CoordinatorAction, { action: 'dispatch' }>,
+    prepared: ReturnType<ProjectCommandService['prepareDirectDispatch']>,
+  ): { taskId: string } {
+    if (prepared.kind === 'existing') return { taskId: prepared.taskId };
+    const workerId = randomUUID();
+    const now = Date.now();
+    this.store.transaction(() => {
+      const task = this.store.actors.createWorker({
+        id: workerId,
+        projectId,
+        sourceId: prepared.sourceId,
+        prompt: action.prompt,
+        dispatchedAt: now,
+        dispatchRequestId: action.requestId,
+        dispatchedByActorId: callerId,
+        contextDirectory: join(this.settings.dataDir, 'tasks', workerId),
+        skillPath: this.settings.engineering?.skillPath ?? null,
+        execution: prepared.execution,
+        issueId: action.issueId ?? null,
+        businessTaskId: null,
+        predecessorActorId: prepared.predecessor?.taskId ?? null,
+        createdAt: now,
+      });
+      this.enqueue(
+        task.id,
+        'initial',
+        action.prompt + (prepared.predecessor ? `\nCompleted predecessor ${prepared.predecessor.taskId}: ${JSON.stringify(prepared.predecessor.lifecycle)}.` : ''),
+        { kind: 'agent', projectId, taskId: callerId, eventId: action.requestId, category: 'delegation' },
+      );
+    });
+    return { taskId: workerId };
+  }
+
+  private performLocal(
+    callerId: string,
+    member: { projectId: string; role: 'coordinator' | 'worker' },
+    action: Extract<ProjectAction, { action: 'complete_task' | 'record' }>,
+  ): unknown {
     const state = this.store.projects.project(member.projectId);
     if (!state) throw new Error('Project unavailable');
     switch (action.action) {
@@ -591,72 +695,6 @@ Project policy: ${config.instructions}`;
             .filter(input => isContinuationProvenance(input.provenance))
             .map(item => item.id),
         });
-      }
-      case 'dispatch': {
-        if (member.role !== 'coordinator') throw new Error('Only the coordinator can dispatch workers');
-        if (action.issueId && !state.issues.some(issue => issue.id === action.issueId)) throw new Error('Issue is not owned by this project');
-        const config = this.config(callerId);
-        if (!config) throw new Error('Project configuration unavailable');
-        let predecessor: TaskCompletionLedger | undefined;
-        if (action.predecessorTaskId) {
-          const previous = this.store.actors.membership(action.predecessorTaskId);
-          predecessor = this.store.actors.readCompletion(action.predecessorTaskId);
-          if (!previous || previous.projectId !== state.id || predecessor.lifecycle.kind !== 'completed') {
-            throw new Error('Predecessor must be a completed task in this project');
-          }
-        }
-        const existingMember = action.issueId ? state.members.find(candidate => candidate.issueId === action.issueId && candidate.role === 'worker') : undefined;
-        if (existingMember) {
-          const original = this.store.actors.task(existingMember.taskId).workerExecution;
-          if (!original || !sameExecutionProfile(original.profile, action.execution)) throw new Error('An existing Worker execution identity cannot change');
-          return { taskId: existingMember.taskId };
-        }
-        const sourceId = `project:${member.projectId}:dispatch:${callerId}:${action.requestId}`;
-        const existing = this.store.actors.taskForSource(sourceId);
-        if (existing) {
-          const saved = state.members.find(item => item.taskId === existing.id);
-          if (existing.source.kind !== 'dispatch' || existing.source.prompt !== action.prompt || saved?.role !== action.role || saved.issueId !== action.issueId
-            || !existing.workerExecution || !sameExecutionProfile(existing.workerExecution.profile, action.execution)) {
-            throw new Error('Dispatch conflicts with an accepted task');
-          }
-          return { taskId: existing.id };
-        }
-        const execution = this.workerExecutionProfile(action.execution);
-        const workerId = randomUUID();
-        const now = Date.now();
-        this.store.transaction(() => {
-          const task = this.store.actors.createWorker({
-            id: workerId,
-            projectId: state.id,
-            sourceId,
-            prompt: action.prompt,
-            dispatchedAt: now,
-            dispatchRequestId: action.requestId,
-            dispatchedByActorId: callerId,
-            contextDirectory: join(this.settings.dataDir, 'tasks', workerId),
-            skillPath: this.settings.engineering?.skillPath ?? null,
-            execution,
-            issueId: action.issueId ?? null,
-            businessTaskId: null,
-            predecessorActorId: predecessor?.taskId ?? null,
-            createdAt: now,
-          });
-          this.enqueue(
-            task.id,
-            'initial',
-            action.prompt + (predecessor ? `\nCompleted predecessor ${predecessor.taskId}: ${JSON.stringify(predecessor.lifecycle)}.` : ''),
-            { kind: 'agent', projectId: state.id, taskId: callerId, eventId: action.requestId, category: 'delegation' },
-          );
-        });
-        return { taskId: workerId };
-      }
-      case 'open_group': {
-        const targetTaskId = action.taskId ?? callerId;
-        if (member.role === 'worker' && targetTaskId !== callerId) throw new Error('Workers can only open their own group');
-        const target = this.store.actors.membership(targetTaskId);
-        if (!target || target.projectId !== state.id || target.role === 'coordinator') throw new Error('Target is not a worker in this project');
-        const chatId = await this.host.openGroup(targetTaskId);
-        return { taskId: targetTaskId, chatId };
       }
       case 'record': {
         this.store.projects.record(state.id, {
@@ -681,7 +719,8 @@ Project policy: ${config.instructions}`;
     const completedTurns = this.store.actors.coordinatorTurnCount(task.id);
     if (completedTurns < this.coordinatorTurnLimit) return false;
     const archivedThreadId = task.threadId;
-    const archivedThreadBackend = (task.threadBackend ?? 'codex') as 'codex' | 'agy';
+    if (!task.threadBackend) throw new Error(`Thread ${archivedThreadId} on task ${task.id} is missing persisted threadBackend`);
+    const archivedThreadBackend = task.threadBackend as 'codex' | 'agy';
     this.store.actors.rotateCoordinatorSession(task.id, archivedThreadId, archivedThreadBackend);
     task.threadId = null;
     task.threadBackend = null;

@@ -18,6 +18,50 @@ export interface ExecutionCapabilities {
   readonly ownsCanonicalHistory: boolean;
 }
 
+export const defaultCapabilitiesByBackend: Readonly<Record<ExecutionBackend, ExecutionCapabilities>> = {
+  codex: {
+    backend: 'codex',
+    supportsMidTurnSteer: true,
+    supportsNativeApprovals: true,
+    supportsNativeQuestions: true,
+    supportsStatelessTitle: true,
+    ownsCanonicalHistory: true,
+  },
+  agy: {
+    backend: 'agy',
+    supportsMidTurnSteer: false,
+    supportsNativeApprovals: true,
+    supportsNativeQuestions: true,
+    supportsStatelessTitle: true,
+    ownsCanonicalHistory: false,
+  },
+};
+
+export function isSupportedExecutionBackend(value: string | undefined | null): value is ExecutionBackend {
+  return value !== undefined && value !== null && (supportedExecutionBackends as readonly string[]).includes(value);
+}
+
+export function defaultExecutionCapabilities(backend: ExecutionBackend): ExecutionCapabilities {
+  return defaultCapabilitiesByBackend[backend];
+}
+
+export const daemonSettingsSchema = z.object({
+  command: z.array(z.string().min(1)).min(1).optional(),
+  executable: z.string().min(1).optional(),
+  socketPath: z.string().min(1).optional(),
+});
+
+export function normalizeDaemonSettings(input: z.infer<typeof daemonSettingsSchema>) {
+  const { command, ...settings } = daemonSettingsSchema.parse(input);
+  const executable = settings.executable ?? command?.[0] ?? 'codex';
+  if (command && settings.executable && command[0] !== settings.executable) throw new Error('execution.backends.codex.command and executable disagree.');
+  if (command && command.length > 2) {
+    throw new Error('execution.backends.codex.command cannot contain model overrides; configure role execution profiles instead.');
+  }
+  return { executable, socketPath: settings.socketPath };
+}
+export type DaemonSettings = ReturnType<typeof normalizeDaemonSettings>;
+
 export const executionProfileSchema = z.strictObject({
   backend: z.string().trim().min(1),
   model: z.string().trim().min(1),

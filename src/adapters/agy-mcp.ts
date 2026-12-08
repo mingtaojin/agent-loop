@@ -172,7 +172,7 @@ export class AgyMcpBridge {
     this.bindings.set(token, {
       threadId: binding.threadId ?? null,
       taskId: binding.taskId ?? null,
-      role: binding.role ?? 'coordinator',
+      role: binding.role ?? 'worker',
       connectionEpoch: binding.connectionEpoch,
     });
     return {

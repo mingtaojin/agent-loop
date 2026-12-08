@@ -1,6 +1,7 @@
 export interface ActorWakeup {
   advance(actorId: string): Promise<void>;
   flush(actorId: string): Promise<void>;
+  retireGroup(actorId: string, chatId: string): Promise<void>;
 }
 
 export interface RuntimeLifecycle {

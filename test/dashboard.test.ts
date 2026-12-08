@@ -18,7 +18,8 @@ import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { configSchema } from '../src/config.js';
 import { CodexAppServer } from './helpers/codex.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
-import { executionEventSchema, executionEvent } from '../src/execution-events.js';
+import { executionEventSchema } from '../src/execution-events.js';
+import { codexExecutionEvent } from '../src/adapters/codex-events.js';
 import { FeishuFake, GitHubFake } from './fakes.js';
 
 test('dashboard projects configured project coordinator and worker actors cleanly', async t => {
@@ -153,10 +154,10 @@ test('real adapter through transient feed to SSE streams partial text, tools and
 });
 
 test('debug event projection excludes untrusted protocol configuration and private reasoning', () => {
-  assert.equal(executionEvent('thread/started', { thread: { developerInstructions: 'secret' } }), null);
-  assert.equal(executionEvent('item/reasoning/textDelta', { threadId: 't', turnId: 'u', delta: 'private' }), null);
-  assert.equal(executionEvent('item/agentMessage/delta', { threadId: 't', turnId: 'u', delta: 42 }), null);
-  const value = executionEvent('error', { threadId: 't', turnId: 'u', willRetry: false, error: { message: 'capacity', sensitiveField: 'secret' }, secret: 'not exported' });
+  assert.equal(codexExecutionEvent('thread/started', { thread: { developerInstructions: 'secret' } }), null);
+  assert.equal(codexExecutionEvent('item/reasoning/textDelta', { threadId: 't', turnId: 'u', delta: 'private' }), null);
+  assert.equal(codexExecutionEvent('item/agentMessage/delta', { threadId: 't', turnId: 'u', delta: 42 }), null);
+  const value = codexExecutionEvent('error', { threadId: 't', turnId: 'u', willRetry: false, error: { message: 'capacity', sensitiveField: 'secret' }, secret: 'not exported' });
   assert.ok(value); assert.equal(value.kind, 'error');
   assert.doesNotMatch(JSON.stringify(value), /secret/);
   assert.equal(configSchema.parse({ execution: testExecution, feishu: { userOpenId: 'owner' } }).dashboard.port, 8787);

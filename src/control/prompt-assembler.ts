@@ -28,7 +28,6 @@ export class PromptAssembler {
   resolveDefaultBackend(): ExecutionBackend {
     const configured = this.config.execution.coordinator.backend as ExecutionBackend;
     if (this.executionRouter.hasBackend(configured)) return configured;
-    if (this.executionRouter.hasBackend('codex')) return 'codex';
     const first = supportedExecutionBackends.find(backend => this.executionRouter.hasBackend(backend));
     if (!first) throw new Error('No execution backends are registered');
     return first;
@@ -52,14 +51,13 @@ export class PromptAssembler {
   resolveThreadBackend(threadId: string): ExecutionBackend {
     const resolved = this.store.actors.resolveThreadBackend(threadId);
     if (resolved) return resolved;
-    if (this.executionRouter.hasBackend('codex')) return 'codex';
-    const first = supportedExecutionBackends.find(backend => this.executionRouter.hasBackend(backend));
-    if (!first) throw new Error('No execution backends are registered');
-    return first;
+    return this.resolveDefaultBackend();
   }
 
   threadBackend(task: Task): ExecutionBackend {
-    return (task.threadBackend ?? (task.threadId ? 'codex' : this.executionProfile(task).backend)) as ExecutionBackend;
+    if (task.threadBackend) return task.threadBackend as ExecutionBackend;
+    if (!task.threadId) return this.executionProfile(task).backend as ExecutionBackend;
+    throw new Error(`Thread ${task.threadId} on task ${task.id} is missing persisted threadBackend`);
   }
 
   executionProfile(task: Task): ExecutionProfile {
@@ -83,7 +81,7 @@ export class PromptAssembler {
 
   assertThreadBackendMatches(task: Task, profile: ExecutionProfile): void {
     if (!task.threadId) return;
-    const bound = task.threadBackend ?? 'codex';
+    const bound = this.threadBackend(task);
     if (bound !== profile.backend) {
       throw new ExecutionBackendMismatchError(task.id, task.threadId, bound, profile.backend);
     }
@@ -115,10 +113,9 @@ export class PromptAssembler {
   async instructions(task: Task): Promise<string> {
     const membership = this.requireMember(task);
     const rolePrompt = await this.rolePrompt(membership.role);
-    const backend = this.executionProfile(task).backend;
-    const backendNote = backend === 'agy'
-      ? '\nThe orchestrator provides project_action, send_agent_message, and send_group_message directly as MCP tools; invoke them directly rather than shell fallback scripts. Do not create background daemon schedules that outlive the current turn.'
-      : '';
+    const backend = this.executionProfile(task).backend as ExecutionBackend;
+    const guidance = this.executionRouter.promptGuidanceFor(backend);
+    const backendNote = guidance ? `\n${guidance}` : '';
     const delegation = membership.role === 'worker' && task.source.kind === 'dispatch' ? task.source.prompt : null;
     const prompt = rolePrompt + (delegation ? `\nDelegation from your project coordinator:\n${delegation}` : '')
       + this.projects.instructions(task.id) + backendNote;
@@ -132,9 +129,8 @@ export class PromptAssembler {
     const hasTitleBackend = supportedExecutionBackends.some(backend =>
       this.executionRouter.hasBackend(backend) && typeof this.executionRouter.backendFor(backend).summarizeTitle === 'function');
     const titleBackend = this.resolveTitleBackend();
-    const titleTimeoutMs = titleBackend === 'agy'
-      ? this.config.execution.backends.agy.titleTimeoutMs
-      : this.config.execution.backends.codex.titleTimeoutMs;
+    const titleTimeoutMs = this.executionRouter.titleTimeoutMsFor(titleBackend)
+      ?? this.config.execution.backends[titleBackend].titleTimeoutMs;
     if (!text || fitsTaskTitle(text) || !hasTitleBackend) return fallback;
     try {
       await mkdir(task.contextDirectory, { recursive: true, mode: 0o700 });
