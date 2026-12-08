@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { CodexAppServer } from '../src/adapters/codex.js';
 import { configSchema } from '../src/config.js';
-import { manualTaskTitle, normalizeManualTaskText } from '../src/domain.js';
 import { fitsTaskTitle, parseTaskTitle } from '../src/task-title.js';
 
 const samples = [
@@ -19,8 +18,8 @@ const server = new CodexAppServer({ ...codex, ...(process.env.AGENT_LOOP_TITLE_M
 const cwd = await mkdtemp(join(tmpdir(), 'agent-title-verify-'));
 try {
   for (const [index, sample] of samples.entries()) {
-    const text = normalizeManualTaskText(sample);
-    const before = manualTaskTitle({ text: sample, maxLength: 100 }).slice(0, 80);
+    const text = sample.trim();
+    const before = sample.replace(/\s+/g, ' ').trim().slice(0, 80);
     const started = Date.now();
     let raw: string | null = null, error: string | null = null;
     try { raw = await server.summarizeTitle({ taskId: `verify-${index}`, cwd, text, signal: AbortSignal.timeout(codex.titleTimeoutMs) }); }

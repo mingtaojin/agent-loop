@@ -32,7 +32,6 @@ import {
   type ExecutionProfile,
 } from '../src/execution.js';
 import type { ExecutionEvent, ExecutionHistory } from '../src/execution-events.js';
-import { FeishuProgressPublisher } from '../src/feishu-progress.js';
 import { LiveExecution } from '../src/live-execution.js';
 import { AgentLoop } from '../src/loop.js';
 import type {
@@ -40,9 +39,7 @@ import type {
   ExecutionPort,
   FeishuCardDelivery,
   FeishuPort,
-  FeishuProgressPort,
   ProjectRequest,
-  WorkspacePort,
 } from '../src/ports.js';
 import { projectActionSchema } from '../src/project.js';
 import { Store } from '../src/store.js';
@@ -415,13 +412,7 @@ class ContractCodexBackend extends CodexFake {
 
 class CardFeishuFake implements FeishuPort {
   private readonly base = new FeishuFake();
-  readonly progressTransport = new FakeProgressTransport();
-  readonly progress: FeishuProgressPort | undefined;
   cardCounter = 0;
-
-  constructor(enableProgress = false) {
-    if (enableProgress) this.progress = this.progressTransport;
-  }
 
   get approvals() { return this.base.approvals; }
   get sent() { return this.base.sent; }
@@ -448,54 +439,6 @@ class CardFeishuFake implements FeishuPort {
       uuid: `uuid-card-${seq}`,
     };
   }
-}
-
-class FakeProgressTransport implements FeishuProgressPort {
-  readonly cards = new Map<string, { content: string; streaming: boolean; sequence: number }>();
-  readonly sentMessages: { chatId: string; cardId: string; messageId: string; uuid: string }[] = [];
-  readonly updates: { cardId: string; content: string; sequence: number }[] = [];
-
-  async createProgressCard(input: { content: string; dashboardUrl?: string }): Promise<string> {
-    const cardId = `progress-card-${this.cards.size + 1}`;
-    this.cards.set(cardId, { content: input.content, streaming: true, sequence: 0 });
-    return cardId;
-  }
-
-  async sendProgressCard(input: { chatId: string; cardId: string; uuid: string }): Promise<string> {
-    const messageId = `progress-msg-${this.sentMessages.length + 1}`;
-    this.sentMessages.push({ ...input, messageId });
-    return messageId;
-  }
-
-  async findProgressMessage(input: { chatId: string; cardId: string; since: number }): Promise<string | null> {
-    return this.sentMessages.find(m => m.chatId === input.chatId && m.cardId === input.cardId)?.messageId ?? null;
-  }
-
-  async updateProgressContent(input: { cardId: string; content: string; sequence: number; uuid: string }): Promise<void> {
-    const card = this.cards.get(input.cardId);
-    assert.ok(card);
-    card.content = input.content;
-    card.sequence = input.sequence;
-    this.updates.push({ cardId: input.cardId, content: input.content, sequence: input.sequence });
-  }
-
-  async setProgressStreaming(input: { cardId: string; enabled: boolean; sequence: number; uuid: string }): Promise<void> {
-    const card = this.cards.get(input.cardId);
-    assert.ok(card);
-    card.streaming = input.enabled;
-    card.sequence = input.sequence;
-  }
-}
-
-function makeWorkspace(root: string): WorkspacePort {
-  return {
-    async ensure(input) {
-      return input.kind === 'project-directory' ? input.directory : input.workspace ?? root;
-    },
-    async head() {
-      return 'head-sha';
-    },
-  };
 }
 
 async function waitFor(check: () => boolean, timeoutMs = 2000): Promise<void> {
@@ -541,7 +484,6 @@ async function setupSingleBackendFixture(t: TestContext, backend: ExecutionBacke
   const ports = {
     github: new GitHubFake(),
     feishu,
-    workspace: makeWorkspace(root),
     codex,
     agy,
   };
@@ -968,7 +910,7 @@ test('contract: disconnect/restart state reconciliation & backend fault isolatio
     { transportFactory: agyHarness.transportFactory, titleRunner: stubTitleRunner },
   );
   const feishu = new CardFeishuFake();
-  const ports = { github: new GitHubFake(), feishu, workspace: makeWorkspace(root), codex, agy };
+  const ports = { github: new GitHubFake(), feishu, codex, agy };
   let loop = new AgentLoop(config, ports, new Store(root));
   t.after(async () => {
     await loop.close();
@@ -1111,7 +1053,6 @@ test('cross-backend mismatch rejects observing a codex-bound thread under agy co
   const loop = new AgentLoop(config, {
     github: new GitHubFake(),
     feishu: new CardFeishuFake(),
-    workspace: makeWorkspace(root),
     codex,
     agy,
   }, new Store(root));
@@ -1254,7 +1195,7 @@ test('AgyAppServer and CodexAppServer inherit full host and .env credentials wit
   }
 });
 
-test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, and legacy codex worker in one AgentLoop with offline-safe dashboard and Feishu progress cards', async t => {
+test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, and legacy codex worker in one AgentLoop with offline-safe dashboard', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'agent-heterogeneous-')));
   const config = configSchema.parse({
     dataDir: root,
@@ -1262,7 +1203,7 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
       coordinator: agyCoordinatorProfile,
       worker: [agyWorkerProfile, codexWorkerProfile],
     },
-    feishu: { userOpenId: 'owner', progress: { enabled: true, intervalMs: 1000 } },
+    feishu: { userOpenId: 'owner' },
     projects: [{ id: 'app', name: 'App', directory: root, repositories: [] }],
   });
 
@@ -1272,10 +1213,9 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
     { anchorCwd: root, requestTimeoutMs: 500, promptAckDelayMs: 5, permissionMode: 'default' },
     { transportFactory: agyHarness.transportFactory, titleRunner: stubTitleRunner },
   );
-  const feishu = new CardFeishuFake(true);
-  const workspace = makeWorkspace(root);
+  const feishu = new CardFeishuFake();
 
-  let loop = new AgentLoop(config, { github: new GitHubFake(), feishu, workspace, codex, agy: agy1 }, new Store(root));
+  let loop = new AgentLoop(config, { github: new GitHubFake(), feishu, codex, agy: agy1 }, new Store(root));
   t.after(async () => {
     await loop.close();
     await rm(root, { recursive: true, force: true });
@@ -1316,7 +1256,7 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
     { anchorCwd: root, requestTimeoutMs: 500, promptAckDelayMs: 5, permissionMode: 'default' },
     { transportFactory: agyHarness.transportFactory, titleRunner: stubTitleRunner },
   );
-  loop = new AgentLoop(config, { github: new GitHubFake(), feishu, workspace, codex, agy: agy2 }, new Store(root));
+  loop = new AgentLoop(config, { github: new GitHubFake(), feishu, codex, agy: agy2 }, new Store(root));
   await loop.recover();
 
   const restoredLegacy = loop.store.task(legacyWorkerId);
@@ -1331,14 +1271,6 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
     execution: agyWorkerProfile,
   })).taskId;
   await loop.projectAction(coordId, { action: 'open_group', requestId: 'open-agy-worker', taskId: agyWorkerId });
-
-  const progressPublisher = new FeishuProgressPublisher({
-    store: loop.store,
-    execution: loop.execution,
-    transport: feishu.progressTransport,
-  });
-  t.after(() => progressPublisher.close());
-  await progressPublisher.poll();
 
   await loop.projectCall(coordId, {
     tool: 'send_agent_message',
@@ -1423,15 +1355,6 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
   });
   await loop.tick();
 
-  for (let i = 0; i < 6; i++) {
-    await progressPublisher.poll();
-  }
-  const agyChatId = loop.store.task(agyWorkerId).chatId;
-  const codexChatId = loop.store.task(legacyWorkerId).chatId;
-  assert.ok(agyChatId && codexChatId);
-  assert.ok(feishu.progressTransport.sentMessages.some(m => m.chatId === agyChatId), 'agy worker must receive a Feishu progress card');
-  assert.ok(feishu.progressTransport.sentMessages.some(m => m.chatId === codexChatId), 'codex worker must receive a Feishu progress card');
-
   let forbiddenHistoryCalls = 0;
   const offlineHistoryPort: ExecutionHistoryPort = {
     async readHistory() {
@@ -1486,7 +1409,6 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
   const loop = new AgentLoop(config, {
     github: new GitHubFake(),
     feishu,
-    workspace: makeWorkspace(root),
     codex,
     agy,
   }, new Store(root));

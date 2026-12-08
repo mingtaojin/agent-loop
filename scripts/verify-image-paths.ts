@@ -1,6 +1,5 @@
 import { testExecution } from '../test/test-config.js';
-import { recoverSavedIntake, openDirectGroup } from '../test/saved-intake.js';
-import { tickWithCoordinator } from '../test/coordinated-runtime.js';
+import { dispatchWorker, testProject } from '../test/coordinated-runtime.js';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
@@ -13,7 +12,6 @@ import { CodexAppServer } from '../src/adapters/codex.js';
 import { configSchema } from '../src/config.js';
 import type { IncomingMessage } from '../src/domain.js';
 import { AgentLoop } from '../src/loop.js';
-import { WorkspaceProvider } from '../src/workspace.js';
 import { FeishuFake, GitHubFake } from '../test/fakes.js';
 
 const root = await realpath(await mkdtemp('/tmp/agent-loop-image-paths-'));
@@ -24,11 +22,11 @@ await mkdir(project);
 const config = configSchema.parse({ execution: { ...testExecution, backends: { codex: {
   executable: 'codex', sandbox: 'read-only', approvalPolicy: 'never', requestTimeoutMs: 60_000,
 } } }, dataDir: join(root, 'data'), feishu: { userOpenId: 'fixture-owner' },
-  repositories: [{ name: 'fixture/images', path: project, baseBranch: 'main', workspace: { kind: 'project-directory', path: project } }],
+  projects: [testProject(project)],
 });
 const server = new CodexAppServer({ ...config.execution.backends.codex, env: process.env }, observedCodexConnection({ recordPath: protocolPath }).connector);
 const feishu = new FeishuFake();
-const loop = new AgentLoop(config, { codex: server, feishu, github: new GitHubFake(), workspace: new WorkspaceProvider(config.dataDir) });
+const loop = new AgentLoop(config, { codex: server, feishu, github: new GitHubFake() });
 const evidence: Record<string, unknown> = {
   root, protocolPath, startedAt: new Date().toISOString(),
   scope: 'Real Codex App Server through AgentLoop, SQLite and WorkspaceProvider. Synthetic PNGs. Feishu and GitHub are local fakes.',
@@ -75,17 +73,17 @@ const recordSchema = z.object({ direction: z.enum(['request', 'event']), method:
 const inputSchema = z.object({ threadId: z.string(), input: z.array(z.object({ type: z.literal('text'), text: z.string() })) });
 const refSchema = z.object({ messageId: z.string(), name: z.string(), path: z.string() });
 try {
-  await recoverSavedIntake(loop, message('image-start',
-    'Use fixture/images as the engineering directory. This is an isolated read-only image-input test. '
-    + 'Use your image viewing tool to inspect both saved PNG files referenced in this message. '
+  const initial = await dispatchWorker(loop,
+    'This is an isolated read-only image-input test. Wait for the image message, then inspect both saved PNG files.',
+    { requestId: 'image-start', openGroup: true });
+  await settled(initial.id);
+  assert.ok(initial.chatId);
+  await loop.receive(message('image-start',
+    'Use your image viewing tool to inspect both saved PNG files referenced in this message. '
     + 'Do not guess colors from filenames. In the final answer return FIRST_COLOR and SECOND_COLOR with the observed colors. '
-    + 'Do not change files, delegate, contact external services, or read unrelated paths.', ['red-small', 'blue-large']));
-  await tickWithCoordinator(loop);
-  for (const saved of loop.tasks()) if (loop.projects.ledger.membership(saved.id)?.role === 'worker') await openDirectGroup(loop, saved.id);
-  const initial = loop.tasks().find(task => !task.sourceId.startsWith('project:')); assert.ok(initial);
+    + 'Do not change files, delegate, contact external services, or read unrelated paths.', ['red-small', 'blue-large'], initial.chatId));
   const first = await settled(initial.id);
   assert.ok(first.threadId && first.chatId);
-  assert.equal(first.resources[0]?.workspace, project);
   const snapshot = await server.inspect(first.threadId);
   const firstAnswer = snapshot.outputs.filter(item => item.phase === 'final').map(item => item.text).join('\n');
   assert.match(firstAnswer, /FIRST_COLOR\s*[:=]\s*red/i);

@@ -1,109 +1,48 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
-import { criteriaSchema, epochMillisecondsSchema, matchSource, sourceSchema, sourceCommentSchema, type Source, type SourceComment } from './domain.js';
-import { businessTaskIdSchema, businessSourceSelectorSchema, businessLifecycleChangeSchema } from './business-task.js';
-import { executionProfileSchema } from './execution.js';
+import { collectionRepositorySchema, matchSource, sourceSchema, sourceCommentSchema, type Source, type SourceComment } from './domain.js';
+import { idSchema, projectRoleSchema, recordRequestSchema, recordScopeSchema, textSchema, versionSchema } from './tools.js';
 import type { Store } from './store.js';
+
 export { reasoningEffortSchema } from './execution.js';
 export type { ReasoningEffort } from './execution.js';
+export {
+  agentMessageSchema,
+  coordinatorActionSchema,
+  coordinatorToolCallSchema,
+  groupMessageSchema,
+  projectActionSchema,
+  projectRoleSchema,
+  projectToolCallSchema,
+  recordScopeSchema,
+  workerActionSchema,
+  workerToolCallSchema,
+  type AgentMessageArgs,
+  type CoordinatorAction,
+  type GroupMessageArgs,
+  type ProjectAction,
+  type ProjectRole,
+  type ProjectToolCall,
+  type RecordScope,
+  type WorkerAction,
+} from './tools.js';
 
-const idSchema = z.string().min(1).max(512)
-  .refine(value => value.trim().length > 0 && !/[\u0000-\u001f\u007f]/u.test(value), 'Invalid identifier');
-const textSchema = z.string().max(131_072).refine(value => value.trim().length > 0, 'Text must not be blank');
-const versionSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const repositoryNameSchema = z.string().max(512).regex(/^[\w.-]+\/[\w.-]+$/);
-const projectRepositorySchema = z.strictObject({
-  name: repositoryNameSchema,
-  labelsAny: z.array(idSchema).max(1_000).default([]),
-  assigneesAny: z.array(idSchema).max(1_000).default([]),
-  criteria: criteriaSchema.optional(),
-}).refine(value => value.labelsAny.length + value.assigneesAny.length > 0 || value.criteria !== undefined, 'An intake selector is required');
-export const projectConfigSchema = z.strictObject({
-  id: idSchema, name: z.string().trim().min(1).max(512), directory: z.string().min(1).max(4_096)
-    .refine(value => value.trim().length > 0 && !value.includes('\0'), 'Invalid project directory'),
-  repositories: z.array(projectRepositorySchema).max(1_000),
-  instructions: z.string().max(131_072).default(''),
-}).refine(value => new Set(value.repositories.map(repository => repository.name.toLowerCase())).size === value.repositories.length,
-  'Duplicate project repository');
-export type ProjectConfig = z.infer<typeof projectConfigSchema>;
-export const projectConfigInputSchema = projectConfigSchema.safeExtend({
-  supervisionIntervalMs: z.number().int().positive().max(2_147_483_647).optional(),
-}).transform(({ supervisionIntervalMs: _retired, ...config }) => config);
 
-export const recordScopeSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('project') }),
-  z.strictObject({ kind: z.literal('task'), taskId: idSchema }),
-  z.strictObject({ kind: z.literal('coordinator') }),
-]);
-export type RecordScope = z.infer<typeof recordScopeSchema>;
-const workerRecordScopeSchema = z.strictObject({ kind: z.literal('task'), taskId: idSchema });
-const recordRequestSchema = z.strictObject({ requestId: idSchema, key: idSchema, text: textSchema, expectedVersion: versionSchema,
-  scope: recordScopeSchema.optional() });
-const statusSectionSchema = z.enum(['overview', 'issues', 'comments', 'records', 'tasks', 'intakes', 'closeout', 'messages', 'business_tasks']);
-const sharedActionSchemas = [
-  z.strictObject({ action: z.literal('status'), section: statusSectionSchema.optional(),
-    offset: versionSchema.optional(), limit: z.number().int().min(1).max(100).optional() }),
-  z.strictObject({ action: z.literal('schedule_reminder'), requestId: idSchema, dueAt: epochMillisecondsSchema, text: textSchema }),
-  z.strictObject({ action: z.literal('cancel_reminder'), requestId: idSchema, reminderId: idSchema }),
-] as const;
-export const workerActionSchema = z.discriminatedUnion('action', [
-  ...sharedActionSchemas,
-  z.strictObject({ action: z.literal('open_group'), requestId: idSchema, taskId: idSchema.optional() }),
-  z.strictObject({ action: z.literal('record'), requestId: idSchema, key: idSchema, text: textSchema, expectedVersion: versionSchema,
-    scope: workerRecordScopeSchema.optional() }),
-]);
-export const coordinatorActionSchema = z.discriminatedUnion('action', [
-  ...sharedActionSchemas,
-  z.strictObject({ action: z.literal('dispatch'), requestId: idSchema, prompt: textSchema,
-    source: businessSourceSelectorSchema.optional(), businessTaskId: businessTaskIdSchema.optional(),
-    predecessorTaskId: idSchema.optional(), issueId: idSchema.optional(), intakeTaskId: idSchema.optional(),
-    role: z.literal('worker').default('worker'), execution: executionProfileSchema }),
-  z.strictObject({ action: z.literal('set_business_task_lifecycle'), requestId: idSchema, businessTaskId: businessTaskIdSchema, expectedVersion: versionSchema, lifecycle: businessLifecycleChangeSchema }),
-  z.strictObject({ action: z.literal('complete_task'), requestId: idSchema, taskId: idSchema, outcome: z.enum(['delivered', 'terminated']), summary: textSchema, deliveryReferences: z.array(textSchema) }),
-  z.strictObject({ action: z.literal('cleanup_artifacts'), requestId: idSchema, taskId: idSchema, scopeIds: z.array(idSchema).min(1).optional() }),
-  z.strictObject({ action: z.literal('open_group'), requestId: idSchema, taskId: idSchema }),
-  recordRequestSchema.extend({ action: z.literal('record') }),
-]);
-export const projectActionSchema = z.discriminatedUnion('action', [
-  ...sharedActionSchemas,
-  z.strictObject({ action: z.literal('dispatch'), requestId: idSchema, prompt: textSchema,
-    source: businessSourceSelectorSchema.optional(), businessTaskId: businessTaskIdSchema.optional(),
-    predecessorTaskId: idSchema.optional(), issueId: idSchema.optional(), intakeTaskId: idSchema.optional(),
-    role: z.literal('worker').default('worker'), execution: executionProfileSchema }),
-  z.strictObject({ action: z.literal('set_business_task_lifecycle'), requestId: idSchema, businessTaskId: businessTaskIdSchema, expectedVersion: versionSchema, lifecycle: businessLifecycleChangeSchema }),
-  z.strictObject({ action: z.literal('complete_task'), requestId: idSchema, taskId: idSchema, outcome: z.enum(['delivered', 'terminated']), summary: textSchema, deliveryReferences: z.array(textSchema) }),
-  z.strictObject({ action: z.literal('cleanup_artifacts'), requestId: idSchema, taskId: idSchema, scopeIds: z.array(idSchema).min(1).optional() }),
-  z.strictObject({ action: z.literal('open_group'), requestId: idSchema, taskId: idSchema.optional() }),
-  recordRequestSchema.extend({ action: z.literal('record') }),
-]);
-export type WorkerAction = z.infer<typeof workerActionSchema>;
-export type CoordinatorAction = z.infer<typeof coordinatorActionSchema>;
-export type ProjectAction = z.infer<typeof projectActionSchema>;
-export const agentMessageSchema = z.strictObject({ requestId: idSchema, taskId: idSchema, text: textSchema,
-  references: z.array(z.union([textSchema, z.strictObject({ messageId: idSchema, chatId: idSchema, senderId: idSchema })])).max(100).optional() });
-export const groupMessageSchema = z.strictObject({ requestId: idSchema, text: textSchema });
-export const workerToolCallSchema = z.discriminatedUnion('tool', [
-  z.strictObject({ tool: z.literal('project_action'), arguments: workerActionSchema }),
-  z.strictObject({ tool: z.literal('send_agent_message'), arguments: agentMessageSchema }),
-  z.strictObject({ tool: z.literal('send_group_message'), arguments: groupMessageSchema }),
-]);
-export const coordinatorToolCallSchema = z.discriminatedUnion('tool', [
-  z.strictObject({ tool: z.literal('project_action'), arguments: coordinatorActionSchema }),
-  z.strictObject({ tool: z.literal('send_agent_message'), arguments: agentMessageSchema }),
-  z.strictObject({ tool: z.literal('send_group_message'), arguments: groupMessageSchema }),
-]);
-export const projectToolCallSchema = z.discriminatedUnion('tool', [
-  z.strictObject({ tool: z.literal('project_action'), arguments: projectActionSchema }),
-  z.strictObject({ tool: z.literal('send_agent_message'), arguments: agentMessageSchema }),
-  z.strictObject({ tool: z.literal('send_group_message'), arguments: groupMessageSchema }),
-]);
-export type ProjectRole = 'coordinator' | 'worker';
-export type ProjectToolCall = z.infer<typeof projectToolCallSchema>;
-export type AgentMessageArgs = z.infer<typeof agentMessageSchema>;
-export type GroupMessageArgs = z.infer<typeof groupMessageSchema>;
-const roleSchema = z.enum(['coordinator', 'worker']);
-const memberSchema = z.strictObject({ taskId: idSchema, role: roleSchema, issueId: idSchema.optional() });
+export const projectConfigSchema = z.strictObject({
+  id: idSchema,
+  name: z.string().trim().min(1).max(512),
+  directory: z.string().min(1).max(4_096).refine(value => value.trim().length > 0 && !value.includes('\0'), 'Invalid project directory'),
+  repositories: z.array(collectionRepositorySchema).max(1_000),
+  instructions: z.string().max(131_072).default(''),
+}).refine(
+  value => new Set(value.repositories.map(repository => repository.name.toLowerCase())).size === value.repositories.length,
+  'Duplicate project repository',
+);
+export type ProjectConfig = z.infer<typeof projectConfigSchema>;
+
+const memberSchema = z.strictObject({ taskId: idSchema, role: projectRoleSchema, issueId: idSchema.optional() });
 const recordSchema = z.strictObject({
   requestId: idSchema, key: idSchema, text: textSchema, version: versionSchema.refine(value => value > 0),
   authorTaskId: idSchema, createdAt: versionSchema, scope: recordScopeSchema.optional(),
@@ -118,6 +57,7 @@ const ledgerCommentSchema = sourceCommentSchema.strict().extend({
   id: idSchema, sourceId: idSchema, url: z.string().max(8_192), author: idSchema,
   body: z.string().max(1_048_576), createdAt: z.string().min(1).max(128), updatedAt: z.string().min(1).max(128),
 });
+
 export const projectStateSchema = z.strictObject({
   id: projectConfigSchema.shape.id, name: projectConfigSchema.shape.name, directory: projectConfigSchema.shape.directory,
   coordinatorTaskId: idSchema, members: z.array(memberSchema), issues: z.array(ledgerSourceSchema),
@@ -148,36 +88,47 @@ export type ProjectRouting = Pick<ProjectState, 'id' | 'directory' | 'coordinato
   issues: Pick<ProjectState['issues'][number], 'id' | 'repository' | 'number'>[];
   members: Pick<ProjectState['members'][number], 'taskId' | 'role' | 'issueId'>[];
 };
+
 export function projectView(state: ProjectState, callerTaskId: string): ProjectState {
   const caller = state.members.find(member => member.taskId === callerTaskId);
   if (!caller) throw new Error('Task does not belong to this project');
   if (caller.role === 'coordinator') return state;
   const issues = state.issues.filter(issue => issue.id === caller.issueId);
-  return { ...state, members: [caller], issues,
+  return {
+    ...state,
+    members: [caller],
+    issues,
     comments: state.comments.filter(comment => comment.sourceId === caller.issueId),
     records: state.records.filter(record => record.scope?.kind === 'project'
-      || (record.scope?.kind === 'task' && record.scope.taskId === callerTaskId)) };
+      || (record.scope?.kind === 'task' && record.scope.taskId === callerTaskId)),
+  };
 }
 
 export function currentRecords(records: ProjectState['records']): ProjectState['records'] {
   const latest = new Map<string, ProjectState['records'][number]>();
   for (const record of records) {
-    const identity = JSON.stringify([record.scope?.kind ?? 'legacy', record.scope?.kind === 'task' ? record.scope.taskId : null, record.key]);
+    const identity = JSON.stringify([record.scope?.kind ?? 'coordinator', record.scope?.kind === 'task' ? record.scope.taskId : null, record.key]);
     latest.delete(identity);
     latest.set(identity, record);
   }
   return [...latest.values()];
 }
 
-const membershipSchema = z.strictObject({ projectId: idSchema, role: roleSchema });
+const membershipSchema = z.strictObject({ projectId: idSchema, role: projectRoleSchema });
 const issueRevisionSchema = z.strictObject({ eventId: idSchema, source: ledgerSourceSchema });
 const commentRevisionSchema = z.strictObject({ eventId: idSchema, comment: ledgerCommentSchema });
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const issueFingerprint = (source: Source) => digest({ ...source,
-  assignees: [...new Set(source.assignees)].sort(), labels: [...new Set(source.labels)].sort(), updatedAt: undefined });
+const issueFingerprint = (source: Source) => digest({
+  ...source,
+  assignees: [...new Set(source.assignees)].sort(),
+  labels: [...new Set(source.labels)].sort(),
+  updatedAt: undefined,
+});
 const commentFingerprint = (comment: SourceComment) => digest({ ...comment, updatedAt: undefined });
 const documentSchema = z.strictObject({
-  state: projectStateSchema, issueRevisions: z.array(issueRevisionSchema), commentRevisions: z.array(commentRevisionSchema),
+  state: projectStateSchema,
+  issueRevisions: z.array(issueRevisionSchema),
+  commentRevisions: z.array(commentRevisionSchema),
 }).superRefine((document, context) => {
   const invalid = (message: string) => context.addIssue({ code: 'custom', message });
   const issueHeads = new Map<string, Source>();
@@ -190,7 +141,8 @@ const documentSchema = z.strictObject({
       invalid('Invalid project issue revision identity');
     if (previous && issueFingerprint(previous) === issueFingerprint(revision.source)) invalid('Duplicate project issue revision');
     if (eventIds.has(revision.eventId)) invalid('Duplicate project revision event');
-    issueHeads.set(revision.source.id, revision.source); eventIds.add(revision.eventId);
+    issueHeads.set(revision.source.id, revision.source);
+    eventIds.add(revision.eventId);
   }
   for (const revision of document.commentRevisions) {
     const comment = document.state.comments.find(candidate => candidate.id === revision.comment.id);
@@ -199,7 +151,8 @@ const documentSchema = z.strictObject({
       || comment.createdAt !== revision.comment.createdAt) invalid('Invalid project comment revision identity');
     if (previous && commentFingerprint(previous) === commentFingerprint(revision.comment)) invalid('Duplicate project comment revision');
     if (eventIds.has(revision.eventId)) invalid('Duplicate project revision event');
-    commentHeads.set(revision.comment.id, revision.comment); eventIds.add(revision.eventId);
+    commentHeads.set(revision.comment.id, revision.comment);
+    eventIds.add(revision.eventId);
   }
   for (const issue of document.state.issues) {
     const latest = issueHeads.get(issue.id);
@@ -217,12 +170,10 @@ const metadataKey = (...parts: string[]) => `project:${JSON.stringify(parts)}`;
 const older = (incoming: string, current: string) => Date.parse(incoming) < Date.parse(current);
 
 export function matchesProjectIssue(source: Source, project: ProjectConfig): boolean {
-  if (source.state !== 'open' || source.isPullRequest) return false;
+  if (source.isPullRequest) return false;
   const repository = project.repositories.find(candidate => candidate.name.toLowerCase() === source.repository.toLowerCase());
-  if (repository?.criteria && !matchSource(source, repository.criteria).matches) return false;
-  return repository !== undefined && ((repository.labelsAny.length + repository.assigneesAny.length === 0 && repository.criteria !== undefined)
-    || repository.labelsAny.some(label => source.labels.includes(label))
-    || repository.assigneesAny.some(assignee => source.assignees.some(name => name.toLowerCase() === assignee.toLowerCase())));
+  if (!repository) return false;
+  return matchSource(source, repository.criteria).matches;
 }
 
 export class ProjectLedger {
@@ -239,9 +190,13 @@ export class ProjectLedger {
     const document = this.document(projectId);
     if (!document) return null;
     const state = document.state;
-    return { id: state.id, directory: state.directory, coordinatorTaskId: state.coordinatorTaskId,
+    return {
+      id: state.id,
+      directory: state.directory,
+      coordinatorTaskId: state.coordinatorTaskId,
       issues: state.issues.map(({ id, repository, number }) => ({ id, repository, number })),
-      members: state.members.map(({ taskId, role, issueId }) => ({ taskId, role, ...(issueId === undefined ? {} : { issueId }) })) };
+      members: state.members.map(({ taskId, role, issueId }) => ({ taskId, role, ...(issueId === undefined ? {} : { issueId }) })),
+    };
   }
 
   save(state: ProjectState): void {
@@ -272,8 +227,11 @@ export class ProjectLedger {
       if (ownership && (ownership.projectId !== next.id || ownership.role !== member.role))
         throw new Error('Task already belongs to a project or role');
     }
-    const document: ProjectDocument = { state: next,
-      issueRevisions: [...(previous?.issueRevisions ?? [])], commentRevisions: [...(previous?.commentRevisions ?? [])] };
+    const document: ProjectDocument = {
+      state: next,
+      issueRevisions: [...(previous?.issueRevisions ?? [])],
+      commentRevisions: [...(previous?.commentRevisions ?? [])],
+    };
     for (const source of next.issues) {
       const revisions = document.issueRevisions.filter(revision => revision.source.id === source.id);
       if (issueFingerprint(revisions.at(-1)?.source ?? source) !== issueFingerprint(source) || revisions.length === 0) {
@@ -314,13 +272,15 @@ export class ProjectLedger {
         throw new Error('Project identity conflicts with existing coordinator');
       return existing;
     }
-    const state: ProjectState = { id: config.id, name: config.name, directory: config.directory, coordinatorTaskId: coordinator,
-      members: [{ taskId: coordinator, role: 'coordinator' }], issues: [], comments: [], records: [], version: 0 };
+    const state: ProjectState = {
+      id: config.id, name: config.name, directory: config.directory, coordinatorTaskId: coordinator,
+      members: [{ taskId: coordinator, role: 'coordinator' }], issues: [], comments: [], records: [], version: 0,
+    };
     this.save(state);
     return state;
   }
 
-  addMember(projectId: string, taskId: string, role: z.infer<typeof roleSchema>, issueId?: string): void {
+  addMember(projectId: string, taskId: string, role: z.infer<typeof projectRoleSchema>, issueId?: string): void {
     const state = this.required(projectId);
     const member = memberSchema.parse({ taskId, role, ...(issueId === undefined ? {} : { issueId }) });
     const existing = state.members.find(candidate => candidate.taskId === member.taskId);
@@ -344,7 +304,8 @@ export class ProjectLedger {
     if (current && older(incoming.updatedAt, current.updatedAt))
       return { changed: false, eventId: observed?.eventId ?? this.lastIssueEvent(document, incoming.id) };
     const changed = !current || issueFingerprint(current) !== issueFingerprint(incoming);
-    document.state.issues = current ? document.state.issues.map(candidate => candidate.id === incoming.id ? incoming : candidate)
+    document.state.issues = current
+      ? document.state.issues.map(candidate => candidate.id === incoming.id ? incoming : candidate)
       : [...document.state.issues, incoming];
     this.save(document.state);
     return { changed, eventId: this.lastIssueEvent(this.requiredDocument(projectId), incoming.id) };
@@ -400,8 +361,10 @@ export class ProjectLedger {
       return state;
     }
     if (request.expectedVersion !== state.version) throw new Error(`Project record version conflict: expected ${request.expectedVersion}, current ${state.version}`);
-    const record = recordSchema.parse({ requestId: request.requestId, key: request.key, text: request.text,
-      version: state.version + 1, authorTaskId: request.authorTaskId, createdAt: Date.now(), scope });
+    const record = recordSchema.parse({
+      requestId: request.requestId, key: request.key, text: request.text,
+      version: state.version + 1, authorTaskId: request.authorTaskId, createdAt: Date.now(), scope,
+    });
     state.records.push(record);
     state.version = record.version;
     this.save(state);

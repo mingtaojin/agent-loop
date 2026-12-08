@@ -24,7 +24,7 @@ import {
 } from '../execution.js';
 import type { ExecutionEvent, ExecutionHistory } from '../execution-events.js';
 import type { Activity, ExecutionPort, ProjectRequest, TurnIdentity } from '../ports.js';
-import { coordinatorToolCallSchema, workerToolCallSchema, type ProjectRole } from '../project.js';
+import { coordinatorToolCallSchema, workerToolCallSchema, type ProjectRole } from '../tools.js';
 import { taskTitleInput, taskTitleInstructions, taskTitleOutputSchema } from '../task-title.js';
 import { AgyMcpBridge, type AgyMcpToolCallInput } from './agy-mcp.js';
 

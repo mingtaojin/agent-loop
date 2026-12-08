@@ -9,14 +9,16 @@ import { z } from 'zod';
 import { businessTaskIdSchema } from '../src/business-task.js';
 import { configSchema } from '../src/config.js';
 import { taskSchema, type Source, type SourceComment } from '../src/domain.js';
-import { ProjectLedger, coordinatorActionSchema, matchesProjectIssue, projectActionSchema, projectConfigSchema, projectConfigInputSchema, projectStateSchema,
+import { ProjectLedger, coordinatorActionSchema, matchesProjectIssue, projectActionSchema, projectConfigSchema, projectStateSchema,
   workerActionSchema, type ProjectAction, type ProjectConfig, type ProjectState } from '../src/project.js';
 import { Store } from '../src/store.js';
 
 function config(id = 'alpha'): ProjectConfig {
   return projectConfigSchema.parse({ id, name: id, directory: `/projects/${id}`,
-    repositories: [{ name: 'owner/frontend', labelsAny: ['project'], assigneesAny: ['alice'] },
-      { name: 'owner/backend', assigneesAny: ['bob'] }] });
+    repositories: [
+      { name: 'owner/frontend', criteria: { labelsAny: ['project'], taskTypes: null } },
+      { name: 'owner/backend', criteria: { assigneesAny: ['bob'], taskTypes: null } },
+    ] });
 }
 function source(fields: Partial<Source> = {}): Source {
   return { id: 'issue-1', repository: 'owner/frontend', number: 1, url: 'https://example.test/issues/1',
@@ -56,43 +58,40 @@ function state(ledger: ProjectLedger, projectId = 'alpha'): ProjectState {
   return result;
 }
 
-test('project config applies defaults and rejects empty selectors, duplicate repositories and unexpected settings', () => {
+test('project config applies defaults and rejects duplicate repositories and unexpected settings', () => {
   const project = config();
   assert.equal(project.instructions, '');
   assert.equal('supervisionIntervalMs' in project, false);
-  assert.deepEqual(project.repositories[1]?.labelsAny, []);
+  assert.deepEqual(project.repositories[1]?.criteria.labelsAny, []);
   const invalid: unknown[] = [
     { ...project, id: '' }, { ...project, id: ' ' }, { ...project, id: 'a\0b' },
     { ...project, name: ' ' }, { ...project, directory: '' }, { ...project, directory: 'a\0b' },
-    { ...project, repositories: [{ name: 'owner/frontend' }] },
-    { ...project, repositories: [{ name: 'owner/frontend', labelsAny: [' '] }] },
-    { ...project, repositories: [{ name: 'invalid', labelsAny: ['project'] }] },
-    { ...project, repositories: [{ name: 'owner/frontend', labelsAny: ['project'], taskTypes: ['bug'] }] },
+    { ...project, repositories: [{ name: 'invalid', criteria: {} }] },
+    { ...project, repositories: [{ name: 'owner/frontend', labelsAny: ['project'] }] },
     { ...project, repositories: [project.repositories[0], project.repositories[0]] },
     { ...project, repositories: [project.repositories[0], { ...project.repositories[0], name: 'OWNER/Frontend' }] },
-    { ...project, instructions: 'a'.repeat(131_073) }, { ...project, supervisionIntervalMs: 0 },
-    { ...project, supervisionIntervalMs: 1.5 }, { ...project, supervisionIntervalMs: 2_147_483_648 },
+    { ...project, instructions: 'a'.repeat(131_073) }, { ...project, supervisionIntervalMs: 300_000 },
     { ...project, workflow: 'bug-fix' },
   ];
   for (const input of invalid) assert.equal(projectConfigSchema.safeParse(input).success, false);
   assert.deepEqual(projectConfigSchema.parse({ ...project, repositories: [] }).repositories, []);
+  assert.equal(configSchema.safeParse({ execution: testExecution, feishu: { userOpenId: 'owner' }, projects: [{ ...project, supervisionIntervalMs: 300_000 }] }).success, false);
 });
 
-test('automatic repositories can use criteria alone while explicit selectors remain an AND gate', () => {
+test('project repository criteria filter issues by repository, state, assignees, labels and task types', () => {
   const automatic = projectConfigSchema.parse({ ...config(), repositories: [{ name: 'owner/frontend', criteria: { taskTypes: ['bug'], assigneesAny: ['alice'] } }] });
   const bug = source({ nativeType: 'Bug', labels: [], assignees: ['alice'] });
   assert.equal(matchesProjectIssue(bug, automatic), true);
   assert.equal(matchesProjectIssue({ ...bug, assignees: [] }, automatic), false);
   assert.equal(matchesProjectIssue({ ...bug, nativeType: 'Feature' }, automatic), false);
-  const explicit = projectConfigSchema.parse({ ...automatic, repositories: [{ ...automatic.repositories[0], labelsAny: ['selected'] }] });
+  const explicit = projectConfigSchema.parse({ ...automatic, repositories: [{ name: 'owner/frontend', criteria: { taskTypes: ['bug'], assigneesAny: ['alice'], labelsAny: ['selected'] } }] });
   assert.equal(matchesProjectIssue(bug, explicit), false);
   assert.equal(matchesProjectIssue({ ...bug, labels: ['selected'] }, explicit), true);
 });
 
-test('project intake uses label OR assignee with no task-type gate, and only open issues in owned repositories', () => {
+test('project intake matches configured label and assignee criteria on open non-PR issues in owned repositories', () => {
   const project = config();
   assert.equal(matchesProjectIssue(source(), project), true);
-  assert.equal(matchesProjectIssue(source({ labels: [], assignees: ['ALICE'], nativeType: 'Unmapped' }), project), true);
   assert.equal(matchesProjectIssue(source({ labels: [], assignees: ['bob'], repository: 'OWNER/BACKEND' }), project), true);
   assert.equal(matchesProjectIssue(source({ labels: ['bug', 'enhancement', 'project'], nativeType: null }), project), true);
   assert.equal(matchesProjectIssue(source({ labels: [], assignees: ['other'] }), project), false);
@@ -103,8 +102,8 @@ test('project intake uses label OR assignee with no task-type gate, and only ope
 
 test('project intake can require an assigned account AND Bug classification', () => {
   const project = projectConfigSchema.parse({ id: 'opentest', name: 'OpenTest', directory: '/projects/opentest',
-    repositories: [{ name: 'crysound/OpenTest', assigneesAny: ['mingtaojin'], criteria: {
-      taskTypes: ['bug'], typeLabels: { bug: 'bug', '类型:缺陷': 'bug', enhancement: 'feature' },
+    repositories: [{ name: 'crysound/OpenTest', criteria: {
+      assigneesAny: ['mingtaojin'], taskTypes: ['bug'], typeLabels: { bug: 'bug', '类型:缺陷': 'bug', enhancement: 'feature' },
     } }] });
   const bug = source({ repository: 'crysound/OpenTest', assignees: ['mingtaojin'], nativeType: 'Bug', labels: [] });
   assert.equal(matchesProjectIssue(bug, project), true);
@@ -125,7 +124,6 @@ test('project actions are discriminated strict shapes with role-scoped coordinat
     { action: 'set_business_task_lifecycle', requestId: 'biz', businessTaskId: businessTaskIdSchema.parse('bt-1'), expectedVersion: 1,
       lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Shipped.' } },
     { action: 'complete_task', requestId: 'done', taskId: 'worker-1', outcome: 'delivered', summary: 'Done.', deliveryReferences: [] },
-    { action: 'cleanup_artifacts', requestId: 'clean', taskId: 'worker-1', scopeIds: ['scope-1'] },
     { action: 'open_group', requestId: 'grp', taskId: 'worker-1' },
     { action: 'record', requestId: 'n', key: 'decision', text: 'CSV.', expectedVersion: 0 },
   ];
@@ -141,7 +139,7 @@ test('project actions are discriminated strict shapes with role-scoped coordinat
   for (const scope of [{ kind: 'project' }, { kind: 'coordinator' }]) {
     assert.equal(workerActionSchema.safeParse({ action: 'record', requestId: 'n', key: 'note', text: 'Global.', expectedVersion: 0, scope }).success, false);
   }
-  for (const coordinatorOnly of actions.filter(item => ['dispatch', 'set_business_task_lifecycle', 'complete_task', 'cleanup_artifacts'].includes(item.action))) {
+  for (const coordinatorOnly of actions.filter(item => ['dispatch', 'set_business_task_lifecycle', 'complete_task'].includes(item.action))) {
     assert.equal(workerActionSchema.safeParse(coordinatorOnly).success, false);
   }
   for (const action of actions) assert.equal(projectActionSchema.safeParse({ ...action, projectId: 'other' }).success, false);
@@ -150,7 +148,7 @@ test('project actions are discriminated strict shapes with role-scoped coordinat
 test('status accepts optional bounded paging without injecting defaults', () => {
   const unpaged: ProjectAction = { action: 'status' };
   assert.deepEqual(projectActionSchema.parse(unpaged), unpaged);
-  for (const section of ['overview', 'issues', 'comments', 'records', 'tasks', 'intakes', 'closeout', 'messages', 'business_tasks'] as const) {
+  for (const section of ['overview', 'issues', 'comments', 'records', 'tasks', 'messages', 'business_tasks'] as const) {
     const action = { action: 'status' as const, section, offset: 0, limit: 100 };
     assert.deepEqual(projectActionSchema.parse(action), action);
   }
@@ -197,13 +195,13 @@ test('project creation is durable and idempotent while project and coordinator i
   assert.equal(fx.ledger.project('beta'), null);
 });
 
-test('membership adopts existing tasks without rewriting their payload or creating a new execution', t => {
+test('membership records existing worker tasks without rewriting their payload or creating a new execution', t => {
   const fx = fixture(t);
-  const task = taskSchema.parse({ id: 'existing', sourceId: 'manual-existing', source: { kind: 'manual', message: {
-    id: 'original', chatId: 'existing-chat', senderId: 'owner', text: 'Existing work.', attachments: [], createdAt: 1,
-  } }, contextDirectory: '/existing', resources: [], status: 'running', reason: null,
-  prompt: 'Original prompt.', promptHash: 'original', skillPath: null, chatId: 'existing-chat', threadId: 'existing-thread',
-  turnId: 'active-turn', lastHandledTurnId: null, requests: [], createdAt: 1, updatedAt: 2 });
+  const task = taskSchema.parse({ id: 'existing', sourceId: 'project:alpha:dispatch:existing',
+    source: { kind: 'dispatch', projectId: 'alpha', prompt: 'Existing work.', dispatchedAt: 1 },
+    contextDirectory: '/existing', status: 'running', reason: null,
+    prompt: 'Original prompt.', promptHash: 'original', skillPath: null, chatId: 'existing-chat', threadId: 'existing-thread',
+    turnId: 'active-turn', lastHandledTurnId: null, requests: [], createdAt: 1, updatedAt: 2 });
   fx.store.saveTask(task);
   fx.create();
   fx.write(ledger => ledger.issue('alpha', source()));
@@ -478,28 +476,6 @@ test('persisted revision history must retain its source identity and agree with 
   fx.store.setMeta(key, original);
   assert.deepEqual(state(fx.ledger), current);
 });
-
-test('project input compatibility validates and strips only the retired supervision interval', () => {
-  const current = config();
-  for (const interval of [undefined, 1, 300_000, 2_147_483_647]) {
-    const input = interval === undefined ? current : { ...current, supervisionIntervalMs: interval };
-    assert.deepEqual(projectConfigInputSchema.parse(input), current);
-    const parsed = configSchema.parse({ execution: testExecution, feishu: { userOpenId: 'owner' }, projects: [input] });
-    assert.deepEqual(parsed.projects, [current]);
-    assert.equal('supervisionIntervalMs' in parsed.projects[0]!, false);
-  }
-  assert.equal(projectConfigSchema.safeParse({ ...current, supervisionIntervalMs: 300_000 }).success, false);
-  for (const interval of [0, -1, 1.5, 2_147_483_648, '300000', null]) {
-    const input = { ...current, supervisionIntervalMs: interval };
-    assert.equal(projectConfigInputSchema.safeParse(input).success, false);
-    assert.equal(configSchema.safeParse({ feishu: { userOpenId: 'owner' }, projects: [input] }).success, false);
-  }
-  for (const input of [
-    { ...current, supervisionIntervalMs: 300_000, unexpected: true },
-    { ...current, repositories: [current.repositories[0], current.repositories[0]], supervisionIntervalMs: 300_000 },
-  ]) assert.equal(projectConfigInputSchema.safeParse(input).success, false);
-});
-
 
 test('an open reader observes committed project changes and rejects corruption after a valid read', t => {
   const fx = fixture(t); fx.create(); fx.ledger.issue('alpha', source());

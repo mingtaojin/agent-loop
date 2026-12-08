@@ -4,33 +4,39 @@
     "host": "0.0.0.0",
     "port": 8787
   },
-  "repositories": [
+  "projects": [
     {
-      "name": "crysound/OpenTest",
-      "criteria": {
-        "states": [
-          "open"
-        ],
-        "assigneesAny": [
-          "mingtaojin"
-        ],
-        "taskTypes": [
-          "bug"
-        ],
-        "labelsAll": [],
-        "labelsAny": [],
-        "labelsNone": [],
-        "nativeTypes": {
-          "Bug": "bug",
-          "Feature": "feature"
-        },
-        "typeLabels": {
-          "bug": "bug",
-          "enhancement": "feature",
-          "类型:缺陷": "bug",
-          "类型:需求": "feature"
+      "id": "example-project",
+      "name": "Example Project",
+      "directory": "../projects/example-project",
+      "repositories": [
+        {
+          "name": "example/project",
+          "criteria": {
+            "states": [
+              "open"
+            ],
+            "assigneesAny": [
+              "developer"
+            ],
+            "taskTypes": [
+              "bug"
+            ],
+            "labelsAll": [],
+            "labelsAny": [],
+            "labelsNone": [],
+            "nativeTypes": {
+              "Bug": "bug",
+              "Feature": "feature"
+            },
+            "typeLabels": {
+              "bug": "bug",
+              "enhancement": "feature"
+            }
+          }
         }
-      }
+      ],
+      "instructions": ""
     }
   ],
   "github": {
@@ -70,9 +76,7 @@
   "maxAttachmentBytes": 20971520,
   "engineering": {
     "coordinatorPromptPath": "./prompts/coordinator.md",
-    "promptPath": "./prompts/task.md",
-    "skillPath": "/Users/developer/.codex/packages/pstack/skills/poteto-mode/SKILL.md",
-    "projectRoot": "../projects"
+    "skillPath": "/Users/developer/.codex/packages/pstack/skills/poteto-mode/SKILL.md"
   },
   "recovery": {
     "maxAttempts": 3,

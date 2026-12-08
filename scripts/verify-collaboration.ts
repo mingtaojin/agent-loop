@@ -18,7 +18,6 @@ import { configSchema } from '../src/config.js';
 import type { ExecutionEvent } from '../src/execution-events.js';
 import { AgentLoop } from '../src/loop.js';
 import type { CodexPort, FeishuPort, ProjectRequest } from '../src/ports.js';
-import { WorkspaceProvider } from '../src/workspace.js';
 import { FeishuFake, GitHubFake } from '../test/fakes.js';
 
 const { values } = parseArgs({ options: {
@@ -404,7 +403,7 @@ If a later input explicitly identifies itself as a synthetic direct user questio
   }
   codex = new ObservedCodex({ ...config.execution.backends.codex, env: codexEnv },
     isolatedConnector(config.execution.backends.codex.executable, codexEnv));
-  loop = new AgentLoop(config, { codex, feishu, github: new GitHubFake(), workspace: new WorkspaceProvider(dataDir) });
+  loop = new AgentLoop(config, { codex, feishu, github: new GitHubFake() });
   await bounded('isolated project initialization', loop.collect());
   const coordinatorId = project().coordinatorTaskId;
   let directInputId: string | null = null;

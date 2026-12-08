@@ -22,8 +22,6 @@ export class GitHubFake implements GitHubPort {
   }
   listFailureAfter: number | null = null;
   getError: Error | null = null;
-  validPullRequest = true;
-  readonly verifications: Parameters<GitHubPort['verifyPullRequest']>[0][] = [];
   async *list(repository: Parameters<GitHubPort['list']>[0]): AsyncIterable<Source> {
     let emitted = 0;
     for (const source of this.sources.filter(source => source.repository === repository.name)) {
@@ -37,10 +35,6 @@ export class GitHubFake implements GitHubPort {
     const source = this.sources.find(source => source.repository === repository && source.number === number);
     if (!source) throw new Error('Issue unavailable');
     return structuredClone(source);
-  }
-  async verifyPullRequest(input: Parameters<GitHubPort['verifyPullRequest']>[0]): Promise<boolean> {
-    this.verifications.push(input);
-    return this.validPullRequest;
   }
 }
 

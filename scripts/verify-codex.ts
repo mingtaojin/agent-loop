@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { crc32, deflateSync } from 'node:zlib';
 import { observedCodexConnection } from './codex-connection.js';
 import { CodexAppServer } from '../src/adapters/codex.js';
-import { repositorySchema, type ExecutionSnapshot, type PendingRequest, type TaskResource } from '../src/domain.js';
+import type { ExecutionSnapshot, PendingRequest } from '../src/domain.js';
 import type { ProjectRequest } from '../src/ports.js';
 
 const workspace = await mkdtemp('/tmp/agent-loop-codex-');
@@ -107,7 +107,7 @@ try {
   evidence.liveProgress = { observedWhileRunning: progress.length > 0, snapshots: progress.slice(0, 2) };
 
   await checkpoint('runtime append');
-  const resources = new Map<string, Extract<TaskResource, { kind: 'git-worktree' }>>();
+  const resources = new Map<string, { workspace: string; sourcePath: string }>();
   const projectCalls: ProjectRequest[] = [];
   for (const name of ['one', 'two']) {
     const source = join(workspace, 'sources', name);
@@ -121,8 +121,7 @@ try {
     await mkdir(join(context, 'workspaces'), { recursive: true });
     execFileSync('git', ['-C', source, 'worktree', 'add', '-b', `task/${name}`, owned, 'main'], { stdio: 'pipe' });
     const repositoryName = `fixture/${name}`;
-    const repository = repositorySchema.parse({ name: repositoryName, path: source, baseBranch: 'main', criteria: { states: ['open'], taskTypes: ['feature'] } });
-    resources.set(repositoryName, { kind: 'git-worktree', id: name, repository, branch: `task/${name}`, workspace: owned });
+    resources.set(repositoryName, { workspace: owned, sourcePath: source });
   }
   resumed.instance.setProjectHandler(async request => {
     projectCalls.push(request);
@@ -144,7 +143,7 @@ try {
     const contents = await readFile(join(resource.workspace, 'result.txt'), 'utf8');
     assert.match(contents, /CERULEAN/);
     assert.match(contents, repository === 'fixture/one' ? /PROJECT_ONE_817/ : /PROJECT_TWO_923/);
-    assert.equal(execFileSync('git', ['-C', resource.repository.path, 'status', '--porcelain'], { encoding: 'utf8' }), '');
+    assert.equal(execFileSync('git', ['-C', resource.sourcePath, 'status', '--porcelain'], { encoding: 'utf8' }), '');
     fileEvidence[repository] = contents;
   }
   assert.ok(projectCalls.length >= 1);

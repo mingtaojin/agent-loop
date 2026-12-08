@@ -38,10 +38,7 @@ export type WorkerExecutionMigration = z.infer<typeof workerExecutionMigrationSc
 
 export const workerExecutionIdentitySchema = z.strictObject({
   profile: executionProfileSchema,
-  source: z.discriminatedUnion('kind', [
-    z.strictObject({ kind: z.literal('dispatch'), coordinatorTaskId: z.string().min(1), requestId: z.string().min(1) }),
-    z.strictObject({ kind: z.literal('legacy-task-metadata'), modelKey: z.string().min(1), effortKey: z.string().min(1) }),
-  ]),
+  source: z.strictObject({ kind: z.literal('dispatch'), coordinatorTaskId: z.string().min(1), requestId: z.string().min(1) }),
   migrations: z.array(workerExecutionMigrationSchema).optional(),
 });
 export type WorkerExecutionIdentity = z.infer<typeof workerExecutionIdentitySchema>;
@@ -59,12 +56,6 @@ export type WorkerExecutionProfiles = z.infer<typeof workerExecutionProfilesSche
 
 export function sameExecutionProfile(left: ExecutionProfile, right: ExecutionProfile): boolean {
   return left.backend === right.backend && left.model === right.model && left.reasoningEffort === right.reasoningEffort;
-}
-
-export class HistoricalExecutionIdentityError extends Error {
-  constructor(taskId: string) {
-    super(`Historical Worker ${taskId} has no reliable saved execution identity; coordinator review is required before resume`);
-  }
 }
 
 export class InvalidExecutionProfileError extends Error {}

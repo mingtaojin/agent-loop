@@ -11,8 +11,8 @@ import { LiveExecution } from '../src/live-execution.js';
 import { executionKey } from '../src/execution-events.js';
 import { ExecutionFixture } from './execution-fixture.js';
 
-const task = () => taskSchema.parse({ id: 'task', sourceId: 'source', source: { kind: 'manual', message: { id: 'original', chatId: 'private', senderId: 'owner', text: 'Business question', attachments: [], createdAt: 1 } },
-  contextDirectory: '/tmp', resources: [], status: 'running', reason: null, prompt: '', promptHash: '', skillPath: null, chatId: 'chat', threadId: 'thread', turnId: 'turn', executionStatus: 'running', lastHandledTurnId: null, requests: [], createdAt: 1, updatedAt: 1 });
+const task = () => taskSchema.parse({ id: 'task', sourceId: 'source', source: { kind: 'dispatch', projectId: 'app', prompt: 'Business question', dispatchedAt: 1 },
+  contextDirectory: '/tmp', status: 'running', reason: null, skillPath: null, chatId: 'chat', threadId: 'thread', turnId: 'turn', executionStatus: 'running', lastHandledTurnId: null, requests: [], createdAt: 1, updatedAt: 1 });
 const event = (text: string) => ({ threadId: 'thread', turnId: 'turn', itemId: 'item', kind: 'agent_message' as const, label: 'Agent', text, createdAt: 2 });
 
 async function streamText(url: string): Promise<string> {

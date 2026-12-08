@@ -1,6 +1,5 @@
 import { testExecution } from './test-config.js';
-import { recoverSavedIntake } from './saved-intake.js';
-import { tickWithCoordinator, tickWithDirectGroups, workerCalls, workerGroupCount, instructWorker } from './coordinated-runtime.js';
+import { dispatchWorker, tickWithCoordinator, tickWithDirectGroups, workerCalls, workerGroupCount, instructWorker } from './coordinated-runtime.js';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
@@ -12,11 +11,9 @@ import { z } from 'zod';
 import { configSchema, type Config } from '../src/config.js';
 import { criteriaSchema, matchSource, type IncomingMessage, type Task } from '../src/domain.js';
 import { AgentLoop } from '../src/loop.js';
-import { WorkspaceProvider } from '../src/workspace.js';
 import { type LegacyReport, CodexFake, FeishuFake, GitHubFake, issue } from './fakes.js';
 
 const execute = promisify(execFile);
-const prompt = 'Continue authorized technical work. Ask about unresolved business decisions.';
 const review: LegacyReport = { status: 'awaiting_review', summary: 'Fix ready', question: null, prUrl: 'https://github.com/example/project/pull/90', validation: ['Regression passed'], limitations: ['Hardware check pending'] };
 
 async function git(path: string, ...args: string[]): Promise<string> {
@@ -33,38 +30,54 @@ async function fixture(t: TestContext) {
   await writeFile(join(repository, 'tracked.txt'), 'original commit\n');
   await git(repository, 'add', 'tracked.txt');
   await git(repository, 'commit', '-m', 'Fixture');
-  await writeFile(join(root, 'prompt.md'), prompt);
   await writeFile(join(root, 'SKILL.md'), '# poteto-mode\nFollow the user confirmation requirement.\n');
-  const config = configSchema.parse({ execution: testExecution,
+  const config = configSchema.parse({
+    execution: testExecution,
     dataDir: join(root, 'data'),
-    repositories: [{ name: 'example/project', path: repository, baseBranch: 'main', criteria: { assigneesAny: ['developer'] } }],
-    engineering: { promptPath: join(root, 'prompt.md'), skillPath: join(root, 'SKILL.md') },
+    projects: [{
+      id: 'example', name: 'Example', directory: repository,
+      repositories: [{ name: 'example/project', criteria: { assigneesAny: ['developer'] } }],
+    }],
+    engineering: { skillPath: join(root, 'SKILL.md') },
     feishu: { userOpenId: 'ou_owner' }, pollIntervalMs: 3_600_000, executionPollMs: 3_600_000,
   });
   const github = new GitHubFake();
   const feishu = new FeishuFake();
   const codex = new CodexFake();
-  const ports = { github, feishu, codex, workspace: new WorkspaceProvider(config.dataDir) };
+  const ports = { github, feishu, codex };
   let loop = new AgentLoop(config, ports);
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
   return {
     root, repository, config, github, feishu, codex,
     get loop() { return loop; },
-    requests() { return loop.tasks().filter(task => !task.sourceId.startsWith('project:')); },
+    project() { const state = loop.projects.ledger.project('example'); assert.ok(state); return state; },
+    workers() { return loop.tasks().filter(task => loop.projects.ledger.membership(task.id)?.role === 'worker'); },
     async restart(nextConfig: Config = config) {
       await loop.close();
       loop = new AgentLoop(nextConfig, ports);
       await loop.recover();
     },
     task(number = 1): Task {
-      const task = loop.tasks().find(task => (task.source.kind === 'github' ? task.source.issue.number : null) === number);
-      assert.ok(task, `Task for issue ${number} exists`);
-      return task;
+      const state = this.project();
+      const targetIssue = state.issues.find(item => item.number === number);
+      const member = targetIssue ? state.members.find(m => m.role === 'worker' && m.issueId === targetIssue.id) : state.members.find(m => m.role === 'worker');
+      assert.ok(member, `Worker for issue ${number} exists`);
+      return loop.store.task(member.taskId);
     },
-    async launch(numbers = [1]) {
+    async launch(numbers = [1], openGroup = true) {
       github.sources = numbers.map(number => issue(number));
       await loop.collect();
-      await tickWithDirectGroups(loop);
+      const state = this.project();
+      for (const number of numbers) {
+        const target = state.issues.find(item => item.number === number);
+        await dispatchWorker(loop, `Investigate issue #${number}: ${target?.body ?? ''}`, {
+          requestId: `launch-issue-${number}`,
+          issueId: target?.id,
+          openGroup,
+        });
+      }
+      if (openGroup) await tickWithDirectGroups(loop);
+      else await tickWithCoordinator(loop);
     },
     message(number: number, id: string, text: string, changes: Partial<IncomingMessage> = {}): IncomingMessage {
       const task = this.task(number);
@@ -76,10 +89,9 @@ async function fixture(t: TestContext) {
 
 function thread(task: Task): string { assert.ok(task.threadId); return task.threadId; }
 
-test('collection classifies backlog, records skip reasons, deduplicates, and does not launch', async t => {
+test('collection classifies backlog, records skip reasons, deduplicates, and does not spawn workers', async t => {
   const f = await fixture(t);
-  const repository = f.config.repositories[0];
-  assert.ok(repository);
+  const repository = f.config.projects[0]!.repositories[0]!;
   repository.criteria.labelsAll = ['required'];
   repository.criteria.labelsAny = ['triage', 'urgent'];
   repository.criteria.labelsNone = ['blocked'];
@@ -95,21 +107,19 @@ test('collection classifies backlog, records skip reasons, deduplicates, and doe
   ];
   await Promise.all([f.loop.collect(), f.loop.collect()]);
   await f.loop.collect();
-  assert.deepEqual(f.requests().map(task => [(task.source.kind === 'github' ? task.source.issue.number : null), task.status]), [[1, 'pending'], [2, 'pending']]);
+  assert.deepEqual(f.project().issues.map(item => item.number), [1, 2]);
   const reasons = new Map(f.loop.store.sources().map(record => [record.source.number, record.reason]));
   assert.deepEqual([3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(number => reasons.get(number)),
     ['type_not_enabled', 'conflicting_type', 'unclassified', 'unmapped_native_type', 'pull_request', 'assignee', 'labels_all', 'labels_any', 'labels_none', 'state']);
   assert.equal(workerGroupCount(f.loop, f.feishu), 0);
   assert.equal(workerCalls(f.loop, f.codex).created.length, 0);
-  await tickWithDirectGroups(f.loop);
-  assert.equal(workerGroupCount(f.loop, f.feishu), 2);
-  assert.equal(workerCalls(f.loop, f.codex).starts.length, 2);
+  const coordInputs = f.loop.store.inputs(f.project().coordinatorTaskId).filter(item => item.provenance.kind === 'agent' && item.provenance.category === 'github_issue');
+  assert.equal(coordInputs.length, 2);
 });
 
 test('open issue collection can omit type, assignee and label restrictions', async t => {
   const f = await fixture(t);
-  const repository = f.config.repositories[0];
-  assert.ok(repository);
+  const repository = f.config.projects[0]!.repositories[0]!;
   repository.criteria = criteriaSchema.parse({ states: ['open'], taskTypes: null });
   f.github.sources = [
     issue(1), issue(2, { nativeType: 'Feature', labels: ['enhancement'], assignees: ['other'] }),
@@ -121,16 +131,13 @@ test('open issue collection can omit type, assignee and label restrictions', asy
     issue(9, { repository: 'example/unconfigured' }),
   ];
   await f.loop.collect();
-  const originalIds = f.requests().map(task => task.id);
-  assert.deepEqual(f.requests().map(task => task.source.kind === 'github' ? task.source.issue.number : null), [1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(f.project().issues.map(item => item.number), [1, 2, 3, 4, 5, 6]);
   const reasons = new Map(f.loop.store.sources().map(record => [record.source.number, record.reason]));
-  assert.ok([1, 2, 3, 4, 5, 6].every(number => reasons.get(number)?.startsWith('project:')));
+  assert.ok([1, 2, 3, 4, 5, 6].every(number => reasons.get(number) === 'project:example'));
   assert.deepEqual([reasons.get(7), reasons.get(8)], ['state', 'pull_request']);
   assert.equal(reasons.has(9), false);
   await f.loop.collect();
-  assert.deepEqual(f.requests().map(task => task.id), originalIds);
-  await tickWithDirectGroups(f.loop);
-  assert.equal(workerCalls(f.loop, f.codex).starts.length, 6);
+  assert.equal(f.loop.store.inputs(f.project().coordinatorTaskId).filter(item => item.provenance.kind === 'agent' && item.provenance.category === 'github_issue').length, 6);
 });
 
 test('unrestricted issue types preserve configured assignee and label filters', () => {
@@ -149,22 +156,21 @@ test('partial collection survives retry without interpreting unread sources as c
   f.github.sources = [issue(1), issue(2), issue(1), issue(3)];
   f.github.listFailureAfter = 1;
   await f.loop.collect();
-  assert.deepEqual(f.requests().map(task => (task.source.kind === 'github' ? task.source.issue.number : null)), [1]);
+  assert.deepEqual(f.project().issues.map(item => item.number), [1]);
   f.github.listFailureAfter = null;
   await f.loop.collect();
-  assert.deepEqual(f.requests().map(task => (task.source.kind === 'github' ? task.source.issue.number : null)), [1, 2, 3]);
-  await tickWithDirectGroups(f.loop);
+  assert.deepEqual(f.project().issues.map(item => item.number), [1, 2, 3]);
+  await dispatchWorker(f.loop, 'Work issue 1', { requestId: 'partial-1', issueId: f.project().issues[0]!.id, openGroup: true });
   f.github.listFailureAfter = 1;
   f.github.getError = new Error('GitHub offline');
   await f.loop.collect();
-  assert.ok(f.requests().every(task => task.status === 'running'));
+  assert.ok(f.workers().every(task => task.status === 'running'));
   assert.equal(workerCalls(f.loop, f.codex).interrupts.length, 0);
 });
 
-test('configured Feature collection preserves scope, classification and existing task identities', async t => {
+test('configured Feature collection preserves scope and classification', async t => {
   const f = await fixture(t);
-  const repository = f.config.repositories[0];
-  assert.ok(repository);
+  const repository = f.config.projects[0]!.repositories[0]!;
   repository.criteria.taskTypes = ['feature'];
   repository.criteria.nativeTypes = { Request: 'feature' };
   repository.criteria.typeLabels = { idea: 'feature', defect: 'bug' };
@@ -185,52 +191,40 @@ test('configured Feature collection preserves scope, classification and existing
     feature(14, { repository: 'example/unconfigured' }),
   ];
   await f.loop.collect();
-  const originalIds = f.requests().map(task => task.id);
-  assert.deepEqual(f.requests().map(task => [(task.source.kind === 'github' ? task.source.issue.number : null), task.status]), [[1, 'pending'], [2, 'pending']]);
+  assert.deepEqual(f.project().issues.map(item => item.number), [1, 2]);
   assert.equal(workerGroupCount(f.loop, f.feishu), 0);
   assert.equal(workerCalls(f.loop, f.codex).starts.length, 0);
   const reasons = new Map(f.loop.store.sources().map(record => [record.source.number, record.reason]));
-  assert.deepEqual(Array.from({ length: 11 }, (_, index) => reasons.get(index + 3)), [ 'unmapped_native_type', 'conflicting_type', 'conflicting_type',
+  assert.deepEqual(Array.from({ length: 11 }, (_, index) => reasons.get(index + 3)), [
+    'unmapped_native_type', 'conflicting_type', 'conflicting_type',
     'unclassified', 'type_not_enabled', 'assignee', 'labels_all', 'labels_any', 'labels_none', 'state', 'pull_request',
   ]);
   assert.equal(reasons.has(14), false);
   await f.loop.collect();
-  assert.deepEqual(f.requests().map(task => task.id), originalIds);
+  assert.deepEqual(f.project().issues.map(item => item.number), [1, 2]);
   f.github.sources.push(feature(15));
   await f.loop.collect();
-  assert.deepEqual(f.requests().map(task => (task.source.kind === 'github' ? task.source.issue.number : null)), [1, 2, 15]);
-  await tickWithDirectGroups(f.loop);
-  assert.equal(workerGroupCount(f.loop, f.feishu), 3);
-  assert.equal(workerCalls(f.loop, f.codex).starts.length, 3);
-  await f.loop.collect();
-  await tickWithDirectGroups(f.loop);
-  assert.deepEqual(f.requests().slice(0, 2).map(task => task.id), originalIds);
-  assert.equal(workerGroupCount(f.loop, f.feishu), 3);
-  assert.equal(workerCalls(f.loop, f.codex).starts.length, 3);
+  assert.deepEqual(f.project().issues.map(item => item.number), [1, 2, 15]);
 });
 
-test('manual and GitHub requests execute only with the Worker role and coordinator delegation', async t => {
+test('dispatched Workers execute with the Worker role prompt and coordinator delegation', async t => {
   const f = await fixture(t);
-  f.config.repositories[0]!.criteria.taskTypes = ['bug', 'feature'];
-  f.github.sources = [issue(1), issue(2, { nativeType: 'Feature', labels: ['enhancement'] })];
-  await f.loop.collect();
-  await recoverSavedIntake(f.loop, { id: 'manual-topic', chatId: 'private', senderId: 'ou_owner', chatType: 'p2p', text: 'Discuss this topic', attachments: [], createdAt: Date.now() });
-  await tickWithDirectGroups(f.loop);
+  f.config.projects[0]!.repositories[0]!.criteria.taskTypes = ['bug', 'feature'];
+  await f.launch([1, 2]);
   const role = await readFile(new URL('../prompts/worker.md', import.meta.url), 'utf8');
   const calls = workerCalls(f.loop, f.codex);
   assert.equal(calls.created.length, 2);
-  for (const thread of calls.created) {
-    assert.ok(thread.instructions.startsWith(role));
-    assert.ok(thread.instructions.includes('Delegation from your project coordinator:'));
-    assert.equal(thread.model, 'test-worker');
-    assert.equal(thread.reasoningEffort, 'xhigh');
+  for (const created of calls.created) {
+    assert.ok(created.instructions.startsWith(role));
+    assert.ok(created.instructions.includes('Delegation from your project coordinator:'));
+    assert.equal(created.model, 'test-worker');
+    assert.equal(created.reasoningEffort, 'xhigh');
   }
-  for (const turn of calls.starts) assert.equal(JSON.stringify(turn.input).includes(prompt), false);
   assert.ok(calls.starts.some(turn => JSON.stringify(turn.input).includes('Reproduction 1')));
   assert.ok(calls.starts.some(turn => JSON.stringify(turn.input).includes('Reproduction 2')));
 });
 
-test('retained Worker roles preserve project tools and configured skill paths', async t => {
+test('retained Worker roles preserve native project tools and configured skill paths without legacy bridges', async t => {
   const f = await fixture(t); await f.launch();
   const task = f.task(); f.loop.store.saveTask(task);
   const resumedInstructions: string[] = [];
@@ -246,37 +240,18 @@ test('retained Worker roles preserve project tools and configured skill paths', 
     assert.ok(instructions.startsWith(role));
     assert.ok(instructions.includes('Repositories: example/project.'));
     assert.ok(instructions.includes(JSON.stringify(f.config.engineering!.skillPath)));
-    assert.ok(instructions.includes('project-client'));
+    assert.ok(!instructions.includes('project-client'));
     assert.ok(!instructions.includes('workspace-client'));
     assert.ok(!instructions.includes('ensure_workspace'));
   }
 });
 
-test('role templates and latest source remain authoritative when generic prompt snapshots or cwd change', async t => {
-  const f = await fixture(t);
-  f.github.sources = [issue(1)]; await f.loop.collect();
-  await writeFile(f.config.engineering!.promptPath!, 'Generic snapshot, not execution policy.');
-  f.github.sources = [issue(1, { body: 'Latest source' }), issue(2)];
-  const role = await readFile(new URL('../prompts/worker.md', import.meta.url), 'utf8');
-  const cwd = process.cwd();
-  try { process.chdir(f.root); await f.loop.collect(); await tickWithDirectGroups(f.loop); }
-  finally { process.chdir(cwd); }
-  const calls = workerCalls(f.loop, f.codex);
-  const initial = calls.starts.find(input => input.threadId === f.task().threadId); assert.ok(initial);
-  assert.match(JSON.stringify(initial.input), /Latest source/);
-  for (const thread of calls.created) {
-    assert.ok(thread.instructions.startsWith(role));
-    assert.ok(!thread.instructions.includes('Generic snapshot, not execution policy.'));
-    assert.ok(thread.instructions.includes(`Engineering skill path: ${JSON.stringify(f.config.engineering!.skillPath)}.`));
-  }
-});
-
-test('new criteria scope collection without stopping existing sources after repository removal', async t => {
+test('new criteria scope collection without stopping existing workers after repository removal', async t => {
   const f = await fixture(t); await f.launch(); const original = f.task();
-  const changed = structuredClone(f.config); changed.repositories[0]!.criteria.assigneesAny = ['other'];
+  const changed = structuredClone(f.config); changed.projects[0]!.repositories[0]!.criteria.assigneesAny = ['other'];
   await f.restart(changed); f.github.sources.push(issue(2), issue(3, { assignees: ['other'] })); await f.loop.collect();
-  assert.deepEqual(f.requests().map(task => task.source.kind === 'github' ? task.source.issue.number : null), [1, 3]);
-  changed.repositories = []; await f.restart(changed);
+  assert.deepEqual(f.project().issues.map(item => item.number), [1, 3]);
+  changed.projects[0]!.repositories = []; await f.restart(changed);
   f.github.sources[0] = issue(1, { assignees: [], state: 'closed' });
   await f.loop.collect(); await tickWithDirectGroups(f.loop);
   assert.equal(f.task().status, 'running'); assert.equal(workerCalls(f.loop, f.codex).interrupts.length, 0);
@@ -285,7 +260,7 @@ test('new criteria scope collection without stopping existing sources after repo
   assert.equal(workerCalls(f.loop, f.codex).steers.length, 0);
 });
 
-test('plain results wait across restart and source edits wake the original conversation once', async t => {
+test('plain results wait across restart and coordinator messages wake the original conversation once', async t => {
   const f = await fixture(t); await f.launch(); const original = f.task();
   f.codex.complete(thread(original), 'A complete answer with no delivery gate.'); await tickWithDirectGroups(f.loop);
   await f.restart(); await tickWithDirectGroups(f.loop);
@@ -297,10 +272,9 @@ test('plain results wait across restart and source edits wake the original conve
   await instructWorker(f.loop, original.id, 'forward-correction', 'Correction while waiting');
   await instructWorker(f.loop, original.id, 'forward-correction', 'Correction while waiting');
   assert.equal(workerCalls(f.loop, f.codex).starts.length, 2); assert.equal(workerCalls(f.loop, f.codex).starts[1]?.threadId, original.threadId);
-  assert.equal(f.github.verifications.length, 0);
 });
 
-test('running source edits and closure steer original turn once without pausing', async t => {
+test('running source edits and closure reach coordinator while coordinator steers original worker turn without pausing', async t => {
   const f = await fixture(t); await f.launch(); const original = f.task();
   f.github.sources = [issue(1, { body: 'New detail' })];
   await f.loop.collect(); await tickWithDirectGroups(f.loop); await f.loop.collect(); await tickWithDirectGroups(f.loop);
@@ -445,7 +419,7 @@ test('lost input acknowledgement reconciles after restart without duplication or
 test('one data directory admits only one scheduler and restart reconnects the active executor', async t => {
   const f = await fixture(t);
   await f.launch();
-  assert.throws(() => new AgentLoop(f.config, { github: f.github, feishu: f.feishu, codex: f.codex, workspace: new WorkspaceProvider(f.config.dataDir) }), /进程/);
+  assert.throws(() => new AgentLoop(f.config, { github: f.github, feishu: f.feishu, codex: f.codex }), /进程/);
   await Promise.all([f.loop.tick(), f.loop.tick(), f.loop.collect()]);
   await f.restart();
   assert.equal(workerCalls(f.loop, f.codex).created.length, 1);
@@ -455,10 +429,9 @@ test('one data directory admits only one scheduler and restart reconnects the ac
 
 test('uncertain on-demand group creation reconciles without failing or duplicating the executor', async t => {
   const f = await fixture(t);
-  f.github.sources = [issue(1)]; await f.loop.collect(); await tickWithCoordinator(f.loop);
+  await f.launch([1], false);
   const original = f.task(); assert.ok(original.threadId); assert.equal(original.chatId, null);
-  const member = f.loop.projects.ledger.membership(original.id); assert.ok(member);
-  const coordinator = f.loop.projects.ledger.project(member.projectId)!.coordinatorTaskId;
+  const coordinator = f.project().coordinatorTaskId;
   f.feishu.loseGroupAck = true;
   await assert.rejects(f.loop.projectAction(coordinator, { action: 'open_group', requestId: 'unknown-group', taskId: original.id }));
   assert.equal(f.task().status, 'running'); assert.equal(f.task().threadId, original.threadId);
@@ -472,25 +445,28 @@ test('uncertain on-demand group creation reconciles without failing or duplicati
 
 test('uncertain thread creation is reported and cannot create a second executor on resume', async t => {
   const f = await fixture(t);
-  f.github.sources = [issue(1)]; await f.loop.collect(); await f.loop.tick();
+  await f.loop.projects.ensure(); await f.loop.tick();
+  const coordinator = f.project().coordinatorTaskId;
+  const created = z.object({ taskId: z.string() }).parse(await f.loop.projectAction(coordinator, {
+    action: 'dispatch', execution: testExecution.worker, requestId: 'uncertain-thread', role: 'worker', prompt: 'Start worker',
+  }));
+  await f.loop.projectAction(coordinator, { action: 'open_group', requestId: 'open-uncertain', taskId: created.taskId });
   f.codex.loseCreateAck = true;
-  await tickWithDirectGroups(f.loop);
-  assert.equal(f.task().status, 'failed');
+  await f.loop.tick();
+  assert.equal(f.loop.store.task(created.taskId).status, 'failed');
   await f.restart();
-  await f.loop.control(f.task().id, 'resume');
-  await tickWithDirectGroups(f.loop);
+  await f.loop.control(created.taskId, 'resume');
+  await f.loop.tick();
   assert.equal(workerCalls(f.loop, f.codex).created.length, 1);
   assert.equal(workerCalls(f.loop, f.codex).starts.length, 0);
-  assert.equal(f.task().status, 'failed');
+  assert.equal(f.loop.store.task(created.taskId).status, 'failed');
   assert.ok(f.feishu.sent.some(message => message.text.includes('未重复创建')));
 });
 
-test('runtime forwards actual output without checking PR or requiring reports', async t => {
+test('runtime forwards actual output without requiring structured reports', async t => {
   const f = await fixture(t); await f.launch([1, 2]);
-  f.github.validPullRequest = false;
   f.codex.complete(thread(f.task(1)), review); f.codex.complete(thread(f.task(2)), null); await tickWithDirectGroups(f.loop);
-  assert.ok(f.requests().every(task => task.status === 'idle'));
-  assert.equal(f.github.verifications.length, 0);
+  assert.ok(f.workers().every(task => task.status === 'idle'));
   assert.ok(f.feishu.sent.some(message => message.text.includes('Hardware check pending')));
   await tickWithDirectGroups(f.loop); assert.equal(workerCalls(f.loop, f.codex).starts.length, 2);
 });
@@ -503,7 +479,7 @@ test('history gaps and uncertain outgoing messages are visible without replaying
   f.feishu.historyError = new Error('History permission unavailable');
   await f.restart();
   await f.loop.recover();
-  assert.equal(f.feishu.sent.filter(message => message.text.includes('任务对话已建立')).length, 1);
+  assert.equal(f.feishu.sent.filter(message => message.chatId === f.task().chatId && message.text.includes('任务对话已建立')).length, 1);
   assert.ok(f.feishu.sent.length > originalCount);
   const notice = f.feishu.sent.find(message => message.text.includes('飞书历史消息暂时拉取失败'));
   assert.ok(notice);
@@ -511,15 +487,14 @@ test('history gaps and uncertain outgoing messages are visible without replaying
   assert.equal(workerCalls(f.loop, f.codex).starts.length, 1);
 });
 
-test('service start launches backlog and routes live incoming messages through the shared bot', async t => {
+test('service start initializes project coordinator and routes live incoming messages through the shared bot', async t => {
   const f = await fixture(t);
   f.github.sources = [issue(1), issue(2)];
   await f.loop.start();
   assert.ok(f.feishu.receiver);
-  await tickWithDirectGroups(f.loop);
-  assert.equal(workerCalls(f.loop, f.codex).starts.length, 2, JSON.stringify(f.requests().map(task => ({ id: task.id, status: task.status,
-    execution: task.executionStatus, reason: task.reason, inputs: f.loop.store.inputs(task.id).map(input => [input.status, input.error]) }))));
-  assert.ok(f.requests().every(task => task.status === 'running'));
+  await f.launch([1, 2]);
+  assert.equal(workerCalls(f.loop, f.codex).starts.length, 2);
+  assert.ok(f.workers().every(task => task.status === 'running'));
   await f.feishu.receiver(f.message(2, 'live-message', 'Live event'));
   assert.equal(workerCalls(f.loop, f.codex).steers.at(-1)?.threadId, thread(f.task(2)));
   assert.equal(workerGroupCount(f.loop, f.feishu), 2);
@@ -585,15 +560,16 @@ for (const resource of [
   });
 }
 
-
-test('configured custom Issue types use generic conversation and disabled types stay excluded', async t => {
-  const f = await fixture(t); const criteria = f.config.repositories[0]!.criteria;
+test('configured custom Issue types reach project coordinator only when enabled', async t => {
+  const f = await fixture(t); const criteria = f.config.projects[0]!.repositories[0]!.criteria;
   criteria.nativeTypes.Refactor = 'refactor'; criteria.typeLabels.refactor = 'refactor';
   f.github.sources = [issue(1, { nativeType: 'Refactor', labels: ['refactor'] })];
-  await f.loop.collect(); assert.equal(f.requests().length, 0);
+  await f.loop.collect(); assert.equal(f.project().issues.length, 0);
   assert.equal(f.loop.store.sources()[0]?.reason, 'type_not_enabled');
-  criteria.taskTypes = ['refactor']; await f.loop.collect(); await tickWithDirectGroups(f.loop);
-  const task = f.task(); f.codex.complete(thread(task), 'Refactor investigation answer without PR'); await tickWithDirectGroups(f.loop);
-  assert.equal(f.task().status, 'idle');
+  criteria.taskTypes = ['refactor']; await f.loop.collect();
+  assert.equal(f.project().issues.length, 1);
+  const worker = await dispatchWorker(f.loop, 'Refactor investigation', { requestId: 'refactor-worker', issueId: f.project().issues[0]!.id, openGroup: true });
+  f.codex.complete(thread(worker), 'Refactor investigation answer without PR'); await tickWithDirectGroups(f.loop);
+  assert.equal(f.loop.store.task(worker.id).status, 'idle');
   assert.ok(f.feishu.sent.some(output => output.text === 'Refactor investigation answer without PR'));
 });

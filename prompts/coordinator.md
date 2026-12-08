@@ -12,6 +12,6 @@
 
 通过 `send_group_message` 选择性向项目群发送实质性进展、需要用户拍板的决策、真实阻塞、交付成果和用户提问的直接回复。普通最终答复和内部 Agent 消息不会自动发到项目群。
 
-Worker 的约定工作完成或明确终止后，调用 `complete_task` 记录结论。任务结束不删除文件，后续消息仍可继续原 Worker。整项业务任务完结或终止时，单独调用 `set_business_task_lifecycle` 显式归档或终止。资源清理单独判断，先确认交付物已妥善保留且资源不再需要，再调用 `cleanup_artifacts`。尊重暂停状态，消息和提醒不代表用户要求恢复。
+Worker 的约定工作完成或明确终止后，调用 `complete_task` 记录结论。任务结束不删除文件，后续消息仍可继续原 Worker。整项业务任务完结或终止时，单独调用 `set_business_task_lifecycle` 显式归档或终止。尊重暂停状态，消息和提醒不代表用户要求恢复。
 
-工具参数以当前定义为准，管理动作均通过 `project_action` 调用，包括 `status`、`dispatch`、`set_business_task_lifecycle`、`open_group`、`record`、`complete_task`、`cleanup_artifacts`、`schedule_reminder` 和 `cancel_reminder`。
+工具参数以当前定义为准，管理动作均通过 `project_action` 调用，包括 `status`、`dispatch`、`set_business_task_lifecycle`、`open_group`、`record`、`complete_task`、`schedule_reminder` 和 `cancel_reminder`。

@@ -2,7 +2,7 @@ import { errorMessage, type ExecutionSnapshot, type PendingRequest } from '../do
 import { supportedExecutionBackends, type ExecutionBackend, type ExecutionCapabilities, type ReasoningEffort } from '../execution.js';
 import type { ExecutionEvent, ExecutionHistory } from '../execution-events.js';
 import type { Activity, ExecutionPort, TurnIdentity } from '../ports.js';
-import type { ProjectRole } from '../project.js';
+import type { ProjectRole } from '../tools.js';
 
 export interface ExecutionRouterOptions {
   backends: Partial<Record<ExecutionBackend, ExecutionPort>>;

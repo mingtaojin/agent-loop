@@ -74,8 +74,7 @@ test('real Codex adapter sends the saved pair on start, resume and every turn af
   t.after(() => watcher.close());
   const github = new GitHubFake(), feishu = new FeishuFake();
   const create = () => new AgentLoop(config, { github, feishu,
-    codex: new CodexAppServer({ command: [process.execPath, '-e', provider, log, state], approvalPolicy: 'never', sandbox: 'read-only', requestTimeoutMs: 2000 }),
-    workspace: { async ensure() { return root; }, async head() { return 'fixture'; } } });
+    codex: new CodexAppServer({ command: [process.execPath, '-e', provider, log, state], approvalPolicy: 'never', sandbox: 'read-only', requestTimeoutMs: 2000 }) });
   let loop = create();
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
   await loop.collect(); await loop.tick();

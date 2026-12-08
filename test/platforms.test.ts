@@ -9,15 +9,14 @@ import { test } from 'node:test';
 import { z } from 'zod';
 import { GitHubAdapter } from '../src/adapters/github.js';
 import { FeishuAdapter, parseFeishuEvent, parseFeishuHistory, type FeishuDependencies } from '../src/adapters/feishu.js';
-import { repositorySchema, UncertainOperationError, type ApprovalAction, type PendingRequest } from '../src/domain.js';
+import { collectionRepositorySchema, UncertainOperationError, type ApprovalAction, type PendingRequest } from '../src/domain.js';
 import { configSchema } from '../src/config.js';
 import { AgentLoop } from '../src/loop.js';
-import { Store } from '../src/store.js';
 import { CodexAppServer } from './helpers/codex.js';
 import { GitHubFake } from './fakes.js';
-import { FeishuApiError, GroupCreationRejected, TaskGroupBindingChanged, TaskGroupUnavailable, type FeishuProgressPort, type ProgressWriteGuard } from '../src/ports.js';
+import { FeishuApiError, GroupCreationRejected, TaskGroupUnavailable } from '../src/ports.js';
 
-const repository = repositorySchema.parse({ name: 'owner/repo', path: '/repo', baseBranch: 'main' });
+const repository = collectionRepositorySchema.parse({ name: 'owner/repo' });
 const issue = { node_id: 'I_1', number: 1, html_url: 'https://github.com/owner/repo/issues/1', title: 'Broken',
   body: null, state: 'open', assignees: [{ login: 'owner' }], labels: [{ name: 'bug' }], type: { name: 'Bug' }, updated_at: '2026-11-04T00:00:00Z' };
 async function collect(github: GitHubAdapter) {
@@ -31,7 +30,7 @@ test('GitHub skips remote collection when no issue states are enabled', async ()
     calls++;
     return Response.json([issue]);
   });
-  const disabled = repositorySchema.parse({ ...repository, criteria: { states: [] } });
+  const disabled = collectionRepositorySchema.parse({ ...repository, criteria: { states: [] } });
   const sources = [];
   for await (const source of github.list(disabled)) sources.push(source);
   assert.deepEqual(sources, []);
@@ -64,20 +63,6 @@ test('GitHub rejects failed pages and pagination credential escape', async () =>
   assert.equal(calls, 1);
   await assert.rejects(collect(new GitHubAdapter({ token: 'test' }, async () => new Response('', { status: 403 }))), /HTTP 403/);
 });
-test('GitHub verifies draft PR repository, head branch and exact commit', async () => {
-  const pr = { draft: true, state: 'open', merged: false, base: { repo: { full_name: 'owner/repo' } },
-    head: { ref: 'agent/task', sha: 'abc', repo: { full_name: 'owner/repo' } } };
-  const github = new GitHubAdapter({ token: 'test' }, async url => {
-    assert.match(String(url), /\/pulls\/5$/);
-    return Response.json(pr);
-  });
-  const input = { url: 'https://github.com/owner/repo/pull/5', repository: 'owner/repo', branch: 'agent/task', headSha: 'abc' };
-  assert.equal(await github.verifyPullRequest(input), true);
-  assert.equal(await github.verifyPullRequest({ ...input, headSha: 'stale' }), false);
-  pr.draft = false;
-  assert.equal(await github.verifyPullRequest(input), false);
-  assert.equal(await github.verifyPullRequest({ ...input, url: 'https://evil.example/owner/repo/pull/5' }), false);
-});
 test('GitHub direct source reads preserve closed and unassigned facts', async () => {
   const github = new GitHubAdapter({ token: 'test' }, async () => Response.json({ ...issue, state: 'closed', assignees: [] }));
   const result = await github.get('owner/repo', 1);
@@ -105,32 +90,6 @@ function fakeApi(): NonNullable<FeishuDependencies['api']> {
     messageResource: { get: async () => ({ writeFile: async () => {}, getReadableStream: () => Readable.from([Buffer.from('original')]), headers: {} }) },
   };
 }
-
-const guardedCardWrites: { name: string; run(port: FeishuProgressPort, guard: ProgressWriteGuard): Promise<unknown> }[] = [
-  { name: 'create', run: (port, guard) => port.createProgressCard({ content: 'Progress' }, guard) },
-  { name: 'send', run: (port, guard) => port.sendProgressCard({ chatId: 'group', cardId: 'card', uuid: 'send' }, guard) },
-  { name: 'content', run: (port, guard) => port.updateProgressContent({ cardId: 'card', content: 'Progress', sequence: 1, uuid: 'content' }, guard) },
-  { name: 'settings', run: (port, guard) => port.setProgressStreaming({ cardId: 'card', enabled: true, sequence: 1, uuid: 'settings' }, guard) },
-];
-for (const operation of guardedCardWrites) test(`retiring a binding during card pacing cancels ${operation.name} dispatch`, async () => {
-  const calls: string[] = [];
-  const api = fakeApi();
-  api.message.create = async () => { calls.push('send'); return { code: 0, data: { message_id: 'message' } }; };
-  const adapter = new FeishuAdapter(options, { api, cardkit: {
-    card: {
-      create: async () => { calls.push('create'); return { code: 0, data: { card_id: 'card' } }; },
-      settings: async () => { calls.push('settings'); return { code: 0, data: {} }; },
-      idConvert: async () => { throw new Error('Unexpected read'); },
-    },
-    cardElement: { content: async () => { calls.push('content'); return { code: 0, data: {} }; } },
-  } });
-  await adapter.createProgressCard({ content: 'Initial' });
-  let current = true;
-  const writing = operation.run(adapter, () => { if (!current) throw new TaskGroupBindingChanged(); });
-  current = false;
-  await assert.rejects(writing, TaskGroupBindingChanged);
-  assert.deepEqual(calls, ['create']);
-});
 
 test('Feishu group generations use distinct create UUIDs and exact generation markers', async () => {
   const api = fakeApi();
@@ -200,7 +159,6 @@ test('socket private events admit nothing while project-group delivery persists 
     approvalPolicy: 'never', sandbox: 'read-only', requestTimeoutMs: 2000 });
   const loop = new AgentLoop(configSchema.parse({ execution: testExecution, dataDir: root, projects: [testProject(root)], feishu: { userOpenId: owner } }), {
     codex, feishu, github: new GitHubFake(),
-    workspace: { async ensure(input) { if (input.kind === 'project-directory') return input.directory; throw new Error('No workspace needed'); }, async head() { return 'unused'; } },
   });
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
   await feishu.start(message => loop.receive(message), error => { errors.push(error); });
@@ -219,7 +177,7 @@ test('socket private events admit nothing while project-group delivery persists 
       message_id: input.id, chat_id: 'oc_private', chat_type: 'p2p', create_time: String(Date.now()),
       message_type: input.type, content: JSON.stringify(input.content),
     } };
-    await dispatch(raw); await dispatch(raw); await tickWithCoordinator(loop);
+    await dispatch(raw); await dispatch(raw); await loop.tick();
     assert.equal(groups.length, 0);
     assert.equal(loop.store.taskForSource(`feishu:new:${input.id}`), null);
   }
@@ -236,185 +194,6 @@ test('socket private events admit nothing while project-group delivery persists 
   assert.ok((await codex.inspect(coordinator.threadId)).seenInputIds.includes('project-input'));
   assert.equal(loop.tasks().length, 1); assert.equal(downloads.length, 0);
   assert.ok(!historyChats.includes('oc_private')); assert.deepEqual(errors, []);
-});
-test('Feishu progress uses CardKit streaming plain text, stable message UUID and shared update sequences', async () => {
-  const api = fakeApi();
-  const requests: unknown[] = [];
-  const cardkit: NonNullable<FeishuDependencies['cardkit']> = {
-    card: {
-      create: async payload => { requests.push(payload); return { code: 0, data: { card_id: 'card' } }; },
-      idConvert: async () => ({ code: 0, data: { card_id: 'card' } }),
-      settings: async payload => { requests.push(payload); return { code: 0, data: {} }; },
-    },
-    cardElement: { content: async payload => { requests.push(payload); return { code: 0, data: {} }; } },
-  };
-  api.message.create = async payload => { requests.push(payload); return { code: 0, data: { message_id: 'message' } }; };
-  const feishu = new FeishuAdapter(options, { api, cardkit });
-  const text = '<at id=all>tool output</at> [link](https://example.com)';
-  assert.equal(await feishu.createProgressCard({ content: text, dashboardUrl: 'http://localhost:8787/' }), 'card');
-  const creation = z.object({ data: z.object({ type: z.literal('card_json'), data: z.string() }) }).parse(requests[0]);
-  const card = z.object({ schema: z.literal('2.0'), config: z.object({ streaming_mode: z.literal(true), update_multi: z.literal(true) }),
-    body: z.object({ elements: z.array(z.unknown()) }) }).parse(JSON.parse(creation.data.data));
-  assert.deepEqual(card.body.elements[0], { tag: 'div', text: { tag: 'plain_text', element_id: 'progress', content: text } });
-  assert.equal(Buffer.byteLength(creation.data.data) < 30_000, true);
-  assert.equal(await feishu.sendProgressCard({ cardId: 'card', chatId: 'chat', uuid: 'stable-uuid' }), 'message');
-  assert.deepEqual(requests[1], { params: { receive_id_type: 'chat_id' }, data: { receive_id: 'chat', msg_type: 'interactive',
-    content: JSON.stringify({ type: 'card', data: { card_id: 'card' } }), uuid: 'stable-uuid' } });
-  await feishu.updateProgressContent({ cardId: 'card', content: text, sequence: 1, uuid: 'op-1' });
-  assert.deepEqual(requests[2], { path: { card_id: 'card', element_id: 'progress' }, data: { content: text, sequence: 1, uuid: 'op-1' } });
-  await feishu.setProgressStreaming({ cardId: 'card', enabled: false, sequence: 2, uuid: 'op-2' });
-  assert.deepEqual(requests[3], { path: { card_id: 'card' }, data: { settings: '{"config":{"streaming_mode":false}}', sequence: 2, uuid: 'op-2' } });
-  cardkit.cardElement.content = async () => ({ code: 200770, msg: 'UUID consumed' });
-  await assert.rejects(feishu.updateProgressContent({ cardId: 'card', content: text, sequence: 3, uuid: 'op-3' }), /200770/);
-  cardkit.card.settings = async () => ({ code: 300317, msg: 'sequence rejected' });
-  await assert.rejects(feishu.setProgressStreaming({ cardId: 'card', enabled: false, sequence: 4, uuid: 'op-4' }), /300317/);
-  await assert.rejects(feishu.createProgressCard({ content: '🙂'.repeat(10_000) }), /30KB/);
-});
-function fakeCardkit(): NonNullable<FeishuDependencies['cardkit']> {
-  return { card: {
-    create: async () => ({ code: 0, data: { card_id: 'card' } }),
-    settings: async () => ({ code: 0, data: {} }),
-    idConvert: async () => ({ code: 0, data: { card_id: 'other-card' } }),
-  }, cardElement: { content: async () => ({ code: 0, data: {} }) } };
-}
-const progressHistoryItem = { ...historyItem, msg_type: 'interactive', body: { content: JSON.stringify({
-  schema: '2.0', header: { title: { tag: 'plain_text', content: '执行进度' } },
-}) } };
-
-test('Feishu progress reconciliation paginates and matches exact card identity, not card text', async () => {
-  const api = fakeApi(); const cardkit = fakeCardkit();
-  const pages: Array<string | undefined> = []; const conversions: string[] = [];
-  const candidate = progressHistoryItem;
-  api.message.list = async payload => {
-    assert.equal(payload?.params.container_id, 'oc_1');
-    assert.equal(payload?.params.container_id_type, 'chat');
-    assert.equal(payload?.params.start_time, '1769999999');
-    assert.equal(payload?.params.sort_type, 'ByCreateTimeAsc');
-    assert.equal(payload?.params.page_size, 50);
-    assert.equal(payload?.params.card_msg_content_type, 'user_card_content');
-    pages.push(payload?.params.page_token);
-    return payload?.params.page_token
-      ? { code: 0, data: { items: [candidate, { ...candidate, message_id: 'om_original' }], has_more: false } }
-      : { code: 0, data: { items: [{ ...historyItem, message_id: 'text' }, candidate], has_more: true, page_token: 'next' } };
-  };
-  cardkit.card.idConvert = async payload => {
-    assert.ok(payload); conversions.push(payload.data.message_id);
-    return { code: 0, data: { card_id: payload.data.message_id === 'om_original' ? 'card' : 'different-card' } };
-  };
-  const adapter = new FeishuAdapter(options, { api, cardkit });
-  assert.equal(await adapter.findProgressMessage({ chatId: 'oc_1', cardId: 'card', since: 1770000000123 }), 'om_original');
-  assert.deepEqual(pages, [undefined, 'next']);
-  assert.deepEqual(conversions, ['om_1', 'om_original']);
-  assert.equal(await adapter.findProgressMessage({ chatId: 'oc_1', cardId: 'absent', since: 1770000000123 }), null);
-});
-
-test('Feishu progress lookup skips native approvals, unrelated cards and deleted messages', async () => {
-  const api = fakeApi(); const cardkit = fakeCardkit();
-  let approval = ''; let progress = ''; const conversions: string[] = [];
-  api.message.create = async payload => { approval = payload?.data.content ?? ''; return { code: 0, data: { message_id: 'approval' } }; };
-  cardkit.card.create = async payload => { progress = payload?.data.data ?? ''; return { code: 0, data: { card_id: 'card' } }; };
-  const adapter = new FeishuAdapter(options, { api, cardkit });
-  await adapter.sendApproval({ chatId: 'oc_1', id: 'approval', taskId: 'task', request: nativeApproval });
-  await adapter.createProgressCard({ content: 'running' });
-  api.message.list = async payload => payload?.params.page_token
-    ? { code: 0, data: { items: [{ ...progressHistoryItem, message_id: 'original', body: { content: progress } }], has_more: false } }
-    : { code: 0, data: { items: [
-      { ...progressHistoryItem, message_id: 'approval', body: { content: approval } },
-      { ...progressHistoryItem, message_id: 'legacy-title', body: { content: '{"header":{"title":{"tag":"plain_text","content":"执行进度"}}}' } },
-      { ...progressHistoryItem, message_id: 'other-title', body: { content: '{"schema":"2.0","header":{"title":{"tag":"plain_text","content":"other"}}}' } },
-      { deleted: true }, { ...progressHistoryItem, message_id: 'deleted-card', deleted: true },
-    ], has_more: true, page_token: 'next' } };
-  cardkit.card.idConvert = async payload => {
-    assert.equal(payload?.data.message_id, 'original', 'unrelated cards must never reach idConvert');
-    conversions.push(payload.data.message_id); return { code: 0, data: { card_id: 'card' } };
-  };
-  assert.equal(await adapter.findProgressMessage({ chatId: 'oc_1', cardId: 'card', since: 0 }), 'original');
-  assert.deepEqual(conversions, ['original']);
-});
-
-test('Feishu queues progress calls without queuing native final or approval sends', async () => {
-  const api = fakeApi(); const cardkit = fakeCardkit(); const starts: string[] = [];
-  cardkit.card.create = async () => { starts.push('create'); return { code: 0, data: { card_id: 'card' } }; };
-  cardkit.card.settings = async () => { starts.push('settings'); return { code: 0, data: {} }; };
-  cardkit.cardElement.content = async () => { starts.push('content'); return { code: 0, data: {} }; };
-  cardkit.card.idConvert = async () => { starts.push('convert'); return { code: 0, data: { card_id: 'card' } }; };
-  api.message.create = async payload => {
-    const progress = payload?.data.content === JSON.stringify({ type: 'card', data: { card_id: 'card' } });
-    starts.push(progress ? 'send' : 'native'); return { code: 0, data: { message_id: 'sent' } };
-  };
-  api.message.list = async () => { starts.push('list'); return { code: 0, data: { items: [progressHistoryItem], has_more: false } }; };
-  const adapter = new FeishuAdapter(options, { api, cardkit });
-  const pending = Promise.all([
-    adapter.createProgressCard({ content: 'running' }),
-    adapter.sendProgressCard({ chatId: 'oc_1', cardId: 'card', uuid: 'uuid' }),
-    adapter.updateProgressContent({ cardId: 'card', content: 'updated', sequence: 1, uuid: 'content' }),
-    adapter.setProgressStreaming({ cardId: 'card', enabled: false, sequence: 2, uuid: 'settings' }),
-    adapter.findProgressMessage({ chatId: 'oc_1', cardId: 'card', since: 0 }),
-  ]);
-  await adapter.send({ chatId: 'oc_1', text: 'final', id: 'final' });
-  await adapter.sendApproval({ chatId: 'oc_1', id: 'approval', taskId: 'task', request: nativeApproval });
-  assert.equal(starts.filter(kind => kind === 'native').length, 2);
-  assert.equal(starts.includes('send'), false, 'native sends bypass the pending progress requests');
-  assert.equal((await pending)[4], 'om_1');
-  assert.deepEqual(starts.filter(kind => kind !== 'native'), ['create', 'send', 'content', 'settings', 'list', 'convert']);
-});
-
-test('Feishu progress reconciliation rejects incomplete, failed, repeated and mixed-chat reads', async t => {
-  const cases: { name: string; list: NonNullable<FeishuDependencies['api']>['message']['list'] }[] = [
-    { name: 'transport failure', list: async () => { throw new Error('connection reset'); } },
-    { name: 'API error', list: async () => ({ code: 230099, msg: 'card binding biz count over limit' }) },
-    { name: 'missing code', list: async () => ({ data: { items: [], has_more: false } }) },
-    { name: 'missing data', list: async () => ({ code: 0 }) },
-    { name: 'missing items', list: async () => ({ code: 0, data: { has_more: false } }) },
-    { name: 'missing has_more', list: async () => ({ code: 0, data: { items: [] } }) },
-    { name: 'missing page token', list: async () => ({ code: 0, data: { items: [], has_more: true } }) },
-    { name: 'repeated page token', list: async () => ({ code: 0, data: { items: [], has_more: true, page_token: 'same' } }) },
-    { name: 'failed second page', list: async payload => payload?.params.page_token
-      ? { code: 999, msg: 'read failed' } : { code: 0, data: { items: [historyItem], has_more: true, page_token: 'next' } } },
-    { name: 'missing candidate identity', list: async () => ({ code: 0, data: { items: [{ msg_type: 'interactive', chat_id: 'oc_1' }], has_more: false } }) },
-    { name: 'missing message type', list: async () => ({ code: 0, data: { items: [{ message_id: 'om_1', chat_id: 'oc_1' }], has_more: false } }) },
-    { name: 'missing card body', list: async () => ({ code: 0, data: { items: [{ message_id: 'om_1', chat_id: 'oc_1', msg_type: 'interactive' }], has_more: false } }) },
-    { name: 'invalid card JSON', list: async () => ({ code: 0, data: { items: [{ ...progressHistoryItem, body: { content: '{' } }], has_more: false } }) },
-    { name: 'different chat', list: async () => ({ code: 0, data: { items: [{ ...historyItem, chat_id: 'other', msg_type: 'interactive' }], has_more: false } }) },
-    { name: 'oversized page', list: async () => ({ code: 0, data: { items: Array.from({ length: 51 }, () => historyItem), has_more: false } }) },
-  ];
-  for (const scenario of cases) await t.test(scenario.name, async () => {
-    const api = fakeApi(); const cardkit = fakeCardkit(); api.message.list = scenario.list;
-    await assert.rejects(new FeishuAdapter(options, { api, cardkit }).findProgressMessage({ chatId: 'oc_1', cardId: 'card', since: 0 }));
-  });
-});
-
-test('Feishu progress conversion failures remain uncertain and 230099 never acknowledges sending', async t => {
-  const conversions: NonNullable<FeishuDependencies['cardkit']>['card']['idConvert'][] = [
-    async () => { throw new Error('conversion timeout'); },
-    async () => ({ code: 230099, msg: 'card binding biz count over limit' }),
-    async () => ({ code: 0 }),
-    async () => ({ code: 0, data: {} }),
-    async () => ({ code: 0, data: { card_id: '' } }),
-  ];
-  for (const [index, convert] of conversions.entries()) await t.test(`conversion failure ${index}`, async () => {
-    const api = fakeApi(); const cardkit = fakeCardkit(); cardkit.card.idConvert = convert;
-    api.message.list = async () => ({ code: 0, data: { items: [progressHistoryItem], has_more: false } });
-    const adapter = new FeishuAdapter(options, { api, cardkit });
-    await assert.rejects(adapter.findProgressMessage({ chatId: 'oc_1', cardId: 'card', since: 0 }));
-    api.message.create = async () => ({ code: 230099, msg: 'card binding biz count over limit' });
-    await assert.rejects(adapter.sendProgressCard({ chatId: 'oc_1', cardId: 'card', uuid: 'original' }), /230099/);
-  });
-});
-
-test('Feishu progress reconciliation bounds aggregate page and conversion requests', async t => {
-  for (const candidatesPerPage of [0, 1, 50]) await t.test(`${candidatesPerPage} candidates per page`, async () => {
-    const api = fakeApi(); const cardkit = fakeCardkit(); let requests = 0; let page = 0;
-    api.message.list = async () => {
-      requests++; page++;
-      return { code: 0, data: { items: Array.from({ length: candidatesPerPage }, (_, index) => ({
-        ...progressHistoryItem, message_id: `message-${page}-${index}`,
-      })), has_more: true, page_token: String(page) } };
-    };
-    cardkit.card.idConvert = async () => { requests++; return { code: 0, data: { card_id: 'other' } }; };
-    await assert.rejects(new FeishuAdapter(options, { api, cardkit }).findProgressMessage({ chatId: 'oc_1', cardId: 'card', since: 0 }), /request limit/);
-    assert.equal(requests, 12);
-  });
 });
 
 test('Feishu accepts only the configured user open_id and rejects malformed or unsupported input', () => {

@@ -1,9 +1,7 @@
 import { testExecution } from './test-config.js';
-import { seedSavedIntake } from './saved-intake.js';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -12,13 +10,11 @@ import { z } from 'zod';
 import { configSchema, ExecutionConfigWatcher } from '../src/config.js';
 import { sourceCommentSchema, taskSchema, type IncomingMessage, type PendingRequest, type Source } from '../src/domain.js';
 import { AgentLoop } from '../src/loop.js';
-import { CodexProviderMismatchError, FeishuApiError, GroupCreationRejected, type CodexPort, type WorkspacePort } from '../src/ports.js';
+import { FeishuApiError, GroupCreationRejected, type CodexPort } from '../src/ports.js';
 import { groupGeneration, retireTaskGroup, TaskGroups } from '../src/task-groups.js';
 import { ProjectLedger, projectStateSchema, type ProjectAction, type ProjectToolCall } from '../src/project.js';
-import { ProjectRuntime } from '../src/project-runtime.js';
 import type { ReasoningEffort } from '../src/project.js';
 import { Store } from '../src/store.js';
-import { assertProbeTaskInventory } from '../scripts/project-coordinator-probe-tasks.js';
 import { CodexFake, FeishuFake, GitHubFake, issue } from './fakes.js';
 
 class ProjectCodexFake extends CodexFake {
@@ -45,11 +41,11 @@ async function nativeWorkerAction(f: Awaited<ReturnType<typeof fixture>>, taskId
 const dispatchReceipt = z.object({ taskId: z.string().min(1) });
 const overviewSchema = z.object({
   id: z.string(), coordinatorTaskId: z.string(), version: z.number(),
-  counts: z.object({ issues: z.number(), comments: z.number(), tasks: z.number(), records: z.number(), intakes: z.number() }),
+  counts: z.object({ issues: z.number(), comments: z.number(), tasks: z.number(), records: z.number() }),
   members: projectStateSchema.shape.members,
   records: z.array(projectStateSchema.shape.records.element.extend({ truncated: z.boolean().optional() })),
-  tasks: z.array(taskSchema.pick({ status: true, executionStatus: true, reason: true, chatId: true, threadId: true, resources: true })
-    .extend({ taskId: z.string(), role: z.enum(['coordinator', 'worker', 'worker']) })),
+  tasks: z.array(taskSchema.pick({ status: true, executionStatus: true, reason: true, chatId: true, threadId: true })
+    .extend({ taskId: z.string(), role: z.enum(['coordinator', 'worker']) })),
   nextOffset: z.number().nullable(),
 });
 
@@ -323,31 +319,19 @@ async function fixture(t: TestContext, options: { secondProject?: boolean; coord
   const directory = await realpath(root);
   const projectConfigs = configSchema.parse({ execution: testExecution, feishu: { userOpenId: 'owner' }, projects: [
     { id: 'app', name: 'Application', directory, instructions: 'Keep author and secondWorker independent. Never deploy.', repositories: [
-      { name: 'example/frontend', labelsAny: ['coordinate'], assigneesAny: ['coordinator-bot'] },
-      { name: 'example/backend', labelsAny: ['backend-project'], assigneesAny: ['backend-bot'] },
+      { name: 'example/frontend', criteria: { labelsAny: ['coordinate'], taskTypes: null } },
+      { name: 'example/backend', criteria: { labelsAny: ['backend-project'], taskTypes: null } },
     ] },
     ...(options.secondProject ? [{ id: 'docs', name: 'Documentation', directory,
-      repositories: [{ name: 'example/docs', labelsAny: ['coordinate'] }] }] : []),
+      repositories: [{ name: 'example/docs', criteria: { labelsAny: ['coordinate'], taskTypes: null } }] }] : []),
   ] }).projects;
   const config = configSchema.parse({ execution: testExecution, dataDir: root, feishu: { userOpenId: 'owner' },
     ...(options.coordinatorPromptPath ? { engineering: { coordinatorPromptPath: options.coordinatorPromptPath } } : {}),
     recovery: { maxAttempts: 2, retryDelayMs: 1 },
-    repositories: ['example/frontend', 'example/backend'].map(name => ({ name, path: directory, baseBranch: 'main', criteria: { taskTypes: ['bug', 'feature'] } })),
     projects: projectConfigs,
   });
   const github = new GitHubFake(), feishu = new FeishuFake(), codex = new ProjectCodexFake();
-  const workspaces: Parameters<WorkspacePort['ensure']>[0][] = [];
-  const workspace: WorkspacePort = {
-    async ensure(input) {
-      workspaces.push(structuredClone(input));
-      if (input.kind === 'project-directory') return input.directory;
-      const path = input.workspace ?? join(root, `${input.taskId}--${input.resourceId}`);
-      await mkdir(path, { recursive: true });
-      return path;
-    },
-    async head() { return 'fixture-head'; },
-  };
-  const ports = { github, feishu, codex, workspace };
+  const ports = { github, feishu, codex };
   let loop = new AgentLoop(config, ports, new Store(root));
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
   const state = (projectId = 'app') => {
@@ -361,29 +345,9 @@ async function fixture(t: TestContext, options: { secondProject?: boolean; coord
   const message = (id: string, text: string, chatId: string): IncomingMessage => ({
     id, text, chatId, chatType: 'group', senderId: 'owner', attachments: [], createdAt: Date.now(),
   });
-  return { root, directory, config, projectConfigs, github, feishu, codex, workspaces, state, coordinator, events, message,
+  return { root, directory, config, projectConfigs, github, feishu, codex, state, coordinator, events, message,
     get loop() { return loop; },
     messages: (taskId: string) => loop.store.inputs(taskId).filter(input => input.provenance.kind === 'agent_message'),
-    async seedLegacy(source: Source) {
-      const repository = configSchema.parse({ execution: testExecution, feishu: { userOpenId: 'owner' }, repositories: [{ name: source.repository, path: directory, baseBranch: 'main', workspace: { kind: 'project-directory', path: directory } }] }).repositories[0];
-      assert.ok(repository && 'path' in repository && repository.workspace?.kind === 'project-directory');
-      const id = `legacy-${source.number}`, chatId = await feishu.ensureGroup({ taskId: id, title: source.title, sourceUrl: source.url });
-      const threadId = await codex.createThread({ cwd: directory, instructions: 'Saved legacy instructions',
-        model: testExecution.worker.model, reasoningEffort: testExecution.worker.reasoningEffort });
-      const turnId = await codex.startTurn({ threadId, deliveryId: `${id}:initial`, input: [{ kind: 'text', text: source.body }] });
-      const task = taskSchema.parse({ id, sourceId: source.id, source: { kind: 'github', issue: source, repository, collectionReason: 'legacy' },
-        contextDirectory: join(root, 'tasks', id), resources: [{ id: 'legacy-workspace', kind: 'project-directory', repository, workspace: directory }],
-        status: 'running', reason: null, prompt: 'Saved prompt', promptHash: 'saved-hash', skillPath: null,
-        chatId, threadId, turnId, executionStatus: 'running', lastHandledTurnId: null, requests: [], createdAt: Date.now(), updatedAt: Date.now(),
-      });
-      assert.equal(task.purpose, 'legacy');
-      loop.store.saveTask(task);
-      loop.store.setMeta(`project-task-model:${id}`, testExecution.worker.model);
-      loop.store.setMeta(`project-task-effort:${id}`, testExecution.worker.reasoningEffort);
-      loop.store.receive(id, { id: `${id}:initial`, chatId, senderId: 'runtime:initial', chatType: 'group', text: source.body, attachments: [], createdAt: task.createdAt }, 'initial');
-      loop.store.markInput(`${id}:initial`, 'delivered');
-      return task;
-    },
     async initialize() { await loop.collect(); await loop.tick(); return coordinator(); },
     async status(callerId = coordinator().id) { return overviewSchema.parse(await loop.projectAction(callerId, { action: 'status' })); },
     async dispatch(requestId: string, prompt: string, extra: { issueId?: string; role?: 'worker'; callerId?: string } = {}) {
@@ -411,14 +375,12 @@ async function fixture(t: TestContext, options: { secondProject?: boolean; coord
   };
 }
 
-test('project collection uses label OR assignee across repositories without creating ordinary Issue tasks', async t => {
+test('project collection uses configured repository criteria across repositories without creating extra tasks', async t => {
   const f = await fixture(t);
   const matched = [
     projectIssue(1, 'example/frontend', { nativeType: null, labels: ['coordinate'] }),
-    projectIssue(2, 'example/frontend', { labels: [], assignees: ['coordinator-bot'] }),
-    projectIssue(3, 'example/frontend', { assignees: ['coordinator-bot'] }),
-    projectIssue(4, 'example/backend', { labels: ['backend-project'] }),
-    projectIssue(5, 'example/backend', { labels: [], assignees: ['backend-bot'], nativeType: 'Research' }),
+    projectIssue(2, 'example/frontend', { labels: ['coordinate'], assignees: ['coordinator-bot'] }),
+    projectIssue(3, 'example/backend', { labels: ['backend-project'] }),
   ];
   f.github.sources = [...matched,
     projectIssue(6, 'example/frontend', { labels: [], assignees: [] }),
@@ -430,79 +392,14 @@ test('project collection uses label OR assignee across repositories without crea
   const coordinator = await f.initialize();
   await Promise.all([f.loop.collect(), f.loop.collect()]); await f.loop.tick();
   assert.deepEqual(f.state().issues.map(source => source.id).sort(), matched.map(source => source.id).sort());
-  assert.deepEqual(f.loop.tasks().filter(task => task.purpose === 'execution').map(task => task.id), [coordinator.id]);
-  assert.equal(f.loop.tasks().filter(task => task.purpose === 'intake').length, matched.length);
+  assert.deepEqual(f.loop.tasks().map(task => task.id), [coordinator.id]);
   assert.equal(f.events(coordinator.id, 'github_issue').length, matched.length);
   assert.equal(f.feishu.groups.size, 1);
-  assert.equal(f.workspaces.length, 0);
   assert.equal(f.codex.created[0]?.cwd, f.directory);
   const builtInCoordinatorPrompt = await readFile(new URL('../prompts/coordinator.md', import.meta.url), 'utf8');
   assert.ok((f.codex.created[0]?.instructions ?? '').includes(builtInCoordinatorPrompt));
   assert.doesNotMatch(f.codex.created[0]?.instructions ?? '', /Orchestrate/);
-  for (const source of matched) {
-    const intake = f.loop.store.taskForSource(source.id); assert.ok(intake);
-    assert.equal(intake.purpose, 'intake'); assert.equal(intake.threadId, null);
-    assert.equal(f.loop.projects.ledger.membership(intake.id), null);
-  }
   assert.equal((await f.status()).counts.issues, matched.length);
-});
-
-test('native probe distinguishes retained Issue intakes from authorized executions across dispatch and restart', async t => {
-  const f = await fixture(t);
-  f.github.sources = [101, 102, 103, 104].map(number => projectIssue(number, 'example/frontend', {
-    id: `live-issue-${number}`, labels: number === 103 ? [] : ['coordinate'],
-  }));
-  await f.loop.collect();
-  const identities = f.loop.tasks().map(task => ({ id: task.id, sourceId: task.sourceId }));
-  const initial = assertProbeTaskInventory(f.loop.tasks(), f.state(), identities);
-  assert.equal(initial.executions.length, 1); assert.equal(initial.intakes.length, 3);
-  assert.ok(initial.intakes.every(task => task.status === 'pending'));
-  await f.loop.tick();
-  const worker = await f.dispatch('probe-worker', 'Read the fixture.', { issueId: 'live-issue-101' });
-  const check = () => {
-    const inventory = assertProbeTaskInventory(f.loop.tasks(), f.state(), identities);
-    assert.deepEqual(inventory.executions.map(task => task.id).sort(), [f.coordinator().id, worker.id].sort());
-    assert.deepEqual(inventory.intakes.map(task => task.sourceId).sort(), ['live-issue-102', 'live-issue-104']);
-  };
-  check(); await f.restart(); await f.loop.collect(); await f.loop.tick(); check();
-  const tasks = f.loop.tasks();
-  const hidden = tasks.find(task => task.sourceId === 'live-issue-102'); assert.ok(hidden);
-  assert.throws(() => assertProbeTaskInventory(tasks.map(task => task.id === hidden.id
-    ? { ...task, threadId: 'unauthorized-thread' } : task), f.state(), identities), /must not hide an executing thread/);
-  assert.throws(() => assertProbeTaskInventory([...tasks, { ...hidden, id: 'extra-task' }], f.state(), identities), /Exactly the coordinator/);
-  assert.throws(() => assertProbeTaskInventory(tasks.map(task => task.id === hidden.id
-    ? { ...task, sourceId: 'live-issue-103' } : task), f.state(), identities), /source identity must survive/);
-  const unauthorized = tasks.map(task => task.id === hidden.id ? { ...task, purpose: 'execution' as const } : task);
-  const extraMember = { ...f.state(), members: [...f.state().members,
-    { taskId: hidden.id, role: 'worker' as const, issueId: hidden.sourceId }] };
-  assert.throws(() => assertProbeTaskInventory(unauthorized, extraMember, identities), /Only Issue 101/);
-});
-
-test('enabling a project adopts a paused legacy Issue and preserves its group, Thread, work and native approval', async t => {
-  const f = await fixture(t);
-  const source = projectIssue(11);
-  f.github.sources = [source]; const original = await f.seedLegacy(source); assert.ok(original.threadId && original.chatId);
-  const native: PendingRequest = { id: 'saved-approval', threadId: original.threadId, turnId: original.turnId!,
-    kind: 'approval', prompt: 'Saved native permission', method: 'item/commandExecution/requestApproval', payload: {}, isBlocking: true, connectionEpoch: 'saved-epoch' };
-  original.status = 'paused'; original.reason = 'Operator paused'; original.requests = [native];
-  f.loop.store.saveTask(original); f.codex.snapshot(original.threadId).requests = [native];
-  const decision = { id: 'saved-click', taskId: original.id, threadId: native.threadId, turnId: native.turnId,
-    requestId: native.id, decision: 'approve' as const, chatId: original.chatId, senderId: 'owner', epoch: native.connectionEpoch };
-  f.loop.store.queueApproval(decision); f.loop.store.markApproval(f.loop.store.approvalKey(decision), 'uncertain');
-  const starts = f.codex.starts.filter(turn => turn.threadId === original.threadId).length;
-  await f.restart(); await f.loop.collect(); await f.loop.tick();
-  assert.equal(f.loop.tasks().length, 2);
-  assert.deepEqual(f.state().members.find(member => member.taskId === original.id), { taskId: original.id, role: 'worker', issueId: source.id });
-  assert.equal(f.loop.store.task(original.id).threadId, original.threadId);
-  assert.equal(f.loop.store.task(original.id).chatId, original.chatId);
-  assert.equal(f.loop.store.task(original.id).purpose, 'execution');
-  assert.equal(f.loop.store.task(original.id).status, 'paused');
-  assert.deepEqual(f.loop.store.task(original.id).resources, original.resources);
-  assert.deepEqual(f.loop.store.task(original.id).requests, [native]);
-  assert.deepEqual(f.loop.store.approvals(original.id)[0]?.action, decision);
-  assert.equal(f.loop.store.approvals(original.id)[0]?.status, 'uncertain'); assert.equal(f.codex.approvals.length, 0);
-  assert.equal(f.codex.starts.filter(turn => turn.threadId === original.threadId).length, starts);
-  assert.equal(f.events(f.coordinator().id, 'existing_work').filter(input => input.message.text.includes(original.id)).length, 1);
 });
 
 test('dispatch is idempotent under concurrent requests and restart, rejects conflicts and carries generic worker guidance', async t => {
@@ -516,8 +413,8 @@ test('dispatch is idempotent under concurrent requests and restart, rejects conf
   await f.loop.tick();
   const worker = f.loop.store.task(taskId); assert.ok(worker.threadId);
   assert.deepEqual(f.state().members.find(member => member.taskId === taskId), { taskId, role: 'worker', issueId: f.github.sources[0]!.id });
-  const delegation = f.loop.store.meta(`project-delegation:${taskId}`) ?? '';
-  assert.equal(delegation, action.prompt);
+  assert.equal(worker.source.kind, 'dispatch');
+  if (worker.source.kind === 'dispatch') assert.equal(worker.source.prompt, action.prompt);
   const creation = f.codex.created.find(input => input.instructions.includes(action.prompt)); assert.ok(creation);
   assert.match(creation.instructions, /poteto-mode/);
   assert.ok(creation.instructions.includes(action.prompt));
@@ -618,8 +515,8 @@ test('Feature dispatch uses the supplied scope without business authorization fi
   const f = await fixture(t); f.github.sources = [projectIssue(29)]; await f.initialize();
   const prompt = 'Implement the requested feature. Do not deploy.';
   const worker = await f.dispatch('feature-implementation', prompt, { issueId: projectIssue(29).id });
-  assert.equal(worker.source.kind === 'cli' ? worker.source.prompt : f.loop.store.meta(`project-delegation:${worker.id}`), prompt);
-  assert.doesNotMatch(worker.prompt, /Investigation-only contract/);
+  assert.equal(worker.source.kind, 'dispatch');
+  if (worker.source.kind === 'dispatch') assert.equal(worker.source.prompt, prompt);
 });
 
 test('native Worker questions wake the coordinator and its answer resumes that Worker without blocking others', async t => {
@@ -762,85 +659,7 @@ test('project and role permissions reject cross-project messages, foreign Issues
   const appStatus = await f.status(worker.id);
   assert.equal(appStatus.id, 'app'); assert.ok(appStatus.tasks.every(task => task.taskId !== foreign.id && task.taskId !== docs.id));
   assert.equal(f.loop.store.inputs(foreign.id).length, before); assert.equal(f.loop.tasks().length, 4);
-  const manual: IncomingMessage = { ...f.message('ordinary-task', 'Discuss an unrelated idea.', 'private'), chatType: 'p2p' };
-  seedSavedIntake(f.loop, manual);
-  const ordinary = f.loop.store.taskForSource('feishu:new:ordinary-task'); assert.ok(ordinary);
-  assert.equal(ordinary.purpose, 'intake'); assert.equal(ordinary.threadId, null);
-  await assert.rejects(f.loop.projectAction(ordinary.id, { action: 'status' }), /project|bound/i);
-});
-
-test('paused provider-mismatched tasks migrate once and create a current-provider Thread only on explicit resume', async t => {
-  const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('provider-migration', 'Inspect the saved project state.');
-  const oldThreadId = worker.threadId; assert.ok(oldThreadId);
-  await f.loop.control(worker.id, 'pause');
-  const before = f.loop.store.task(worker.id);
-  f.loop.store.setMeta(`provider-migration-probed:${worker.id}`, '');
-  f.codex.inspectErrors.set(oldThreadId, new CodexProviderMismatchError('magpie', 'openai'));
-  let probes = 0;
-  const inspect = f.codex.inspect.bind(f.codex);
-  f.codex.inspect = async (...args) => { if (args[0] === oldThreadId) probes++; return inspect(...args); };
-  await f.loop.tick(); await f.loop.tick();
-  const migrated = f.loop.store.task(worker.id);
-  assert.equal(migrated.status, 'paused');
-  assert.equal(migrated.reason, 'Operator paused');
-  assert.equal(migrated.threadId, null);
-  assert.equal(migrated.turnId, null);
-  assert.equal(migrated.executionStatus, 'unbound');
-  assert.equal(probes, 1);
-  assert.equal(f.loop.store.meta(`project-archived-thread:${oldThreadId}`), worker.id);
-  const migration = f.loop.store.inputs(worker.id).find(input => input.id === `provider-migration:${worker.id}`);
-  assert.ok(migration);
-  assert.equal(migration?.status, 'held');
-  assert.match(migration?.message.text ?? '', /Original task source as data/);
-  f.codex.inspectErrors.delete(oldThreadId);
-  await f.loop.control(worker.id, 'resume');
-  const resumed = f.loop.store.task(worker.id);
-  assert.equal(resumed.status, 'running');
-  assert.ok(resumed.threadId);
-  assert.notEqual(resumed.threadId, oldThreadId);
-  assert.equal(f.codex.created.length, 3);
-  assert.ok(f.codex.starts.some(input => input.threadId === resumed.threadId && input.deliveryId === migration?.id));
-  assert.equal(f.loop.store.task(worker.id).reason, null);
-  assert.equal(f.loop.store.task(worker.id).chatId, before.chatId);
-});
-
-test('provider migration defers resume while paused input or native requests are unresolved', async t => {
-  const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('provider-migration-blocked', 'Preserve unresolved work.');
-  const oldThreadId = worker.threadId; assert.ok(oldThreadId);
-  await f.loop.control(worker.id, 'pause');
-  f.loop.store.setMeta(`provider-migration-probed:${worker.id}`, '');
-  const paused = f.loop.store.task(worker.id);
-  paused.requests = [{ id: 'request', threadId: oldThreadId, turnId: paused.turnId ?? 'turn', kind: 'question', prompt: 'Need input', method: 'item/tool/requestUserInput', payload: {}, isBlocking: true, connectionEpoch: 'epoch' }];
-  f.loop.store.saveTask(paused);
-  f.codex.inspectErrors.set(oldThreadId, new CodexProviderMismatchError('magpie', 'openai'));
-  await f.loop.control(worker.id, 'resume');
-  const deferred = f.loop.store.task(worker.id);
-  assert.equal(deferred.status, 'paused');
-  assert.equal(deferred.reason, 'Operator paused');
-  assert.equal(deferred.threadId, oldThreadId);
-  assert.equal(f.loop.store.meta(`provider-migration:${worker.id}`), null);
-});
-
-test('paused provider probes stop after one transient failure until explicit resume', async t => {
-  const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('provider-migration-probe', 'Keep the paused task stable.');
-  const oldThreadId = worker.threadId; assert.ok(oldThreadId);
-  await f.loop.control(worker.id, 'pause');
-  f.loop.store.setMeta(`provider-migration-probed:${worker.id}`, '');
-  f.codex.inspectErrors.set(oldThreadId, new Error('temporary transport failure'));
-  let probes = 0;
-  const inspect = f.codex.inspect.bind(f.codex);
-  f.codex.inspect = async (...args) => { if (args[0] === oldThreadId) probes++; return inspect(...args); };
-  await f.loop.tick(); await f.loop.tick();
-  assert.equal(probes, 1);
-  assert.equal(f.loop.store.task(worker.id).status, 'paused');
-  f.codex.inspectErrors.delete(oldThreadId);
-  await f.loop.control(worker.id, 'resume');
-  assert.equal(f.loop.store.task(worker.id).status, 'idle');
-  assert.equal(f.loop.store.task(worker.id).threadId, oldThreadId);
-  assert.ok(probes > 1);
+  await assert.rejects(f.loop.projectAction('unassociated-task-id', { action: 'status' }), /project|bound/i);
 });
 
 test('a final investigation reply stays local and an explicit report wakes the coordinator', async t => {
@@ -862,97 +681,9 @@ test('a final investigation reply stays local and an explicit report wakes the c
   assert.equal(f.messages(f.coordinator().id).length, 1);
   await eventually(() => assert.equal(f.coordinator().status, 'running'));
   assert.equal(f.state().issues[0]?.state, 'open'); assert.equal(f.state().records.length, 0);
-  assert.equal(f.github.verifications.length, 0);
   await f.restart(); await f.loop.tick();
   assert.equal(f.events(f.coordinator().id, 'final_answer').length, 0);
   assert.equal(f.loop.store.task(worker.id).status, 'idle');
-});
-
-test('retained task shell fallback writes scoped records without native tools and requires the current active turn', async t => {
-  const f = await fixture(t); const coordinator = await f.initialize(); assert.ok(coordinator.threadId);
-  const worker = await f.dispatch('fallback-worker', 'Receive selected evidence.'); assert.ok(worker.threadId);
-  await f.restart();
-  f.codex.projectHandler = null;
-  const actionFile = join(f.root, 'project-action.json');
-  await writeFile(actionFile, JSON.stringify({ action: 'status' }));
-  const instructions = f.codex.instructionUpdates.findLast(update => update.threadId === coordinator.threadId)?.instructions ?? '';
-  assert.match(instructions, /any current tool is absent or its retained schema lacks the required fields/);
-  const command = /The two-argument administrative invocation remains (.+?) '<absolute-action-json-file>'/.exec(instructions)?.[1];
-  assert.ok(command, 'The coordinator must receive an executable project fallback command');
-  const run = (fallback = command) => promisify(execFile)('/bin/sh', ['-c', `${fallback} "$1"`, 'project-fallback', actionFile], { timeout: 10_000 });
-  const active = await run();
-  assert.equal(overviewSchema.parse(JSON.parse(active.stdout)).coordinatorTaskId, coordinator.id);
-  const action = { action: 'record', requestId: 'fallback-scoped-record', key: 'selected-evidence', text: 'SELECTED_FALLBACK_EVIDENCE',
-    expectedVersion: f.state().version, scope: { kind: 'task', taskId: worker.id } } satisfies ProjectAction;
-  await writeFile(actionFile, JSON.stringify(action));
-  const written = await run();
-  const acknowledgement = { accepted: true, requestId: action.requestId, key: action.key, version: action.expectedVersion + 1, scope: action.scope };
-  assert.deepEqual(JSON.parse(written.stdout), acknowledgement);
-  const saved = new Store(f.root, { readOnly: true });
-  try {
-    const records = new ProjectLedger(saved).project('app')?.records;
-    assert.equal(records?.length, 1);
-    assert.equal(records[0]?.text, action.text);
-    assert.equal(records[0]?.authorTaskId, coordinator.id);
-    assert.deepEqual(records[0]?.scope, action.scope);
-  } finally { saved.close(); }
-  const workerInstructions = f.codex.instructionUpdates.findLast(update => update.threadId === worker.threadId)?.instructions ?? '';
-  const workerCommand = /The two-argument administrative invocation remains (.+?) '<absolute-action-json-file>'/.exec(workerInstructions)?.[1];
-  assert.ok(workerCommand);
-  await writeFile(actionFile, JSON.stringify({ ...action, requestId: 'forbidden-fallback', expectedVersion: f.state().version,
-    scope: { kind: 'task', taskId: coordinator.id } }));
-  const beforeDenied = f.state();
-  await assert.rejects(run(workerCommand), /Only the coordinator/);
-  assert.deepEqual(f.state(), beforeDenied);
-  await writeFile(actionFile, JSON.stringify(action));
-  const oldActivity = await f.codex.activity(coordinator.threadId); assert.equal(oldActivity.kind, 'running');
-  await f.idleCoordinator();
-  await assert.rejects(run(), /active turn/i);
-  await f.loop.receive(f.message('resume-project', 'Review current project work.', coordinator.chatId!));
-  const activity = f.codex.activity.bind(f.codex);
-  f.codex.activity = async () => oldActivity;
-  await assert.rejects(run(), /original active task turn/i);
-  const currentActivity = await activity(coordinator.threadId); assert.equal(currentActivity.kind, 'running');
-  f.codex.activity = async () => ({ ...currentActivity, connectionEpoch: 'stale-epoch' });
-  await assert.rejects(run(), /original active task turn/i);
-  f.codex.activity = activity;
-  const resumed = await run(); assert.deepEqual(JSON.parse(resumed.stdout), acknowledgement);
-  assert.deepEqual(f.state(), beforeDenied);
-  assert.equal(f.coordinator().threadId, coordinator.threadId);
-  assert.equal(f.loop.store.task(worker.id).threadId, worker.threadId);
-  assert.equal(f.codex.created.length, 2);
-});
-
-test('project intake clears legacy server filters so label-only and assignee-only Issues remain visible', async t => {
-  const f = await fixture(t);
-  const repository = f.config.repositories[0]; assert.ok(repository);
-  repository.criteria.assigneesAny = ['legacy-owner']; repository.criteria.labelsAll = ['legacy-only']; repository.criteria.states = [];
-  const original = f.github.list.bind(f.github);
-  const requests: Parameters<GitHubFake['list']>[0][] = [];
-  f.github.list = async function* (input) { requests.push(input); yield* original(input); };
-  f.github.sources = [projectIssue(61), projectIssue(62, 'example/frontend', { labels: [], assignees: ['coordinator-bot'] })];
-  await f.initialize();
-  const request = requests.find(input => input.name === repository.name); assert.ok(request);
-  assert.deepEqual(request.criteria.assigneesAny, []); assert.deepEqual(request.criteria.labelsAll, []);
-  assert.ok(request.criteria.states.includes('open'));
-  assert.equal(f.state().issues.length, 2);
-});
-
-test('a legacy Issue outside intake selectors is adopted in place before further execution', async t => {
-  const f = await fixture(t);
-  const source = projectIssue(63, 'example/frontend', { labels: ['ordinary'], assignees: ['ordinary-owner'] });
-  f.github.sources = [source]; const original = await f.seedLegacy(source);
-  await f.restart(); await f.loop.collect(); await f.loop.tick();
-  const retained = f.loop.store.task(original.id);
-  assert.equal(retained.purpose, 'execution'); assert.equal(retained.threadId, original.threadId);
-  assert.equal(retained.chatId, original.chatId); assert.deepEqual(retained.resources, original.resources);
-  assert.equal(f.state().issues.length, 0);
-  assert.deepEqual(f.loop.projects.ledger.membership(original.id), { projectId: 'app', role: 'worker' });
-  assert.equal(f.events(f.coordinator().id, 'existing_work').length, 1);
-  await f.loop.receive(f.message('legacy-followup', 'Continue within the original scope', original.chatId!));
-  assert.equal(f.loop.store.task(original.id).threadId, original.threadId);
-  assert.equal(f.codex.steers.filter(input => input.threadId === original.threadId).length, 1);
-  assert.equal(f.events(f.coordinator().id, 'github_issue').length, 0);
 });
 
 test('Worker group input is delivered once without writing any coordinator notification', async t => {
@@ -971,46 +702,6 @@ test('Worker group input is delivered once without writing any coordinator notif
   assert.equal(f.events(f.coordinator().id, 'owner_input').length, 0);
 });
 
-test('independent startup race: recovery must validate saved resources before input can start the retained Thread', async t => {
-  const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('startup-order', 'Retain saved resources.'); await f.openGroup(worker.id);
-  assert.ok(worker.threadId);
-  f.codex.complete(worker.threadId, null); await f.loop.tick();
-  const saved = f.loop.store.task(worker.id); assert.equal(saved.status, 'idle'); assert.ok(saved.chatId);
-  const repository = f.config.repositories[0]; assert.ok(repository && 'path' in repository);
-  saved.resources = [{ id: 'saved-worktree', kind: 'git-worktree', repository, workspace: join(f.root, `${worker.id}--saved-worktree`), branch: `agent-loop/${worker.id}` }];
-  f.loop.store.saveTask(saved);
-  const ports = f.loop.ports; await f.loop.close();
-  const entered = { resolve: () => {} }, held = { resolve: () => {} };
-  const blocked = new Promise<void>(done => { entered.resolve = done; });
-  const hold = new Promise<void>(done => { held.resolve = done; });
-  let validations = 0;
-  ports.workspace.ensure = async input => {
-    if (input.kind === 'project-directory') return input.directory;
-    validations++; throw new Error('Saved worktree branch mismatch');
-  };
-  const config = { ...f.config, pollIntervalMs: 3600000, executionPollMs: 3600000 };
-  const restarted = new AgentLoop(config, ports, new Store(f.root));
-  const ensure = restarted.projects.ensure.bind(restarted.projects);
-  let calls = 0;
-  restarted.projects.ensure = async () => {
-    calls++; if (calls === 2) { entered.resolve(); await hold; }
-    return ensure();
-  };
-  const before = f.codex.starts.filter(call => call.threadId === worker.threadId).length;
-  const starting = restarted.start(); await blocked;
-  try {
-    await restarted.receive({ id: 'startup-owner', chatId: saved.chatId, chatType: 'group', senderId: 'owner',
-      text: 'Continue in the saved workspace.', attachments: [], createdAt: Date.now() });
-    assert.equal(f.codex.starts.filter(call => call.threadId === worker.threadId).length, before,
-      'input must not start execution while saved-workspace validation is still blocked');
-    assert.equal(validations, 0);
-  } finally { held.resolve(); await starting; await restarted.close(); }
-  assert.equal(validations, 1);
-  assert.equal(f.codex.starts.filter(call => call.threadId === worker.threadId).length, before);
-});
-
-
 test('task record sentinels stay out of unrelated instructions and every status section', async t => {
   const f = await fixture(t); await f.initialize();
   const privateIssue = projectIssue(91, 'example/frontend', { title: 'A_PRIVATE_ISSUE_TITLE', body: 'A_PRIVATE_ISSUE_BODY' });
@@ -1025,21 +716,12 @@ test('task record sentinels stay out of unrelated instructions and every status 
   assert.equal(f.loop.projects.instructions(b.id), before);
   const saved = f.loop.store.task(a.id);
   saved.reason = 'A_PRIVATE_REASON_SENTINEL';
-  saved.resources.push({ kind: 'project', id: 'private-resource', workspace: '/tmp/A_PRIVATE_RESOURCE_PATH', project: {
-    kind: 'project', id: 'private-project', name: 'private', entryPath: '/tmp/A_PRIVATE_RESOURCE_PATH', canonicalPath: '/tmp/A_PRIVATE_RESOURCE_PATH',
-  } });
-  const intake = taskSchema.parse({ ...a, id: 'private-intake', sourceId: 'private-intake', purpose: 'intake', status: 'pending',
-    source: { kind: 'cli', ...ProjectRuntime.submission('private-intake', 'A_PRIVATE_INTAKE_BODY'), submittedAt: 1 },
-    threadId: null, turnId: null, chatId: null, executionStatus: 'unbound', resources: [] });
-  f.loop.store.saveTask(intake);
-  f.loop.store.setMeta(`project-intake-route:${intake.id}`, JSON.stringify({ projectId: 'app', coordinatorTaskId: f.coordinator().id }));
-  f.loop.store.setMeta(`project-intake-material:${intake.id}`, '/tmp/A_PRIVATE_INTAKE_PATH');
   saved.requests = [{ id: 'private-question', threadId: a.threadId!, turnId: a.turnId!, kind: 'question',
     prompt: 'A_PRIVATE_PROMPT_SENTINEL', method: 'item/tool/requestUserInput', payload: {}, isBlocking: true, connectionEpoch: 'scope-test' }];
   f.loop.store.saveTask(saved);
   f.loop.store.enqueue(a.id, 'A_PRIVATE_OUTPUT_SENTINEL', 'private-output');
   for (const caller of [b, secondWorker]) {
-    for (const section of ['overview', 'records', 'tasks', 'issues', 'comments', 'intakes'] as const) {
+    for (const section of ['overview', 'records', 'tasks', 'issues', 'comments', 'messages', 'business_tasks'] as const) {
       const response = await f.loop.projectAction(caller.id, { action: 'status', section, limit: 1 });
       assert.doesNotMatch(JSON.stringify(response), /A_PRIVATE_/, `${caller.id} ${section}`);
     }
@@ -1280,129 +962,6 @@ test('an acknowledged report with a lost delivery response reconciles once after
   assert.equal(f.codex.starts.length, starts + 1);
 });
 
-test('obsolete input checks leave delivered history untouched without copying the project', async t => {
-  const f = await fixture(t); await f.initialize();
-  const coordinator = f.coordinator();
-  const eventId = 'supervision:1794614400000';
-  f.loop.projects.event('app', eventId, 'Previously attempted supervision.', coordinator.id, 'supervision');
-  const inputId = `project:${coordinator.id}:${eventId}`;
-  f.loop.store.markInput(inputId, 'delivered');
-  const before = f.loop.store.inputs(coordinator.id);
-  const project = t.mock.method(f.loop.projects.ledger, 'project');
-  f.loop.projects.retireObsoleteInputs(coordinator);
-  assert.equal(project.mock.callCount(), 0);
-  assert.deepEqual(f.loop.store.inputs(coordinator.id), before);
-  f.loop.store.markInput(inputId, 'pending');
-  f.loop.projects.retireObsoleteInputs(coordinator);
-  assert.equal(project.mock.callCount(), 1);
-  assert.equal(f.loop.store.input(coordinator.id, inputId)?.status, 'dropped');
-});
-
-for (const status of ['pending', 'held', 'failed'] as const) test(`obsolete automatic ${status} inputs are retained as dropped across pause, retry and restart`, async t => {
-  const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('old-events', 'Discuss the work.'); await f.idleCoordinator();
-  const coordinator = f.coordinator();
-  await f.loop.control(coordinator.id, 'pause');
-  const starts = f.codex.starts.length, steers = f.codex.steers.length;
-  const definitions = [
-    { category: 'owner_input', key: `${worker.id}:user:original-message`, author: worker.id },
-    { category: 'final_answer', key: `${worker.id}:output:old-final`, author: worker.id },
-    { category: 'supervision', key: 'supervision:1794614400000', author: coordinator.id },
-  ];
-  for (const event of definitions) {
-    f.loop.projects.event('app', event.key, `Preserved ${event.category} payload`, event.author, event.category);
-    f.loop.store.markInput(`project:${coordinator.id}:${event.key}`, status, 'Original failure details');
-  }
-  const original = f.loop.store.inputs(coordinator.id).filter(input => input.status === status);
-  assert.equal(original.length, 3);
-  if (status === 'failed') await assert.rejects(f.loop.retryAttachment(coordinator.id, original[0]!.id), /Only confirmed undelivered/);
-  await f.restart();
-  assert.equal(f.coordinator().status, 'paused');
-  for (const input of original) {
-    const retired = f.loop.store.inputs(coordinator.id).find(candidate => candidate.id === input.id); assert.ok(retired);
-    assert.equal(retired.status, 'dropped'); assert.match(retired.error ?? '', /Retired automatic project event/);
-    assert.deepEqual({ ...retired, status: input.status, error: input.error }, input);
-  }
-  assert.equal(f.codex.starts.length, starts); assert.equal(f.codex.steers.length, steers);
-  const requestId = await requestReport(f, worker.id, 'paused-report');
-  await f.loop.projectCall(worker.id, { tool: 'send_agent_message', arguments: { requestId, text: 'Explicit new evidence while paused.', taskId: f.coordinator().id } });
-  await f.loop.tick();
-  assert.equal(f.coordinator().status, 'paused');
-  assert.equal(f.messages(coordinator.id)[0]?.status, 'held');
-  assert.equal(f.codex.starts.length, starts);
-  await f.loop.control(coordinator.id, 'resume'); await f.loop.tick();
-  await eventually(() => assert.equal(f.messages(coordinator.id)[0]?.status, 'delivered'));
-  assert.equal(f.codex.starts.length, starts + 1);
-  for (const input of original) assert.equal(f.loop.store.inputs(coordinator.id).find(candidate => candidate.id === input.id)?.status, 'dropped');
-  await f.restart();
-  for (const input of original) await assert.rejects(f.loop.retryAttachment(coordinator.id, input.id), /Only confirmed undelivered/);
-});
-
-test('historical attempted automatic inputs retain uncertainty and reconcile seen IDs without replay', async t => {
-  const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('attempted-events', 'Investigate.'); await f.idleCoordinator();
-  const coordinator = f.coordinator(); assert.ok(coordinator.threadId);
-  const entries = [
-    { key: `${worker.id}:user:already-delivered`, category: 'owner_input', author: worker.id, status: 'delivered' },
-    { key: `${worker.id}:output:acknowledgement-lost`, category: 'final_answer', author: worker.id, status: 'uncertain' },
-    { key: 'supervision:1794614400000', category: 'supervision', author: coordinator.id, status: 'delivering' },
-  ] as const;
-  for (const entry of entries) {
-    f.loop.projects.event('app', entry.key, `Attempted ${entry.category}`, entry.author, entry.category);
-    f.loop.store.markInput(`project:${coordinator.id}:${entry.key}`, entry.status, 'Historical delivery record');
-  }
-  const ids = entries.map(entry => `project:${coordinator.id}:${entry.key}`);
-  const deliveredHistory = f.loop.store.inputs(coordinator.id).find(input => input.id === ids[0]);
-  f.codex.snapshot(coordinator.threadId).seenInputIds.push(ids[1]!);
-  const starts = f.codex.starts.length, steers = f.codex.steers.length;
-  await f.restart(); await f.loop.tick();
-  assert.deepEqual(f.loop.store.inputs(coordinator.id).find(input => input.id === ids[0]), deliveredHistory);
-  assert.equal(f.loop.store.inputs(coordinator.id).find(input => input.id === ids[1])?.status, 'delivered');
-  assert.equal(f.loop.store.inputs(coordinator.id).find(input => input.id === ids[2])?.status, 'uncertain');
-  assert.equal(f.codex.starts.length, starts); assert.equal(f.codex.steers.length, steers);
-  const requestId = await requestReport(f, worker.id, 'after-uncertain');
-  await f.loop.projectCall(worker.id, { tool: 'send_agent_message', arguments: { requestId, text: 'Preserve this explicit report.', taskId: f.coordinator().id } });
-  await f.loop.tick(); assert.equal(f.messages(coordinator.id)[0]?.status, 'pending');
-  f.codex.snapshot(coordinator.threadId).seenInputIds.push(ids[2]!);
-  await f.loop.tick();
-  await eventually(() => assert.equal(f.messages(coordinator.id)[0]?.status, 'delivered'));
-  assert.equal(f.codex.starts.length, starts + 1);
-});
-
-test('retirement checks project, author, category, envelope and generated identity without dropping other events', async t => {
-  const f = await fixture(t, { secondProject: true }); await f.initialize();
-  const worker = await f.dispatch('identity-local', 'Investigate.');
-  const foreign = await f.dispatch('identity-foreign', 'Investigate docs.', { callerId: f.coordinator('docs').id });
-  await f.idleCoordinator(); await f.loop.control(f.coordinator().id, 'pause');
-  const coordinator = f.coordinator();
-  const validEventId = `${worker.id}:user:identity-message`;
-  const base = { kind: 'agent', projectId: 'app', taskId: worker.id, eventId: validEventId, category: 'owner_input' } as const;
-  const variants = [
-    { id: 'wrong-envelope', provenance: base, origin: 'source' },
-    { id: `project:${coordinator.id}:wrong-event`, provenance: { ...base, eventId: 'wrong-event' }, origin: 'source' },
-    { id: `project:${coordinator.id}:${validEventId}:foreign-project`, provenance: { ...base, projectId: 'docs', eventId: `${validEventId}:foreign-project` }, origin: 'source' },
-    { id: `project:${coordinator.id}:${foreign.id}:user:foreign-author`, provenance: { ...base, taskId: foreign.id, eventId: `${foreign.id}:user:foreign-author` }, origin: 'source' },
-    { id: `project:${coordinator.id}:report:${worker.id}:explicit`, provenance: { ...base, eventId: `report:${worker.id}:explicit`, category: 'update' }, origin: 'source' },
-    { id: `project:${coordinator.id}:${worker.id}:output:wrong-category`, provenance: { ...base, eventId: `${worker.id}:output:wrong-category` }, origin: 'source' },
-    { id: `project:${coordinator.id}:${validEventId}:user-origin`, provenance: { ...base, eventId: `${validEventId}:user-origin` }, origin: 'user' },
-    { id: `project:${coordinator.id}:supervision:not-a-timestamp`, provenance: { ...base, taskId: coordinator.id, eventId: 'supervision:not-a-timestamp', category: 'supervision' }, origin: 'source' },
-  ] as const;
-  for (const variant of variants) f.loop.store.receive(coordinator.id, {
-    id: variant.id, chatId: coordinator.chatId!, senderId: 'runtime:project', chatType: 'group', text: 'Preserve unmatched event.', attachments: [], createdAt: Date.now(),
-  }, variant.origin, variant.provenance);
-  const user = f.message('original-user', 'Actual owner message, not an automatic copy.', coordinator.chatId!);
-  f.loop.store.receive(coordinator.id, user);
-  f.loop.projects.event('app', 'native:question', 'Native question', worker.id, 'question');
-  f.loop.projects.event('app', 'github:revision', 'GitHub update', coordinator.id, 'github_issue');
-  f.loop.projects.event('app', 'rotation:valid', 'Session rotation', coordinator.id, 'session_rotation');
-  const before = f.loop.store.inputs(coordinator.id).filter(input => input.status === 'pending');
-  await f.loop.tick(); await f.restart();
-  for (const input of before) assert.equal(f.loop.store.inputs(coordinator.id).find(candidate => candidate.id === input.id)?.status, 'held');
-  assert.deepEqual(f.loop.store.inputs(coordinator.id).find(input => input.id === user.id)?.provenance, { kind: 'user', message: user });
-  await f.loop.control(coordinator.id, 'resume');
-  for (const input of before) assert.equal(f.loop.store.inputs(coordinator.id).find(candidate => candidate.id === input.id)?.status, 'delivered');
-});
-
 for (const status of ['failed', 'interrupted'] as const) test(`Worker ${status} remains a coordinator event while operator pause stays local`, async t => {
   const f = await fixture(t); await f.initialize();
   const worker = await f.dispatch('execution-event', 'Investigate.'); await f.idleCoordinator();
@@ -1436,26 +995,6 @@ test('current reporting and event guidance reaches new and resumed Worker, secon
     assertWorkerGuidance(update.instructions);
   }
   assert.ok(f.codex.instructionUpdates.filter(input => input.threadId === f.coordinator().threadId).at(-1)?.instructions.includes('send_group_message'));
-});
-
-test('a constructed initial-batch fixture excludes dropped copies while delivering its valid source inputs', async t => {
-  const f = await fixture(t); await f.loop.collect();
-  const coordinator = f.coordinator();
-  const receipt = dispatchReceipt.parse(await f.loop.projectAction(coordinator.id, { action: 'dispatch', execution: testExecution.worker, requestId: 'before-first-turn', prompt: 'Wait for an explicit task.', role: 'worker' }));
-  const eventId = `${receipt.taskId}:user:obsolete-before-start`;
-  f.loop.projects.event('app', eventId, 'Obsolete initial copy.', receipt.taskId, 'owner_input');
-  f.loop.store.setMeta(`project-intake-promotion:${coordinator.id}`, 'constructed initial-batch fixture');
-  const requestId = await requestReport(f, receipt.taskId, 'early-report');
-  await f.loop.projectCall(receipt.taskId, { tool: 'send_agent_message', arguments: { requestId, text: 'Valid early report.', taskId: f.coordinator().id } });
-  await f.loop.tick();
-  await eventually(() => assert.ok(f.codex.starts.some(input => input.threadId === f.coordinator().threadId)));
-  const started = f.codex.starts.find(input => input.threadId === f.coordinator().threadId); assert.ok(started);
-  const retiredId = `project:${coordinator.id}:${eventId}`;
-  assert.equal(f.loop.store.inputs(coordinator.id).find(input => input.id === retiredId)?.status, 'dropped');
-  assert.ok(!started.input.some(input => input.kind === 'text' && input.text.includes('Obsolete initial copy')));
-  assert.ok(started.input.some(input => input.kind === 'text' && input.text.includes('Valid early report')));
-  assert.ok(!started.additionalDeliveryIds?.includes(retiredId));
-  await eventually(() => assert.equal(f.messages(coordinator.id)[0]?.status, 'delivered'));
 });
 
 test('project polling and task instructions retain routing without reading full project history', async t => {
@@ -1620,59 +1159,6 @@ test('slow group verification leaves Agent messages available and detects a bind
   const coordinator = f.coordinator(); retireTaskGroup(f.loop.store, coordinator.id, coordinator.chatId!);
   release(); await assert.rejects(sending, /binding/);
   assert.ok(!f.loop.store.outputs(coordinator.id).some(output => output.text === 'Group result.'));
-});
-
-test('retained Thread named message client preserves task capability and refreshed invocation after restart', async t => {
-  const f = await fixture(t); await f.initialize(); const worker = await f.dispatch('named-fallback', 'Send through retained tools.');
-  const client = new URL('../src/project-client.ts', import.meta.url).pathname;
-  const capability = join(f.root, 'workspace-capabilities', `${worker.id}.json`), file = join(f.root, 'message.json');
-  await writeFile(file, JSON.stringify({ requestId: 'fallback-message', taskId: f.coordinator().id, text: 'Retained Thread proof.' }));
-  const run = () => promisify(execFile)(process.execPath, ['--import', 'tsx', client, capability, 'send_agent_message', file]);
-  const first = agentReceipt.parse(JSON.parse((await run()).stdout));
-  await f.restart();
-  const second = agentReceipt.parse(JSON.parse((await run()).stdout));
-  assert.equal(second.inputId, first.inputId); assert.equal(f.messages(f.coordinator().id).length, 1);
-  const supplied = f.codex.instructionUpdates.findLast(update => update.threadId === worker.threadId)?.instructions ?? '';
-  assert.match(supplied, /send_agent_message.*send_group_message/);
-  f.codex.complete(worker.threadId!, null);
-  await assert.rejects(run(), /active turn/);
-});
-
-test('legacy result declarations archive without new delivery while accepted old inputs keep their IDs and live status', async t => {
-  const f = await fixture(t); await f.initialize(); const worker = await f.dispatch('legacy-results', 'Preserve old evidence.');
-  const coordinator = f.coordinator(); await f.loop.control(coordinator.id, 'pause');
-  for (const [resultId, state] of [['pending', 'pending'], ['published', 'published'], ['missing', 'published'], ['suppressed', 'suppressed'], ['invalidated', 'invalidated']] as const) {
-    const result = { projectId: 'app', taskId: worker.id, resultId, requestId: `old:${resultId}`, threadId: worker.threadId, turnId: worker.turnId,
-      inputSequence: f.loop.store.inputSequence(worker.id), text: `Legacy ${resultId}`, deliveryReferences: ['legacy-proof'], state };
-    const key = `project-worker-result:${JSON.stringify(['app', worker.id, resultId])}`;
-    f.loop.store.setMeta(key, JSON.stringify(result));
-    if (resultId === 'pending') f.loop.store.setMeta(`project-worker-result-pending:${worker.id}`, key);
-    if (resultId === 'published') f.loop.projects.event('app', `worker-result:${JSON.stringify(['app', worker.id, resultId])}`, result.text, worker.id, 'worker_result');
-  }
-  const before = f.loop.store.inputs(coordinator.id).map(input => input.id), starts = f.codex.starts.length;
-  await f.restart(); await f.restart();
-  assert.deepEqual(f.loop.store.inputs(coordinator.id).map(input => input.id), before);
-  assert.equal(f.codex.starts.length, starts); assert.equal(f.loop.store.meta(`project-worker-result-pending:${worker.id}`), null);
-  const page = z.object({ items: z.array(z.object({ kind: z.string() }).passthrough()) }).parse(await f.loop.projectAction(worker.id, { action: 'status', section: 'messages', limit: 100 }));
-  const results = page.items.filter(item => item.kind === 'legacy_result');
-  assert.deepEqual(results.map(item => [item.resultId, item.disposition]).sort(), [['invalidated', 'invalidated'], ['missing', 'unresolved_missing_delivery'], ['pending', 'archived_not_submitted'], ['published', 'accepted'], ['suppressed', 'suppressed']]);
-  assert.equal(results.find(item => item.resultId === 'published')?.status, 'held');
-});
-
-test('only migrated dispatch receipts accept removed business fields without changing preserved dispatch semantics', async t => {
-  const f = await fixture(t); const coordinator = await f.initialize();
-  const action: ProjectAction = { action: 'dispatch', execution: testExecution.worker, requestId: 'old-dispatch', role: 'worker', prompt: 'Investigate only. Do not implement.' };
-  const accepted = await f.loop.projectAction(coordinator.id, action);
-  const { taskId } = dispatchReceipt.parse(accepted);
-  const oldFingerprint = createHash('sha256').update(JSON.stringify({ ...action, mode: 'investigation', authorization: { scope: 'Old scope', acceptance: 'Old criteria', sourceRevision: 'Old version' } })).digest('hex');
-  f.loop.store.setMeta(`project:${JSON.stringify(['receipt', 'app', coordinator.id, action.requestId])}`, JSON.stringify({ fingerprint: oldFingerprint, value: accepted }));
-  f.loop.store.setMeta(`project-action-intent:${JSON.stringify(['app', coordinator.id, action.requestId])}`, oldFingerprint);
-  f.loop.store.deleteMeta('project-collaboration-migration');
-  await f.restart();
-  assert.deepEqual(await f.loop.projectAction(coordinator.id, action), accepted);
-  await assert.rejects(f.loop.projectAction(coordinator.id, { ...action, prompt: 'Implement instead.' }), /different content/);
-  assert.equal(f.loop.store.task(taskId).workerExecution?.source.kind, 'dispatch');
-  assert.equal(f.state().members.length, 2);
 });
 
 test('immediate dispatch then message starts the original Worker with its assignment and current tools', async t => {

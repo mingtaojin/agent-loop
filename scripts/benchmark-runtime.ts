@@ -146,16 +146,13 @@ const projects = [
   { id: 'history-heavy', members: 39, records: values.shape === 'revisions' ? 160 : 40, targetBytes: values.shape === 'revisions' ? 300000 : 112924, issues: values.shape === 'revisions' ? 15 : 6, comments: 5 },
 ];
 const config = configSchema.parse({
-  dataDir: join(fixtureRoot, 'data'), repositories: [], pollIntervalMs: 30000, executionPollMs: pollMs,
+  dataDir: join(fixtureRoot, 'data'), pollIntervalMs: 30000, executionPollMs: pollMs,
   projects: projects.map(project => ({ id: project.id, name: project.id, directory: join(fixtureRoot, project.id), repositories: [] })),
-  feishu: { userOpenId: 'benchmark-owner', progress: { enabled: false } },
+  feishu: { userOpenId: 'benchmark-owner' },
   execution: { coordinator: { backend: 'codex', model: 'benchmark-fake', reasoningEffort: 'high' },
     worker: { backend: 'codex', model: 'benchmark-fake', reasoningEffort: 'high' } },
 });
-const loop = new AgentLoop(config, { codex, feishu, github: new GitHubFake(), workspace: {
-  ensure: async () => { throw new Error('Benchmark must not acquire a workspace'); },
-  head: async () => { throw new Error('Benchmark must not inspect a real workspace'); },
-} }, store);
+const loop = new AgentLoop(config, { codex, feishu, github: new GitHubFake() }, store);
 const ledger = new ProjectLedger(store);
 const epoch = Date.parse('2026-11-01T00:00:00Z');
 const allTasks: Task[] = [];

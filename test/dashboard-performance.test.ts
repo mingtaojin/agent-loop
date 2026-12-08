@@ -12,10 +12,9 @@ import { startDashboard } from '../src/dashboard.js';
 import { Store, diagnosticRetentionLimit } from '../src/store.js';
 
 function task(root: string) {
-  const message = { id: 'source', chatId: 'chat', senderId: 'owner', text: 'Keep this user message', attachments: [], createdAt: 1, chatType: 'p2p' as const };
   return taskSchema.parse({
-    id: 'task', sourceId: 'source', source: { kind: 'manual', message }, purpose: 'execution', contextDirectory: root, resources: [],
-    status: 'idle', reason: null, prompt: 'Inspect', promptHash: 'hash', skillPath: null, chatId: 'chat', threadId: 'thread', turnId: 'turn',
+    id: 'task', sourceId: 'source', source: { kind: 'dispatch', projectId: 'app', prompt: 'Keep this user message', dispatchedAt: 1 }, contextDirectory: root,
+    status: 'idle', reason: null, skillPath: null, chatId: 'chat', threadId: 'thread', turnId: 'turn',
     executionStatus: 'idle', lastHandledTurnId: null, requests: [], recovery: { attempts: 0, nextAttemptAt: null, lastError: null, interruptedTurnId: null, lastUserInputSeq: null }, createdAt: 1, updatedAt: 1,
   });
 }

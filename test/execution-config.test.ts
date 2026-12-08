@@ -76,18 +76,18 @@ test('execution watcher hot-reloads engineering.coordinatorPromptPath while pres
   const root = await mkdtemp(join(tmpdir(), 'agent-loop-coordinator-prompt-watch-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const configPath = join(root, 'config.json');
-  const projectsDir = join(root, 'projects');
+  const skillFile = join(root, 'skill.md');
   const promptA = join(root, 'coordinator-a.md');
   const promptB = join(root, 'coordinator-b.md');
   const emptyPrompt = join(root, 'coordinator-empty.md');
-  await mkdir(projectsDir, { recursive: true });
+  await writeFile(skillFile, 'Skill guidance');
   await writeFile(promptA, 'Coordinator prompt A');
   await writeFile(promptB, 'Coordinator prompt B');
   await writeFile(emptyPrompt, '   \n ');
 
   const writeConfig = (options: {
     model?: string;
-    engineering?: { projectRoot?: string; coordinatorPromptPath?: string };
+    engineering?: { skillPath?: string; coordinatorPromptPath?: string };
   }) => writeFile(configPath, JSON.stringify({
     execution: {
       ...execution,
@@ -97,36 +97,36 @@ test('execution watcher hot-reloads engineering.coordinatorPromptPath while pres
     ...(options.engineering ? { engineering: options.engineering } : {}),
   }));
 
-  await writeConfig({ engineering: { projectRoot: './projects' } });
+  await writeConfig({ engineering: { skillPath: './skill.md' } });
   const target = await loadConfig(configPath);
-  assert.equal(target.engineering?.projectRoot, projectsDir);
+  assert.equal(target.engineering?.skillPath, skillFile);
   assert.equal(target.engineering?.coordinatorPromptPath, undefined);
 
   const diagnostics: unknown[] = [];
   const watcher = new ExecutionConfigWatcher(configPath, target, error => diagnostics.push(error));
   watcher.start(); t.after(() => watcher.close());
 
-  await writeConfig({ engineering: { projectRoot: './projects', coordinatorPromptPath: './coordinator-a.md' } });
+  await writeConfig({ engineering: { skillPath: './skill.md', coordinatorPromptPath: './coordinator-a.md' } });
   await waitFor(() => target.engineering?.coordinatorPromptPath === promptA);
-  assert.equal(target.engineering?.projectRoot, projectsDir);
+  assert.equal(target.engineering?.skillPath, skillFile);
 
-  await writeConfig({ model: 'coordinator-b', engineering: { projectRoot: './projects', coordinatorPromptPath: './coordinator-b.md' } });
+  await writeConfig({ model: 'coordinator-b', engineering: { skillPath: './skill.md', coordinatorPromptPath: './coordinator-b.md' } });
   await waitFor(() => target.engineering?.coordinatorPromptPath === promptB && target.execution.coordinator.model === 'coordinator-b');
-  assert.equal(target.engineering?.projectRoot, projectsDir);
+  assert.equal(target.engineering?.skillPath, skillFile);
 
-  await writeConfig({ model: 'coordinator-bad-missing', engineering: { projectRoot: './projects', coordinatorPromptPath: './missing.md' } });
+  await writeConfig({ model: 'coordinator-bad-missing', engineering: { skillPath: './skill.md', coordinatorPromptPath: './missing.md' } });
   await waitFor(() => diagnostics.length === 1);
   assert.equal(target.execution.coordinator.model, 'coordinator-b');
   assert.equal(target.engineering?.coordinatorPromptPath, promptB);
 
-  await writeConfig({ model: 'coordinator-bad-empty', engineering: { projectRoot: './projects', coordinatorPromptPath: './coordinator-empty.md' } });
+  await writeConfig({ model: 'coordinator-bad-empty', engineering: { skillPath: './skill.md', coordinatorPromptPath: './coordinator-empty.md' } });
   await waitFor(() => diagnostics.length === 2);
   assert.equal(target.execution.coordinator.model, 'coordinator-b');
   assert.equal(target.engineering?.coordinatorPromptPath, promptB);
 
-  await writeConfig({ model: 'coordinator-b', engineering: { projectRoot: './projects' } });
+  await writeConfig({ model: 'coordinator-b', engineering: { skillPath: './skill.md' } });
   await waitFor(() => target.engineering?.coordinatorPromptPath === undefined);
-  assert.equal(target.engineering?.projectRoot, projectsDir);
+  assert.equal(target.engineering?.skillPath, skillFile);
   assert.equal('coordinatorPromptPath' in (target.engineering ?? {}), false);
 
   const minimalPath = join(root, 'minimal-config.json');
