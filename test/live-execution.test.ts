@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { LiveExecution } from '../src/live-execution.js';
+import { LiveExecution } from '../src/dashboard/live-execution.js';
 import { executionKey, type ExecutionEvent, type ExecutionHistory } from '../src/execution-events.js';
 const event = (text: string, kind: ExecutionEvent['kind'] = 'agent_delta', itemId = 'item'): ExecutionEvent => ({ threadId: 'thread', turnId: 'turn', itemId, kind, label: 'Agent', text, createdAt: 123 });
 const history = (text: string, kind: ExecutionEvent['kind'] = 'agent_delta'): ExecutionHistory => [{ ...event(text, kind), key: executionKey(event(text, kind)), createdAt: null }];

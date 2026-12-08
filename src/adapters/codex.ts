@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { RejectedInputError, TurnChangedError, UncertainOperationError, type AgentInput, type AgentOutput, type ExecutionSnapshot, type PendingRequest } from '../domain.js';
 import { CodexProviderMismatchError, type Activity, type CodexPort, type TurnIdentity } from '../ports.js';
 import { executionEvent, executionKey, type ExecutionHistory, type ExecutionEvent } from '../execution-events.js';
-import { coordinatorToolCallSchema, projectToolCallSchema, workerToolCallSchema, type ProjectRole } from '../project.js';
+import { coordinatorToolCallSchema, projectToolCallSchema, toolDescription, workerToolCallSchema, type ProjectRole } from '../tools.js';
 import { InvalidExecutionProfileError, type ExecutionCapabilities, type ReasoningEffort } from '../execution.js';
 import { normalizeDaemonSettings, sharedDaemonConnector, type CodexConnection, type CodexConnector, type DaemonSettings } from './codex-daemon.js';
 import { taskTitleInput, taskTitleInstructions, taskTitleOutputSchema } from '../task-title.js';
@@ -83,21 +83,12 @@ const approvalSchema = requestBaseSchema.extend({
   cwd: z.string().nullish(), grantRoot: z.string().nullish(), kind: z.enum(['command', 'writeStdin']).optional(),
 });
 const answersSchema = z.object({ answers: z.record(z.string(), z.object({ answers: z.array(z.string()).min(1) }).strict()) }).strict();
-const projectActionDescriptions: Record<ProjectRole, string> = {
-  coordinator: 'Query project status, dispatch a Worker with optional business task source, update business task lifecycle, open a Worker group, complete a task, clean task artifact scopes, record project facts, or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
-  worker: 'Query your visible project status, open your own task group, record task facts, or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
-};
-const messageToolDescriptions = {
-  send_agent_message: 'Send concise, actionable text and optional factual references to your own coordinator or one of your Workers for completed deliverables, blockers, decisions, scope changes, or explicit instructions—not routine progress or bare acknowledgements. taskId is the recipient. Delivery is durable and starts promptly, without waiting for your turn to end. Returns the original input ID and its current delivery state. Keep requestId stable for identical retries.',
-  send_group_message: 'Send text for people to your currently bound group. This does not deliver an Agent input. Coordinator replies to users require this tool. Worker ordinary replies already appear in its group. Returns the original output ID and its current delivery state. Keep requestId stable for identical retries.',
-};
 function buildRoleTools(role: ProjectRole) {
   const callSchema = role === 'coordinator' ? coordinatorToolCallSchema : workerToolCallSchema;
   return callSchema.options.map(schema => {
     const name = schema.shape.tool.value;
     const { $schema: _schema, ...inputSchema } = z.toJSONSchema(schema.shape.arguments, { io: 'input' });
-    const description = name === 'project_action' ? projectActionDescriptions[role] : messageToolDescriptions[name];
-    return { type: 'function', name, description, inputSchema };
+    return { type: 'function', name, description: toolDescription(role, name), inputSchema };
   });
 }
 export const coordinatorProjectTools = buildRoleTools('coordinator');

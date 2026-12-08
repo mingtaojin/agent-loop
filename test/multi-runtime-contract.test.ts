@@ -16,7 +16,7 @@ import {
 import type { AgyMcpServerConfig } from '../src/adapters/agy-mcp.js';
 import { CodexAppServer } from '../src/adapters/codex.js';
 import { configSchema } from '../src/config.js';
-import { ProjectDashboardReader } from '../src/dashboard-reader.js';
+import { ProjectDashboardReader } from '../src/dashboard/reader.js';
 import {
   ExecutionBackendMismatchError,
   UncertainOperationError,
@@ -32,20 +32,17 @@ import {
   type ExecutionProfile,
 } from '../src/execution.js';
 import type { ExecutionEvent, ExecutionHistory } from '../src/execution-events.js';
-import { FeishuProgressPublisher } from '../src/feishu-progress.js';
-import { LiveExecution } from '../src/live-execution.js';
-import { AgentLoop } from '../src/loop.js';
+import { LiveExecution } from '../src/dashboard/live-execution.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import type {
   ExecutionHistoryPort,
   ExecutionPort,
   FeishuCardDelivery,
   FeishuPort,
-  FeishuProgressPort,
   ProjectRequest,
-  WorkspacePort,
 } from '../src/ports.js';
-import { projectActionSchema } from '../src/project.js';
-import { Store } from '../src/store.js';
+import { projectActionSchema } from '../src/tools.js';
+import { ControlPlaneStore } from '../src/storage/index.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
 
 const agyCoordinatorProfile: ExecutionProfile = {
@@ -415,13 +412,7 @@ class ContractCodexBackend extends CodexFake {
 
 class CardFeishuFake implements FeishuPort {
   private readonly base = new FeishuFake();
-  readonly progressTransport = new FakeProgressTransport();
-  readonly progress: FeishuProgressPort | undefined;
   cardCounter = 0;
-
-  constructor(enableProgress = false) {
-    if (enableProgress) this.progress = this.progressTransport;
-  }
 
   get approvals() { return this.base.approvals; }
   get sent() { return this.base.sent; }
@@ -450,54 +441,6 @@ class CardFeishuFake implements FeishuPort {
   }
 }
 
-class FakeProgressTransport implements FeishuProgressPort {
-  readonly cards = new Map<string, { content: string; streaming: boolean; sequence: number }>();
-  readonly sentMessages: { chatId: string; cardId: string; messageId: string; uuid: string }[] = [];
-  readonly updates: { cardId: string; content: string; sequence: number }[] = [];
-
-  async createProgressCard(input: { content: string; dashboardUrl?: string }): Promise<string> {
-    const cardId = `progress-card-${this.cards.size + 1}`;
-    this.cards.set(cardId, { content: input.content, streaming: true, sequence: 0 });
-    return cardId;
-  }
-
-  async sendProgressCard(input: { chatId: string; cardId: string; uuid: string }): Promise<string> {
-    const messageId = `progress-msg-${this.sentMessages.length + 1}`;
-    this.sentMessages.push({ ...input, messageId });
-    return messageId;
-  }
-
-  async findProgressMessage(input: { chatId: string; cardId: string; since: number }): Promise<string | null> {
-    return this.sentMessages.find(m => m.chatId === input.chatId && m.cardId === input.cardId)?.messageId ?? null;
-  }
-
-  async updateProgressContent(input: { cardId: string; content: string; sequence: number; uuid: string }): Promise<void> {
-    const card = this.cards.get(input.cardId);
-    assert.ok(card);
-    card.content = input.content;
-    card.sequence = input.sequence;
-    this.updates.push({ cardId: input.cardId, content: input.content, sequence: input.sequence });
-  }
-
-  async setProgressStreaming(input: { cardId: string; enabled: boolean; sequence: number; uuid: string }): Promise<void> {
-    const card = this.cards.get(input.cardId);
-    assert.ok(card);
-    card.streaming = input.enabled;
-    card.sequence = input.sequence;
-  }
-}
-
-function makeWorkspace(root: string): WorkspacePort {
-  return {
-    async ensure(input) {
-      return input.kind === 'project-directory' ? input.directory : input.workspace ?? root;
-    },
-    async head() {
-      return 'head-sha';
-    },
-  };
-}
-
 async function waitFor(check: () => boolean, timeoutMs = 2000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -507,7 +450,7 @@ async function waitFor(check: () => boolean, timeoutMs = 2000): Promise<void> {
   assert.fail(`Condition not satisfied within ${timeoutMs}ms`);
 }
 
-async function tickUntil(loop: AgentLoop, check: () => boolean, timeoutMs = 2000): Promise<void> {
+async function tickUntil(loop: ControlPlaneRuntime, check: () => boolean, timeoutMs = 2000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (check()) return;
@@ -541,11 +484,10 @@ async function setupSingleBackendFixture(t: TestContext, backend: ExecutionBacke
   const ports = {
     github: new GitHubFake(),
     feishu,
-    workspace: makeWorkspace(root),
     codex,
     agy,
   };
-  let loop = new AgentLoop(config, ports, new Store(root));
+  let loop = new ControlPlaneRuntime(config, ports, new ControlPlaneStore(root));
   t.after(async () => {
     await loop.close();
     await rm(root, { recursive: true, force: true });
@@ -553,7 +495,7 @@ async function setupSingleBackendFixture(t: TestContext, backend: ExecutionBacke
 
   await loop.collect();
   await loop.tick();
-  const project = loop.projects.ledger.project('app');
+  const project = loop.store.projects.project('app');
   assert.ok(project);
   const coordinatorTaskId = project.coordinatorTaskId;
 
@@ -572,11 +514,11 @@ async function setupSingleBackendFixture(t: TestContext, backend: ExecutionBacke
   await loop.tick();
 
   if (backend === 'codex') {
-    const task = loop.store.task(workerTaskId);
+    const task = loop.store.actors.task(workerTaskId);
     assert.ok(task.threadId);
     codex.complete(task.threadId, 'Initial done');
   }
-  await tickUntil(loop, () => loop.store.task(workerTaskId).status === 'idle');
+  await tickUntil(loop, () => loop.store.actors.task(workerTaskId).status === 'idle');
 
   return {
     root,
@@ -590,7 +532,7 @@ async function setupSingleBackendFixture(t: TestContext, backend: ExecutionBacke
     workerTaskId,
     async restart() {
       await loop.close();
-      loop = new AgentLoop(config, ports, new Store(root));
+      loop = new ControlPlaneRuntime(config, ports, new ControlPlaneStore(root));
       await loop.recover();
     },
   };
@@ -599,7 +541,7 @@ async function setupSingleBackendFixture(t: TestContext, backend: ExecutionBacke
 for (const backend of ['codex', 'agy'] as const) {
   test(`[${backend}] contract: delivery idempotency & unknown-outcome barrier blocks queued input until inspect reconciles seenInputIds`, async t => {
     const f = await setupSingleBackendFixture(t, backend);
-    const worker = f.loop.store.task(f.workerTaskId);
+    const worker = f.loop.store.actors.task(f.workerTaskId);
     assert.ok(worker.threadId && worker.chatId);
 
     const m1 = {
@@ -634,7 +576,7 @@ for (const backend of ['codex', 'agy'] as const) {
       : f.agyHarness.promptHistory.filter(p => p.sessionId === worker.threadId).length;
 
     await f.loop.receive(m1);
-    assert.equal(f.loop.store.input(f.workerTaskId, m1.id)?.status, 'uncertain');
+    assert.equal(f.loop.store.mailbox.input(f.workerTaskId, m1.id)?.status, 'uncertain');
 
     if (backend === 'agy') {
       await f.agy.recover();
@@ -642,8 +584,8 @@ for (const backend of ['codex', 'agy'] as const) {
 
     await f.loop.receive(m2);
     await f.loop.tick();
-    assert.equal(f.loop.store.input(f.workerTaskId, m1.id)?.status, 'uncertain');
-    assert.equal(f.loop.store.input(f.workerTaskId, m2.id)?.status, 'pending');
+    assert.equal(f.loop.store.mailbox.input(f.workerTaskId, m1.id)?.status, 'uncertain');
+    assert.equal(f.loop.store.mailbox.input(f.workerTaskId, m2.id)?.status, 'pending');
     const attemptsWhileBlocked = backend === 'codex'
       ? f.codex.starts.filter(s => s.threadId === worker.threadId).length
       : f.agyHarness.promptHistory.filter(p => p.sessionId === worker.threadId).length;
@@ -663,8 +605,8 @@ for (const backend of ['codex', 'agy'] as const) {
     }
 
     await f.loop.tick();
-    assert.equal(f.loop.store.input(f.workerTaskId, m1.id)?.status, 'delivered');
-    assert.equal(f.loop.store.input(f.workerTaskId, m2.id)?.status, 'delivered');
+    assert.equal(f.loop.store.mailbox.input(f.workerTaskId, m1.id)?.status, 'delivered');
+    assert.equal(f.loop.store.mailbox.input(f.workerTaskId, m2.id)?.status, 'delivered');
     const attemptsAfterReconcile = backend === 'codex'
       ? f.codex.starts.filter(s => s.threadId === worker.threadId).length
       : f.agyHarness.promptHistory.filter(p => p.sessionId === worker.threadId).length;
@@ -673,7 +615,7 @@ for (const backend of ['codex', 'agy'] as const) {
 
   test(`[${backend}] contract: native approval suspends to Feishu card and lost confirmation transitions approval_actions and feishu_cards to terminal uncertain without replay`, async t => {
     const f = await setupSingleBackendFixture(t, backend);
-    const worker = f.loop.store.task(f.workerTaskId);
+    const worker = f.loop.store.actors.task(f.workerTaskId);
     assert.ok(worker.threadId && worker.chatId);
 
     if (backend === 'agy') {
@@ -693,7 +635,7 @@ for (const backend of ['codex', 'agy'] as const) {
       createdAt: Date.now(),
     });
 
-    const running = f.loop.store.task(f.workerTaskId);
+    const running = f.loop.store.actors.task(f.workerTaskId);
     assert.ok(running.threadId && running.turnId);
 
     if (backend === 'codex') {
@@ -723,9 +665,9 @@ for (const backend of ['codex', 'agy'] as const) {
 
     await f.loop.tick();
     assert.equal(f.feishu.approvals.length, 1);
-    const pendingReq = f.loop.store.task(f.workerTaskId).requests[0];
+    const pendingReq = f.loop.store.actors.task(f.workerTaskId).requests[0];
     assert.ok(pendingReq);
-    const cardBefore = f.loop.store.feishuCardForRequest(pendingReq.id);
+    const cardBefore = f.loop.store.outbox.interruptCardForRequest(pendingReq.id);
     assert.equal(cardBefore?.status, 'pending');
 
     await f.loop.approve({
@@ -742,10 +684,10 @@ for (const backend of ['codex', 'agy'] as const) {
       messageId: cardBefore?.messageId ?? undefined,
     });
 
-    await waitFor(() => f.loop.store.approvals(f.workerTaskId).some(item => item.status === 'uncertain'));
-    const approvalRecord = f.loop.store.approvals(f.workerTaskId)[0];
+    await waitFor(() => f.loop.store.outbox.approvals(f.workerTaskId).some(item => item.status === 'uncertain'));
+    const approvalRecord = f.loop.store.outbox.approvals(f.workerTaskId)[0];
     assert.equal(approvalRecord?.status, 'uncertain');
-    assert.equal(f.loop.store.feishuCardForRequest(pendingReq.id)?.status, 'uncertain');
+    assert.equal(f.loop.store.outbox.interruptCardForRequest(pendingReq.id)?.status, 'uncertain');
 
     if (backend === 'agy') {
       await f.agy.recover();
@@ -761,7 +703,7 @@ for (const backend of ['codex', 'agy'] as const) {
 
   test(`[${backend}] contract: turn-end vs new-message race obeys backend steer capability`, async t => {
     const f = await setupSingleBackendFixture(t, backend);
-    const worker = f.loop.store.task(f.workerTaskId);
+    const worker = f.loop.store.actors.task(f.workerTaskId);
     assert.ok(worker.threadId && worker.chatId);
 
     if (backend === 'codex') {
@@ -786,7 +728,7 @@ for (const backend of ['codex', 'agy'] as const) {
         attachments: [],
         createdAt: Date.now() + 1,
       });
-      assert.equal(f.loop.store.input(f.workerTaskId, 'codex-race-turn-2')?.status, 'delivered');
+      assert.equal(f.loop.store.mailbox.input(f.workerTaskId, 'codex-race-turn-2')?.status, 'delivered');
       assert.equal(f.codex.starts.filter(s => s.threadId === worker.threadId).length, startsBefore + 1);
     } else {
       f.agyHarness.autoComplete = false;
@@ -811,7 +753,7 @@ for (const backend of ['codex', 'agy'] as const) {
         attachments: [],
         createdAt: Date.now() + 1,
       });
-      assert.equal(f.loop.store.input(f.workerTaskId, 'agy-race-turn-2')?.status, 'pending');
+      assert.equal(f.loop.store.mailbox.input(f.workerTaskId, 'agy-race-turn-2')?.status, 'pending');
       assert.equal(
         f.agyHarness.promptHistory.filter(p => p.sessionId === worker.threadId).length,
         promptsDuringTurn1,
@@ -820,7 +762,7 @@ for (const backend of ['codex', 'agy'] as const) {
 
       f.agyHarness.autoComplete = true;
       f.agyHarness.activePrompts.get(worker.threadId)!.complete('end_turn');
-      await waitFor(() => f.loop.store.input(f.workerTaskId, 'agy-race-turn-2')?.status === 'delivered');
+      await waitFor(() => f.loop.store.mailbox.input(f.workerTaskId, 'agy-race-turn-2')?.status === 'delivered');
       assert.equal(
         f.agyHarness.promptHistory.filter(p => p.sessionId === worker.threadId).length,
         promptsDuringTurn1 + 1,
@@ -828,9 +770,9 @@ for (const backend of ['codex', 'agy'] as const) {
     }
   });
 
-  test(`[${backend}] contract: stale turn and rotated connectionEpoch are fenced through full AgentLoop`, async t => {
+  test(`[${backend}] contract: stale turn and rotated connectionEpoch are fenced through full ControlPlaneRuntime`, async t => {
     const f = await setupSingleBackendFixture(t, backend);
-    const worker = f.loop.store.task(f.workerTaskId);
+    const worker = f.loop.store.actors.task(f.workerTaskId);
     assert.ok(worker.threadId && worker.chatId);
 
     if (backend === 'agy') {
@@ -847,7 +789,7 @@ for (const backend of ['codex', 'agy'] as const) {
       createdAt: Date.now(),
     });
 
-    const running = f.loop.store.task(f.workerTaskId);
+    const running = f.loop.store.actors.task(f.workerTaskId);
     assert.ok(running.threadId && running.turnId);
     const activeTurnId = running.turnId;
 
@@ -968,8 +910,8 @@ test('contract: disconnect/restart state reconciliation & backend fault isolatio
     { transportFactory: agyHarness.transportFactory, titleRunner: stubTitleRunner },
   );
   const feishu = new CardFeishuFake();
-  const ports = { github: new GitHubFake(), feishu, workspace: makeWorkspace(root), codex, agy };
-  let loop = new AgentLoop(config, ports, new Store(root));
+  const ports = { github: new GitHubFake(), feishu, codex, agy };
+  let loop = new ControlPlaneRuntime(config, ports, new ControlPlaneStore(root));
   t.after(async () => {
     await loop.close();
     await rm(root, { recursive: true, force: true });
@@ -977,7 +919,7 @@ test('contract: disconnect/restart state reconciliation & backend fault isolatio
 
   await loop.collect();
   await loop.tick();
-  const coordId = loop.projects.ledger.project('app')!.coordinatorTaskId;
+  const coordId = loop.store.projects.project('app')!.coordinatorTaskId;
 
   const agyWorkerId = z.object({ taskId: z.string() }).parse(await loop.projectAction(coordId, {
     action: 'dispatch',
@@ -995,7 +937,7 @@ test('contract: disconnect/restart state reconciliation & backend fault isolatio
   })).taskId;
 
   await loop.projectAction(coordId, { action: 'open_group', requestId: 'open-agy', taskId: agyWorkerId });
-  await tickUntil(loop, () => loop.store.task(agyWorkerId).status === 'idle');
+  await tickUntil(loop, () => loop.store.actors.task(agyWorkerId).status === 'idle');
 
   codex.inspectError = new UncertainOperationError('codex daemon offline');
   codex.recoveryError = new UncertainOperationError('codex daemon unreachable');
@@ -1007,10 +949,10 @@ test('contract: disconnect/restart state reconciliation & backend fault isolatio
     { anchorCwd: root, requestTimeoutMs: 500, promptAckDelayMs: 5, permissionMode: 'default' },
     { transportFactory: agyHarness.transportFactory, titleRunner: stubTitleRunner },
   );
-  loop = new AgentLoop(config, { ...ports, agy: agy2 }, new Store(root));
+  loop = new ControlPlaneRuntime(config, { ...ports, agy: agy2 }, new ControlPlaneStore(root));
   await loop.recover();
 
-  const agyWorker = loop.store.task(agyWorkerId);
+  const agyWorker = loop.store.actors.task(agyWorkerId);
   assert.ok(agyWorker.chatId && agyWorker.threadId);
   await loop.receive({
     id: 'agy-while-codex-offline',
@@ -1021,13 +963,13 @@ test('contract: disconnect/restart state reconciliation & backend fault isolatio
     attachments: [],
     createdAt: Date.now(),
   });
-  await waitFor(() => loop.store.input(agyWorkerId, 'agy-while-codex-offline')?.status === 'delivered');
-  await tickUntil(loop, () => loop.store.task(agyWorkerId).status === 'idle');
-  const codexWorkerAfterFault = loop.store.task(codexWorkerId);
+  await waitFor(() => loop.store.mailbox.input(agyWorkerId, 'agy-while-codex-offline')?.status === 'delivered');
+  await tickUntil(loop, () => loop.store.actors.task(agyWorkerId).status === 'idle');
+  const codexWorkerAfterFault = loop.store.actors.task(codexWorkerId);
   assert.equal(codexWorkerAfterFault.executionStatus, 'unknown');
   assert.match(codexWorkerAfterFault.recovery.lastError ?? '', /codex daemon offline/);
-  assert.equal(loop.store.task(agyWorkerId).status, 'idle');
-  assert.equal(loop.store.task(agyWorkerId).executionStatus, 'completed');
+  assert.equal(loop.store.actors.task(agyWorkerId).status, 'idle');
+  assert.equal(loop.store.actors.task(agyWorkerId).executionStatus, 'completed');
 });
 
 test('invalid execution config combinations and absolute agy appDataDir are explicitly rejected', () => {
@@ -1108,13 +1050,12 @@ test('cross-backend mismatch rejects observing a codex-bound thread under agy co
     { anchorCwd: root, requestTimeoutMs: 500, promptAckDelayMs: 5 },
     { transportFactory: agyHarness.transportFactory, titleRunner: stubTitleRunner },
   );
-  const loop = new AgentLoop(config, {
+  const loop = new ControlPlaneRuntime(config, {
     github: new GitHubFake(),
     feishu: new CardFeishuFake(),
-    workspace: makeWorkspace(root),
     codex,
     agy,
-  }, new Store(root));
+  }, new ControlPlaneStore(root));
   t.after(async () => {
     await loop.close();
     await rm(root, { recursive: true, force: true });
@@ -1122,15 +1063,15 @@ test('cross-backend mismatch rejects observing a codex-bound thread under agy co
 
   await loop.collect();
   await loop.tick();
-  const coordId = loop.projects.ledger.project('app')!.coordinatorTaskId;
-  const boundCoord = loop.store.task(coordId);
+  const coordId = loop.store.projects.project('app')!.coordinatorTaskId;
+  const boundCoord = loop.store.actors.task(coordId);
   assert.ok(boundCoord.threadId);
   assert.equal(boundCoord.threadBackend, 'codex');
 
   config.execution.coordinator = agyCoordinatorProfile;
   await loop.tick();
 
-  const afterMismatch = loop.store.task(coordId);
+  const afterMismatch = loop.store.actors.task(coordId);
   assert.equal(afterMismatch.threadId, boundCoord.threadId);
   assert.equal(afterMismatch.threadBackend, 'codex');
   assert.match(afterMismatch.reason ?? '', /belongs to backend codex, expected agy/);
@@ -1254,7 +1195,7 @@ test('AgyAppServer and CodexAppServer inherit full host and .env credentials wit
   }
 });
 
-test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, and legacy codex worker in one AgentLoop with offline-safe dashboard and Feishu progress cards', async t => {
+test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, and legacy codex worker in one ControlPlaneRuntime with offline-safe dashboard', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'agent-heterogeneous-')));
   const config = configSchema.parse({
     dataDir: root,
@@ -1262,7 +1203,7 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
       coordinator: agyCoordinatorProfile,
       worker: [agyWorkerProfile, codexWorkerProfile],
     },
-    feishu: { userOpenId: 'owner', progress: { enabled: true, intervalMs: 1000 } },
+    feishu: { userOpenId: 'owner' },
     projects: [{ id: 'app', name: 'App', directory: root, repositories: [] }],
   });
 
@@ -1272,18 +1213,17 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
     { anchorCwd: root, requestTimeoutMs: 500, promptAckDelayMs: 5, permissionMode: 'default' },
     { transportFactory: agyHarness.transportFactory, titleRunner: stubTitleRunner },
   );
-  const feishu = new CardFeishuFake(true);
-  const workspace = makeWorkspace(root);
+  const feishu = new CardFeishuFake();
 
-  let loop = new AgentLoop(config, { github: new GitHubFake(), feishu, workspace, codex, agy: agy1 }, new Store(root));
+  let loop = new ControlPlaneRuntime(config, { github: new GitHubFake(), feishu, codex, agy: agy1 }, new ControlPlaneStore(root));
   t.after(async () => {
     await loop.close();
     await rm(root, { recursive: true, force: true });
   });
 
   await loop.collect();
-  const coordId = loop.projects.ledger.project('app')!.coordinatorTaskId;
-  await tickUntil(loop, () => loop.store.task(coordId).status === 'idle');
+  const coordId = loop.store.projects.project('app')!.coordinatorTaskId;
+  await tickUntil(loop, () => loop.store.actors.task(coordId).status === 'idle');
 
   const legacyWorkerId = z.object({ taskId: z.string() }).parse(await loop.projectAction(coordId, {
     action: 'dispatch',
@@ -1294,7 +1234,7 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
   })).taskId;
   await loop.projectAction(coordId, { action: 'open_group', requestId: 'open-legacy', taskId: legacyWorkerId });
   await loop.tick();
-  const legacyBefore = loop.store.task(legacyWorkerId);
+  const legacyBefore = loop.store.actors.task(legacyWorkerId);
   assert.ok(legacyBefore.threadId && legacyBefore.turnId);
   codex.complete(legacyBefore.threadId, 'Legacy first turn done');
   await loop.tick();
@@ -1303,10 +1243,7 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
   {
     const db = new DatabaseSync(join(root, 'tasks.sqlite'));
     try {
-      const row = db.prepare('SELECT payload FROM tasks WHERE id=?').get(legacyWorkerId) as { payload: string };
-      const parsed = JSON.parse(row.payload) as Record<string, unknown>;
-      delete parsed.threadBackend;
-      db.prepare('UPDATE tasks SET payload=? WHERE id=?').run(JSON.stringify(parsed), legacyWorkerId);
+      assert.throws(() => db.prepare('UPDATE actors SET thread_backend = NULL WHERE id = ?').run(legacyWorkerId), /CHECK constraint failed/);
     } finally {
       db.close();
     }
@@ -1316,10 +1253,10 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
     { anchorCwd: root, requestTimeoutMs: 500, promptAckDelayMs: 5, permissionMode: 'default' },
     { transportFactory: agyHarness.transportFactory, titleRunner: stubTitleRunner },
   );
-  loop = new AgentLoop(config, { github: new GitHubFake(), feishu, workspace, codex, agy: agy2 }, new Store(root));
+  loop = new ControlPlaneRuntime(config, { github: new GitHubFake(), feishu, codex, agy: agy2 }, new ControlPlaneStore(root));
   await loop.recover();
 
-  const restoredLegacy = loop.store.task(legacyWorkerId);
+  const restoredLegacy = loop.store.actors.task(legacyWorkerId);
   assert.equal(restoredLegacy.threadBackend, 'codex');
   assert.deepEqual(restoredLegacy.workerExecution?.profile, codexWorkerProfile);
 
@@ -1332,14 +1269,6 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
   })).taskId;
   await loop.projectAction(coordId, { action: 'open_group', requestId: 'open-agy-worker', taskId: agyWorkerId });
 
-  const progressPublisher = new FeishuProgressPublisher({
-    store: loop.store,
-    execution: loop.execution,
-    transport: feishu.progressTransport,
-  });
-  t.after(() => progressPublisher.close());
-  await progressPublisher.poll();
-
   await loop.projectCall(coordId, {
     tool: 'send_agent_message',
     arguments: {
@@ -1350,13 +1279,13 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
   });
   await loop.tick();
 
-  await tickUntil(loop, () => loop.store.task(agyWorkerId).status === 'idle');
-  const agyWorkerTask = loop.store.task(agyWorkerId);
+  await tickUntil(loop, () => loop.store.actors.task(agyWorkerId).status === 'idle');
+  const agyWorkerTask = loop.store.actors.task(agyWorkerId);
   assert.ok(agyWorkerTask.threadId);
   assert.equal(agyWorkerTask.threadBackend, 'agy');
   assert.deepEqual(agyWorkerTask.workerExecution?.profile, agyWorkerProfile);
 
-  const coordTask = loop.store.task(coordId);
+  const coordTask = loop.store.actors.task(coordId);
   assert.equal(coordTask.threadBackend, 'agy');
   const coordObserved = agyHarness.observedCreates.find(entry => entry.sessionId === coordTask.threadId);
   const agyWorkerObserved = agyHarness.observedCreates.find(entry => entry.sessionId === agyWorkerTask.threadId);
@@ -1365,7 +1294,7 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
   assert.equal(agyWorkerObserved?.model, 'claude-opus-5-5');
   assert.equal(agyWorkerObserved?.effort, 'high');
 
-  const codexTaskRunning = loop.store.task(legacyWorkerId);
+  const codexTaskRunning = loop.store.actors.task(legacyWorkerId);
   assert.ok(codexTaskRunning.threadId && codexTaskRunning.turnId);
   assert.equal(codexTaskRunning.threadBackend, 'codex');
   assert.ok(codex.starts.some(s => s.threadId === codexTaskRunning.threadId && s.input.some(i => i.kind === 'text' && i.text.includes('coordinate API schema'))));
@@ -1423,15 +1352,6 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
   });
   await loop.tick();
 
-  for (let i = 0; i < 6; i++) {
-    await progressPublisher.poll();
-  }
-  const agyChatId = loop.store.task(agyWorkerId).chatId;
-  const codexChatId = loop.store.task(legacyWorkerId).chatId;
-  assert.ok(agyChatId && codexChatId);
-  assert.ok(feishu.progressTransport.sentMessages.some(m => m.chatId === agyChatId), 'agy worker must receive a Feishu progress card');
-  assert.ok(feishu.progressTransport.sentMessages.some(m => m.chatId === codexChatId), 'codex worker must receive a Feishu progress card');
-
   let forbiddenHistoryCalls = 0;
   const offlineHistoryPort: ExecutionHistoryPort = {
     async readHistory() {
@@ -1440,7 +1360,7 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
     },
   };
   const agyConnectionsBeforeDashboard = agyHarness.connections;
-  const readOnlyStore = new Store(root, { readOnly: true });
+  const readOnlyStore = new ControlPlaneStore(root, { readOnly: true });
   t.after(() => readOnlyStore.close());
   const readOnlyLive = new LiveExecution(offlineHistoryPort, 4096, readOnlyStore);
   const reader = new ProjectDashboardReader(readOnlyStore, readOnlyLive);
@@ -1483,13 +1403,12 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
     { transportFactory: agyHarness.transportFactory, titleRunner: stubTitleRunner },
   );
   const feishu = new CardFeishuFake();
-  const loop = new AgentLoop(config, {
+  const loop = new ControlPlaneRuntime(config, {
     github: new GitHubFake(),
     feishu,
-    workspace: makeWorkspace(root),
     codex,
     agy,
-  }, new Store(root));
+  }, new ControlPlaneStore(root));
   t.after(async () => {
     await loop.close();
     await rm(root, { recursive: true, force: true });
@@ -1497,7 +1416,7 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
 
   await loop.collect();
   await loop.tick();
-  const coordId = loop.projects.ledger.project('app')!.coordinatorTaskId;
+  const coordId = loop.store.projects.project('app')!.coordinatorTaskId;
 
   const workerId = z.object({ taskId: z.string() }).parse(await loop.projectAction(coordId, {
     action: 'dispatch',
@@ -1509,7 +1428,7 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
   await loop.projectAction(coordId, { action: 'open_group', requestId: 'open-mig', taskId: workerId });
   await loop.tick();
 
-  const runningWorker = loop.store.task(workerId);
+  const runningWorker = loop.store.actors.task(workerId);
   assert.ok(runningWorker.threadId && runningWorker.turnId);
   const oldCodexThreadId = runningWorker.threadId;
   const originalSource = structuredClone(runningWorker.workerExecution!.source);
@@ -1525,9 +1444,9 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
     createdAt: Date.now(),
   });
 
-  const tampered = structuredClone(loop.store.task(workerId));
+  const tampered = structuredClone(loop.store.actors.task(workerId));
   tampered.workerExecution!.profile = agyWorkerProfile;
-  assert.throws(() => loop.store.saveTask(tampered), /Worker execution identity is immutable/);
+  assert.throws(() => loop.store.actors.saveTask(tampered), /Worker execution identity is immutable/);
 
   await assert.rejects(
     loop.migrateExecution({
@@ -1541,7 +1460,7 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
 
   codex.complete(oldCodexThreadId, 'Generation 1 output from codex.');
   await loop.tick();
-  assert.equal(loop.store.task(workerId).status, 'idle');
+  assert.equal(loop.store.actors.task(workerId).status, 'idle');
   await assert.rejects(
     loop.migrateExecution({
       taskId: workerId,
@@ -1553,9 +1472,9 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
   );
 
   await loop.control(workerId, 'pause');
-  assert.equal(loop.store.task(workerId).status, 'paused');
+  assert.equal(loop.store.actors.task(workerId).status, 'paused');
 
-  const withReq = loop.store.task(workerId);
+  const withReq = loop.store.actors.task(workerId);
   withReq.requests = [{
     id: 'pending-req-block',
     threadId: oldCodexThreadId,
@@ -1567,7 +1486,7 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
     isBlocking: true,
     connectionEpoch: codex.epoch,
   }];
-  loop.store.saveTask(withReq);
+  loop.store.actors.saveTask(withReq);
   await assert.rejects(
     loop.migrateExecution({
       taskId: workerId,
@@ -1578,7 +1497,7 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
     /unresolved native requests/,
   );
   withReq.requests = [];
-  loop.store.saveTask(withReq);
+  loop.store.actors.saveTask(withReq);
 
   const fakeAction = {
     id: 'pending-appr-block',
@@ -1591,7 +1510,7 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
     senderId: 'owner',
     epoch: codex.epoch,
   };
-  loop.store.queueApproval(fakeAction);
+  loop.store.outbox.queueApproval(fakeAction);
   await assert.rejects(
     loop.migrateExecution({
       taskId: workerId,
@@ -1601,9 +1520,9 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
     }),
     /unresolved approvals/,
   );
-  loop.store.markApproval(loop.store.approvalKey(fakeAction), 'confirmed');
+  loop.store.outbox.markApproval(loop.store.outbox.approvalKey(fakeAction), 'confirmed');
 
-  loop.store.receive(workerId, {
+  loop.store.mailbox.receive(workerId, {
     id: 'unknown-inflight-block',
     chatId: withReq.chatId!,
     senderId: 'owner',
@@ -1612,7 +1531,7 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
     attachments: [],
     createdAt: Date.now(),
   });
-  loop.store.markInput('unknown-inflight-block', 'uncertain');
+  loop.store.mailbox.markInput('unknown-inflight-block', 'uncertain');
   await assert.rejects(
     loop.migrateExecution({
       taskId: workerId,
@@ -1622,7 +1541,7 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
     }),
     /unresolved in-flight inputs/,
   );
-  loop.store.markInput('unknown-inflight-block', 'delivered');
+  loop.store.mailbox.markInput('unknown-inflight-block', 'delivered');
 
   const migRequest = {
     taskId: workerId,
@@ -1640,7 +1559,7 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
     /different content|different parameters/,
   );
 
-  const migrated = loop.store.task(workerId);
+  const migrated = loop.store.actors.task(workerId);
   assert.equal(migrated.status, 'paused');
   assert.equal(migrated.threadId, null);
   assert.equal(migrated.threadBackend, null);
@@ -1655,11 +1574,11 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
   assert.equal(migEntry?.previousThreadBackend, 'codex');
   assert.equal(migEntry?.requestId, 'mig-clean-1');
   assert.equal(migEntry?.actor, 'operator:test');
-  assert.equal(loop.store.meta(`project-archived-thread:${oldCodexThreadId}`), workerId);
-  assert.equal(loop.store.meta(`project-archived-thread-backend:${oldCodexThreadId}`), 'codex');
+  assert.equal(loop.store.actors.archivedThread(oldCodexThreadId)?.actorId, workerId);
+  assert.equal(loop.store.actors.archivedThread(oldCodexThreadId)?.backend, 'codex');
   assert.ok(codex.releasedThreads.includes(oldCodexThreadId));
 
-  const readStore = new Store(root, { readOnly: true });
+  const readStore = new ControlPlaneStore(root, { readOnly: true });
   t.after(() => readStore.close());
   const reader = new ProjectDashboardReader(readStore, new LiveExecution(undefined, 4096, readStore));
   const detailWhileUnbound = await reader.taskDetail(workerId);
@@ -1670,11 +1589,11 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
 
   await loop.control(workerId, 'resume');
   await tickUntil(loop, () => {
-    const tNow = loop.store.task(workerId);
+    const tNow = loop.store.actors.task(workerId);
     return tNow.threadId !== null && tNow.status === 'idle';
   });
 
-  const resumed = loop.store.task(workerId);
+  const resumed = loop.store.actors.task(workerId);
   assert.ok(resumed.threadId && resumed.threadId !== oldCodexThreadId);
   assert.equal(resumed.threadBackend, 'agy');
   const agyObs = agyHarness.observedCreates.find(entry => entry.sessionId === resumed.threadId);
@@ -1694,13 +1613,13 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
     execution: codexWorkerProfile,
   })).taskId;
   await loop.tick();
-  const offlineWorker = loop.store.task(offlineWorkerId);
+  const offlineWorker = loop.store.actors.task(offlineWorkerId);
   assert.ok(offlineWorker.threadId);
   const failedThreadId = offlineWorker.threadId;
 
   offlineWorker.status = 'failed';
   offlineWorker.reason = 'Codex backend permanently unreachable';
-  loop.store.saveTask(offlineWorker);
+  loop.store.actors.saveTask(offlineWorker);
   codex.inspectError = new Error('codex offline');
 
   await assert.rejects(
@@ -1725,9 +1644,9 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
   assert.equal(abandoned.previousThreadId, failedThreadId);
   assert.equal(abandoned.previousThreadBackend, 'codex');
   assert.deepEqual(abandoned.toProfile, agyWorkerProfile);
-  const afterForce = loop.store.task(offlineWorkerId);
+  const afterForce = loop.store.actors.task(offlineWorkerId);
   assert.equal(afterForce.status, 'paused');
   assert.equal(afterForce.threadId, null);
   assert.deepEqual(afterForce.workerExecution?.profile, agyWorkerProfile);
-  assert.ok(loop.store.readExecutionEvents(offlineWorkerId).some(e => e.label === '执行底座迁移' && e.text.includes('forceOfflineAbandon')));
+  assert.ok(loop.store.actors.readExecutionEvents(offlineWorkerId).some(e => e.label === '执行底座迁移' && e.text.includes('forceOfflineAbandon')));
 });

@@ -37,11 +37,6 @@ function nextLink(response: Response, apiUrl: URL): URL | null {
   if (!target) throw new Error('GitHub pagination returned an invalid next link');
   return new URL(target, apiUrl);
 }
-const pullRequestSchema = z.object({
-  draft: z.boolean(), state: z.string(), merged: z.boolean(),
-  base: z.object({ repo: z.object({ full_name: z.string() }) }),
-  head: z.object({ ref: z.string(), sha: z.string(), repo: z.object({ full_name: z.string() }).nullable() }),
-});
 export class GitHubAdapter implements GitHubPort {
   private readonly apiUrl: URL;
   constructor(private readonly options: GitHubOptions, private readonly fetcher: typeof fetch = fetch) {
@@ -94,17 +89,5 @@ export class GitHubAdapter implements GitHubPort {
       }
       url = nextLink(response, this.apiUrl);
     }
-  }
-  async verifyPullRequest(input: { url: string; repository: string; branch: string; headSha: string }): Promise<boolean> {
-    const url = new URL(input.url);
-    const expectedHost = this.apiUrl.hostname === 'api.github.com' ? 'github.com' : this.apiUrl.hostname;
-    const path = /^\/([^/]+\/[^/]+)\/pull\/([1-9]\d*)\/?$/.exec(url.pathname);
-    if (url.protocol !== 'https:' || url.hostname !== expectedHost || path?.[1]?.toLowerCase() !== input.repository.toLowerCase()) return false;
-    const response = await this.request(new URL(`repos/${input.repository}/pulls/${path[2]}`, this.apiUrl));
-    const pr = pullRequestSchema.parse(await response.json());
-    return pr.draft && pr.state === 'open' && !pr.merged
-      && pr.base.repo.full_name.toLowerCase() === input.repository.toLowerCase()
-      && pr.head.repo?.full_name.toLowerCase() === input.repository.toLowerCase()
-      && pr.head.ref === input.branch && pr.head.sha === input.headSha;
   }
 }

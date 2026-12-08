@@ -1,0 +1,1232 @@
+import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { z } from 'zod';
+import {
+  requestSchema,
+  taskCompletionSchema,
+  type Actor,
+  type ActorId,
+  type BusinessTaskId,
+  type ChatId,
+  type IssueId,
+  type PendingRequest,
+  type ProjectId,
+  type RequestId,
+  type Task,
+  type TaskCompletionLedger,
+  type ThreadId,
+  type TurnId,
+} from '../domain.js';
+import {
+  supportedExecutionBackends,
+  workerExecutionIdentitySchema,
+  type ExecutionBackend,
+  type ExecutionProfile,
+  type WorkerExecutionIdentity,
+  type WorkerExecutionMigration,
+} from '../execution.js';
+import {
+  boundedExecutionText,
+  executionEventSchema,
+  executionKey,
+  type ExecutionEvent,
+  type ExecutionHistory,
+  type VisibleExecution,
+} from '../execution-events.js';
+import type { ControlPlaneDatabase } from './database.js';
+
+export const executionEventRetentionLimit = 2_000;
+
+const actorRowSchema = z.object({
+  id: z.string(),
+  project_id: z.string(),
+  source_id: z.string(),
+  role: z.enum(['coordinator', 'worker']),
+  context_directory: z.string(),
+  skill_path: z.string().nullable(),
+  lifecycle_status: z.enum(['pending', 'running', 'idle', 'paused', 'failed']),
+  execution_status: z.enum(['unbound', 'idle', 'running', 'completed', 'interrupted', 'failed', 'unknown']),
+  reason: z.string().nullable(),
+  coordinator_prompt: z.string().nullable(),
+  delegation_prompt: z.string().nullable(),
+  dispatched_at: z.number().nullable(),
+  dispatch_request_id: z.string().nullable(),
+  dispatched_by_actor_id: z.string().nullable(),
+  issue_id: z.string().nullable(),
+  business_task_id: z.string().nullable(),
+  predecessor_actor_id: z.string().nullable(),
+  execution_backend: z.enum(['codex', 'agy']).nullable(),
+  execution_model: z.string().nullable(),
+  execution_effort: z.enum(['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh']).nullable(),
+  chat_id: z.string().nullable(),
+  group_generation: z.number(),
+  thread_id: z.string().nullable(),
+  thread_backend: z.enum(['codex', 'agy']).nullable(),
+  turn_id: z.string().nullable(),
+  last_handled_turn_id: z.string().nullable(),
+  session_generation: z.number(),
+  last_rotated_generation: z.number().nullable(),
+  session_turn_count: z.number(),
+  last_counted_turn_id: z.string().nullable(),
+  delivered_instructions_hash: z.string().nullable(),
+  last_final_summary: z.string().nullable(),
+  completion_state: z.enum(['open', 'delivered', 'terminated']),
+  recovery_attempts: z.number(),
+  recovery_next_attempt_at: z.number().nullable(),
+  recovery_last_error: z.string().nullable(),
+  recovery_interrupted_turn_id: z.string().nullable(),
+  recovery_last_continuation_seq: z.number().nullable(),
+  created_at: z.number(),
+  updated_at: z.number(),
+});
+
+type ActorRow = z.infer<typeof actorRowSchema>;
+
+const pendingRequestRowSchema = z.object({
+  actor_id: z.string(),
+  connection_epoch: z.string(),
+  request_id: z.string(),
+  thread_id: z.string(),
+  turn_id: z.string(),
+  kind: z.enum(['question', 'approval', 'permissions', 'unsupported']),
+  prompt: z.string(),
+  method: z.string(),
+  payload_json: z.string(),
+  is_blocking: z.number(),
+  observed_at: z.number(),
+});
+
+const completionRowSchema = z.object({
+  operation_id: z.string(),
+  actor_id: z.string(),
+  project_id: z.string(),
+  caller_actor_id: z.string(),
+  request_id: z.string(),
+  outcome: z.enum(['delivered', 'terminated']),
+  summary: z.string(),
+  delivery_references_json: z.string(),
+  inbox_watermark_seq: z.number(),
+  retained_pending_input_ids_json: z.string(),
+  completed_at: z.number(),
+});
+
+const threadHistoryRowSchema = z.object({
+  thread_id: z.string(),
+  actor_id: z.string(),
+  backend: z.enum(['codex', 'agy']),
+  session_generation: z.number(),
+  archive_reason: z.enum(['coordinator_rotation', 'execution_migration']),
+  archived_at: z.number(),
+});
+
+const operationRowSchema = z.object({
+  id: z.string(),
+  actor_id: z.string(),
+  kind: z.string(),
+  status: z.enum(['attempting', 'confirmed', 'uncertain']),
+  result: z.string().nullable(),
+  error: z.string().nullable(),
+  started_at: z.number(),
+  updated_at: z.number(),
+});
+
+export interface DurableOperation {
+  id: string;
+  task_id: string;
+  kind: string;
+  status: 'attempting' | 'confirmed' | 'uncertain';
+  result: string | null;
+  error: string | null;
+  startedAt: number;
+  updatedAt: number;
+}
+
+const migrationRowSchema = z.object({
+  id: z.string(),
+  actor_id: z.string(),
+  request_id: z.string(),
+  fingerprint: z.string(),
+  operator_actor: z.string(),
+  reason: z.string().nullable(),
+  force_offline_abandon: z.number(),
+  from_backend: z.enum(['codex', 'agy']).nullable(),
+  from_model: z.string().nullable(),
+  from_effort: z.enum(['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh']).nullable(),
+  to_backend: z.enum(['codex', 'agy']),
+  to_model: z.string(),
+  to_effort: z.enum(['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh']),
+  previous_thread_id: z.string().nullable(),
+  previous_thread_backend: z.string().nullable(),
+  new_generation: z.number(),
+  migrated_at: z.number(),
+});
+
+const backfillRowSchema = z.object({
+  actor_id: z.string(),
+  cursor_ms: z.number(),
+  failure_episode_id: z.string().nullable(),
+  failure_started_at: z.number().nullable(),
+  failure_count: z.number(),
+  recovered_count: z.number(),
+});
+
+const executionEventRowSchema = z.object({
+  actor_id: z.string(),
+  thread_id: z.string(),
+  thread_backend: z.string(),
+  turn_id: z.string().nullable(),
+  item_id: z.string().nullable(),
+  event_key: z.string(),
+  seq: z.number(),
+  kind: executionEventSchema.shape.kind,
+  label: z.string(),
+  text: z.string(),
+  is_final_answer: z.number(),
+  created_at: z.number().nullable(),
+});
+
+export interface BackfillFailureState {
+  episodeId: string;
+  startedAt: number;
+  failures: number;
+  recoveredCount: number;
+}
+
+export interface BackfillState {
+  cursorMs: number;
+  failure: BackfillFailureState | null;
+}
+
+export interface ArchivedThreadRecord {
+  threadId: string;
+  actorId: string;
+  backend: ExecutionBackend;
+  sessionGeneration: number;
+  archiveReason: 'coordinator_rotation' | 'execution_migration';
+  archivedAt: number;
+}
+
+export interface SavedMigrationRecord {
+  id: string;
+  actorId: string;
+  requestId: string;
+  fingerprint: string;
+  operatorActor: string;
+  reason: string | null;
+  forceOfflineAbandon: boolean;
+  fromProfile: ExecutionProfile | null;
+  toProfile: ExecutionProfile;
+  previousThreadId: string | null;
+  previousThreadBackend: string | null;
+  generation: number;
+  migratedAt: number;
+}
+
+export interface CreateCoordinatorInput {
+  id: string;
+  projectId: string;
+  sourceId: string;
+  prompt: string;
+  contextDirectory: string;
+  skillPath: string | null;
+  createdAt?: number;
+}
+
+export interface CreateWorkerInput {
+  id: string;
+  projectId: string;
+  sourceId: string;
+  prompt: string;
+  dispatchedAt: number;
+  dispatchRequestId: string;
+  dispatchedByActorId: string;
+  contextDirectory: string;
+  skillPath: string | null;
+  execution: ExecutionProfile;
+  issueId?: string | null;
+  businessTaskId?: string | null;
+  predecessorActorId?: string | null;
+  createdAt?: number;
+}
+
+function visibleExecutionFromRow(raw: unknown): VisibleExecution {
+  const row = executionEventRowSchema.parse(raw);
+  return {
+    taskId: row.actor_id,
+    threadId: row.thread_id,
+    turnId: row.turn_id,
+    itemId: row.item_id,
+    key: row.event_key,
+    seq: row.seq,
+    kind: row.kind,
+    label: row.label,
+    text: row.text,
+    createdAt: row.created_at,
+    ...(row.is_final_answer ? { isFinalAnswer: true } : {}),
+  };
+}
+
+export class ActorRepository {
+  private readonly actorThreads = new Map<string, string | null>();
+  private readonly actorIdsByThread = new Map<string, string>();
+
+  constructor(private readonly db: ControlPlaneDatabase) {
+    this.rebuildThreadIndex();
+    this.db.onRollback(() => this.rebuildThreadIndex());
+  }
+
+  rebuildThreadIndex(): void {
+    this.actorThreads.clear();
+    this.actorIdsByThread.clear();
+    if (!this.db.isAvailable()) return;
+    const rows = this.db.prepare('SELECT id, thread_id FROM actors WHERE thread_id IS NOT NULL').all() as { id?: unknown; thread_id?: unknown }[];
+    for (const row of rows) {
+      if (typeof row.id === 'string' && typeof row.thread_id === 'string') {
+        this.actorThreads.set(row.id, row.thread_id);
+        this.actorIdsByThread.set(row.thread_id, row.id);
+      }
+    }
+  }
+
+  private updateThreadIndex(actorId: string, threadId: string | null): void {
+    const previous = this.actorThreads.get(actorId);
+    if (previous && previous !== threadId) this.actorIdsByThread.delete(previous);
+    this.actorThreads.set(actorId, threadId);
+    if (threadId) this.actorIdsByThread.set(threadId, actorId);
+  }
+
+  private loadPendingRequests(actorId: string): PendingRequest[] {
+    return this.db.prepare('SELECT * FROM actor_pending_requests WHERE actor_id = ? ORDER BY observed_at ASC, request_id ASC')
+      .all(actorId)
+      .map(raw => {
+        const row = pendingRequestRowSchema.parse(raw);
+        return requestSchema.parse({
+          id: row.request_id,
+          threadId: row.thread_id,
+          turnId: row.turn_id,
+          kind: row.kind,
+          prompt: row.prompt,
+          method: row.method,
+          payload: JSON.parse(row.payload_json),
+          isBlocking: row.is_blocking === 1,
+          connectionEpoch: row.connection_epoch,
+        });
+      });
+  }
+
+  private loadWorkerMigrations(actorId: string): WorkerExecutionMigration[] {
+    return this.db.prepare('SELECT * FROM execution_migrations WHERE actor_id = ? ORDER BY migrated_at ASC, new_generation ASC')
+      .all(actorId)
+      .flatMap(raw => {
+        const row = migrationRowSchema.parse(raw);
+        if (!row.from_backend || !row.from_model || !row.from_effort) return [];
+        return [{
+          from: { backend: row.from_backend, model: row.from_model, reasoningEffort: row.from_effort },
+          to: { backend: row.to_backend, model: row.to_model, reasoningEffort: row.to_effort },
+          previousThreadId: row.previous_thread_id,
+          previousThreadBackend: row.previous_thread_backend,
+          requestId: row.request_id,
+          actor: row.operator_actor,
+          migratedAt: row.migrated_at,
+        }];
+      });
+  }
+
+  private hydrateTask(row: ActorRow): Task {
+    const requests = this.loadPendingRequests(row.id);
+    const source = row.role === 'coordinator'
+      ? { kind: 'coordinator' as const, projectId: row.project_id, prompt: row.coordinator_prompt! }
+      : { kind: 'dispatch' as const, projectId: row.project_id, prompt: row.delegation_prompt!, dispatchedAt: row.dispatched_at! };
+    let workerExecution: WorkerExecutionIdentity | undefined;
+    if (row.role === 'worker') {
+      const migrations = this.loadWorkerMigrations(row.id);
+      workerExecution = workerExecutionIdentitySchema.parse({
+        profile: {
+          backend: row.execution_backend!,
+          model: row.execution_model!,
+          reasoningEffort: row.execution_effort!,
+        },
+        source: {
+          kind: 'dispatch',
+          coordinatorTaskId: row.dispatched_by_actor_id!,
+          requestId: row.dispatch_request_id!,
+        },
+        ...(migrations.length ? { migrations } : {}),
+      });
+    }
+    return {
+      id: row.id,
+      sourceId: row.source_id,
+      source,
+      contextDirectory: row.context_directory,
+      status: row.lifecycle_status,
+      reason: row.reason,
+      skillPath: row.skill_path,
+      chatId: row.chat_id,
+      threadId: row.thread_id,
+      threadBackend: row.thread_backend,
+      turnId: row.turn_id,
+      ...(workerExecution ? { workerExecution } : {}),
+      executionStatus: row.execution_status,
+      lastHandledTurnId: row.last_handled_turn_id,
+      requests,
+      recovery: {
+        attempts: row.recovery_attempts,
+        nextAttemptAt: row.recovery_next_attempt_at,
+        lastError: row.recovery_last_error,
+        interruptedTurnId: row.recovery_interrupted_turn_id,
+        lastUserInputSeq: row.recovery_last_continuation_seq,
+      },
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private hydrateDomainActor(row: ActorRow): Actor {
+    const base = {
+      id: row.id as ActorId,
+      projectId: row.project_id as ProjectId,
+      lifecycleStatus: row.lifecycle_status,
+      reason: row.reason,
+      group: {
+        chatId: row.chat_id as ChatId | null,
+        generation: row.group_generation,
+      },
+      thread: {
+        threadId: row.thread_id as ThreadId | null,
+        backend: row.thread_backend,
+        turnId: row.turn_id as TurnId | null,
+        lastHandledTurnId: row.last_handled_turn_id as TurnId | null,
+        executionStatus: row.execution_status,
+        sessionGeneration: row.session_generation,
+        lastRotatedGeneration: row.last_rotated_generation,
+        deliveredInstructionsHash: row.delivered_instructions_hash,
+        lastFinalSummary: row.last_final_summary,
+      },
+      recovery: {
+        attempts: row.recovery_attempts,
+        nextAttemptAt: row.recovery_next_attempt_at,
+        lastError: row.recovery_last_error,
+        interruptedTurnId: row.recovery_interrupted_turn_id as TurnId | null,
+        lastContinuationSeq: row.recovery_last_continuation_seq,
+      },
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+    if (row.role === 'coordinator') {
+      return { ...base, role: 'coordinator', completionState: 'open' };
+    }
+    return {
+      ...base,
+      role: 'worker',
+      delegationPrompt: row.delegation_prompt!,
+      dispatchRequestId: row.dispatch_request_id! as RequestId,
+      dispatchedByActorId: row.dispatched_by_actor_id! as ActorId,
+      issueId: row.issue_id as IssueId | null,
+      businessTaskId: row.business_task_id as BusinessTaskId | null,
+      predecessorActorId: row.predecessor_actor_id as ActorId | null,
+      executionProfile: {
+        backend: row.execution_backend!,
+        model: row.execution_model!,
+        reasoningEffort: row.execution_effort!,
+      },
+      completionState: row.completion_state,
+    };
+  }
+
+  createCoordinator(input: CreateCoordinatorInput): Task {
+    const now = input.createdAt ?? Date.now();
+    this.db.prepare(`
+      INSERT INTO actors (
+        id, project_id, source_id, role, context_directory, skill_path,
+        lifecycle_status, execution_status, reason, coordinator_prompt,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, 'coordinator', ?, ?, 'pending', 'unbound', NULL, ?, ?, ?)
+    `).run(input.id, input.projectId, input.sourceId, input.contextDirectory, input.skillPath, input.prompt, now, now);
+    this.updateThreadIndex(input.id, null);
+    return this.task(input.id);
+  }
+
+  createWorker(input: CreateWorkerInput): Task {
+    const now = input.createdAt ?? Date.now();
+    this.db.prepare(`
+      INSERT INTO actors (
+        id, project_id, source_id, role, context_directory, skill_path,
+        lifecycle_status, execution_status, reason,
+        delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+        issue_id, business_task_id, predecessor_actor_id,
+        execution_backend, execution_model, execution_effort,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, 'worker', ?, ?, 'pending', 'unbound', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      input.id, input.projectId, input.sourceId, input.contextDirectory, input.skillPath,
+      input.prompt, input.dispatchedAt, input.dispatchRequestId, input.dispatchedByActorId,
+      input.issueId ?? null, input.businessTaskId ?? null, input.predecessorActorId ?? null,
+      input.execution.backend, input.execution.model, input.execution.reasoningEffort,
+      now, now,
+    );
+    this.updateThreadIndex(input.id, null);
+    return this.task(input.id);
+  }
+
+  saveTask(task: Task): void {
+    const existingRaw = this.db.prepare('SELECT * FROM actors WHERE id = ?').get(task.id);
+    if (!existingRaw) throw new Error(`Unknown task ${task.id}`);
+    const existing = actorRowSchema.parse(existingRaw);
+    if (existing.role === 'worker') {
+      const currentProfile: ExecutionProfile = {
+        backend: existing.execution_backend!,
+        model: existing.execution_model!,
+        reasoningEffort: existing.execution_effort!,
+      };
+      const currentSource = {
+        kind: 'dispatch' as const,
+        coordinatorTaskId: existing.dispatched_by_actor_id!,
+        requestId: existing.dispatch_request_id!,
+      };
+      if (!task.workerExecution
+        || !isDeepStrictEqual(currentProfile, task.workerExecution.profile)
+        || !isDeepStrictEqual(currentSource, task.workerExecution.source)) {
+        throw new Error('Worker execution identity is immutable');
+      }
+      const existingMigrations = this.loadWorkerMigrations(task.id);
+      if (!isDeepStrictEqual(existingMigrations, task.workerExecution.migrations ?? [])) {
+        throw new Error('Worker execution identity is immutable');
+      }
+    }
+    const threadBackend = task.threadId !== null ? (task.threadBackend ?? 'codex') : null;
+    this.db.transaction(() => {
+      this.db.prepare(`
+        UPDATE actors SET
+          lifecycle_status = ?,
+          execution_status = ?,
+          reason = ?,
+          chat_id = ?,
+          thread_id = ?,
+          thread_backend = ?,
+          turn_id = ?,
+          last_handled_turn_id = ?,
+          recovery_attempts = ?,
+          recovery_next_attempt_at = ?,
+          recovery_last_error = ?,
+          recovery_interrupted_turn_id = ?,
+          recovery_last_continuation_seq = ?,
+          updated_at = ?
+        WHERE id = ?
+      `).run(
+        task.status,
+        task.executionStatus,
+        task.reason,
+        task.chatId,
+        task.threadId,
+        threadBackend,
+        task.turnId,
+        task.lastHandledTurnId,
+        task.recovery.attempts,
+        task.recovery.nextAttemptAt,
+        task.recovery.lastError,
+        task.recovery.interruptedTurnId,
+        task.recovery.lastUserInputSeq,
+        task.updatedAt,
+        task.id,
+      );
+      this.replacePendingRequests(task.id, task.requests);
+    });
+    this.updateThreadIndex(task.id, task.threadId);
+  }
+
+  replacePendingRequests(actorId: string, requests: readonly PendingRequest[]): void {
+    const now = Date.now();
+    this.db.transaction(() => {
+      this.db.prepare('DELETE FROM actor_pending_requests WHERE actor_id = ?').run(actorId);
+      const insert = this.db.prepare(`
+        INSERT INTO actor_pending_requests (
+          actor_id, connection_epoch, request_id, thread_id, turn_id,
+          kind, prompt, method, payload_json, is_blocking, observed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const req of requests) {
+        insert.run(
+          actorId,
+          req.connectionEpoch,
+          req.id,
+          req.threadId,
+          req.turnId,
+          req.kind,
+          req.prompt,
+          req.method,
+          JSON.stringify(req.payload ?? null),
+          req.isBlocking ? 1 : 0,
+          now,
+        );
+      }
+    });
+  }
+
+  tasks(): Task[] {
+    if (!this.db.isAvailable()) return [];
+    return this.db.prepare('SELECT * FROM actors ORDER BY created_at ASC, rowid ASC')
+      .all()
+      .map(row => this.hydrateTask(actorRowSchema.parse(row)));
+  }
+
+  domainActor(id: string): Actor | null {
+    if (!this.db.isAvailable()) return null;
+    const row = this.db.prepare('SELECT * FROM actors WHERE id = ?').get(id);
+    return row ? this.hydrateDomainActor(actorRowSchema.parse(row)) : null;
+  }
+
+  task(id: string): Task {
+    const row = this.db.prepare('SELECT * FROM actors WHERE id = ?').get(id);
+    if (!row) throw new Error(`Unknown task ${id}`);
+    return this.hydrateTask(actorRowSchema.parse(row));
+  }
+
+  findTask(id: string): Task | null {
+    if (!this.db.isAvailable()) return null;
+    const row = this.db.prepare('SELECT * FROM actors WHERE id = ?').get(id);
+    return row ? this.hydrateTask(actorRowSchema.parse(row)) : null;
+  }
+
+  taskForSource(sourceId: string): Task | null {
+    if (!this.db.isAvailable()) return null;
+    const row = this.db.prepare('SELECT * FROM actors WHERE source_id = ?').get(sourceId);
+    return row ? this.hydrateTask(actorRowSchema.parse(row)) : null;
+  }
+
+  taskForChat(chatId: string): Task | null {
+    if (!this.db.isAvailable()) return null;
+    const row = this.db.prepare('SELECT * FROM actors WHERE chat_id = ?').get(chatId);
+    return row ? this.hydrateTask(actorRowSchema.parse(row)) : null;
+  }
+
+  taskForThread(threadId: string): Task | null {
+    if (!this.db.isAvailable()) return null;
+    const row = this.db.prepare('SELECT * FROM actors WHERE thread_id = ?').get(threadId);
+    return row ? this.hydrateTask(actorRowSchema.parse(row)) : null;
+  }
+
+  taskIdForThread(threadId: string): string | null {
+    return this.actorIdsByThread.get(threadId) ?? null;
+  }
+
+  membership(actorId: string): { projectId: string; role: 'coordinator' | 'worker'; issueId?: string } | null {
+    if (!this.db.isAvailable()) return null;
+    const row = this.db.prepare('SELECT project_id, role, issue_id FROM actors WHERE id = ?').get(actorId) as
+      | { project_id?: unknown; role?: unknown; issue_id?: unknown }
+      | undefined;
+    if (!row || typeof row.project_id !== 'string' || (row.role !== 'coordinator' && row.role !== 'worker')) return null;
+    return {
+      projectId: row.project_id,
+      role: row.role,
+      ...(typeof row.issue_id === 'string' ? { issueId: row.issue_id } : {}),
+    };
+  }
+
+  projectMembers(projectId: string): { taskId: string; role: 'coordinator' | 'worker'; issueId?: string }[] {
+    if (!this.db.isAvailable()) return [];
+    const rows = this.db.prepare('SELECT id, role, issue_id FROM actors WHERE project_id = ? ORDER BY created_at ASC, rowid ASC')
+      .all(projectId) as { id: string; role: 'coordinator' | 'worker'; issue_id: string | null }[];
+    return rows.map(row => ({
+      taskId: row.id,
+      role: row.role,
+      ...(row.issue_id !== null ? { issueId: row.issue_id } : {}),
+    }));
+  }
+
+  coordinatorIdForProject(projectId: string): string | null {
+    if (!this.db.isAvailable()) return null;
+    const row = this.db.prepare("SELECT id FROM actors WHERE project_id = ? AND role = 'coordinator'").get(projectId) as { id?: unknown } | undefined;
+    return typeof row?.id === 'string' ? row.id : null;
+  }
+
+  assignBusinessTask(actorId: string, businessTaskId: string): void {
+    this.db.prepare("UPDATE actors SET business_task_id = ? WHERE id = ? AND role = 'worker'").run(businessTaskId, actorId);
+  }
+
+  linkPredecessor(actorId: string, predecessorActorId: string): void {
+    this.db.prepare("UPDATE actors SET predecessor_actor_id = ? WHERE id = ? AND role = 'worker'").run(predecessorActorId, actorId);
+  }
+
+  groupGeneration(actorId: string): number {
+    const row = this.db.prepare('SELECT group_generation FROM actors WHERE id = ?').get(actorId) as { group_generation?: unknown } | undefined;
+    if (!row || typeof row.group_generation !== 'number') throw new Error(`Unknown task ${actorId}`);
+    return row.group_generation;
+  }
+
+  bindGroup(actorId: string, chatId: string, backfillStartMs: number): void {
+    this.db.transaction(() => {
+      const now = Date.now();
+      this.db.prepare('UPDATE actors SET chat_id = ?, updated_at = ? WHERE id = ?').run(chatId, now, actorId);
+      this.db.prepare(`
+        INSERT INTO group_backfill_state (actor_id, cursor_ms)
+        VALUES (?, ?)
+        ON CONFLICT(actor_id) DO UPDATE SET cursor_ms = excluded.cursor_ms
+      `).run(actorId, backfillStartMs);
+    });
+  }
+
+  retireGroup(actorId: string, chatId: string): boolean {
+    return this.db.transaction(() => {
+      const row = this.db.prepare('SELECT chat_id, group_generation FROM actors WHERE id = ?').get(actorId) as
+        | { chat_id?: unknown; group_generation?: unknown }
+        | undefined;
+      if (!row || row.chat_id !== chatId || typeof row.group_generation !== 'number') return false;
+      const now = Date.now();
+      this.db.prepare(`
+        INSERT INTO retired_groups (actor_id, generation, chat_id, retired_at)
+        VALUES (?, ?, ?, ?)
+      `).run(actorId, row.group_generation, chatId, now);
+      this.db.prepare(`
+        UPDATE actors SET chat_id = NULL, group_generation = group_generation + 1, updated_at = ?
+        WHERE id = ?
+      `).run(now, actorId);
+      return true;
+    });
+  }
+
+  isRetiredGroupChat(chatId: string): boolean {
+    if (!this.db.isAvailable()) return false;
+    return this.db.prepare('SELECT 1 FROM retired_groups WHERE chat_id = ? LIMIT 1').get(chatId) !== undefined;
+  }
+
+  backfillState(actorId: string, fallbackCursorMs: number): BackfillState {
+    const raw = this.db.prepare('SELECT * FROM group_backfill_state WHERE actor_id = ?').get(actorId);
+    if (!raw) return { cursorMs: fallbackCursorMs, failure: null };
+    const row = backfillRowSchema.parse(raw);
+    return {
+      cursorMs: row.cursor_ms,
+      failure: row.failure_episode_id !== null && row.failure_started_at !== null && row.failure_count > 0
+        ? {
+          episodeId: row.failure_episode_id,
+          startedAt: row.failure_started_at,
+          failures: row.failure_count,
+          recoveredCount: row.recovered_count,
+        }
+        : null,
+    };
+  }
+
+  recordBackfillSuccess(actorId: string, cursorMs: number): void {
+    this.db.prepare(`
+      INSERT INTO group_backfill_state (actor_id, cursor_ms, failure_episode_id, failure_started_at, failure_count, recovered_count)
+      VALUES (?, ?, NULL, NULL, 0, 0)
+      ON CONFLICT(actor_id) DO UPDATE SET
+        cursor_ms = excluded.cursor_ms,
+        failure_episode_id = NULL,
+        failure_started_at = NULL,
+        failure_count = 0,
+        recovered_count = 0
+    `).run(actorId, cursorMs);
+  }
+
+  recordBackfillFailure(actorId: string, defaultCursorMs: number, failure: BackfillFailureState): void {
+    this.db.prepare(`
+      INSERT INTO group_backfill_state (actor_id, cursor_ms, failure_episode_id, failure_started_at, failure_count, recovered_count)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(actor_id) DO UPDATE SET
+        failure_episode_id = excluded.failure_episode_id,
+        failure_started_at = excluded.failure_started_at,
+        failure_count = excluded.failure_count,
+        recovered_count = excluded.recovered_count
+    `).run(actorId, defaultCursorMs, failure.episodeId, failure.startedAt, failure.failures, failure.recoveredCount);
+  }
+
+  sessionGeneration(actorId: string): number {
+    const row = this.db.prepare('SELECT session_generation FROM actors WHERE id = ?').get(actorId) as { session_generation?: unknown } | undefined;
+    if (!row || typeof row.session_generation !== 'number') throw new Error(`Unknown task ${actorId}`);
+    return row.session_generation;
+  }
+
+  lastRotatedGeneration(actorId: string): number | null {
+    const row = this.db.prepare('SELECT last_rotated_generation FROM actors WHERE id = ?').get(actorId) as { last_rotated_generation?: unknown } | undefined;
+    if (!row) throw new Error(`Unknown task ${actorId}`);
+    return typeof row.last_rotated_generation === 'number' ? row.last_rotated_generation : null;
+  }
+
+  deliveredInstructionsHash(actorId: string): string | null {
+    const row = this.db.prepare('SELECT delivered_instructions_hash FROM actors WHERE id = ?').get(actorId) as { delivered_instructions_hash?: unknown } | undefined;
+    if (!row) throw new Error(`Unknown task ${actorId}`);
+    return typeof row.delivered_instructions_hash === 'string' ? row.delivered_instructions_hash : null;
+  }
+
+  setDeliveredInstructionsHash(actorId: string, hash: string | null): void {
+    this.db.prepare('UPDATE actors SET delivered_instructions_hash = ? WHERE id = ?').run(hash, actorId);
+  }
+
+  lastFinalSummary(actorId: string): string | null {
+    const row = this.db.prepare('SELECT last_final_summary FROM actors WHERE id = ?').get(actorId) as { last_final_summary?: unknown } | undefined;
+    if (!row) return null;
+    return typeof row.last_final_summary === 'string' ? row.last_final_summary : null;
+  }
+
+  setLastFinalSummary(actorId: string, summary: string): void {
+    this.db.prepare('UPDATE actors SET last_final_summary = ? WHERE id = ?').run(summary, actorId);
+  }
+
+  recordCoordinatorCompletedTurn(actorId: string, turnId: string): void {
+    this.db.prepare(`
+      UPDATE actors
+      SET session_turn_count = session_turn_count + 1,
+          last_counted_turn_id = ?
+      WHERE id = ?
+        AND role = 'coordinator'
+        AND (last_counted_turn_id IS NULL OR last_counted_turn_id != ?)
+    `).run(turnId, actorId, turnId);
+  }
+
+  coordinatorTurnCount(actorId: string): number {
+    const row = this.db.prepare('SELECT session_turn_count FROM actors WHERE id = ?').get(actorId) as { session_turn_count?: unknown } | undefined;
+    return typeof row?.session_turn_count === 'number' ? row.session_turn_count : 0;
+  }
+
+  rotateCoordinatorSession(actorId: string, archivedThreadId: string, archivedBackend: ExecutionBackend): number {
+    return this.db.transaction(() => {
+      const currentGen = this.sessionGeneration(actorId);
+      const nextGen = currentGen + 1;
+      const now = Date.now();
+      this.db.prepare(`
+        INSERT OR IGNORE INTO actor_thread_history (thread_id, actor_id, backend, session_generation, archive_reason, archived_at)
+        VALUES (?, ?, ?, ?, 'coordinator_rotation', ?)
+      `).run(archivedThreadId, actorId, archivedBackend, currentGen, now);
+      this.db.prepare(`
+        UPDATE actors SET
+          thread_id = NULL,
+          thread_backend = NULL,
+          turn_id = NULL,
+          last_handled_turn_id = NULL,
+          delivered_instructions_hash = NULL,
+          session_generation = ?,
+          last_rotated_generation = ?,
+          session_turn_count = 0,
+          last_counted_turn_id = NULL,
+          execution_status = 'completed',
+          updated_at = ?
+        WHERE id = ? AND role = 'coordinator'
+      `).run(nextGen, nextGen, now, actorId);
+      this.updateThreadIndex(actorId, null);
+      return nextGen;
+    });
+  }
+
+  archivedThread(threadId: string): ArchivedThreadRecord | null {
+    if (!this.db.isAvailable()) return null;
+    const raw = this.db.prepare('SELECT * FROM actor_thread_history WHERE thread_id = ?').get(threadId);
+    if (!raw) return null;
+    const row = threadHistoryRowSchema.parse(raw);
+    return {
+      threadId: row.thread_id,
+      actorId: row.actor_id,
+      backend: row.backend,
+      sessionGeneration: row.session_generation,
+      archiveReason: row.archive_reason,
+      archivedAt: row.archived_at,
+    };
+  }
+
+  resolveThreadBackend(threadId: string): ExecutionBackend | null {
+    if (!this.db.isAvailable()) return null;
+    const active = this.db.prepare('SELECT thread_backend FROM actors WHERE thread_id = ?').get(threadId) as { thread_backend?: unknown } | undefined;
+    if (typeof active?.thread_backend === 'string' && (supportedExecutionBackends as readonly string[]).includes(active.thread_backend)) {
+      return active.thread_backend as ExecutionBackend;
+    }
+    const archived = this.archivedThread(threadId);
+    return archived?.backend ?? null;
+  }
+
+  findMigration(actorId: string, requestId: string): SavedMigrationRecord | null {
+    if (!this.db.isAvailable()) return null;
+    const raw = this.db.prepare('SELECT * FROM execution_migrations WHERE actor_id = ? AND request_id = ?').get(actorId, requestId);
+    if (!raw) return null;
+    const row = migrationRowSchema.parse(raw);
+    return {
+      id: row.id,
+      actorId: row.actor_id,
+      requestId: row.request_id,
+      fingerprint: row.fingerprint,
+      operatorActor: row.operator_actor,
+      reason: row.reason,
+      forceOfflineAbandon: row.force_offline_abandon === 1,
+      fromProfile: row.from_backend && row.from_model && row.from_effort
+        ? { backend: row.from_backend, model: row.from_model, reasoningEffort: row.from_effort }
+        : null,
+      toProfile: { backend: row.to_backend, model: row.to_model, reasoningEffort: row.to_effort },
+      previousThreadId: row.previous_thread_id,
+      previousThreadBackend: row.previous_thread_backend,
+      generation: row.new_generation,
+      migratedAt: row.migrated_at,
+    };
+  }
+
+  commitExecutionMigration(input: {
+    actorId: string;
+    role: 'coordinator' | 'worker';
+    requestId: string;
+    fingerprint: string;
+    operatorActor: string;
+    reason: string | null;
+    forceOfflineAbandon: boolean;
+    fromProfile: ExecutionProfile | null;
+    toProfile: ExecutionProfile;
+    oldThreadId: string | null;
+    oldThreadBackend: ExecutionBackend | null;
+    now: number;
+  }): number {
+    return this.db.transaction(() => {
+      const currentGen = this.sessionGeneration(input.actorId);
+      const nextGen = currentGen + 1;
+      if (input.oldThreadId && input.oldThreadBackend) {
+        this.db.prepare(`
+          INSERT OR IGNORE INTO actor_thread_history (thread_id, actor_id, backend, session_generation, archive_reason, archived_at)
+          VALUES (?, ?, ?, ?, 'execution_migration', ?)
+        `).run(input.oldThreadId, input.actorId, input.oldThreadBackend, currentGen, input.now);
+      }
+      if (input.role === 'worker') {
+        this.db.prepare(`
+          UPDATE actors SET
+            thread_id = NULL,
+            thread_backend = NULL,
+            turn_id = NULL,
+            last_handled_turn_id = NULL,
+            delivered_instructions_hash = NULL,
+            session_generation = ?,
+            execution_backend = ?,
+            execution_model = ?,
+            execution_effort = ?,
+            execution_status = 'unbound',
+            lifecycle_status = 'paused',
+            reason = ?,
+            recovery_attempts = 0,
+            recovery_next_attempt_at = NULL,
+            recovery_last_error = NULL,
+            recovery_interrupted_turn_id = NULL,
+            recovery_last_continuation_seq = NULL,
+            updated_at = ?
+          WHERE id = ? AND role = 'worker'
+        `).run(
+          nextGen,
+          input.toProfile.backend,
+          input.toProfile.model,
+          input.toProfile.reasoningEffort,
+          input.reason ?? 'Execution backend migrated; awaiting explicit resume',
+          input.now,
+          input.actorId,
+        );
+      } else {
+        this.db.prepare(`
+          UPDATE actors SET
+            thread_id = NULL,
+            thread_backend = NULL,
+            turn_id = NULL,
+            last_handled_turn_id = NULL,
+            delivered_instructions_hash = NULL,
+            session_generation = ?,
+            session_turn_count = 0,
+            last_counted_turn_id = NULL,
+            execution_status = 'unbound',
+            lifecycle_status = 'paused',
+            reason = ?,
+            recovery_attempts = 0,
+            recovery_next_attempt_at = NULL,
+            recovery_last_error = NULL,
+            recovery_interrupted_turn_id = NULL,
+            recovery_last_continuation_seq = NULL,
+            updated_at = ?
+          WHERE id = ? AND role = 'coordinator'
+        `).run(
+          nextGen,
+          input.reason ?? 'Execution backend migrated; awaiting explicit resume',
+          input.now,
+          input.actorId,
+        );
+      }
+      this.db.prepare(`
+        INSERT INTO execution_migrations (
+          id, actor_id, request_id, fingerprint, operator_actor, reason, force_offline_abandon,
+          from_backend, from_model, from_effort,
+          to_backend, to_model, to_effort,
+          previous_thread_id, previous_thread_backend, new_generation, migrated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        `migration:${input.actorId}:${input.requestId}`,
+        input.actorId,
+        input.requestId,
+        input.fingerprint,
+        input.operatorActor,
+        input.reason,
+        input.forceOfflineAbandon ? 1 : 0,
+        input.fromProfile?.backend ?? null,
+        input.fromProfile?.model ?? null,
+        input.fromProfile?.reasoningEffort ?? null,
+        input.toProfile.backend,
+        input.toProfile.model,
+        input.toProfile.reasoningEffort,
+        input.oldThreadId,
+        input.oldThreadBackend,
+        nextGen,
+        input.now,
+      );
+      this.updateThreadIndex(input.actorId, null);
+      return nextGen;
+    });
+  }
+
+  readCompletion(actorId: string): TaskCompletionLedger {
+    if (!this.db.isAvailable()) {
+      return { taskId: actorId, projectId: null, lifecycle: { kind: 'open' }, completionHistory: [], predecessorTaskId: null };
+    }
+    const actorRaw = this.db.prepare('SELECT project_id, completion_state, predecessor_actor_id FROM actors WHERE id = ?').get(actorId) as
+      | { project_id: string; completion_state: 'open' | 'delivered' | 'terminated'; predecessor_actor_id: string | null }
+      | undefined;
+    if (!actorRaw) {
+      return { taskId: actorId, projectId: null, lifecycle: { kind: 'open' }, completionHistory: [], predecessorTaskId: null };
+    }
+    const rows = this.db.prepare('SELECT * FROM actor_completions WHERE actor_id = ? ORDER BY completed_at ASC, rowid ASC')
+      .all(actorId)
+      .map(raw => completionRowSchema.parse(raw));
+    const history = rows.map(row => ({
+      kind: 'completed' as const,
+      outcome: row.outcome,
+      summary: row.summary,
+      deliveryReferences: z.array(z.string()).parse(JSON.parse(row.delivery_references_json)),
+      at: row.completed_at,
+      operationId: row.operation_id,
+      inboxSequence: row.inbox_watermark_seq,
+      pendingInputIds: z.array(z.string()).parse(JSON.parse(row.retained_pending_input_ids_json)),
+      requestId: row.request_id,
+      callerId: row.caller_actor_id,
+    }));
+    const latest = history.at(-1);
+    const lifecycle = actorRaw.completion_state !== 'open' && latest
+      ? {
+        kind: 'completed' as const,
+        outcome: latest.outcome,
+        summary: latest.summary,
+        deliveryReferences: latest.deliveryReferences,
+        at: latest.at,
+        operationId: latest.operationId,
+        inboxSequence: latest.inboxSequence,
+        pendingInputIds: latest.pendingInputIds,
+      }
+      : { kind: 'open' as const };
+    return taskCompletionSchema.parse({
+      taskId: actorId,
+      projectId: history.length ? actorRaw.project_id : null,
+      lifecycle,
+      completionHistory: history,
+      predecessorTaskId: actorRaw.predecessor_actor_id,
+    });
+  }
+
+  isCompleted(actorId: string): boolean {
+    if (!this.db.isAvailable()) return false;
+    const row = this.db.prepare('SELECT completion_state FROM actors WHERE id = ?').get(actorId) as { completion_state?: unknown } | undefined;
+    return row?.completion_state === 'delivered' || row?.completion_state === 'terminated';
+  }
+
+  reopenCompletion(actorId: string): void {
+    this.db.prepare("UPDATE actors SET completion_state = 'open', updated_at = ? WHERE id = ?").run(Date.now(), actorId);
+  }
+
+  recordCompletion(input: {
+    taskId: string;
+    callerId: string;
+    projectId: string;
+    requestId: string;
+    outcome: 'delivered' | 'terminated';
+    summary: string;
+    deliveryReferences: string[];
+    inboxSequence: number;
+    pendingInputIds: string[];
+    at?: number;
+    operationId?: string;
+  }): { operationId: string; taskId: string } {
+    return this.db.transaction(() => {
+      const actor = this.db.prepare('SELECT project_id, role FROM actors WHERE id = ?').get(input.taskId) as
+        | { project_id: string; role: string }
+        | undefined;
+      if (!actor) throw new Error(`Unknown task ${input.taskId}`);
+      if (actor.project_id !== input.projectId) throw new Error('Task project identity changed');
+      if (actor.role !== 'worker') throw new Error('Only workers can be completed');
+      const existingRaw = this.db.prepare(
+        'SELECT * FROM actor_completions WHERE actor_id = ? AND caller_actor_id = ? AND request_id = ?',
+      ).get(input.taskId, input.callerId, input.requestId);
+      if (existingRaw) {
+        const existing = completionRowSchema.parse(existingRaw);
+        const existingRefs = z.array(z.string()).parse(JSON.parse(existing.delivery_references_json));
+        if (existing.outcome !== input.outcome || existing.summary !== input.summary || !isDeepStrictEqual(existingRefs, input.deliveryReferences)) {
+          throw new Error('Completion request has different content');
+        }
+        return { operationId: existing.operation_id, taskId: input.taskId };
+      }
+      const operationId = input.operationId ?? randomUUID();
+      const at = input.at ?? Date.now();
+      this.db.prepare(`
+        INSERT INTO actor_completions (
+          operation_id, actor_id, project_id, caller_actor_id, request_id,
+          outcome, summary, delivery_references_json, inbox_watermark_seq,
+          retained_pending_input_ids_json, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        operationId,
+        input.taskId,
+        input.projectId,
+        input.callerId,
+        input.requestId,
+        input.outcome,
+        input.summary,
+        JSON.stringify(input.deliveryReferences),
+        input.inboxSequence,
+        JSON.stringify(input.pendingInputIds),
+        at,
+      );
+      this.db.prepare('UPDATE actors SET completion_state = ?, updated_at = ? WHERE id = ?')
+        .run(input.outcome, at, input.taskId);
+      return { operationId, taskId: input.taskId };
+    });
+  }
+
+  operation(id: string): DurableOperation | null {
+    if (!this.db.isAvailable()) return null;
+    const raw = this.db.prepare('SELECT * FROM durable_operations WHERE id = ?').get(id);
+    if (!raw) return null;
+    const row = operationRowSchema.parse(raw);
+    return {
+      id: row.id,
+      task_id: row.actor_id,
+      kind: row.kind,
+      status: row.status,
+      result: row.result,
+      error: row.error,
+      startedAt: row.started_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  beginOperation(id: string, actorId: string, kind: string, startedAt = Date.now()): void {
+    this.db.prepare(`
+      INSERT INTO durable_operations (id, actor_id, kind, status, result, error, started_at, updated_at)
+      VALUES (?, ?, ?, 'attempting', NULL, NULL, ?, ?)
+    `).run(id, actorId, kind, startedAt, startedAt);
+  }
+
+  retryRejectedOperation(id: string): void {
+    const result = this.db.prepare(`
+      UPDATE durable_operations
+      SET status = 'attempting', result = NULL, error = NULL, updated_at = ?
+      WHERE id = ? AND status = 'uncertain' AND error = 'rejected'
+    `).run(Date.now(), id);
+    if (result.changes !== 1) throw new Error('Operation is not a rejected attempt');
+  }
+
+  finishOperation(id: string, result: string): void {
+    this.db.prepare("UPDATE durable_operations SET status = 'confirmed', result = ?, error = NULL, updated_at = ? WHERE id = ?")
+      .run(result, Date.now(), id);
+  }
+
+  uncertainOperation(id: string, error: string): void {
+    this.db.prepare("UPDATE durable_operations SET status = 'uncertain', error = ?, updated_at = ? WHERE id = ?")
+      .run(error, Date.now(), id);
+  }
+
+  private upsertExecutionEvent(input: {
+    actorId: string; threadId: string; threadBackend: string; turnId: string | null; itemId: string | null;
+    key: string; kind: ExecutionEvent['kind']; label: string; text: string; isFinalAnswer?: boolean; createdAt: number | null;
+  }): void {
+    this.db.prepare(`
+      INSERT INTO execution_events (
+        actor_id, thread_id, thread_backend, turn_id, item_id, event_key, seq, kind, label, text, is_final_answer, created_at
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?,
+        (SELECT COALESCE(MAX(seq), 0) + 1 FROM execution_events WHERE actor_id = ?),
+        ?, ?, ?, ?, ?
+      ) ON CONFLICT(actor_id, thread_id, event_key) DO UPDATE SET
+        thread_backend = excluded.thread_backend,
+        turn_id = excluded.turn_id,
+        item_id = excluded.item_id,
+        kind = excluded.kind,
+        label = excluded.label,
+        text = excluded.text,
+        is_final_answer = excluded.is_final_answer,
+        created_at = COALESCE(excluded.created_at, execution_events.created_at)
+      WHERE NOT (
+        (execution_events.kind = 'agent_message' AND excluded.kind IN ('agent_start', 'agent_delta'))
+        OR (execution_events.kind = 'tool_end' AND excluded.kind = 'tool_start')
+        OR (execution_events.kind = 'turn_end' AND excluded.kind = 'turn_start')
+      )
+    `).run(
+      input.actorId, input.threadId, input.threadBackend, input.turnId, input.itemId, input.key,
+      input.actorId, input.kind, input.label, boundedExecutionText(input.text), input.isFinalAnswer ? 1 : 0, input.createdAt,
+    );
+  }
+
+  private pruneExecutionEvents(actorId: string): void {
+    this.db.prepare(`
+      DELETE FROM execution_events
+      WHERE actor_id = ? AND seq NOT IN (
+        SELECT seq FROM execution_events WHERE actor_id = ? ORDER BY seq DESC LIMIT ?
+      )
+    `).run(actorId, actorId, executionEventRetentionLimit);
+  }
+
+  recordExecutionEvent(actorId: string, threadBackend: string, event: ExecutionEvent): void {
+    if (event.kind === 'tool_output' || event.kind === 'agent_delta') return;
+    this.upsertExecutionEvent({
+      actorId,
+      threadId: event.threadId,
+      threadBackend,
+      turnId: event.turnId,
+      itemId: event.itemId,
+      key: executionKey(event),
+      kind: event.kind,
+      label: event.label,
+      text: event.text,
+      isFinalAnswer: event.isFinalAnswer,
+      createdAt: event.createdAt,
+    });
+    this.pruneExecutionEvents(actorId);
+  }
+
+  recordExecutionHistory(actorId: string, threadId: string, threadBackend: string, history: ExecutionHistory): void {
+    if (this.db.readOnly || !history.length) return;
+    this.db.transaction(() => {
+      for (const entry of history) {
+        if (entry.kind === 'tool_output') continue;
+        this.upsertExecutionEvent({
+          actorId,
+          threadId,
+          threadBackend,
+          turnId: entry.turnId,
+          itemId: entry.itemId,
+          key: entry.key || executionKey({ ...entry, threadId }),
+          kind: entry.kind,
+          label: entry.label,
+          text: entry.text,
+          isFinalAnswer: entry.isFinalAnswer,
+          createdAt: entry.createdAt,
+        });
+      }
+      this.pruneExecutionEvents(actorId);
+    });
+  }
+
+  readExecutionEvents(actorId: string, options?: { threadId?: string | null }): VisibleExecution[] {
+    if (!this.db.isAvailable() || options?.threadId === null) return [];
+    const rows = options?.threadId !== undefined
+      ? this.db.prepare('SELECT * FROM execution_events WHERE actor_id = ? AND thread_id = ? ORDER BY seq ASC').all(actorId, options.threadId)
+      : this.db.prepare('SELECT * FROM execution_events WHERE actor_id = ? ORDER BY seq ASC').all(actorId);
+    return rows.map(visibleExecutionFromRow);
+  }
+
+  hasExecutionEvents(actorId: string, threadId: string): boolean {
+    if (!this.db.isAvailable()) return false;
+    return this.db.prepare('SELECT 1 FROM execution_events WHERE actor_id = ? AND thread_id = ? LIMIT 1').get(actorId, threadId) !== undefined;
+  }
+
+  latestExecutionEvent(actorId: string, threadId: string | null): VisibleExecution | null {
+    if (!this.db.isAvailable() || threadId === null) return null;
+    const row = this.db.prepare('SELECT * FROM execution_events WHERE actor_id = ? AND thread_id = ? ORDER BY seq DESC LIMIT 1')
+      .get(actorId, threadId);
+    return row ? visibleExecutionFromRow(row) : null;
+  }
+}

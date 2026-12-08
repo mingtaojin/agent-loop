@@ -8,10 +8,10 @@ import { z } from 'zod';
 import { CodexAppServer } from './helpers/codex.js';
 import { configSchema } from '../src/config.js';
 import { UncertainOperationError } from '../src/domain.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import type { ProjectRequest } from '../src/ports.js';
-import { coordinatorActionSchema, projectActionSchema, workerActionSchema, type ProjectRole } from '../src/project.js';
-import { Store } from '../src/store.js';
+import { coordinatorActionSchema, projectActionSchema, workerActionSchema, type ProjectRole } from '../src/tools.js';
+import { ControlPlaneStore } from '../src/storage/index.js';
 import { FeishuFake, GitHubFake } from './fakes.js';
 
 const fixture = String.raw`
@@ -198,7 +198,7 @@ test('coordinator and worker threads receive distinct role-scoped dynamic tool s
   const coordinatorActions = actionBranches(coordinatorProjectTool.inputSchema);
   const workerActions = actionBranches(workerProjectTool.inputSchema);
   assert.deepEqual(coordinatorActions.map(item => item.name).sort(), [
-    'cancel_reminder', 'cleanup_artifacts', 'complete_task', 'dispatch',
+    'cancel_reminder', 'complete_task', 'dispatch',
     'open_group', 'record', 'schedule_reminder', 'set_business_task_lifecycle', 'status',
   ]);
   assert.deepEqual(workerActions.map(item => item.name).sort(), [
@@ -212,20 +212,20 @@ test('coordinator and worker threads receive distinct role-scoped dynamic tool s
 
   const workerSerialized = JSON.stringify(workerTools);
   const coordinatorSerialized = JSON.stringify(coordinatorTools);
-  for (const coordinatorOnly of ['dispatch', 'set_business_task_lifecycle', 'complete_task', 'cleanup_artifacts']) {
+  for (const coordinatorOnly of ['dispatch', 'set_business_task_lifecycle', 'complete_task']) {
     assert.equal(workerSerialized.includes(`"${coordinatorOnly}"`), false, `Worker schema leaked coordinator action ${coordinatorOnly}`);
   }
   for (const retired of [
     'ensure_workspace', 'release_workspace', 'rotate', 'control', 'list_reminders',
-    'claim_intake', 'unassigned_intakes', 'allocate_artifacts', 'register_artifact',
+    'claim_intake', 'unassigned_intakes', 'allocate_artifacts', 'register_artifact', 'cleanup_artifacts',
     'create_business_task', 'assign_business_task', 'plan_group_cleanup', 'confirm_group_cleanup', 'apply_group_cleanup',
   ]) {
     assert.equal(coordinatorSerialized.includes(`"${retired}"`), false, `Coordinator schema retained retired ${retired}`);
     assert.equal(workerSerialized.includes(`"${retired}"`), false, `Worker schema retained retired ${retired}`);
   }
-  assert.ok(JSON.stringify(workerProjectTool).length < JSON.stringify(coordinatorProjectTool).length * 0.5,
-    `Expected worker project_action schema (${JSON.stringify(workerProjectTool).length}B) to be <50% of coordinator (${JSON.stringify(coordinatorProjectTool).length}B)`);
-  assert.ok(workerSerialized.length < coordinatorSerialized.length * 0.7,
+  assert.ok(JSON.stringify(workerProjectTool).length < JSON.stringify(coordinatorProjectTool).length * 0.55,
+    `Expected worker project_action schema (${JSON.stringify(workerProjectTool).length}B) to be <55% of coordinator (${JSON.stringify(coordinatorProjectTool).length}B)`);
+  assert.ok(workerSerialized.length < coordinatorSerialized.length * 0.75,
     `Expected worker dynamicTools payload (${workerSerialized.length}B) to be much smaller than coordinator (${coordinatorSerialized.length}B)`);
 });
 
@@ -239,11 +239,10 @@ test('worker thread opens its own group without taskId and rejects every coordin
         { rpcId: 'worker-open-group', arguments: { action: 'open_group', requestId: 'open-own-group' } },
         { rpcId: 'worker-dispatch', arguments: { action: 'dispatch', requestId: 'forbid-dispatch', prompt: 'Nested worker', execution: testExecution.worker } },
         { rpcId: 'worker-complete', arguments: { action: 'complete_task', requestId: 'forbid-complete', taskId: 'target-task', outcome: 'delivered', summary: 'Done', deliveryReferences: [] } },
-        { rpcId: 'worker-cleanup', arguments: { action: 'cleanup_artifacts', requestId: 'forbid-cleanup', taskId: 'target-task' } },
         { rpcId: 'worker-lifecycle', arguments: { action: 'set_business_task_lifecycle', requestId: 'forbid-lifecycle', businessTaskId: 'bt-1', expectedVersion: 1, lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Done' } } },
       ],
     },
-    expectedRepliesByThread: { 'thread-1': 1, 'thread-2': 5 },
+    expectedRepliesByThread: { 'thread-1': 1, 'thread-2': 4 },
   });
   const directory = await realpath(f.root);
   const dataDir = join(directory, 'runtime-data');
@@ -254,19 +253,18 @@ test('worker thread opens its own group without taskId and rejects every coordin
     projects: [{ id: 'app', name: 'Application', directory, repositories: [] }],
   });
   const feishu = new FeishuFake();
-  const loop = new AgentLoop(config, {
+  const loop = new ControlPlaneRuntime(config, {
     codex: f.server,
     feishu,
     github: new GitHubFake(),
-    workspace: { async ensure() { throw new Error('Workspace allocation unused'); }, async head() { return 'fixture-head'; } },
-  }, new Store(dataDir));
+  }, new ControlPlaneStore(dataDir));
   t.after(() => loop.close());
 
   await loop.projects.ensure();
   await loop.tick();
   await f.results(1);
   await loop.tick();
-  await f.results(6);
+  await f.results(5);
 
   const wire = await f.records();
   const starts = wire.filter(row => row.method === 'thread/start').map(row => toolsSchema.parse(row.params).dynamicTools);
@@ -274,15 +272,15 @@ test('worker thread opens its own group without taskId and rejects every coordin
   const coordTool = starts[0]?.find(tool => tool.name === 'project_action');
   const workerTool = starts[1]?.find(tool => tool.name === 'project_action');
   assert.ok(coordTool && workerTool);
-  assert.equal(actionBranches(coordTool.inputSchema).length, 9);
+  assert.equal(actionBranches(coordTool.inputSchema).length, 8);
   assert.equal(actionBranches(workerTool.inputSchema).length, 5);
 
-  const project = loop.projects.ledger.project('app');
+  const project = loop.store.projects.project('app');
   assert.ok(project);
   assert.equal(project.members.length, 2);
   const workerMember = project.members.find(member => member.role === 'worker');
   assert.ok(workerMember);
-  const workerTask = loop.store.task(workerMember.taskId);
+  const workerTask = loop.store.actors.task(workerMember.taskId);
   assert.ok(workerTask.chatId);
 
   const replyFor = (rpcId: string) => {
@@ -298,12 +296,12 @@ test('worker thread opens its own group without taskId and rejects every coordin
     chatId: workerTask.chatId,
   });
 
-  for (const forbiddenId of ['worker-dispatch', 'worker-complete', 'worker-cleanup', 'worker-lifecycle']) {
+  for (const forbiddenId of ['worker-dispatch', 'worker-complete', 'worker-lifecycle']) {
     const rejected = replyFor(forbiddenId);
     assert.equal(rejected.success, false, `Expected ${forbiddenId} to be rejected for worker`);
   }
-  assert.equal(loop.projects.ledger.project('app')?.members.length, 2);
-  assert.equal(loop.closeout.read(workerMember.taskId).lifecycle.kind, 'open');
+  assert.equal(loop.store.projects.project('app')?.members.length, 2);
+  assert.equal(loop.store.actors.readCompletion(workerMember.taskId).lifecycle.kind, 'open');
 });
 
 test('project role model remains attached when guidance updates resume its Thread', async t => {
@@ -332,14 +330,13 @@ test('role reasoning is sent on Thread creation, resume and every new Turn', asy
 
 const validActions = [
   { action: 'status' },
-  ...['overview', 'issues', 'comments', 'records', 'tasks', 'intakes', 'closeout', 'messages', 'business_tasks'].map(section => ({ action: 'status', section, offset: 2, limit: 10 })),
+  ...['overview', 'issues', 'comments', 'records', 'tasks', 'messages', 'business_tasks'].map(section => ({ action: 'status', section, offset: 2, limit: 10 })),
   { action: 'schedule_reminder', requestId: 'rem-1', dueAt: 1_700_000_000_000, text: 'Follow up on review.' },
   { action: 'cancel_reminder', requestId: 'rem-cancel', reminderId: 'reminder-1' },
   { action: 'dispatch', execution: testExecution.worker, requestId: 'dispatch-default', prompt: 'Investigate within the assigned scope.' },
   { action: 'dispatch', execution: testExecution.worker, requestId: 'dispatch-worker', prompt: 'Verify the fixed artifact.', source: { kind: 'issue', issueId: 'issue-1' }, issueId: 'issue-1', role: 'worker' },
   { action: 'set_business_task_lifecycle', requestId: 'biz-archive', businessTaskId: 'bt-1', expectedVersion: 1, lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Shipped.' } },
   { action: 'complete_task', requestId: 'complete-1', taskId: 'task-1', outcome: 'delivered', summary: 'Completed.', deliveryReferences: ['commit:abc'] },
-  { action: 'cleanup_artifacts', requestId: 'cleanup-1', taskId: 'task-1', scopeIds: ['scope-1'] },
   { action: 'open_group', requestId: 'open-worker', taskId: 'task-1' },
   { action: 'open_group', requestId: 'open-self' },
   { action: 'record', requestId: 'record-1', key: 'decision', text: 'Confirmed scope', expectedVersion: 0 },
@@ -588,7 +585,7 @@ for (const [tool, args] of [
 for (const action of [
   'send', 'report', 'deliver_result', 'announce',
   'release_workspace', 'rotate', 'control', 'list_reminders',
-  'claim_intake', 'unassigned_intakes', 'allocate_artifacts', 'register_artifact',
+  'claim_intake', 'unassigned_intakes', 'allocate_artifacts', 'register_artifact', 'cleanup_artifacts',
   'create_business_task', 'assign_business_task',
   'plan_group_cleanup', 'confirm_group_cleanup', 'apply_group_cleanup',
 ]) test(`retired action ${action} is rejected by native ingress`, async t => {

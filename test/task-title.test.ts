@@ -6,9 +6,9 @@ import { join, resolve } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
 import { configSchema } from '../src/config.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { type IncomingMessage } from '../src/domain.js';
-import type { CodexPort, WorkspacePort } from '../src/ports.js';
+import type { CodexPort } from '../src/ports.js';
 import { parseTaskTitle, taskTitleMaxWidth } from '../src/task-title.js';
 import { testExecution } from './test-config.js';
 import { restoreSurface, testProject, SurfaceCodex } from './coordinated-surfaces.js';
@@ -28,8 +28,7 @@ async function fixture(t: TestContext, summarize?: (input: TitleRequest) => Prom
   const groups: Parameters<FeishuFake['ensureGroup']>[0][] = [];
   const ensureGroup = feishu.ensureGroup.bind(feishu);
   feishu.ensureGroup = async input => { groups.push(input); return ensureGroup(input); };
-  const workspace: WorkspacePort = { async ensure(input) { if (input.kind === 'project-directory') return input.directory; const path = join(root, input.resourceId); await mkdir(path, { recursive: true }); return path; }, async head() { return 'head'; } };
-  const loop = new AgentLoop(config, { github: new GitHubFake(), feishu, codex, workspace });
+  const loop = new ControlPlaneRuntime(config, { github: new GitHubFake(), feishu, codex });
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
   const message = (id: string, text: string): IncomingMessage => ({ id, text, chatId: 'private', chatType: 'p2p', senderId: 'owner', attachments: [], createdAt: Date.now() });
   const workerTitle = () => groups.find(input => input.title !== 'Fixture 项目协调者')?.title;
@@ -59,7 +58,7 @@ for (const [name, summarize] of [
 
 test('a short single-line request names its group directly without a model call', async t => {
   const f = await fixture(t, async () => 'unused');
-  await restoreSurface(f.loop, f.message('short', '/new 排查重连超时'));
+  await restoreSurface(f.loop, f.message('short', '排查重连超时'));
   assert.equal(f.workerTitle(), '排查重连超时');
   assert.equal(f.requests.length, 0);
 });

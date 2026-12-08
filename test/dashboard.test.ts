@@ -1,5 +1,6 @@
 import { testExecution } from './test-config.js';
 import { SurfaceCodex, testProject, restoreSurface } from './coordinated-surfaces.js';
+import { dispatchWorker } from './coordinated-runtime.js';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, mkdir, rm, access } from 'node:fs/promises';
@@ -11,31 +12,32 @@ import { request } from 'node:http';
 import { createConnection } from 'node:net';
 import { test } from 'node:test';
 import { z } from 'zod';
-import { startDashboard } from '../src/dashboard.js';
-import { dashboardScript } from '../src/dashboard-page.js';
-import { AgentLoop } from '../src/loop.js';
+import { startDashboard } from '../src/dashboard/server.js';
+import { dashboardScript } from '../src/dashboard/page.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { configSchema } from '../src/config.js';
 import { CodexAppServer } from './helpers/codex.js';
-import { Store } from '../src/store.js';
+import { ControlPlaneStore } from '../src/storage/index.js';
 import { executionEventSchema, executionEvent } from '../src/execution-events.js';
-import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
-import { WorkspaceProvider } from '../src/workspace.js';
+import { FeishuFake, GitHubFake } from './fakes.js';
 
-test('dashboard projects discovered resource identity and workspace without repository metadata', async t => {
+test('dashboard projects configured project coordinator and worker actors cleanly', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-dashboard-project-'));
-  const projectRoot = join(root, 'projects'); await mkdir(join(projectRoot, 'local'), { recursive: true });
-  const config = configSchema.parse({ execution: testExecution, dataDir: join(root, 'data'), engineering: { projectRoot }, projects: [testProject(join(projectRoot, 'local'))], feishu: { userOpenId: 'owner' } });
+  const projectDir = join(root, 'projects', 'local'); await mkdir(projectDir, { recursive: true });
+  const config = configSchema.parse({ execution: testExecution, dataDir: join(root, 'data'), projects: [testProject(projectDir)], feishu: { userOpenId: 'owner' } });
   const codex = new SurfaceCodex();
-  const loop = new AgentLoop(config, { codex, feishu: new FeishuFake(), github: new GitHubFake(), workspace: new WorkspaceProvider(config.dataDir) });
+  const loop = new ControlPlaneRuntime(config, { codex, feishu: new FeishuFake(), github: new GitHubFake() });
   const dashboard = await startDashboard({ execution: loop.execution, dataDir: config.dataDir, port: 0 });
   t.after(async () => { await dashboard.close(); await loop.close(); await rm(root, { recursive: true, force: true }); });
   await restoreSurface(loop, { id: 'dashboard-project-input', chatId: 'private', chatType: 'p2p', senderId: 'owner',
     text: 'Inspect the local project', attachments: [], createdAt: Date.now() });
-  const task = loop.tasks()[0]; assert.ok(task);
+  const worker = loop.tasks().find(task => task.source.kind === 'dispatch'); assert.ok(worker);
   const response = await fetch(dashboard.url + '/api/snapshot'); assert.equal(response.status, 200);
   const snapshot = await response.json();
-  assert.deepEqual(snapshot.tasks[0].resources, []);
-  assert.equal(snapshot.tasks[0].threadId, task.threadId);
+  const card = snapshot.tasks.find((item: { id: string }) => item.id === worker.id);
+  assert.ok(card);
+  assert.equal(card.threadId, worker.threadId);
+  assert.equal(card.role, 'worker');
 });
 
 test('dashboard serves a read-only local page before the runtime database exists', async t => {
@@ -70,32 +72,31 @@ test('Dashboard v1 UI guards stale Worker switches and preserves collapsed stage
   assert.doesNotMatch(dashboardScript, /stage\.open = true;/);
 });
 
-test('group and dashboard titles share normalization while persisted manual source text stays original', async t => {
+test('group and dashboard titles share normalization while persisted dispatch prompt stays original', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-dashboard-title-'));
   const config = configSchema.parse({ execution: testExecution, dataDir: root, projects: [testProject(root)], feishu: { userOpenId: 'owner' } });
   const feishu = new FeishuFake();
   const groupTitles = new Map<string, string>();
   const ensureGroup = feishu.ensureGroup.bind(feishu);
   feishu.ensureGroup = async input => { groupTitles.set(input.taskId, input.title); return ensureGroup(input); };
-  feishu.resources.set('title-file', Buffer.from('original attachment\n'));
-  const loop = new AgentLoop(config, { codex: new SurfaceCodex(), feishu, github: new GitHubFake(), workspace: new WorkspaceProvider(root) });
+  const loop = new ControlPlaneRuntime(config, { codex: new SurfaceCodex(), feishu, github: new GitHubFake() });
   const dashboard = await startDashboard({ dataDir: root, port: 0 });
   t.after(async () => { await dashboard.close(); await loop.close(); await rm(root, { recursive: true, force: true }); });
   const cases = [
     { text: ' \nAnalyze the recording  ', title: 'Analyze the recording' },
-    { text: ' \t\n/new Analyze the recording  ', title: 'Analyze the recording' },
-    { text: '/news task', title: '/news task' }, { text: '/new-task', title: '/new-task' },
-    { text: '/new /new Keep once', title: '/new Keep once' },
-    { text: ' \n/new ' + 'x'.repeat(220), title: 'x'.repeat(220) },
-    { text: '', title: '新讨论' },
+    { text: 'First line\nSecond line', title: 'First line Second line' },
+    { text: 'x'.repeat(220), title: 'x'.repeat(220) },
   ];
-  for (const [index, input] of cases.entries()) await restoreSurface(loop, { id: `title-${index}`, chatId: 'private', chatType: 'p2p', senderId: 'owner',
-    text: input.text, attachments: input.text ? [] : [{ key: 'title-file', name: 'evidence.log', kind: 'file' }], createdAt: Date.now() });
+  const created = [];
+  for (const [index, input] of cases.entries()) {
+    const worker = await dispatchWorker(loop, input.text, { requestId: `title-${index}`, openGroup: true });
+    created.push({ worker, input });
+  }
   const response = await fetch(dashboard.url + '/api/snapshot'); assert.equal(response.status, 200);
   const snapshot = await response.json();
-  for (const [index, input] of cases.entries()) {
-    const task = loop.store.taskForSource(`feishu:new:title-${index}`); assert.ok(task?.source.kind === 'manual');
-    assert.equal(task.source.message.text, input.text);
+  for (const { worker, input } of created) {
+    const task = loop.store.actors.task(worker.id); assert.equal(task.source.kind, 'dispatch');
+    if (task.source.kind === 'dispatch') assert.equal(task.source.prompt, input.text);
     assert.equal(groupTitles.get(task.id), input.title.slice(0, 100));
     const projected = snapshot.tasks.find((item: { id: string }) => item.id === task.id); assert.ok(projected);
     assert.equal(projected.title, input.title.slice(0, 200));
@@ -107,7 +108,7 @@ test('real adapter through transient feed to SSE streams partial text, tools and
   const config = configSchema.parse({ execution: testExecution, dataDir: root, projects: [testProject(root)], feishu: { userOpenId: 'owner' } });
   const codex = new CodexAppServer({ command: [process.execPath, resolve('test/fixtures/debug-codex.mjs')], approvalPolicy: 'never', sandbox: 'read-only', requestTimeoutMs: 2000 });
   const feishu = new FeishuFake();
-  const loop = new AgentLoop(config, { codex, feishu, github: new GitHubFake(), workspace: { async ensure(input) { if (input.kind === 'project-directory') return input.directory; throw new Error('No workspace needed'); }, async head() { return 'unused'; } } });
+  const loop = new ControlPlaneRuntime(config, { codex, feishu, github: new GitHubFake() });
   const dashboard = await startDashboard({ execution: loop.execution, dataDir: root, port: 0 });
   const abort = new AbortController();
   t.after(async () => { abort.abort(); await dashboard.close(); await loop.close(); await rm(root, { recursive: true, force: true }); });
@@ -115,8 +116,8 @@ test('real adapter through transient feed to SSE streams partial text, tools and
   const initialCursor = loop.execution.cursor;
   await restoreSurface(loop, message('one', 'First task')); await loop.tick();
   await restoreSurface(loop, message('two', '<img src=x onerror=alert(1)>')); await loop.tick();
-  const [first, second] = loop.tasks().filter(task => !task.sourceId.startsWith('project:')); assert.ok(first?.threadId && first.chatId && second?.threadId);
-  assert.throws(() => new Store(root), /已有 Agent Loop/);
+  const [first, second] = loop.tasks().filter(task => task.source.kind === 'dispatch'); assert.ok(first?.threadId && first.chatId && second?.threadId);
+  assert.throws(() => new ControlPlaneStore(root), /已有 Agent Loop/);
   const initial = await (await fetch(dashboard.url + '/api/snapshot')).json();
   assert.equal(initial.tasks.length, 3);
   const response = await fetch(dashboard.url + '/api/events?taskId=' + first.id + '&after=' + encodeURIComponent(initialCursor), { signal: abort.signal });
@@ -130,7 +131,7 @@ test('real adapter through transient feed to SSE streams partial text, tools and
   const before = loop.execution.current(first.id);
   assert.equal(before.some(event => event.kind === 'agent_message'), false);
   assert.equal(before.some(event => event.kind === 'turn_end'), false);
-  assert.equal(loop.tasks()[0]?.status, 'running');
+  assert.equal(loop.store.actors.task(first.id).status, 'running');
   const resumeCursor = loop.execution.cursor;
   await restoreSurface(loop, message('finish', 'finish', first.chatId, 'group')); await loop.tick();
   const events = loop.execution.current(first.id);
@@ -148,7 +149,7 @@ test('real adapter through transient feed to SSE streams partial text, tools and
   assert.ok(resumedEvents.every(event => event.seq > cursor && event.taskId === first.id));
   assert.equal(resumedEvents.at(-1)?.kind, 'turn_end');
   assert.equal((await (await fetch(dashboard.url + '/api/tasks/' + first.id)).json()).outputs.some((row: { text: string }) => row.text === '正在检查运行状态，校验已完成。'), true);
-  assert.equal(loop.store.task(second.id).status, 'running');
+  assert.equal(loop.store.actors.task(second.id).status, 'running');
 });
 
 test('debug event projection excludes untrusted protocol configuration and private reasoning', () => {
@@ -166,7 +167,7 @@ test('debug event projection excludes untrusted protocol configuration and priva
 test('dashboard close is idempotent and terminates active SSE and incomplete HTTP connections', { timeout: 5000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-dashboard-close-'));
   const config = configSchema.parse({ execution: testExecution, dataDir: root, projects: [testProject(root)], feishu: { userOpenId: 'owner' } });
-  const loop = new AgentLoop(config, { codex: new SurfaceCodex(), feishu: new FeishuFake(), github: new GitHubFake(), workspace: new WorkspaceProvider(root) });
+  const loop = new ControlPlaneRuntime(config, { codex: new SurfaceCodex(), feishu: new FeishuFake(), github: new GitHubFake() });
   const dashboard = await startDashboard({ dataDir: root, port: 0 });
   t.after(async () => { await dashboard.close(); await loop.close(); await rm(root, { recursive: true, force: true }); });
   await restoreSurface(loop, { id: 'shutdown-task', chatId: 'private', chatType: 'p2p', senderId: 'owner', text: 'Inspect shutdown', attachments: [], createdAt: Date.now() });

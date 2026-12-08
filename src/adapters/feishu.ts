@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { Client, WSClient, EventDispatcher, Domain, LoggerLevel, defaultHttpInstance, type HttpInstance, type HttpRequestOptions } from '@larksuiteoapi/node-sdk';
 import { z } from 'zod';
 import { UncertainOperationError, errorMessage, type ApprovalAction, type Attachment, type IncomingMessage, type PendingRequest, type ReplyTarget } from '../domain.js';
-import { FeishuApiError, GroupCreationRejected, TaskGroupUnavailable, type FeishuCardDelivery, type FeishuPort, type FeishuProgressPort, type FeishuReconnectEvent, type ProgressWriteGuard } from '../ports.js';
+import { FeishuApiError, GroupCreationRejected, TaskGroupUnavailable, type FeishuCardDelivery, type FeishuPort, type FeishuReconnectEvent } from '../ports.js';
 
 export interface FeishuOptions {
   appId: string;
@@ -27,16 +27,6 @@ export interface FeishuDependencies {
   socket?: Pick<WSClient, 'start' | 'close'>;
 }
 const id = z.string().min(1);
-const progressCardTitle = '执行进度';
-const progressCardSchema = z.object({ schema: z.literal('2.0'), header: z.object({
-  title: z.object({ tag: z.literal('plain_text'), content: z.literal(progressCardTitle) }),
-}) });
-const progressMessagesSchema = z.array(z.union([
-  z.object({ deleted: z.literal(true) }),
-  z.object({ deleted: z.literal(false).optional(), message_id: id, chat_id: id, msg_type: id,
-    body: z.object({ content: z.string() }).optional() }),
-])).max(50);
-const progressLookupRequestLimit = 12;
 const timestamp = z.string().regex(/^\d+$/).transform(Number).pipe(z.number().safe().nonnegative());
 const optionalMessageId = z.preprocess(value => value === null || value === '' ? undefined : value, id.optional());
 const eventSchema = z.object({
@@ -194,14 +184,13 @@ function timeoutTransport(timeout: number): HttpInstance {
     options: (url, options) => request({ ...options, url, method: 'options' }),
   };
 }
-export class FeishuAdapter implements FeishuPort, FeishuProgressPort {
-  readonly progress: FeishuProgressPort = this;
+export class FeishuAdapter implements FeishuPort {
   private apiInstance: FeishuApi | undefined;
   private cardkitInstance: FeishuDependencies['cardkit'];
   private socket: Pick<WSClient, 'start' | 'close'> | undefined;
   private readonly http: HttpInstance;
   private readonly cardkitNative: boolean;
-  private nextProgressRequestAt = 0;
+  private nextCardRequestAt = 0;
   constructor(private readonly options: FeishuOptions, dependencies: FeishuDependencies = {}) {
     this.http = timeoutTransport(options.requestTimeoutMs ?? 30_000);
     this.apiInstance = dependencies.api;
@@ -219,75 +208,11 @@ export class FeishuAdapter implements FeishuPort, FeishuProgressPort {
       domain: Domain.Feishu, httpInstance: this.http, loggerLevel: LoggerLevel.error }).cardkit.v1;
     return this.cardkitInstance;
   }
-  private async paceProgressRequest(): Promise<void> {
+  private async paceCardRequest(): Promise<void> {
     const now = Date.now();
-    const start = Math.max(now, this.nextProgressRequestAt);
-    this.nextProgressRequestAt = start + 100;
+    const start = Math.max(now, this.nextCardRequestAt);
+    this.nextCardRequestAt = start + 100;
     if (start > now) await delay(start - now);
-  }
-  async createProgressCard(input: Parameters<FeishuProgressPort['createProgressCard']>[0], guard?: ProgressWriteGuard): Promise<string> {
-    const card = { schema: '2.0', config: { update_multi: true, streaming_mode: true, summary: { content: progressCardTitle } },
-      header: { title: { tag: 'plain_text', content: progressCardTitle } },
-      body: { elements: [
-        { tag: 'div', text: { tag: 'plain_text', element_id: 'progress', content: input.content } },
-        ...(input.dashboardUrl ? [{ tag: 'button', text: { tag: 'plain_text', content: '查看完整日志' }, type: 'default',
-          multi_url: { url: input.dashboardUrl, pc_url: '', android_url: '', ios_url: '' } }] : []),
-      ] } };
-    const data = JSON.stringify(card);
-    if (Buffer.byteLength(data) >= 30_000) throw new Error('Progress card exceeds the 30KB payload budget');
-    await this.paceProgressRequest();
-    guard?.();
-    const response = checkWrite(await this.cardkit.card.create({ data: { type: 'card_json', data } }));
-    return id.parse(response.card_id);
-  }
-  async sendProgressCard(input: Parameters<FeishuProgressPort['sendProgressCard']>[0], guard?: ProgressWriteGuard): Promise<string> {
-    await this.paceProgressRequest();
-    guard?.();
-    const response = checkWrite(await this.api.message.create({ params: { receive_id_type: 'chat_id' }, data: {
-      receive_id: input.chatId, msg_type: 'interactive', content: JSON.stringify({ type: 'card', data: { card_id: input.cardId } }), uuid: input.uuid,
-    } }));
-    return id.parse(response.message_id);
-  }
-  async findProgressMessage(input: Parameters<FeishuProgressPort['findProgressMessage']>[0]): Promise<string | null> {
-    const pages = new Set<string>();
-    const messages = new Set<string>();
-    let token: string | undefined;
-    let requests = 0;
-    do {
-      if (++requests > progressLookupRequestLimit) throw new Error('Feishu progress message scan exceeded its request limit');
-      await this.paceProgressRequest();
-      const page = check(await this.api.message.list({ params: { container_id_type: 'chat', container_id: input.chatId,
-        start_time: String(Math.max(0, Math.floor(input.since / 1000) - 1)), sort_type: 'ByCreateTimeAsc',
-        card_msg_content_type: 'user_card_content', page_size: 50, page_token: token } }));
-      const items = progressMessagesSchema.parse(page.items);
-      token = nextPage(page, pages);
-      for (const item of items) {
-        if (item.deleted) continue;
-        if (item.chat_id !== input.chatId) throw new Error('Feishu progress history returned a message from a different group');
-        if (item.msg_type !== 'interactive' || messages.has(item.message_id)) continue;
-        messages.add(item.message_id);
-        const card: unknown = JSON.parse(z.string().parse(item.body?.content));
-        if (!progressCardSchema.safeParse(card).success) continue;
-        if (++requests > progressLookupRequestLimit) throw new Error('Feishu progress message scan exceeded its request limit');
-        await this.paceProgressRequest();
-        const converted = check(await this.cardkit.card.idConvert({ data: { message_id: item.message_id } }));
-        if (id.parse(converted.card_id) === input.cardId) return item.message_id;
-      }
-    } while (token);
-    return null;
-  }
-  async updateProgressContent(input: Parameters<FeishuProgressPort['updateProgressContent']>[0], guard?: ProgressWriteGuard): Promise<void> {
-    if (Buffer.byteLength(JSON.stringify(input.content)) >= 24_000) throw new Error('Progress content exceeds its payload budget');
-    await this.paceProgressRequest();
-    guard?.();
-    checkWrite(await this.cardkit.cardElement.content({ path: { card_id: input.cardId, element_id: 'progress' },
-      data: { content: input.content, sequence: input.sequence, uuid: input.uuid } }));
-  }
-  async setProgressStreaming(input: Parameters<FeishuProgressPort['setProgressStreaming']>[0], guard?: ProgressWriteGuard): Promise<void> {
-    await this.paceProgressRequest();
-    guard?.();
-    checkWrite(await this.cardkit.card.settings({ path: { card_id: input.cardId },
-      data: { settings: JSON.stringify({ config: { streaming_mode: input.enabled } }), sequence: input.sequence, uuid: input.uuid } }));
   }
   async ensureGroup(input: { taskId: string; title: string; sourceUrl?: string; generation?: number; reconcileOnly?: boolean }): Promise<string> {
     const generation = input.generation ?? 0;
@@ -409,11 +334,11 @@ export class FeishuAdapter implements FeishuPort, FeishuProgressPort {
   }
   async updateCard(input: { cardId: string; sequence: number; uuid: string; content: string; closed?: boolean }): Promise<void> {
     if (this.apiInstance && !this.cardkitInstance) return;
-    await this.paceProgressRequest();
+    await this.paceCardRequest();
     checkWrite(await this.cardkit.cardElement.content({ path: { card_id: input.cardId, element_id: 'card_status' },
       data: { content: input.content.slice(0, 8_000), sequence: input.sequence, uuid: input.uuid } }));
     if (input.closed) {
-      await this.paceProgressRequest();
+      await this.paceCardRequest();
       checkWrite(await this.cardkit.card.settings({ path: { card_id: input.cardId },
         data: { settings: JSON.stringify({ config: { update_multi: false } }), sequence: input.sequence + 1, uuid: input.uuid } }));
     }
@@ -461,10 +386,6 @@ export class FeishuAdapter implements FeishuPort, FeishuProgressPort {
         const receivedAt = Date.now();
         let action: ApprovalAction | null = null;
         try {
-          const event = z.object({ action: z.object({ value: z.record(z.string(), z.unknown()).optional(),
-            form_value: z.record(z.string(), z.unknown()).optional() }) }).parse(raw);
-          if ('agent_loop_card' in (event.action.value ?? {}) || 'agent_loop_card' in (event.action.form_value ?? {}))
-            return { toast: { type: 'warning', content: '项目决策卡已停用，仅保留历史记录。' } };
           action = parseApproval(raw, this.options, this.cardkitNative);
           if (!action) return { toast: { type: 'warning', content: '此操作仅限任务所有者' } };
           if (!onAction) throw new Error('Feishu approval actions have no registered handler');
@@ -538,7 +459,7 @@ export class FeishuAdapter implements FeishuPort, FeishuProgressPort {
     const event = actionEventSchema.parse(raw);
     const messageId = event.context?.open_message_id;
     if (!messageId) return;
-    await this.paceProgressRequest();
+    await this.paceCardRequest();
     const converted = check(await this.cardkit.card.idConvert({ data: { message_id: messageId } }));
     const cardId = id.parse(converted.card_id);
     await this.updateCard({ cardId, sequence, uuid: stableUuid(`callback:${messageId}:${action.requestId}:${sequence}`), content, closed });

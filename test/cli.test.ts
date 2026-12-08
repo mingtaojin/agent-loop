@@ -7,42 +7,41 @@ import { join, resolve } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { Store } from '../src/store.js';
+import { ControlPlaneStore } from '../src/storage/index.js';
 
 const execute = promisify(execFile);
 const cli = resolve('node_modules/tsx/dist/cli.mjs');
 const entry = resolve('src/cli.ts');
 const execution = { coordinator: { backend: 'codex', model: 'test-coordinator', reasoningEffort: 'high' }, worker: { backend: 'codex', model: 'test-worker', reasoningEffort: 'xhigh' }, backends: { codex: { executable: 'unavailable-codex-must-not-run', approvalPolicy: 'on-request', sandbox: 'workspace-write', requestTimeoutMs: 30_000 } } };
 
-test('doctor reports discovered projects and source-only collection without requiring local repository mappings', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'agent-loop-doctor-discovery-'));
+test('doctor reports configured project directories without requiring local repository mappings', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-loop-doctor-projects-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  await mkdir(join(root, 'projects', 'multi-repo', 'nested'), { recursive: true });
-  await mkdir(join(root, 'projects', '.metadata')); await writeFile(join(root, 'fixture.env'), '');
+  const projectDir = join(root, 'projects', 'multi-repo');
+  await mkdir(join(projectDir, 'nested'), { recursive: true });
+  await writeFile(join(root, 'fixture.env'), '');
   const configPath = join(root, 'config.json');
   await writeFile(configPath, JSON.stringify({
     execution,
-    engineering: { projectRoot: './projects' }, repositories: [{ name: 'explicit/issues', criteria: {} }],
+    projects: [{ id: 'multi-repo', name: 'Multi Repo', directory: './projects/multi-repo', repositories: [{ name: 'explicit/issues', criteria: {} }] }],
     github: { tokenEnv: 'FIXTURE_DOCTOR_TOKEN' },
     feishu: { userOpenId: 'owner', appIdEnv: 'FIXTURE_DOCTOR_APP', appSecretEnv: 'FIXTURE_DOCTOR_SECRET' },
   }));
   const env = { ...process.env, FIXTURE_DOCTOR_TOKEN: 'fixture', FIXTURE_DOCTOR_APP: 'fixture', FIXTURE_DOCTOR_SECRET: 'fixture' };
   const run = () => execute(process.execPath, [cli, entry, 'doctor', '--config', configPath, '--env-file', join(root, 'fixture.env')], { cwd: root, env });
   const output = JSON.parse((await run()).stdout);
-  assert.equal(output.ready, true); assert.equal(output.discovery.readable, true);
+  assert.equal(output.ready, true);
   assert.equal(output.coordinatorPromptPath, null);
   assert.deepEqual(output.execution, { coordinator: execution.coordinator, worker: [execution.worker] });
-  assert.equal(output.discovery.projectRoot, join(root, 'projects'));
-  assert.deepEqual(output.discovery.projects.map((project: { name: string }) => project.name), ['multi-repo']);
-  assert.equal(output.repositories[0].sourceOnly, true);
-  assert.equal('path' in output.repositories[0], false);
+  assert.deepEqual(output.projects, [{
+    id: 'multi-repo', name: 'Multi Repo', directory: projectDir, repositories: ['explicit/issues'], exists: true,
+  }]);
   await rm(join(root, 'projects'), { recursive: true });
   await assert.rejects(run(), error => {
     assert.ok(error instanceof Error && 'stdout' in error && typeof error.stdout === 'string');
     const failed = JSON.parse(error.stdout);
-    assert.equal(failed.ready, false); assert.equal(failed.discovery.readable, false);
-    assert.match(failed.discovery.error, /ENOENT/);
-    assert.equal('projects' in failed.discovery, false);
+    assert.equal(failed.ready, false);
+    assert.equal(failed.projects[0].exists, false);
     return true;
   });
 });
@@ -57,7 +56,6 @@ test('doctor reports resolved coordinatorPromptPath and rejects missing or empty
   const configPath = join(root, 'config.json');
   const writeConfig = (coordinatorPromptPath?: string) => writeFile(configPath, JSON.stringify({
     execution,
-    repositories: [],
     ...(coordinatorPromptPath ? { engineering: { coordinatorPromptPath } } : {}),
     feishu: { userOpenId: 'owner', appIdEnv: 'FIXTURE_DOCTOR_APP', appSecretEnv: 'FIXTURE_DOCTOR_SECRET' },
   }));
@@ -97,7 +95,6 @@ for (const scenario of [
 ]) test(`CLI collection preserves ${scenario.name}, follows pages and starts no Feishu or Codex`, async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-loop-cli-'));
   await mkdir(join(root, 'repository'));
-  await writeFile(join(root, 'prompt.md'), 'Diagnose and wait.');
   await writeFile(join(root, 'SKILL.md'), '# Skill');
   const requests: string[] = [];
   let apiUrl = '';
@@ -119,33 +116,37 @@ for (const scenario of [
   apiUrl = `http://127.0.0.1:${address.port}`;
   await writeFile(join(root, 'config.json'), JSON.stringify({
     execution,
-    dataDir: './data', repositories: [{ name: 'example/project', path: './repository', baseBranch: 'main', criteria: { assigneesAny: ['owner'], taskTypes: scenario.taskTypes, nativeTypes: { [scenario.classification]: scenario.classification }, typeLabels: { [scenario.classification]: scenario.classification } } }],
-    engineering: { promptPath: './prompt.md', skillPath: './SKILL.md' },
+    dataDir: './data',
+    projects: [{
+      id: 'example', name: 'Example', directory: './repository',
+      repositories: [{ name: 'example/project', criteria: { taskTypes: scenario.taskTypes, nativeTypes: { [scenario.classification]: scenario.classification }, typeLabels: { [scenario.classification]: scenario.classification } } }],
+    }],
+    engineering: { skillPath: './SKILL.md' },
     github: { tokenEnv: 'TEST_GITHUB_TOKEN', apiUrl },
     feishu: { appIdEnv: 'UNSET_FEISHU_APP_ID', appSecretEnv: 'UNSET_FEISHU_SECRET', userOpenId: 'REPLACE_WITH_YOUR_OPEN_ID' },
   }));
   const options = { cwd: root, env: { ...process.env, TEST_GITHUB_TOKEN: 'test-token' }, timeout: 15_000 };
   const collect = await execute(process.execPath, [cli, entry, 'collect', '--config', 'config.json'], options);
-  assert.deepEqual(JSON.parse(collect.stdout), { collectedTasks: scenario.expectedNumbers.length, diagnostics: [] });
+  assert.deepEqual(JSON.parse(collect.stdout), { collectedIssues: scenario.expectedNumbers.length, diagnostics: [] });
   assert.equal(requests.filter(url => !/issues\/\d+/.test(url)).length, 2);
-  assert.ok(requests[0]?.includes('assignee=owner'));
   assert.equal(requests[1], '/repos/example/project/issues?page=2');
   const repeated = await execute(process.execPath, [cli, entry, 'collect', '--config', 'config.json'], options);
-  assert.deepEqual(JSON.parse(repeated.stdout), { collectedTasks: scenario.expectedNumbers.length, diagnostics: [] });
-  const store = new Store(join(root, 'data'), { readOnly: true });
-  const tasks = store.tasks().filter(task => task.purpose === 'intake');
-  const reasons = store.sources().map(record => record.reason);
+  assert.deepEqual(JSON.parse(repeated.stdout), { collectedIssues: scenario.expectedNumbers.length, diagnostics: [] });
+  const store = new ControlPlaneStore(join(root, 'data'), { readOnly: true });
+  const coordinator = store.actors.tasks().find(task => task.source.kind === 'coordinator');
+  assert.ok(coordinator);
+  const coordinatorInputs = store.mailbox.inputs(coordinator.id).filter(item => item.provenance.kind === 'agent' && item.provenance.category === 'github_issue');
+  const reasons = store.projects.sources().map(record => record.reason);
   store.close();
-  assert.deepEqual(tasks.map(task => [(task.source.kind === 'github' ? task.source.issue.number : null), task.status, task.resources, task.chatId, task.threadId]),
-    scenario.expectedNumbers.map(number => [number, 'pending', [], null, null]));
-  if (scenario.expectedNumbers.length) assert.ok(reasons.every(reason => reason.startsWith('project:')));
+  assert.equal(coordinatorInputs.length, scenario.expectedNumbers.length);
+  if (scenario.expectedNumbers.length) assert.ok(reasons.every(reason => reason === 'project:example'));
   else assert.deepEqual(reasons, ['type_not_enabled', 'type_not_enabled']);
   const status = await execute(process.execPath, [cli, entry, 'status', '--config', 'config.json'], { ...options, env: { ...process.env } });
   const saved = JSON.parse(status.stdout);
-  assert.deepEqual({ tasks: saved.tasks.filter((task: { id: string }) => tasks.some(request => request.id === task.id)), diagnostics: saved.diagnostics }, { tasks: tasks.map(task => ({
-    id: task.id, source: task.source.kind === 'github' ? task.source.issue.url : task.sourceId, status: 'pending', reason: null, chatId: null,
-    threadId: null, resources: [], messages: [], outgoing: [],
-  })), diagnostics: [] });
+  assert.equal(saved.diagnostics.length, 0);
+  const savedCoordinator = saved.tasks.find((task: { id: string }) => task.id === coordinator.id);
+  assert.ok(savedCoordinator);
+  assert.equal(savedCoordinator.messages.length, scenario.expectedNumbers.length + 1);
 });
 
 async function listen(port = 0, host = '127.0.0.1') {
@@ -172,7 +173,7 @@ async function runFixture(t: TestContext, options: {
   }
   await writeFile(join(root, 'config.json'), JSON.stringify({
     execution,
-    dataDir: './data', repositories: [], github: { tokenEnv: 'UNSET_MANUAL_ONLY_GITHUB' },
+    dataDir: './data', github: { tokenEnv: 'UNSET_MANUAL_ONLY_GITHUB' },
     dashboard: { port: options.port }, executionPollMs: 50,
     feishu: { appIdEnv: 'FIXTURE_FEISHU_APP', appSecretEnv: 'FIXTURE_FEISHU_SECRET', userOpenId: 'ou_fixture' },
   }));
@@ -245,15 +246,16 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) test(`actual CLI run serves
   assert.equal(snapshot.runtime.pid, fixture.child.pid); assert.equal(snapshot.runtime.status, 'running');
   assert.deepEqual(snapshot.tasks, []);
   await waitFor(async () => (await (await fetch(fixture.url + '/api/snapshot')).json()).runtime.lastSeenAt > snapshot.runtime.lastSeenAt);
-  assert.throws(() => new Store(join(fixture.root, 'data')), /已有 Agent Loop/);
+  assert.throws(() => new ControlPlaneStore(join(fixture.root, 'data')), /已有 Agent Loop/);
   fixture.child.kill(signal);
   assert.deepEqual(await fixture.exited, { code: 0, signal: null });
   assert.equal(fixture.stderr(), '');
   const rebound = await listen(fixture.port); await rebound.close();
-  const store = new Store(join(fixture.root, 'data'));
+  const store = new ControlPlaneStore(join(fixture.root, 'data'));
   try {
-    assert.equal(store.tasks().length, 0); assert.deepEqual(store.diagnostics(), []);
-    const heartbeat = JSON.parse(store.meta('runtime-heartbeat') ?? 'null');
+    assert.equal(store.actors.tasks().length, 0); assert.deepEqual(store.diagnostics(), []);
+    const heartbeat = store.heartbeat();
+    assert.ok(heartbeat);
     assert.equal(heartbeat.pid, fixture.child.pid); assert.equal(heartbeat.status, 'stopped');
   } finally { store.close(); }
 });
@@ -264,7 +266,7 @@ test('CLI run rejects an occupied dashboard port before starting Feishu and rele
   assert.deepEqual(await fixture.exited, { code: 1, signal: null });
   assert.match(fixture.stderr(), /EADDRINUSE/); assert.equal(fixture.stdout(), '');
   await assert.rejects(access(join(fixture.root, 'feishu-started')));
-  const store = new Store(join(fixture.root, 'data')); store.close();
+  const store = new ControlPlaneStore(join(fixture.root, 'data')); store.close();
 });
 
 for (const closeFails of [false, true]) test(`CLI startup failure closes dashboard even when runtime cleanup ${closeFails ? 'fails' : 'succeeds'}`, async t => {
@@ -273,7 +275,7 @@ for (const closeFails of [false, true]) test(`CLI startup failure closes dashboa
   assert.match(fixture.stderr(), /Fixture Feishu startup failed/); assert.equal(fixture.stdout(), '');
   if (closeFails) assert.match(fixture.stderr(), /Fixture Feishu cleanup failed/);
   const rebound = await listen(fixture.port); await rebound.close();
-  const store = new Store(join(fixture.root, 'data')); store.close();
+  const store = new ControlPlaneStore(join(fixture.root, 'data')); store.close();
 });
 
 test('CLI repeated signals during runtime startup close both services without announcing started', async t => {
@@ -287,8 +289,8 @@ test('CLI repeated signals during runtime startup close both services without an
   assert.deepEqual(await fixture.exited, { code: 0, signal: null });
   assert.equal(fixture.stdout(), ''); assert.equal(fixture.stderr(), '');
   const rebound = await listen(fixture.port); await rebound.close();
-  const store = new Store(join(fixture.root, 'data'));
-  try { assert.equal(JSON.parse(store.meta('runtime-heartbeat') ?? 'null').status, 'stopped'); }
+  const store = new ControlPlaneStore(join(fixture.root, 'data'));
+  try { assert.equal(store.heartbeat()?.status, 'stopped'); }
   finally { store.close(); }
 });
 
@@ -298,12 +300,12 @@ test('CLI signal while dashboard binding is pending still closes it and skips ru
   assert.equal(fixture.stdout(), ''); assert.equal(fixture.stderr(), '');
   await assert.rejects(access(join(fixture.root, 'feishu-started')));
   const rebound = await listen(fixture.port); await rebound.close();
-  const store = new Store(join(fixture.root, 'data')); store.close();
+  const store = new ControlPlaneStore(join(fixture.root, 'data')); store.close();
 });
 
 test('CLI help and accepted commands remove standalone dashboard', async () => {
   const help = await execute(process.execPath, [cli, entry, '--help']);
-  assert.doesNotMatch(help.stdout, /dashboard/);
+  assert.doesNotMatch(help.stdout, /npm start -- dashboard/);
   await assert.rejects(execute(process.execPath, [cli, entry, 'dashboard']), error => {
     assert.ok(error instanceof Error && 'stderr' in error && typeof error.stderr === 'string');
     assert.match(error.stderr, /未知命令 dashboard/); return true;

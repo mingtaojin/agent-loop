@@ -3,15 +3,10 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { z } from 'zod';
 import { errorMessage } from '../domain.js';
-import { coordinatorToolCallSchema, workerToolCallSchema, type ProjectRole } from '../project.js';
+import { coordinatorToolCallSchema, hostToolNames, toolDescription, workerToolCallSchema, type HostToolName, type ProjectRole } from '../tools.js';
 
-export const agyHostToolNames = [
-  'project_action',
-  'send_agent_message',
-  'send_group_message',
-] as const;
-
-export type AgyMcpToolName = typeof agyHostToolNames[number];
+export const agyHostToolNames = hostToolNames;
+export type AgyMcpToolName = HostToolName;
 
 export interface AgyMcpSessionBinding {
   threadId: string | null;
@@ -60,16 +55,6 @@ const toolCallParamsSchema = z.object({
   arguments: z.unknown().optional(),
 });
 
-const projectActionDescriptions: Record<ProjectRole, string> = {
-  coordinator: 'Query project status, dispatch a Worker with optional business task source, update business task lifecycle, open a Worker group, complete a task, clean task artifact scopes, record project facts, or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
-  worker: 'Query your visible project status, open your own task group, record task facts, or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
-};
-
-const messageToolDescriptions = {
-  send_agent_message: 'Send concise, actionable text and optional factual references to your own coordinator or one of your Workers for completed deliverables, blockers, decisions, scope changes, or explicit instructions—not routine progress or bare acknowledgements. taskId is the recipient. Delivery is durable and starts promptly, without waiting for your turn to end. Returns the original input ID and its current delivery state. Keep requestId stable for identical retries.',
-  send_group_message: 'Send text for people to your currently bound group. This does not deliver an Agent input. Coordinator replies to users require this tool. Worker ordinary replies already appear in its group. Returns the original output ID and its current delivery state. Keep requestId stable for identical retries.',
-};
-
 function toMcpInputSchema(schema: z.ZodType): Record<string, unknown> {
   const { $schema: _schema, ...rest } = z.toJSONSchema(schema, { io: 'input' }) as Record<string, unknown>;
   return 'type' in rest ? rest : { type: 'object', ...rest };
@@ -83,7 +68,7 @@ function buildRoleHostTools(
     const name = schema.shape.tool.value;
     return {
       name,
-      description: name === 'project_action' ? projectActionDescriptions[role] : messageToolDescriptions[name],
+      description: toolDescription(role, name),
       inputSchema: toMcpInputSchema(schema.shape.arguments),
     };
   });

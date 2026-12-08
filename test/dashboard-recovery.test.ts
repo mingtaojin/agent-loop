@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createContext, runInContext } from 'node:vm';
-import { dashboardScript } from '../src/dashboard-page.js';
+import { dashboardScript } from '../src/dashboard/page.js';
 
 class Element {
   childNodes: Element[] = [];

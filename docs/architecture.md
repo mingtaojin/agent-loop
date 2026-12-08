@@ -1,61 +1,85 @@
-# 持续上下文 Runtime
+# Durable Agent Control Plane 架构
 
-Task 是一件事情的持续上下文，关联一个 Codex Thread，可按需关联飞书任务群。Agent 决定工作意图、技能、澄清及交付。Runtime 保存和传递输入，管理原生执行、等待、输出及故障恢复。本文描述当前实现，设计边界来自 ADR 0005、0006、0007 和 0011。
+Agent Loop 采用控制平面与数据平面严格分离的极简分层架构，并在控制平面内实行严格的 Orchestrator-Workers 星型拓扑。设计决策记录见 [ADR 0028](adr/0028-actor-control-plane-and-relational-storage.md)。
 
-## 模块
+## 分层边界与无环依赖
 
-| 模块 | 责任 |
-| --- | --- |
-| `loop.ts` | 来源收集、会话绑定、任务内串行投递、请求与输出转发、有限恢复 |
-| `store.ts` | SQLite 迁移、单实例所有权、输入与输出、审批操作和未知结果记录 |
-| `domain.ts` | 人工与 GitHub 来源、资源、原生请求、输出和输入出处 |
-| `adapters/codex.ts` | App Server 连接、Thread、Turn、原生问题与审批、按角色注册与校验动态协作工具 |
-| `adapters/feishu.ts` | 私聊和群消息、任务群、附件、历史、认证审批卡片 |
-| `adapters/github.ts` | Issue 与评论分页、稳定来源身份 |
-| `workspace.ts` | 核对与恢复持久化 Git worktree 或共享项目目录关联 |
-| `project-discovery.ts` | 发现父目录的一级项目入口，保存入口路径与规范路径身份，不读取 Git 信息 |
-| `workspace-bridge.ts` | 为旧保留 Thread 提供任务限定的本地项目工具 IPC 调用 |
+```text
+CLI (src/cli.ts)
+ ├── Control Plane (src/control/*)
+ │    ├── Storage Layer (src/storage/*)         [25 张 STRICT 表 SQLite v4]
+ │    ├── Data Plane ACL (src/adapters/*)       [ExecutionRouter / Codex / AGY / Feishu / GitHub]
+ │    └── Core Domain (src/domain.ts, tools.ts, ports.ts, execution.ts, config.ts)
+ ├── Ingress (src/ingress/*)                    [GitHubIngress / FeishuIngress]
+ └── Read-only Dashboard (src/dashboard/*)      [只依赖 Storage 只读视图与 Core Domain]
+```
 
-同一 Task 的事件按串行队列处理。不同 Task 没有全局数量门槛。动态工具和本地资源调用不等待任务队列，避免执行器等待资源回调而 Runtime 等待执行器的死锁。资源按 Task 与仓库合并并发创建，同一 Git 公共目录的变更顺序执行。
+边界约束：
 
-## 数据与状态
+- `src/adapters/*` 仅依赖核心领域类型与端口契约，不引用 `src/storage/*`、`src/control/*`、`src/ingress/*` 或 `src/dashboard/*`。
+- `src/storage/*` 仅依赖核心领域类型，不引用控制逻辑或平台适配器。
+- `src/dashboard/*` 是全局只读视图，不引用 `src/control/*` 或 `src/ingress/*`，不触发执行回合或状态写入。
+- 全部源文件构成无环有向依赖图（DAG）。
 
-`Task.source` 区分 `manual` 和 `github`。`contextDirectory` 是会话上下文目录，`resources` 可为空或包含多个仓库关联。旧任务的 Thread 与合法工作目录保持原样。迁移把旧 `waiting_user` 和 `awaiting_review` 归为 `idle`，历史状态与 PR 地址保存在 legacy 元数据。
+## 模块职责
 
-Runtime 状态为 `pending`、`running`、`idle`、`paused`、`failed`。原生执行状态和待决请求独立保存。状态不表示调查、开发、验收或部署阶段。原生轮次完成可以没有文本，也可以有普通最终答复，不作 PR 或业务成功判断。
+| 层级 | 模块 | 职责 |
+| --- | --- | --- |
+| 核心领域 | `domain.ts`、`tools.ts`、`execution.ts`、`ports.ts`、`config.ts` | Branded ID、Actor 联合类型、三工具 Schema、后端能力表、外部端口接口与配置校验 |
+| 存储层 | `storage/database.ts` | SQLite v4 25 张 STRICT 表初始化、排他锁、savepoint 事务、心跳与诊断聚合、`SchemaVersionMismatchError` fail-fast 守卫 |
+| 存储层 | `storage/actor-repo.ts` | Actor 生命周期、待决原生请求全量同步、任务结束账本、线程归档、执行迁移记录、群退场与回补游标、执行事件 |
+| 存储层 | `storage/mailbox-repo.ts` | 顺序持久信箱、附件落盘单源记录、定时提醒触发与不确定障碍释放 |
+| 存储层 | `storage/outbox-repo.ts` | 事务型发件箱、人工中断卡片、审批动作队列与 Worker 回合终结单调索引 |
+| 存储层 | `storage/project-repo.ts` | 项目元数据、GitHub Issue/评论与统一版本账本、业务任务及事件、项目记录、幂等动作回执 |
+| 控制平面 | `control/lanes.ts` | 按 Actor ID 串行化的车道队列与运行生命周期接口 |
+| 控制平面 | `control/prompt-assembler.ts` | 按角色装配系统提示词、校验线程后端与配置一致性、无状态群标题摘要 |
+| 控制平面 | `control/group-manager.ts` | 项目协调群与按需任务群创建、可用性核验、群退场与代际递增 |
+| 控制平面 | `control/outbox-dispatcher.ts` | 群代际栅栏过滤、审批卡片 30 秒退避重试、Worker 文本与结束提示顺序投递 |
+| 控制平面 | `control/interrupt-manager.ts` | 原生审批按需开群、中断卡片入队、回调鉴权与栅栏校验、重启后 `processing -> uncertain` 收敛 |
+| 控制平面 | `control/mailbox-driver.ts` | 线程创建幂等保护、Codex 回合内 `steer` 及竞态回退、AGY 排队待 `turn_end` 续跑、附件下载与显式重试 |
+| 控制平面 | `control/project-commands.ts` | 最小三工具面按角色硬校验、星型拓扑消息路由、事务性派单与业务任务建档、幂等回执 |
+| 控制平面 | `control/execution-migrator.ts` | 协调者与 Worker 显式跨底座迁移、旧线程归档、代际递增与幂等回执 |
+| 控制平面 | `control/reconciler.ts` | 周期对账循环、有限故障恢复、定时提醒唤醒、操作员 `pause` / `resume` / `status` / `release_uncertain` 控制 |
+| 控制平面 | `control/runtime.ts` | 组合所有控制平面模块、入口与只读实时事件流，管理启停与定时器 |
+| 入口层 | `ingress/github-ingress.ts` | 按项目配置仓库轮询 Issue 与评论，记录过滤原因，仅将变化事件送入协调者信箱 |
+| 入口层 | `ingress/feishu-ingress.ts` | 飞书长连接消息路由、审批卡片回调分发、断线重连后的有效群历史回补 |
+| 数据平面 | `adapters/execution-router.ts`、`adapters/codex.ts`、`adapters/agy.ts`、`adapters/agy-mcp-bridge.ts` | 异构代理防腐层：Codex App Server 与 AGY ACP 会话管理、按角色注入三工具面、能力探测与本地回环鉴权桥 |
+| 只读看板 | `dashboard/live-execution.ts`、`dashboard/reader.ts`、`dashboard/page.ts`、`dashboard/server.ts` | 本机 HTTP/SSE 只读看板与有界实时执行事件缓冲 |
 
-输入记录保存原消息、出处、顺序、投递状态和原生问题关联。来源事件没有配置用户的身份。审批动作独立持久化并绑定 Task、群、Thread、Turn、请求与连接 epoch。回调先持久化操作，后台再核对实际请求并等待原生 resolution；写出响应但未确认时标为 uncertain。
+## 最小工具面与星型拓扑
 
-输出按稳定 AgentOutput ID 去重，只转发用户可见进展与最终答复。原始工具日志和内部推理不作为普通消息发送。旧版 `turn:<turnId>` 出站记录继续作为历史通知屏障，避免升级后重发已处理轮次。pending、sending、sent 和 uncertain 区分准备发送与实际确认。
+框架只向底层代理暴露 3 个顶层工具，并在控制平面按调用方角色、活跃 Turn 与连接纪元强制校验：
 
-执行历史由 Codex 保存。任务详情按需读取当前 Thread 的历史，实时执行消息只保存在有界内存中。SQLite 不保存执行轨迹，项目总览不批量读取 Thread 历史。历史读取与执行恢复分开，读取不会启动或恢复任务，也不处理原生请求。历史读取失败时，业务输入、汇报和任务状态仍可查看。实时游标在进程重启或缓存淘汰后失效，客户端重新加载详情。
+1. `project_action`：
+	- Worker 仅允许 `status`、`open_group`、`record`、`schedule_reminder`、`cancel_reminder`。
+	- 项目协调者额外允许 `dispatch`、`set_business_task_lifecycle`、`complete_task`。
+2. `send_agent_message`：项目协调者可向本项目任意 Worker 发消息；Worker 仅允许向本项目协调者发消息，禁止 Worker 之间直连。
+3. `send_group_message`：显式向当前绑定的项目协调群或任务群发送消息，受 `target_group_generation` 栅栏保护。
 
-飞书进度卡片由当前 Thread 历史、实时消息和业务输入生成。卡片发布记录保存远端标识、内容摘要、顺序和重试状态。待确认的写入正文在确认后清除，不长期保留已发布文字。历史不可用时保留远端现有卡片内容。旧版 `feishu_document_progress` 行只作为不透明的历史回执读取，不再创建或更新云文档。此边界见 [ADR 0022](adr/0022-codex-owns-execution-history.md)。
+所有写操作都要求调用方提供 `requestId`，并在 `action_receipts` 中校验请求指纹：相同参数重放返回已提交回执，不同参数复用同一 `requestId` 直接拒绝。
 
-## 输入与来源
+## 25 张 STRICT 表 SQLite v4 存储
 
-所有者在项目协调群交办，CLI submit、answer 和机器人私聊不再接单。协调者评估后才通过内部工具派发 Worker。GitHub 收集与历史请求仍先进入项目协调，不自动启动执行。Worker 默认无群，直接交流或原生审批时才建立任务群。
+数据库版本号固定为 `PRAGMA user_version = 4`，全程开启 `WAL` 与 `foreign_keys = ON`，彻底移除 `meta` 键值对表和旧版隐式迁移逻辑：
 
-项目群与任务群消息属于既有任务，旧文本控制命令没有 Runtime 含义。普通消息只有在唯一原生问题存在时才映射为问题回复。外部事件始终作为来源事实追加，不回答问题或授予权限。历史消息补偿只读取有效群，不导入私聊历史。
+- **运行时与诊断（2 张）**：`runtime_state`、`diagnostic_rollups`
+- **项目、GitHub 与业务台账（8 张）**：`projects`、`project_issues`、`project_comments`、`github_revisions`、`business_tasks`、`business_task_events`、`project_records`、`action_receipts`
+- **Actor 状态与生命周期（8 张）**：`actors`、`actor_pending_requests`、`actor_completions`、`actor_thread_history`、`retired_groups`、`group_backfill_state`、`durable_operations`、`execution_migrations`
+- **信箱、发件箱与人工中断（6 张）**：`actor_mailbox`、`mailbox_attachments`、`actor_reminders`、`interrupt_cards`、`actor_outbox`、`approval_actions`
+- **执行轨迹（1 张）**：`execution_events`
 
-活跃 Turn 使用 steer，空闲 Thread 使用 start。Turn 结束竞争通过重新 inspect 核对投递标识。未知投递形成屏障，不重放原输入或越过它执行后续输入。已明确失败的附件留存并报告，后续独立文字可以继续。
+数据库层通过约束直接封堵非法状态：
 
-收集条件只决定新建来源。默认 Bug 范围保持不变，Feature 由配置启用。已有来源始终按保存身份读取，即使仓库从新配置移除。内容变化使用观察序号与内容摘要标识，既去重重复轮询，也保留 A 到 B 到 A 到 B 的每次变化。只有更新时间变化不会唤醒。评论保留 ID、作者、URL、正文及时间。
+- `idx_actors_one_coordinator_per_project` 保证每个项目最多存在 1 个协调者。
+- `actors` 的 `CHECK` 约束禁止协调者写入 Worker 执行配置列，并强制 `thread_id` 与 `thread_backend` 成对出现。
+- `interrupt_cards` 的 `UNIQUE(actor_id, connection_epoch, request_id, group_generation)` 既防止同群代际重复发卡，又允许任务群解散重建后在同一原生请求上签发新代际卡片。
+- `idx_actor_outbox_worker_ended_unique` 保证同一 Worker 回合仅记录一次终结标记，且须等待该回合全部 `worker_body` 发送确认后才外发「本轮已结束」。
 
-## 项目目录与旧 Thread
+启动或打开数据目录时，若检测到非 v4 版本、缺表或存在未登记的残留表（如 `meta`），立即抛出 `SchemaVersionMismatchError` 并释放 `owner.sqlite` 独占锁。只读模式面对尚不存在数据库文件的空目录时安全降级为空视图。
 
-新正式 Thread 按协调者和 Worker 角色分别注册裁剪后的动态工具（`project_action`、`send_agent_message`、`send_group_message`），并在所属项目配置的工程目录及自动分配的任务专属产物目录下工作，不再注册 `ensure_workspace`。GitHub 采集来源继续只由显式仓库名和收集条件决定。
+## 投递、审批与恢复语义
 
-`engineering.projectRoot` 提供可配置的父目录，相对路径以配置文件所在目录为基准，没有本机路径默认值。历史已保存的项目目录关联和独立 Git worktree 保持原有恢复与清理核对规则：恢复时使用保存的入口路径、规范路径与分支身份，目录失效或改指向时报错并保留现场。
-
-真实协议探针确认旧 Thread 的 dynamicTools 在 resume 时不能替换。Runtime 因此提供本地 Unix socket 与任务能力文件，供旧保留 Thread 通过 `project-client` 提交项目动作，并按调用方角色执行相同的 Schema 校验与持久化。能力随进程更换，暂停任务和无活跃 Turn 不能调用。
-
-任务先由项目配置完成工程归属，再创建 coordinator 或 Worker Thread。执行后端、模型和推理强度来自实例级 `execution` 配置。Agent 读取项目说明，在实际 sandbox 与原生审批范围内使用目录。
-
-## 恢复
-
-启动先取得数据目录独占所有权并迁移数据，再核对已有群、资源、会话和离线消息。来源读取失败保留诊断，不阻断已关联用户会话。资源身份失败保持 failed，不进入可能绕过身份核对的传输重试。
-
-执行适配器合并并发传输恢复，替换连接并使旧请求 epoch 失效。Runtime 对已确认中断或失败的执行按配置有限续接，先核对输入和旧执行。正常完成、原生等待及显式操作员暂停不因重启自动推进。旧版暂停任务收到新的所有者消息可恢复普通会话。
-
-输出发送、审批响应或创建资源的结果未知时，保存证据并停止盲目重放。有限恢复不声称能自动判断任意外部业务命令是否成功。没有总时长硬限制，也不以无进展消息单独判定失败。
+- **异构投递**：Codex 活跃回合内使用 `steer`（遇到回合已结束竞态时重查 `inspect` 并回退 `startTurn`）；AGY 声明 `supportsMidTurnSteer = false`，活跃回合内新输入保持 `pending`，待 `turn_end` 事件到达后自动拉起下一回合。
+- **不确定障碍与显式解除**：输入投递响应丢失后置为 `uncertain` 并阻断后续输入，下次对账若在远端 `seenInputIds` 找到该投递 ID 则自动收敛为 `delivered`；若远端无法确认，操作员可在停服释放数据目录锁后执行 `npm start -- release-uncertain --config config.json --task-id <id> [--reason <text>]`（或在嵌入式运行时调用 `control(actorId, 'release_uncertain')`），将阻塞项记为 `dropped`、恢复暂存的 `held` 输入并继续投递队列。
+- **人工中断卡片**：原生审批或权限请求自动打开任务群并通知项目协调群。回调入队阶段按当前 Actor 范围校验授权用户、群/线程/回合/连接纪元绑定与持久化待决请求快照；执行前由 `processApprovals` 结合执行器实时快照与连接纪元二次核验；若重启时审批停留在 `processing`，直接转入 `uncertain` 而不重复批准。
+- **跨底座迁移**：暂停态的协调者或 Worker 均可通过 `migrateExecution` 迁移到合法目标执行配置；旧线程归档入 `actor_thread_history`，`session_generation` 递增并写入迁移上下文输入，恢复后在目标底座新建线程续跑。

@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { configSchema, ExecutionConfigWatcher } from '../src/config.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { CodexAppServer } from './helpers/codex.js';
 import { FeishuFake, GitHubFake } from './fakes.js';
 
@@ -73,24 +73,23 @@ test('real Codex adapter sends the saved pair on start, resume and every turn af
   watcher.start();
   t.after(() => watcher.close());
   const github = new GitHubFake(), feishu = new FeishuFake();
-  const create = () => new AgentLoop(config, { github, feishu,
-    codex: new CodexAppServer({ command: [process.execPath, '-e', provider, log, state], approvalPolicy: 'never', sandbox: 'read-only', requestTimeoutMs: 2000 }),
-    workspace: { async ensure() { return root; }, async head() { return 'fixture'; } } });
+  const create = () => new ControlPlaneRuntime(config, { github, feishu,
+    codex: new CodexAppServer({ command: [process.execPath, '-e', provider, log, state], approvalPolicy: 'never', sandbox: 'read-only', requestTimeoutMs: 2000 }) });
   let loop = create();
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
   await loop.collect(); await loop.tick();
-  const coordinator = loop.projects.ledger.project('app')!.coordinatorTaskId;
+  const coordinator = loop.store.projects.project('app')!.coordinatorTaskId;
   const action = { action: 'dispatch' as const, requestId: 'wire-worker', prompt: 'Use this immutable pair.', role: 'worker' as const, execution: profileB };
   const receipt = z.object({ taskId: z.string() }).parse(await loop.projectAction(coordinator, action));
   await loop.tick(); await loop.tick();
-  const worker = loop.store.task(receipt.taskId); assert.ok(worker.threadId);
+  const worker = loop.store.actors.task(receipt.taskId); assert.ok(worker.threadId);
   const first = (await readFile(log, 'utf8')).trim().split('\n').map(line => requestSchema.parse(JSON.parse(line))).filter(row => row.method === 'thread/start');
   assert.equal(first[1]?.params?.model, profileB.model);
   assert.equal(first[1]?.params?.config?.model_reasoning_effort, profileB.reasoningEffort);
   assert.equal(first[1]?.params?.allowProviderModelFallback, false);
   const second = z.object({ inputId: z.string() }).parse(await loop.projectCall(coordinator, { tool: 'send_agent_message', arguments: { requestId: 'turn-two', taskId: worker.id, text: 'Continue the original Worker.' } }));
-  for (let attempt = 0; loop.store.input(worker.id, second.inputId)?.status !== 'delivered' && attempt < 200; attempt++) await delay(10);
-  assert.equal(loop.store.input(worker.id, second.inputId)?.status, 'delivered');
+  for (let attempt = 0; loop.store.mailbox.input(worker.id, second.inputId)?.status !== 'delivered' && attempt < 200; attempt++) await delay(10);
+  assert.equal(loop.store.mailbox.input(worker.id, second.inputId)?.status, 'delivered');
   await loop.tick(); await loop.tick();
   await loop.control(worker.id, 'pause');
   await writeFile(configFile, JSON.stringify({ ...configInput, execution: { worker: [profileA], coordinator: { backend: 'codex', model: 'coordinator-new', reasoningEffort: 'xhigh' } } }));
@@ -98,11 +97,11 @@ test('real Codex adapter sends the saved pair on start, resume and every turn af
   assert.equal(config.execution.worker.length, 1); assert.deepEqual(config.execution.worker[0], profileA);
   assert.equal(errors.length, 0);
   await loop.close(); loop = create(); await loop.recover();
-  assert.equal(loop.store.task(worker.id).status, 'paused');
+  assert.equal(loop.store.actors.task(worker.id).status, 'paused');
   await loop.control(worker.id, 'resume');
   const third = z.object({ inputId: z.string() }).parse(await loop.projectCall(coordinator, { tool: 'send_agent_message', arguments: { requestId: 'turn-three', taskId: worker.id, text: 'Continue after restart.' } }));
-  for (let attempt = 0; loop.store.input(worker.id, third.inputId)?.status !== 'delivered' && attempt < 200; attempt++) await delay(10);
-  assert.equal(loop.store.input(worker.id, third.inputId)?.status, 'delivered');
+  for (let attempt = 0; loop.store.mailbox.input(worker.id, third.inputId)?.status !== 'delivered' && attempt < 200; attempt++) await delay(10);
+  assert.equal(loop.store.mailbox.input(worker.id, third.inputId)?.status, 'delivered');
   await loop.tick(); await loop.tick();
   assert.deepEqual(await loop.projectAction(coordinator, action), receipt);
   const rows = (await readFile(log, 'utf8')).trim().split('\n').map(line => requestSchema.parse(JSON.parse(line)));
@@ -117,6 +116,6 @@ test('real Codex adapter sends the saved pair on start, resume and every turn af
   assert.ok(rows.some(row => row.method === 'thread/resume' && row.params?.model === 'coordinator-new' && row.params.config?.model_reasoning_effort === 'xhigh'));
   const newWorker = z.object({ taskId: z.string() }).parse(await loop.projectAction(coordinator, { ...action, requestId: 'new-a', execution: profileA }));
   await loop.tick();
-  assert.deepEqual(loop.store.task(newWorker.taskId).workerExecution?.profile, profileA);
+  assert.deepEqual(loop.store.actors.task(newWorker.taskId).workerExecution?.profile, profileA);
   await assert.rejects(loop.projectAction(coordinator, { ...action, requestId: 'deleted-pair' }), /outside the configured allowlist/);
 });

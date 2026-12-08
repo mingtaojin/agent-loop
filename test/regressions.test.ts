@@ -1,5 +1,5 @@
 import { testExecution } from './test-config.js';
-import { tickWithDirectGroups, workerCalls } from './coordinated-runtime.js';
+import { dispatchWorker, tickWithDirectGroups, workerCalls } from './coordinated-runtime.js';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
@@ -10,9 +10,7 @@ import { setTimeout } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { configSchema } from '../src/config.js';
 import { RejectedInputError, type IncomingMessage } from '../src/domain.js';
-import { AgentLoop } from '../src/loop.js';
-import { projectConfigSchema } from '../src/project.js';
-import { WorkspaceProvider } from '../src/workspace.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { type LegacyReport, CodexFake, FeishuFake, GitHubFake, issue } from './fakes.js';
 
 const execute = promisify(execFile);
@@ -38,18 +36,21 @@ async function fixture(t: TestContext) {
   await writeFile(join(repository, 'tracked.txt'), 'fixture\n');
   await execute('git', ['-C', repository, 'add', 'tracked.txt']);
   await execute('git', ['-C', repository, 'commit', '-m', 'Fixture']);
-  await writeFile(join(root, 'prompt.md'), 'Continue authorized work and ask about unresolved decisions.');
   await writeFile(join(root, 'SKILL.md'), '# poteto-mode\nFollow the task prompt.\n');
-  const config = configSchema.parse({ execution: testExecution,
+  const config = configSchema.parse({
+    execution: testExecution,
     dataDir: join(root, 'data'),
-    repositories: [{ name: 'example/project', path: repository, baseBranch: 'main', criteria: { assigneesAny: ['developer'] } }],
-    engineering: { promptPath: join(root, 'prompt.md'), skillPath: join(root, 'SKILL.md') },
+    projects: [{
+      id: 'example', name: 'Example', directory: repository,
+      repositories: [{ name: 'example/project', criteria: { assigneesAny: ['developer'] } }],
+    }],
+    engineering: { skillPath: join(root, 'SKILL.md') },
     feishu: { userOpenId: 'ou_owner' }, pollIntervalMs: 3_600_000, executionPollMs: 3_600_000,
   });
   const github = new GitHubFake();
   const feishu = new FeishuFake();
   const codex = new CodexFake();
-  const loop = new AgentLoop(config, { github, feishu, codex, workspace: new WorkspaceProvider(config.dataDir) });
+  const loop = new ControlPlaneRuntime(config, { github, feishu, codex });
   let closed = false;
   async function close() { closed = true; await loop.close(); }
   t.after(async () => {
@@ -57,14 +58,19 @@ async function fixture(t: TestContext) {
     finally { await rm(root, { recursive: true, force: true }); }
   });
   function task() {
-    const current = loop.tasks()[0];
+    const current = loop.tasks().find(candidate => loop.store.projects.membership(candidate.id)?.role === 'worker');
     assert.ok(current);
     return current;
   }
   function thread() { const id = task().threadId; assert.ok(id); return id; }
   return {
     loop, config, github, feishu, codex, task, thread, close,
-    async launch() { github.sources = [issue(1)]; await loop.collect(); await tickWithDirectGroups(loop); },
+    async launch() {
+      github.sources = [issue(1)];
+      await loop.collect();
+      const firstIssue = loop.store.projects.project('example')?.issues[0];
+      await dispatchWorker(loop, 'Investigate issue #1', { requestId: 'launch-worker', issueId: firstIssue?.id, openGroup: true });
+    },
     message(id: string, text: string): IncomingMessage {
       const chatId = task().chatId;
       assert.ok(chatId);
@@ -104,7 +110,7 @@ test('a rejected native answer leaves the question answerable and does not block
   assert.equal(workerCalls(f.loop, f.codex).starts.length, 1);
 });
 
-test('a source update queued before completion cannot answer the completed turn on behalf of the user', async t => {
+test('a source update queued before completion cannot answer the completed worker turn on behalf of the user', async t => {
   const f = await fixture(t);
   await f.launch();
   f.github.sources = [issue(1, { body: 'Additional reproduction details' })];
@@ -122,7 +128,7 @@ test('a source update queued before completion cannot answer the completed turn 
   assert.equal(workerCalls(f.loop, f.codex).starts.at(-1)?.deliveryId, 'explicit-answer');
 });
 
-test('a source update racing with turn completion starts once without manufacturing a user answer', async t => {
+test('a user message racing with turn completion starts once without manufacturing a duplicate steer', async t => {
   const f = await fixture(t);
   await f.launch();
   f.github.sources = [issue(1, { body: 'Evidence arrived just as the agent finished' })];
@@ -161,7 +167,7 @@ test('empty history polls and outage notices do not inspect a settled execution'
   f.feishu.offline = [f.message('fresh-history-input', 'Continue with this new input.')];
   await f.loop.collect();
   assert.ok(inspections > 0);
-  assert.equal(f.loop.store.input(f.task().id, 'fresh-history-input')?.status, 'delivered');
+  assert.equal(f.loop.store.mailbox.input(f.task().id, 'fresh-history-input')?.status, 'delivered');
 });
 
 test('periodic collection recovers history-only messages after a connection gap without restarting', async t => {
@@ -198,7 +204,7 @@ test('Feishu reconnect requests one coalesced backfill while the runtime is read
   f.feishu.reconnect?.({ state: 'reconnected', attempt: 2 });
   await setTimeout(10);
   assert.equal(f.feishu.historyCalls, before + f.loop.tasks().filter(task => task.chatId).length);
-  assert.equal(f.loop.store.inputs(f.task().id).some(input => input.id === message.id), true);
+  assert.equal(f.loop.store.mailbox.inputs(f.task().id).some(input => input.id === message.id), true);
 });
 
 test('slow Feishu history fetch does not block a live owner message', async t => {
@@ -234,7 +240,7 @@ test('history failure notices are delayed, coalesced, and clear with one recover
   await f.loop.collect();
   await f.loop.collect();
   assert.equal(f.feishu.sent.filter(message => message.text.includes('飞书历史消息已恢复拉取')).length, f.loop.tasks().filter(task => task.chatId).length);
-  assert.equal(f.loop.store.meta(`history-failure:${f.task().id}`), null);
+  assert.equal(f.loop.store.actors.backfillState(f.task().id, 0).failure, null);
 });
 
 test('a single history failure that recovers on the next poll stays out of the task group', async t => {
@@ -317,7 +323,7 @@ test('a history outage spanning a restart is announced once and its recovery is 
   await f.loop.collect();
   await f.loop.collect();
   await f.close();
-  const restarted = new AgentLoop(f.config, { github: f.github, feishu: f.feishu, codex: f.codex, workspace: new WorkspaceProvider(f.config.dataDir) });
+  const restarted = new ControlPlaneRuntime(f.config, { github: f.github, feishu: f.feishu, codex: f.codex });
   t.after(() => restarted.close());
   await restarted.recover();
   assert.equal(sentForTask().length, before + 1, 'restart during the same outage does not repeat the notice');
@@ -370,11 +376,11 @@ test('a cursor write failure preserves history messages for the recovery count',
   f.feishu.historyError = null;
   const missed = f.message('cursor-write-message', 'Recovered after cursor persistence failed.');
   f.feishu.offline = [missed];
-  const setMeta = f.loop.store.setMeta.bind(f.loop.store);
+  const recordSuccess = f.loop.store.actors.recordBackfillSuccess.bind(f.loop.store.actors);
   let failCursor = true;
-  f.loop.store.setMeta = (key, value) => {
-    if (failCursor && key === `history:${f.task().id}`) { failCursor = false; throw new Error('database is locked'); }
-    setMeta(key, value);
+  f.loop.store.actors.recordBackfillSuccess = (actorId, cursorMs) => {
+    if (failCursor && actorId === f.task().id) { failCursor = false; throw new Error('database is locked'); }
+    recordSuccess(actorId, cursorMs);
   };
   await f.loop.collect();
   await f.loop.collect();
@@ -382,7 +388,7 @@ test('a cursor write failure preserves history messages for the recovery count',
   const recovery = sentForTask().slice(before).filter(message => message.text.startsWith('飞书历史消息已恢复拉取'));
   assert.deepEqual(recovery.map(message => message.text), ['飞书历史消息已恢复拉取，补收到 1 条之前没收到的消息，会按顺序处理。']);
   assert.deepEqual(workerCalls(f.loop, f.codex).steers.map(input => input.deliveryId).filter(id => id === missed.id), [missed.id]);
-  assert.equal(f.loop.store.meta(`history-failure:${f.task().id}`), null);
+  assert.equal(f.loop.store.actors.backfillState(f.task().id, 0).failure, null);
 });
 
 test('live and history delivery of the same message steer the task once in either order', async t => {
@@ -431,29 +437,6 @@ test('history failure episodes stay isolated per task', async t => {
   assert.equal(messages(healthy.chatId).length, 0);
 });
 
-test('legacy history failure metadata is normalized into the current episode shape', async t => {
-  const f = await fixture(t);
-  await f.launch();
-  await f.loop.start();
-  const tasks = f.loop.tasks().filter(task => task.chatId);
-  assert.ok(tasks.length >= 2);
-  const [attemptsTask, startedAtTask] = tasks;
-  assert.ok(attemptsTask?.chatId && startedAtTask?.chatId);
-  const messages = (chatId: string) => f.feishu.sent.filter(message => message.chatId === chatId && message.text.startsWith('飞书历史消息'));
-  f.loop.store.setMeta(`history-failure:${attemptsTask.id}`, JSON.stringify({ attempts: 1, noticeSent: false }));
-  f.loop.store.setMeta(`history-failure:${startedAtTask.id}`, JSON.stringify({ startedAt: Date.now(), failures: 1 }));
-  f.feishu.historyError = new Error('legacy metadata outage');
-  await f.loop.collect();
-  assert.equal(messages(attemptsTask.chatId).length, 1);
-  assert.equal(messages(startedAtTask.chatId).length, 1);
-  f.feishu.historyError = null;
-  await f.loop.collect();
-  assert.equal(messages(attemptsTask.chatId).length, 2);
-  assert.equal(messages(startedAtTask.chatId).length, 2);
-  assert.equal(f.loop.store.meta(`history-failure:${attemptsTask.id}`), null);
-  assert.equal(f.loop.store.meta(`history-failure:${startedAtTask.id}`), null);
-});
-
 test('messages received during startup persist until recovery verifies the task', async t => {
   const f = await fixture(t);
   await f.launch();
@@ -469,7 +452,7 @@ test('messages received during startup persist until recovery verifies the task'
     await entered.promise;
     assert.ok(f.feishu.receiver);
     await f.feishu.receiver(f.message('during-startup', 'Feedback received before recovery.'));
-    assert.equal(f.loop.store.inputs(f.task().id).find(input => input.id === 'during-startup')?.status, 'pending');
+    assert.equal(f.loop.store.mailbox.inputs(f.task().id).find(input => input.id === 'during-startup')?.status, 'pending');
     assert.equal(workerCalls(f.loop, f.codex).steers.length, 0);
     f.github.sources = [issue(1, { state: 'closed' })];
   } finally {
@@ -478,10 +461,10 @@ test('messages received during startup persist until recovery verifies the task'
   }
   assert.equal(f.task().status, 'running');
   assert.equal(workerCalls(f.loop, f.codex).steers.filter(input => input.deliveryId === 'during-startup').length, 1);
-  assert.equal(f.loop.store.inputs(f.task().id).find(input => input.id === 'during-startup')?.status, 'delivered');
+  assert.equal(f.loop.store.mailbox.inputs(f.task().id).find(input => input.id === 'during-startup')?.status, 'delivered');
 });
 
-test('overlapping starts open only one message receiver and launch each task once', async t => {
+test('overlapping starts open only one message receiver and launch coordinator once', async t => {
   const f = await fixture(t);
   f.github.sources = [issue(1)];
   const entered = gate();
@@ -498,11 +481,10 @@ test('overlapping starts open only one message receiver and launch each task onc
   const second = f.loop.start();
   release.resolve();
   await Promise.all([first, second]);
-  await tickWithDirectGroups(f.loop);
+  await f.loop.tick();
   assert.equal(starts, 1);
-  assert.equal(workerCalls(f.loop, f.codex).created.length, 1);
-  assert.equal(workerCalls(f.loop, f.codex).starts.length, 1, JSON.stringify(f.loop.tasks().map(task => ({ id: task.id, status: task.status,
-    execution: task.executionStatus, reason: task.reason, inputs: f.loop.store.inputs(task.id).map(input => [input.status, input.error]) }))));
+  assert.equal(f.codex.created.length, 1);
+  assert.equal(f.codex.starts.length, 1);
 });
 
 test('repeated close safely releases the same service resources once', async t => {
@@ -554,37 +536,32 @@ for (const previous of ['running', 'waiting_user', 'paused'] as const) {
     remote.status = 'interrupted'; remote.requests = []; remote.error = null;
     const replacement = new CodexFake();
     replacement.threads.set(threadId, remote);
-    const restored = new AgentLoop(f.config, { github: f.github, feishu: f.feishu, codex: replacement, workspace: new WorkspaceProvider(f.config.dataDir) });
+    const restored = new ControlPlaneRuntime(f.config, { github: f.github, feishu: f.feishu, codex: replacement });
     try {
       await restored.recover();
-      assert.equal(restored.tasks()[0]?.id, taskId);
-      assert.equal(restored.tasks()[0]?.threadId, threadId);
+      const restoredWorker = restored.store.actors.task(taskId);
+      assert.equal(restoredWorker.threadId, threadId);
       if (previous === 'running') { await setTimeout(f.config.recovery.retryDelayMs + 5); await restored.tick(); }
-      assert.equal(restored.tasks()[0]?.status, previous === 'waiting_user' ? 'idle' : previous);
-      assert.equal(replacement.created.length, 0);
-      assert.equal(replacement.starts.length, previous === 'running' ? 1 : 0);
+      assert.equal(restored.store.actors.task(taskId).status, previous === 'waiting_user' ? 'idle' : previous);
+      assert.equal(workerCalls(restored, replacement).created.length, 0);
+      assert.equal(workerCalls(restored, replacement).starts.length, previous === 'running' ? 1 : 0);
       await restored.recover();
-      assert.equal(replacement.starts.length, previous === 'running' ? 1 : 0);
+      assert.equal(workerCalls(restored, replacement).starts.length, previous === 'running' ? 1 : 0);
     } finally { await restored.close(); }
   });
 }
 
-test('one collection resolves each project repository once and the next collection resolves it again', async t => {
+test('collection persists matching issues directly into the project ledger and coordinator mailbox', async t => {
   const f = await fixture(t);
-  const repository = f.config.repositories[0]; assert.ok(repository && 'path' in repository);
-  f.config.projects.push(projectConfigSchema.parse({ id: 'collection', name: 'Collection', directory: repository.path,
-    repositories: [{ name: repository.name, labelsAny: ['bug'] }] }));
   f.github.sources = [issue(1), issue(2), issue(3)];
-  let resolutions = 0;
-  const resolveRepository = f.loop.projects.resolveRepository.bind(f.loop.projects);
-  f.loop.projects.resolveRepository = async name => { resolutions++; return resolveRepository(name); };
   await f.loop.collect();
-  assert.equal(resolutions, 1);
-  assert.equal(f.loop.projects.ledger.project('collection')?.issues.length, 3);
-  assert.equal(f.loop.tasks().filter(task => task.purpose === 'intake').length, 3);
+  const project = f.loop.store.projects.project('example');
+  assert.ok(project);
+  assert.equal(project.issues.length, 3);
+  assert.equal(f.loop.store.mailbox.inputs(project.coordinatorTaskId).filter(item => item.provenance.kind === 'agent' && item.provenance.category === 'github_issue').length, 3);
   await f.loop.collect();
-  assert.equal(resolutions, 2);
-  assert.equal(f.loop.projects.ledger.project('collection')?.issues.length, 3);
+  assert.equal(f.loop.store.projects.project('example')?.issues.length, 3);
+  assert.equal(f.loop.store.mailbox.inputs(project.coordinatorTaskId).filter(item => item.provenance.kind === 'agent' && item.provenance.category === 'github_issue').length, 3);
 });
 
 for (const checkpoint of ['sequence', 'timestamp'] as const) test(`failed task sweeps ignore old pending owner input (${checkpoint}) while retaining delivery and recovery`, async t => {
@@ -596,35 +573,33 @@ for (const checkpoint of ['sequence', 'timestamp'] as const) test(`failed task s
   assert.equal(f.task().status, 'failed');
   const taskId = f.task().id;
   const stale = { ...f.message('old-owner-input', 'Old request already attempted.'), createdAt: 0 };
-  f.loop.store.receive(taskId, stale);
+  f.loop.store.mailbox.receive(taskId, stale);
   const failed = f.task();
-  failed.recovery.lastUserInputSeq = checkpoint === 'sequence' ? f.loop.store.input(taskId, stale.id)!.seq : null;
-  f.loop.store.saveTask(failed);
+  failed.recovery.lastUserInputSeq = checkpoint === 'sequence' ? f.loop.store.mailbox.input(taskId, stale.id)!.seq : null;
+  f.loop.store.actors.saveTask(failed);
   let inboxReads = 0;
-  const inputs = f.loop.store.inputs.bind(f.loop.store);
-  f.loop.store.inputs = (id, filter) => { if (id === taskId && !filter) inboxReads++; return inputs(id, filter); };
+  const inputs = f.loop.store.mailbox.inputs.bind(f.loop.store.mailbox);
+  f.loop.store.mailbox.inputs = (id, filter) => { if (id === taskId && !filter) inboxReads++; return inputs(id, filter); };
   for (let i = 0; i < 3; i++) await f.loop.tick();
   assert.equal(inboxReads, 0);
-  const outputId = f.loop.store.enqueue(taskId, 'Failure details ready for the owner.', 'failed-output');
+  const outputId = f.loop.store.outbox.enqueue(taskId, 'Failure details ready for the owner.', 'failed-output');
   await f.loop.tick();
-  assert.equal(f.loop.store.outputs(taskId).find(output => output.id === outputId)?.status, 'sent');
+  assert.equal(f.loop.store.outbox.outputs(taskId).find(output => output.id === outputId)?.status, 'sent');
   assert.equal(f.task().status, 'failed');
   const message = { ...f.message('retry-failed-task', 'Continue with the corrected input.'), createdAt: f.task().updatedAt + 1 };
-  f.loop.store.receive(taskId, message);
+  f.loop.store.mailbox.receive(taskId, message);
   await f.loop.tick();
   assert.equal(f.task().status, 'running');
-  assert.equal(f.loop.store.input(taskId, message.id)?.status, 'delivered');
+  assert.equal(f.loop.store.mailbox.input(taskId, message.id)?.status, 'delivered');
 });
 
-
-test('delivery skips metadata for sent and dropped replies while sending new output', async t => {
+test('delivery ignores sent and dropped historical replies while sending new output', async t => {
   const f = await fixture(t); await f.launch();
   for (const status of ['sent', 'dropped'] as const) {
-    const outputId = f.loop.store.enqueue(f.task().id, `Historical ${status}`, status);
-    f.loop.store.markOutput(outputId, status);
-    f.loop.store.setMeta(`approval-output:${outputId}`, 'Malformed retired approval metadata');
+    const outputId = f.loop.store.outbox.enqueue(f.task().id, `Historical ${status}`, status);
+    f.loop.store.outbox.markOutput(outputId, status);
   }
-  const outputId = f.loop.store.enqueue(f.task().id, 'Current output', 'new-output');
+  const outputId = f.loop.store.outbox.enqueue(f.task().id, 'Current output', 'new-output');
   await f.loop.tick();
-  assert.equal(f.loop.store.outputs(f.task().id).find(output => output.id === outputId)?.status, 'sent');
+  assert.equal(f.loop.store.outbox.outputs(f.task().id).find(output => output.id === outputId)?.status, 'sent');
 });

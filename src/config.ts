@@ -2,42 +2,24 @@ import { access, readFile, stat } from 'node:fs/promises';
 import { constants, watch, type FSWatcher } from 'node:fs';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
-import { collectionRepositorySchema } from './domain.js';
-import { projectConfigInputSchema } from './project.js';
+import { projectConfigSchema } from './domain.js';
 import { daemonSettingsSchema, normalizeDaemonSettings } from './adapters/codex-daemon.js';
 import { assertSupportedExecutionBackends, executionConfigSchema } from './execution.js';
 
 const environmentName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'Use an environment variable name, not a credential');
 const positiveMilliseconds = z.number().int().positive();
-const progressConfigSchema = z.strictObject({
-  enabled: z.boolean().default(false),
-  // Keep accepting this legacy selector so old config files load. The value is
-  // consumed at this boundary and never reaches the runtime publication mode.
-  surface: z.enum(['card', 'document']).default('card'),
-  documentBaseUrl: z.unknown().optional(),
-  maxLines: z.unknown().optional(),
-  intervalMs: positiveMilliseconds.min(1000).default(1000),
-  dashboardUrl: z.url().max(2048).refine(value => ['http:', 'https:'].includes(new URL(value).protocol)).optional(),
-}).transform(({ enabled, surface, intervalMs, dashboardUrl }) => ({
-  enabled: surface === 'document' ? false : enabled,
-  intervalMs,
-  ...(dashboardUrl === undefined ? {} : { dashboardUrl }),
-}));
 
 export const configSchema = z.strictObject({
   dataDir: z.string().min(1).default('./data'),
-  dashboard: z.strictObject({ host: z.enum(['127.0.0.1', '0.0.0.0']).default('0.0.0.0'), port: z.number().int().min(1).max(65535).default(8787) }).default({ host: '0.0.0.0', port: 8787 }),
-  repositories: z.array(collectionRepositorySchema).default([]).refine(
-    repositories => new Set(repositories.map(repository => repository.name.toLowerCase())).size === repositories.length,
-    'Repository names must be unique',
-  ),
+  dashboard: z.strictObject({
+    host: z.enum(['127.0.0.1', '0.0.0.0']).default('0.0.0.0'),
+    port: z.number().int().min(1).max(65535).default(8787),
+  }).default({ host: '0.0.0.0', port: 8787 }),
   engineering: z.strictObject({
-    projectRoot: z.string().trim().min(1).optional(),
-    promptPath: z.string().min(1).optional(),
     skillPath: z.string().min(1).optional(),
     coordinatorPromptPath: z.string().trim().min(1).optional(),
   }).optional(),
-  projects: z.array(projectConfigInputSchema).default([]).superRefine((projects, context) => {
+  projects: z.array(projectConfigSchema).default([]).superRefine((projects, context) => {
     const ids = new Set<string>(), repositories = new Set<string>();
     for (const project of projects) {
       if (ids.has(project.id)) context.addIssue({ code: 'custom', message: 'Project IDs must be unique' });
@@ -49,7 +31,10 @@ export const configSchema = z.strictObject({
       }
     }
   }),
-  recovery: z.strictObject({ maxAttempts: z.number().int().nonnegative().default(3), retryDelayMs: positiveMilliseconds.default(1000) }).default({ maxAttempts: 3, retryDelayMs: 1000 }),
+  recovery: z.strictObject({
+    maxAttempts: z.number().int().nonnegative().default(3),
+    retryDelayMs: positiveMilliseconds.default(1000),
+  }).default({ maxAttempts: 3, retryDelayMs: 1000 }),
   github: z.strictObject({
     tokenEnv: environmentName.default('GITHUB_TOKEN'),
     apiUrl: z.url().refine(value => ['http:', 'https:'].includes(new URL(value).protocol)).default('https://api.github.com'),
@@ -59,7 +44,6 @@ export const configSchema = z.strictObject({
     appIdEnv: environmentName.default('FEISHU_APP_ID'),
     appSecretEnv: environmentName.default('FEISHU_APP_SECRET'),
     userOpenId: z.string().min(1),
-    progress: progressConfigSchema.prefault({ enabled: false, surface: 'card', intervalMs: 1000 }),
   }),
   execution: executionConfigSchema.extend({
     backends: z.strictObject({
@@ -105,22 +89,17 @@ export async function loadConfig(path: string): Promise<Config> {
   config.dataDir = resolve(directory, config.dataDir);
   for (const project of config.projects) {
     project.directory = resolve(directory, project.directory);
-    if (!(await stat(project.directory)).isDirectory()) throw new Error(`Project directory must exist: ${project.directory}`);
   }
-  config.repositories = config.repositories.map(repository => !('path' in repository) ? repository : ({ ...repository, path: resolve(directory, repository.path),
-    ...(repository.workspace?.kind === 'project-directory'
-      ? { workspace: { ...repository.workspace, path: resolve(directory, repository.workspace.path) } } : {}),
-  }));
   const guidance = config.engineering;
   if (guidance) {
-    if (guidance.projectRoot) guidance.projectRoot = resolve(directory, guidance.projectRoot);
-    if (guidance.promptPath) guidance.promptPath = resolve(directory, guidance.promptPath);
     if (guidance.skillPath) guidance.skillPath = resolve(directory, guidance.skillPath);
     if (guidance.coordinatorPromptPath) guidance.coordinatorPromptPath = resolve(directory, guidance.coordinatorPromptPath);
-    for (const file of [guidance.promptPath, guidance.skillPath, guidance.coordinatorPromptPath]) {
+    for (const file of [guidance.skillPath, guidance.coordinatorPromptPath]) {
       if (!file) continue;
       await access(file, constants.R_OK);
-      if (!(await stat(file)).isFile() || !(await readFile(file, 'utf8')).trim()) throw new Error(`Engineering guidance must be a readable, nonempty file: ${file}`);
+      if (!(await stat(file)).isFile() || !(await readFile(file, 'utf8')).trim()) {
+        throw new Error(`Engineering guidance must be a readable, nonempty file: ${file}`);
+      }
     }
   }
   return config;

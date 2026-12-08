@@ -1,9 +1,8 @@
-import { seedSavedIntake } from './saved-intake.js';
-import type { AgentLoop } from '../src/loop.js';
+import type { ControlPlaneRuntime } from '../src/control/runtime.js';
 import type { IncomingMessage } from '../src/domain.js';
 import type { CodexPort } from '../src/ports.js';
 import { CodexFake } from './fakes.js';
-import { testProject, tickWithDirectGroups } from './coordinated-runtime.js';
+import { dispatchWorker, testProject, tickWithDirectGroups } from './coordinated-runtime.js';
 
 export { testProject };
 
@@ -21,13 +20,23 @@ export class SurfaceCodex extends CodexFake {
   }
 }
 
-export async function restoreSurface(loop: AgentLoop, message: IncomingMessage) {
-  if (message.chatType === 'p2p') { seedSavedIntake(loop, message); await tickWithDirectGroups(loop); }
-  else await loop.receive(message);
+export async function restoreSurface(loop: ControlPlaneRuntime, message: IncomingMessage) {
+  if (message.chatType === 'p2p') {
+    const worker = await dispatchWorker(loop, message.text.trim() || 'Handle attachment request', {
+      requestId: `surface-${message.id}`,
+      openGroup: true,
+    });
+    if (message.attachments.length) {
+      const chatId = worker.chatId!;
+      await loop.receive({ ...message, chatId, chatType: 'group' });
+    }
+  } else {
+    await loop.receive(message);
+  }
   await loop.tick();
 }
 
-export async function tickSurface(loop: AgentLoop) {
+export async function tickSurface(loop: ControlPlaneRuntime) {
   await tickWithDirectGroups(loop);
   await loop.tick();
 }

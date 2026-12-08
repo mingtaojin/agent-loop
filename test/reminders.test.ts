@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -7,10 +7,10 @@ import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
 import { configSchema } from '../src/config.js';
 import { reminderSchema, UncertainOperationError } from '../src/domain.js';
-import { AgentLoop } from '../src/loop.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import type { CodexPort } from '../src/ports.js';
-import type { ProjectAction } from '../src/project.js';
-import { Store } from '../src/store.js';
+import type { ProjectAction } from '../src/tools.js';
+import { ControlPlaneStore } from '../src/storage/index.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
 import { testExecution } from './test-config.js';
 
@@ -35,23 +35,25 @@ async function fixture(t: TestContext, secondProject = false) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 10, 20) });
   const root = await mkdtemp(join(tmpdir(), 'agent-reminders-'));
   const directory = await realpath(root);
+  const docsDirectory = join(directory, 'docs');
+  if (secondProject) await mkdir(docsDirectory, { recursive: true });
   const config = configSchema.parse({ execution: testExecution, dataDir: root, feishu: { userOpenId: 'owner' },
     projects: [{ id: 'app', name: 'Application', directory, repositories: [] },
-      ...(secondProject ? [{ id: 'docs', name: 'Documentation', directory, repositories: [] }] : [])] });
+      ...(secondProject ? [{ id: 'docs', name: 'Documentation', directory: docsDirectory, repositories: [] }] : [])] });
   const codex = new ReminderCodexFake(), feishu = new FeishuFake();
   const ports = { codex, feishu, github: new GitHubFake(), workspace: {
     async ensure(): Promise<string> { throw new Error('This reminder fixture does not allocate workspaces'); },
     async head() { return 'fixture-head'; },
   } };
-  let loop = new AgentLoop(config, ports, new Store(root));
+  let loop = new ControlPlaneRuntime(config, ports, new ControlPlaneStore(root));
   t.after(async () => { await loop.close(); t.mock.timers.reset(); await rm(root, { recursive: true, force: true }); });
   await loop.projects.ensure(); await loop.tick();
   const coordinator = (projectId = 'app') => {
-    const project = loop.projects.ledger.project(projectId); assert.ok(project);
-    return loop.store.task(project.coordinatorTaskId);
+    const project = loop.store.projects.project(projectId); assert.ok(project);
+    return loop.store.actors.task(project.coordinatorTaskId);
   };
   const action = async (taskId: string, action: ProjectAction) => {
-    const task = loop.store.task(taskId); assert.ok(task.threadId);
+    const task = loop.store.actors.task(taskId); assert.ok(task.threadId);
     return codex.projectAction(task.threadId, action);
   };
   return { root, config, codex, feishu, coordinator, action,
@@ -61,7 +63,7 @@ async function fixture(t: TestContext, secondProject = false) {
         action: 'dispatch', requestId, prompt: 'Wait for the agreed follow-up.', role: 'worker', execution: testExecution.worker,
       }));
       await loop.tick();
-      const worker = loop.store.task(result.taskId); assert.ok(worker.threadId);
+      const worker = loop.store.actors.task(result.taskId); assert.ok(worker.threadId);
       assert.equal(worker.status, 'running');
       return worker;
     },
@@ -75,14 +77,14 @@ async function fixture(t: TestContext, secondProject = false) {
       return contextRemindersSchema.parse(JSON.parse(match[1]));
     },
     saved(taskId: string, projectId = 'app') {
-      return loop.store.reminders({ projectId, taskId, offset: 0, limit: 100 });
+      return loop.store.mailbox.reminders({ projectId, taskId, offset: 0, limit: 100 });
     },
-    inputs(taskId: string) { return loop.store.inputs(taskId).filter(input => input.provenance.kind === 'reminder'); },
+    inputs(taskId: string) { return loop.store.mailbox.inputs(taskId).filter(input => input.provenance.kind === 'reminder'); },
     deliveries(inputId: string) {
       return codex.starts.filter(input => input.deliveryId === inputId || input.additionalDeliveryIds?.includes(inputId)).length
         + codex.steers.filter(input => input.deliveryId === inputId).length;
     },
-    async restart() { await loop.close(); loop = new AgentLoop(config, ports, new Store(root)); await loop.recover(); },
+    async restart() { await loop.close(); loop = new ControlPlaneRuntime(config, ports, new ControlPlaneStore(root)); await loop.recover(); },
   };
 }
 
@@ -114,7 +116,7 @@ for (const role of ['coordinator', 'worker'] as const) for (const running of [fa
     assert.ok(delivered.input.some(part => part.kind === 'text' && part.text.includes(text)));
     assert.equal(f.codex.starts.length, starts + Number(!running));
     assert.equal(f.codex.steers.length, steers + Number(running));
-    assert.equal(f.loop.store.task(caller.id).threadId, caller.threadId);
+    assert.equal(f.loop.store.actors.task(caller.id).threadId, caller.threadId);
     assert.equal(f.feishu.groups.size, groups);
     const retry = await f.schedule(caller.id, 'review-follow-up', dueAt, text);
     assert.equal(retry.id, reminder.id); assert.equal(retry.status, 'fired');
@@ -180,7 +182,7 @@ test('a fired reminder pending at process exit delivers exactly once after recov
   assert.equal(f.scheduled(worker.id)[0]?.id, reminder.id);
   f.codex.complete(worker.threadId, null); await f.loop.tick();
   t.mock.timers.setTime(dueAt);
-  f.loop.store.fireDueReminders(Date.now());
+  f.loop.store.mailbox.fireDueReminders(Date.now());
   assert.deepEqual(f.scheduled(worker.id), []);
   assert.equal(f.saved(worker.id).reminders[0]?.status, 'fired');
   const input = f.inputs(worker.id)[0]; assert.ok(input);
@@ -188,7 +190,7 @@ test('a fired reminder pending at process exit delivers exactly once after recov
   await f.restart(); await f.loop.tick(); await f.restart();
   assert.equal(f.inputs(worker.id).length, 1);
   assert.equal(f.inputs(worker.id)[0]?.status, 'delivered'); assert.equal(f.deliveries(input.id), 1);
-  assert.equal(f.loop.store.task(worker.id).threadId, worker.threadId);
+  assert.equal(f.loop.store.actors.task(worker.id).threadId, worker.threadId);
   assert.deepEqual(f.scheduled(worker.id), []);
   assert.equal(f.saved(worker.id).reminders[0]?.id, reminder.id);
 });
@@ -210,12 +212,12 @@ test('paused tasks retain due reminders through restart until an explicit resume
   await f.loop.control(worker.id, 'pause');
   t.mock.timers.setTime(dueAt); await f.restart(); await f.loop.tick();
   const input = f.inputs(worker.id)[0]; assert.ok(input);
-  assert.equal(f.loop.store.task(worker.id).status, 'paused');
+  assert.equal(f.loop.store.actors.task(worker.id).status, 'paused');
   assert.equal(input.status, 'held'); assert.equal(f.deliveries(input.id), 0);
   assert.deepEqual(f.scheduled(worker.id), []);
   assert.equal(f.saved(worker.id).reminders[0]?.status, 'fired');
   await f.loop.control(worker.id, 'resume'); await f.loop.tick();
-  assert.equal(f.loop.store.task(worker.id).status, 'running');
+  assert.equal(f.loop.store.actors.task(worker.id).status, 'running');
   assert.equal(f.inputs(worker.id)[0]?.status, 'delivered'); assert.equal(f.deliveries(input.id), 1);
   await f.restart(); assert.equal(f.deliveries(input.id), 1);
 });
@@ -252,8 +254,8 @@ test('a database failure rolls back both reminder firing and its inbox input', a
   const scheduled = await f.schedule(caller, 'atomic-fire', Date.now());
   const database = new DatabaseSync(join(f.root, 'tasks.sqlite'));
   t.after(() => database.close());
-  database.exec("CREATE TRIGGER fail_reminder_fire BEFORE UPDATE OF status ON reminders WHEN NEW.status='fired' BEGIN SELECT RAISE(ABORT,'injected database failure'); END");
-  assert.throws(() => f.loop.store.fireDueReminders(Date.now()), /injected database failure/);
+  database.exec("CREATE TRIGGER fail_reminder_fire BEFORE UPDATE OF status ON actor_reminders WHEN NEW.status='fired' BEGIN SELECT RAISE(ABORT,'injected database failure'); END");
+  assert.throws(() => f.loop.store.mailbox.fireDueReminders(Date.now()), /injected database failure/);
   assert.deepEqual(f.inputs(caller), []);
   assert.deepEqual(f.scheduled(caller).map(item => item.id), [scheduled.id]);
   database.exec('DROP TRIGGER fail_reminder_fire');
