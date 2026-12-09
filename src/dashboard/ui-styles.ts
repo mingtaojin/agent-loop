@@ -1366,6 +1366,10 @@ a { color: inherit; text-decoration: none; }
   flex-shrink: 0;
 }
 .tool-group[open] .tool-caret { transform: rotate(90deg); display: inline-block; }
+.tool-sum-label {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
 .tool-sum-names {
   font-family: var(--mono);
   font-size: 11px;

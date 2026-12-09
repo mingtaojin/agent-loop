@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createContext, runInContext } from 'node:vm';
 import { dashboardScript } from '../src/dashboard/page.js';
+import { MockNodeList } from './helpers/dom-node-list.js';
 
 class Element {
-  childNodes: Element[] = [];
+  private _children: Element[] = [];
   private _text = '';
   className = '';
   value = '';
@@ -26,21 +27,37 @@ class Element {
       this.className = [...s].join(' ');
     },
   };
+  constructor(readonly tagName = '') {}
+  private flatten(children: Element[]): Element[] {
+    const result: Element[] = [];
+    for (const child of children) {
+      if (child.tagName === 'fragment') {
+        result.push(...child._children);
+        child._children = [];
+      } else {
+        result.push(child);
+      }
+    }
+    return result;
+  }
+  get childNodes(): MockNodeList<Element> {
+    return new MockNodeList(this._children);
+  }
   get textContent(): string {
-    return this.childNodes.length ? this.childNodes.map(child => child.textContent).join('') : this._text;
+    return this._children.length ? this._children.map(child => child.textContent).join('') : this._text;
   }
   set textContent(value: string) {
     this._text = String(value ?? '');
-    this.childNodes = [];
+    this._children = [];
   }
-  append(...children: Element[]) { this.childNodes.push(...children); }
-  replaceChildren(...children: Element[]) { this._text = ''; this.childNodes = children; }
+  append(...children: Element[]) { this._children.push(...this.flatten(children)); }
+  replaceChildren(...children: Element[]) { this._text = ''; this._children = this.flatten(children); }
   addEventListener() {}
   setAttribute() {}
   removeAttribute() {}
   scrollIntoView() {}
   get innerText(): string {
-    return this.childNodes.length ? this.childNodes.map(child => child.innerText).join('\n') : this._text;
+    return this._children.length ? this._children.map(child => child.innerText).join('\n') : this._text;
   }
 }
 
@@ -68,7 +85,7 @@ async function browser(options: { threadId: string | null; unavailable?: boolean
   let now = 0, unavailable = options.unavailable ?? false, snapshotUnavailable = false;
   const task = { id: 'task', title: 'Task', threadId: options.threadId, status: 'running', role: 'worker', updatedAt: 0, latestReport: { text: 'Business report', createdAt: 0 } };
   const context = createContext({
-    document: { getElementById: element, createElement: () => new Element(), createDocumentFragment: () => new Element(), querySelectorAll: () => [] },
+    document: { getElementById: element, createElement: (tag = '') => new Element(tag), createDocumentFragment: () => new Element('fragment'), querySelectorAll: () => new MockNodeList<Element>() },
     EventSource: Stream,
     Date: class extends Date { static override now() { return now; } },
     window: { addEventListener() {}, setInterval() {}, setTimeout() {} },

@@ -45,10 +45,31 @@ let needsDetail = false;
 let followingBottom = true;
 let unreadLiveCount = 0;
 let programmaticScroll = false;
+const DETAIL_UNRENDERED = {};
+let entriesRevision = 0;
 let primaryRenderKey = null;
 let timelineRenderKey = null;
-let detailRenderRef = null;
+let drawerHeaderKey = null;
+let drawerGuidanceKey = null;
+let drawerMemberKey = null;
+let drawerTabsKey = null;
+let streamFilterKey = null;
+let businessOverviewKey = null;
+let metaViewKey = null;
+let detailRenderRef = DETAIL_UNRENDERED;
 let toastTimer = null;
+
+function resetDrawerRenderKeys() {
+  drawerHeaderKey = null;
+  drawerGuidanceKey = null;
+  drawerMemberKey = null;
+  drawerTabsKey = null;
+  streamFilterKey = null;
+  businessOverviewKey = null;
+  metaViewKey = null;
+  timelineRenderKey = null;
+  detailRenderRef = DETAIL_UNRENDERED;
+}
 
 const disclosureState = new Map();
 
@@ -87,6 +108,13 @@ function formatClock(value) {
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return '--:--:--';
   return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+}
+
+function formatClockHM(value) {
+  if (value === null || value === undefined) return '';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '';
+  return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
 }
 
 function formatDurationMs(ms) {
@@ -271,7 +299,32 @@ function conciseBusinessSummary(biz, rollup, workers) {
   });
   if (lead) return conciseActorSummary(lead);
   if (rollup.note) return rollup.note;
-  return biz.lifecycle?.summary || '等待协调者推进';
+  const reminderWorker = ordered.find(w => w.nextReminder);
+  if (reminderWorker) {
+    const reminder = reminderWorker.nextReminder;
+    const workerSub = fallbackActorOperational(reminderWorker).subLabel || '';
+    const timeText = formatClockHM(reminder.dueAt);
+    const prefix = timeText
+      ? '定时唤醒 ' + timeText
+      : (workerSub.startsWith('定时唤醒') ? workerSub : '定时唤醒');
+    const reminderText = (reminder.text || '').trim();
+    return reminderText ? prefix + ' · ' + reminderText : prefix;
+  }
+  if (rollup.subLabel && rollup.subLabel.startsWith('定时唤醒')) {
+    return rollup.subLabel;
+  }
+  const leadIdle = ordered.find(w => fallbackActorOperational(w).status === 'idle');
+  if (leadIdle) {
+    const idleSummary = conciseActorSummary(leadIdle);
+    if (idleSummary && idleSummary !== '暂无可见输出记录' && idleSummary !== '无可用记录') {
+      return idleSummary;
+    }
+  }
+  const lifecycleSummary = (biz.lifecycle?.summary || '').trim();
+  if (lifecycleSummary && lifecycleSummary !== 'Registered by coordinator') {
+    return lifecycleSummary;
+  }
+  return rollup.subLabel || '等待协调者推进';
 }
 
 function createStatusBadge(status, subLabel, compact) {
@@ -370,7 +423,9 @@ function syncProjectFilterOptions() {
   if (!select || !snapshot) return;
   const projects = snapshot.projects || [];
   const current = projectFilter;
-  const existingValues = select.childNodes ? select.childNodes.map(opt => opt.value) : [];
+  const existingValues = Array.from(select.childNodes || [])
+    .filter(opt => opt && typeof opt.value === 'string')
+    .map(opt => opt.value);
   const nextValues = ['', ...projects.map(project => project.id)];
   if (existingValues.length === nextValues.length && existingValues.every((value, idx) => value === nextValues[idx])) {
     return;
@@ -876,13 +931,27 @@ function resolveFocusWorker(biz) {
 function renderGuidanceSlot(target) {
   const slot = $('drawer-guidance-slot');
   if (!slot) return;
-  const frag = document.createDocumentFragment();
 
   const actor = target.kind === 'actor' ? target.actor : target.focusWorker;
   const op = actor ? fallbackActorOperational(actor) : null;
-  const guidance = op?.guidance || null;
+  const rawGuidance = op?.guidance || null;
+  const guidance = rawGuidance && (target.kind === 'actor' || (target.rollup && (target.rollup.status === 'attention' || target.rollup.status === 'failed')))
+    ? rawGuidance
+    : null;
+  const showHistoryUnavailable = Boolean(selectedId && detail?.history?.kind === 'unavailable');
+  const nextKey = JSON.stringify([
+    target.kind,
+    target.kind === 'actor' ? target.actor.id : target.biz.id,
+    guidance,
+    showHistoryUnavailable ? detail.history.kind : '',
+    showHistoryUnavailable ? (detail.history.reason || '') : '',
+  ]);
+  if (nextKey === drawerGuidanceKey) return;
+  drawerGuidanceKey = nextKey;
 
-  if (guidance && (target.kind === 'actor' || (target.rollup && (target.rollup.status === 'attention' || target.rollup.status === 'failed')))) {
+  const frag = document.createDocumentFragment();
+
+  if (guidance) {
     const isFailed = guidance.kind === 'failed';
     const box = node('div', 'guidance-banner ' + (isFailed ? 'failed' : 'attention'));
     const head = node('div', 'guidance-head');
@@ -947,6 +1016,17 @@ function renderMemberSlot(target) {
   const slot = $('drawer-member-slot');
   if (!slot) return;
   if (target.kind === 'actor' && target.biz && (target.biz.workers || []).length > 1) {
+    const tasksById = taskMap();
+    const workers = target.biz.workers.map(row => tasksById.get(row.id) || row);
+    const nextKey = JSON.stringify([
+      'siblings',
+      target.actor.id,
+      target.biz.id,
+      workers.map(worker => [worker.id, fallbackActorOperational(worker).status, worker.title]),
+    ]);
+    if (nextKey === drawerMemberKey) return;
+    drawerMemberKey = nextKey;
+
     const bar = node('div', 'member-switcher');
     bar.append(node('span', 'member-switcher-label', '同任务并发:'));
     const overviewBtn = node('button', 'member-chip', '业务概览');
@@ -954,9 +1034,7 @@ function renderMemberSlot(target) {
     overviewBtn.addEventListener('click', () => selectEntity('business', target.biz.id));
     bar.append(overviewBtn);
 
-    const tasksById = taskMap();
-    for (const row of target.biz.workers) {
-      const worker = tasksById.get(row.id) || row;
+    for (const worker of workers) {
       const op = fallbackActorOperational(worker);
       const chip = node('button', 'member-chip' + (worker.id === target.actor.id ? ' active' : ''));
       chip.type = 'button';
@@ -974,6 +1052,14 @@ function renderMemberSlot(target) {
   if (target.kind === 'actor' && target.actor.role === 'coordinator' && target.actor.projectId) {
     const activeBiz = businessTasksList().filter(b => b.projectId === target.actor.projectId && b.lifecycle.kind === 'active');
     if (activeBiz.length > 0) {
+      const nextKey = JSON.stringify([
+        'coordinator-biz',
+        target.actor.id,
+        activeBiz.map(biz => [biz.id, businessRollup(biz).status, biz.title]),
+      ]);
+      if (nextKey === drawerMemberKey) return;
+      drawerMemberKey = nextKey;
+
       const bar = node('div', 'member-switcher');
       bar.append(node('span', 'member-switcher-label', '负责活跃任务 (' + activeBiz.length + '):'));
       for (const biz of activeBiz) {
@@ -992,6 +1078,8 @@ function renderMemberSlot(target) {
     }
   }
 
+  if (drawerMemberKey === 'empty') return;
+  drawerMemberKey = 'empty';
   slot.replaceChildren();
 }
 
@@ -999,6 +1087,28 @@ function renderBusinessOverview(target) {
   const container = $('business-overview');
   if (!container) return;
   const { biz, rollup } = target;
+  const workers = biz.workers || [];
+  const tasksById = taskMap();
+  const sorted = workers.map(row => tasksById.get(row.id) || row)
+    .sort((a, b) => fallbackActorOperational(b).rank - fallbackActorOperational(a).rank || (b.updatedAt || 0) - (a.updatedAt || 0));
+  const projectLabel = (biz.project?.name || projectName(biz.projectId)) + (biz.project?.directory ? ' · ' + biz.project.directory : '');
+  const nextKey = JSON.stringify([
+    biz.id,
+    biz.version,
+    biz.source,
+    biz.lifecycle,
+    biz.owner,
+    projectLabel,
+    rollup,
+    sorted.map(worker => {
+      const op = fallbackActorOperational(worker);
+      return [worker.id, worker.title, op.status, op.subLabel, conciseActorSummary(worker), worker.execution];
+    }),
+    snapshotStale,
+  ]);
+  if (nextKey === businessOverviewKey) return;
+  businessOverviewKey = nextKey;
+
   const frag = document.createDocumentFragment();
 
   const sourceCard = node('div', 'kv-card');
@@ -1046,7 +1156,7 @@ function renderBusinessOverview(target) {
     node('dt', '', '业务周期'), node('dd', '', biz.lifecycle.kind === 'historical' ? ('historical (' + biz.lifecycle.outcome + ')') : 'active (活动业务任务)'),
     node('dt', '', '阶段结论'), node('dd', 'prose-dd', biz.lifecycle.summary || '—'),
     node('dt', '', '负责协调者'), ownerDd,
-    node('dt', '', '所属项目'), node('dd', '', (biz.project?.name || projectName(biz.projectId)) + (biz.project?.directory ? ' · ' + biz.project.directory : '')),
+    node('dt', '', '所属项目'), node('dd', '', projectLabel),
   );
   if (rollup.note && rollup.note !== biz.lifecycle.summary) {
     dl.append(node('dt', '', '聚合提示'), node('dd', 'prose-dd', rollup.note));
@@ -1054,7 +1164,6 @@ function renderBusinessOverview(target) {
   lifecycleCard.append(dl);
   frag.append(lifecycleCard);
 
-  const workers = biz.workers || [];
   const head = node('div', 'biz-section-head');
   head.append(
     node('span', '', '关联 Worker（' + workers.length + '）'),
@@ -1065,9 +1174,6 @@ function renderBusinessOverview(target) {
   if (!workers.length) {
     frag.append(node('div', 'empty-box empty-box-dashed', '该业务任务尚未委派 Worker，等待项目协调者决策或人工授权。'));
   } else {
-    const tasksById = taskMap();
-    const sorted = workers.map(row => tasksById.get(row.id) || row)
-      .sort((a, b) => fallbackActorOperational(b).rank - fallbackActorOperational(a).rank || (b.updatedAt || 0) - (a.updatedAt || 0));
     for (const worker of sorted) {
       const op = fallbackActorOperational(worker);
       const card = node('button', 'biz-worker-card');
@@ -1095,12 +1201,42 @@ function renderMetadataView(actor) {
   const container = $('meta-view');
   if (!container) return;
   if (!actor) {
+    if (metaViewKey === 'empty') return;
+    metaViewKey = 'empty';
     container.replaceChildren(node('div', 'empty-box', '等待选择代理'));
     return;
   }
 
   const op = fallbackActorOperational(actor);
   const comp = actor.lifecycle?.kind === 'completed' ? actor.lifecycle.outcome : (actor.formalCompletion || 'open');
+  const biz = businessForWorker(actor.id);
+  const nextKey = JSON.stringify([
+    actor.id,
+    actor.role,
+    actor.status,
+    actor.executionStatus,
+    comp,
+    op.status,
+    op.subLabel,
+    actor.execution,
+    actor.threadBackend,
+    actor.projectId ? projectName(actor.projectId) : '',
+    biz ? [biz.id, biz.version] : null,
+    actor.threadId,
+    actor.turnId,
+    actor.currentTurn,
+    actor.chatId,
+    actor.repository,
+    actor.recovery,
+    actor.nextReminder,
+    actor.updatedAt,
+    actor.completionHistory,
+    actor.lifecycle?.kind === 'completed' ? actor.lifecycle.deliveryReferences : null,
+    snapshotStale,
+  ]);
+  if (nextKey === metaViewKey) return;
+  metaViewKey = nextKey;
+
   const frag = document.createDocumentFragment();
 
   const rawCard = node('div', 'kv-card');
@@ -1143,7 +1279,6 @@ function renderMetadataView(actor) {
     dl.append(dd);
   };
 
-  const biz = businessForWorker(actor.id);
   const execText = actor.execution
     ? actor.execution.backend + ' · ' + actor.execution.model + ' (' + actor.execution.reasoningEffort + ')'
     : (actor.threadBackend || '尚未关联');
@@ -1261,15 +1396,22 @@ function updateJumpLatestButton() {
   const isLiveVisible = Boolean(selectedEntity && drawerTab === 'live' && selectedId);
 
   if (btn) {
-    btn.hidden = !isLiveVisible || followingBottom;
+    const nextHidden = !isLiveVisible || followingBottom;
+    if (btn.hidden !== nextHidden) btn.hidden = nextHidden;
   }
   if (countEl) {
-    countEl.hidden = !isLiveVisible || followingBottom || unreadLiveCount <= 0;
-    if (unreadLiveCount > 0) countEl.textContent = unreadLiveCount + ' 条新输出';
+    const nextHidden = !isLiveVisible || followingBottom || unreadLiveCount <= 0;
+    if (countEl.hidden !== nextHidden) countEl.hidden = nextHidden;
+    if (unreadLiveCount > 0) {
+      const nextCount = unreadLiveCount + ' 条新输出';
+      if (countEl.textContent !== nextCount) countEl.textContent = nextCount;
+    }
   }
   if (pill) {
-    pill.className = 'follow-indicator ' + (followingBottom ? 'following' : 'paused');
-    pill.textContent = followingBottom ? '● 粘底追踪中' : '❚❚ 已暂停跟底';
+    const nextClass = 'follow-indicator ' + (followingBottom ? 'following' : 'paused');
+    const nextText = followingBottom ? '● 粘底追踪中' : '❚❚ 已暂停跟底';
+    if (pill.className !== nextClass) pill.className = nextClass;
+    if (pill.textContent !== nextText) pill.textContent = nextText;
   }
 }
 
@@ -1298,10 +1440,13 @@ function renderTimeline(force = false) {
 
   const visible = entries.filter(entryMatchesStreamFilter);
   const countLabel = $('event-count');
-  if (countLabel) countLabel.textContent = visible.length + ' 条事件';
+  const nextCountText = visible.length + ' 条事件';
+  if (countLabel && countLabel.textContent !== nextCountText) {
+    countLabel.textContent = nextCountText;
+  }
 
   const last = visible[visible.length - 1];
-  const nextKey = [selectedId || '', streamFilter, visible.length, last?.id || '', last?.text?.length || 0, last?.seq ?? ''].join('|');
+  const nextKey = [selectedId || '', streamFilter, entriesRevision, visible.length, last?.id || '', last?.text?.length || 0, last?.seq ?? ''].join('|');
   if (!force && nextKey === timelineRenderKey) {
     updateJumpLatestButton();
     return;
@@ -1372,7 +1517,7 @@ function renderTimeline(force = false) {
         const left = node('span', 'tool-sum-left');
         left.append(
           node('span', 'tool-caret', '▸'),
-          node('span', '', '已折叠 ' + block.items.length + ' 次工具调用'),
+          node('span', 'tool-sum-label', '已折叠 ' + block.items.length + ' 次工具调用'),
           node('span', 'tool-sum-names', '· ' + summaryNames),
         );
         sum.append(left, node('span', 'tool-meta-tag', '仅元数据'));
@@ -1452,6 +1597,11 @@ function renderTimeline(force = false) {
 function renderStreamFilterBar() {
   const container = $('stream-filters');
   if (!container) return;
+  const showLive = Boolean(selectedEntity && drawerTab === 'live');
+  const nextKey = JSON.stringify([streamFilter, showLive]);
+  if (nextKey === streamFilterKey) return;
+  streamFilterKey = nextKey;
+
   const defs = [
     { key: 'all', label: '全部' },
     { key: 'narrative', label: '仅叙述与产出' },
@@ -1476,11 +1626,38 @@ function renderStreamFilterBar() {
 function renderDrawerTabs(target) {
   const container = $('drawer-tabs');
   if (!container) return;
+
+  let msgCount = 0;
+  let diagCount = 0;
+  let nextKey;
+  if (target.kind === 'business') {
+    drawerTab = drawerTab === 'live' && target.focusWorker ? 'live' : 'overview';
+    const focusOp = target.focusWorker ? fallbackActorOperational(target.focusWorker) : null;
+    nextKey = JSON.stringify([
+      'business',
+      target.biz.id,
+      drawerTab,
+      (target.biz.workers || []).length,
+      target.focusWorker?.id || '',
+      focusOp?.status || '',
+    ]);
+  } else {
+    drawerTab = ['live', 'history', 'diagnostics', 'meta'].includes(drawerTab) ? drawerTab : 'live';
+    msgCount = (detail?.inputs?.length || 0) + (detail?.outputs?.length || 0);
+    diagCount = detail?.diagnostics?.length || 0;
+    nextKey = JSON.stringify(['actor', target.actor.id, drawerTab, msgCount, diagCount]);
+  }
+
+  if (nextKey === drawerTabsKey) {
+    updateJumpLatestButton();
+    return;
+  }
+  drawerTabsKey = nextKey;
+
   const tabList = node('div', 'tab-list');
 
   if (target.kind === 'business') {
-    const valid = drawerTab === 'live' && target.focusWorker ? 'live' : 'overview';
-    drawerTab = valid;
+    const valid = drawerTab;
     const overviewTab = node('button', 'd-tab' + (valid === 'overview' ? ' active' : ''));
     overviewTab.type = 'button';
     overviewTab.dataset.drawerTab = 'overview';
@@ -1498,10 +1675,7 @@ function renderDrawerTabs(target) {
       tabList.append(liveTab);
     }
   } else {
-    const valid = ['live', 'history', 'diagnostics', 'meta'].includes(drawerTab) ? drawerTab : 'live';
-    drawerTab = valid;
-    const msgCount = (detail?.inputs?.length || 0) + (detail?.outputs?.length || 0);
-    const diagCount = detail?.diagnostics?.length || 0;
+    const valid = drawerTab;
     const defs = [
       { key: 'live', label: '实时日志流', badge: 0, err: false },
       { key: 'history', label: '消息记录', badge: msgCount, err: false },
@@ -1537,11 +1711,12 @@ function renderDrawerTabs(target) {
 }
 
 function switchDrawerTab(nextTab, target) {
+  const current = resolveDrawerTarget() || target;
   drawerTab = nextTab;
-  if (target.kind === 'business') {
-    if (nextTab === 'live' && target.focusWorker) {
-      if (selectedId !== target.focusWorker.id) {
-        void connectActor(target.focusWorker.id, false);
+  if (current.kind === 'business') {
+    if (nextTab === 'live' && current.focusWorker) {
+      if (selectedId !== current.focusWorker.id) {
+        void connectActor(current.focusWorker.id, false);
         return;
       }
     } else if (nextTab === 'overview' && selectedId) {
@@ -1577,6 +1752,7 @@ function renderDrawer() {
   const target = resolveDrawerTarget();
 
   if (!target) {
+    resetDrawerRenderKeys();
     setClass(workspace, 'drawer-open', false);
     if (drawer) {
       drawer.hidden = true;
@@ -1589,9 +1765,10 @@ function renderDrawer() {
 
   setClass(workspace, 'drawer-open', true);
   if (drawer) {
-    drawer.hidden = false;
+    if (drawer.hidden) drawer.hidden = false;
     setClass(drawer, 'closed', false);
-    if (drawer.style) drawer.style.width = drawerWidth + 'px';
+    const widthPx = drawerWidth + 'px';
+    if (drawer.style && drawer.style.width !== widthPx) drawer.style.width = widthPx;
   }
   setClass(backdrop, 'open', true);
 
@@ -1605,69 +1782,104 @@ function renderDrawer() {
 
   if (target.kind === 'actor') {
     const { actor, biz, operational: op } = target;
-    if (crumbs) {
-      const frag = document.createDocumentFragment();
-      frag.append(node('span', 'project-chip', projectName(actor.projectId)));
-      frag.append(node('span', '', '/'));
-      if (biz) {
-        const backBtn = node('button', 'crumb-link', biz.title);
-        backBtn.type = 'button';
-        backBtn.title = biz.title;
-        backBtn.addEventListener('click', () => selectEntity('business', biz.id));
-        frag.append(backBtn, node('span', '', '/'));
+    const projLabel = projectName(actor.projectId);
+    const url = safeHttpUrl(actor.sourceUrl || (biz?.source?.kind === 'issue' ? biz.source.url : null));
+    const nextHeaderKey = JSON.stringify([
+      'actor',
+      actor.id,
+      actor.title || actor.id,
+      actor.role || '',
+      projLabel,
+      biz?.id || '',
+      biz?.title || '',
+      op.status,
+      op.subLabel,
+      actor.execution,
+      url || '',
+      snapshotStale,
+    ]);
+    if (nextHeaderKey !== drawerHeaderKey) {
+      drawerHeaderKey = nextHeaderKey;
+      if (crumbs) {
+        const frag = document.createDocumentFragment();
+        frag.append(node('span', 'project-chip', projLabel));
+        frag.append(node('span', '', '/'));
+        if (biz) {
+          const backBtn = node('button', 'crumb-link', biz.title);
+          backBtn.type = 'button';
+          backBtn.title = biz.title;
+          backBtn.addEventListener('click', () => selectEntity('business', biz.id));
+          frag.append(backBtn, node('span', '', '/'));
+        }
+        frag.append(node('span', '', actor.role === 'coordinator' ? '项目协调者' : biz ? 'Worker' : '未关联旧记录'));
+        crumbs.replaceChildren(frag);
       }
-      frag.append(node('span', '', actor.role === 'coordinator' ? '项目协调者' : biz ? 'Worker' : '未关联旧记录'));
-      crumbs.replaceChildren(frag);
-    }
-    if (titleEl) titleEl.textContent = actor.title || actor.id;
-    if (badgeEl) {
-      badgeEl.className = 'status-badge ' + op.status;
-      const freshBadge = createStatusBadge(op.status, op.subLabel, false);
-      badgeEl.replaceChildren(...Array.from(freshBadge.childNodes));
-    }
-    if (idEl) { idEl.hidden = false; idEl.textContent = actor.id; }
-    if (identityEl) {
-      if (actor.execution) {
-        identityEl.hidden = false;
-        identityEl.textContent = actor.execution.backend + ' · ' + actor.execution.model + ' (' + actor.execution.reasoningEffort + ')';
-      } else {
-        identityEl.hidden = true;
+      if (titleEl) titleEl.textContent = actor.title || actor.id;
+      if (badgeEl) {
+        badgeEl.className = 'status-badge ' + op.status;
+        const freshBadge = createStatusBadge(op.status, op.subLabel, false);
+        badgeEl.replaceChildren(...Array.from(freshBadge.childNodes));
+      }
+      if (idEl) { idEl.hidden = false; idEl.textContent = actor.id; }
+      if (identityEl) {
+        if (actor.execution) {
+          identityEl.hidden = false;
+          identityEl.textContent = actor.execution.backend + ' · ' + actor.execution.model + ' (' + actor.execution.reasoningEffort + ')';
+        } else {
+          identityEl.hidden = true;
+        }
+      }
+      if (sourceLink) {
+        sourceLink.hidden = !url;
+        if (url) sourceLink.href = url;
+        else if (typeof sourceLink.removeAttribute === 'function') sourceLink.removeAttribute('href');
       }
     }
-    if (updatedEl) updatedEl.textContent = '更新于 ' + relativeTime(actor.updatedAt);
-    if (sourceLink) {
-      const url = safeHttpUrl(actor.sourceUrl || (biz?.source?.kind === 'issue' ? biz.source.url : null));
-      sourceLink.hidden = !url;
-      if (url) sourceLink.href = url;
-      else if (typeof sourceLink.removeAttribute === 'function') sourceLink.removeAttribute('href');
-    }
+    const nextUpdated = '更新于 ' + relativeTime(actor.updatedAt);
+    if (updatedEl && updatedEl.textContent !== nextUpdated) updatedEl.textContent = nextUpdated;
   } else {
     const { biz, rollup } = target;
-    if (crumbs) {
-      const frag = document.createDocumentFragment();
-      frag.append(
-        node('span', 'project-chip', biz.project?.name || projectName(biz.projectId)),
-        node('span', '', '/'),
-        node('span', '', '业务任务'),
-        node('span', 'meta-code', 'v' + biz.version),
-      );
-      crumbs.replaceChildren(frag);
+    const projLabel = biz.project?.name || projectName(biz.projectId);
+    const url = biz.source?.kind === 'issue' ? safeHttpUrl(biz.source.url) : null;
+    const nextHeaderKey = JSON.stringify([
+      'business',
+      biz.id,
+      biz.title,
+      biz.version,
+      projLabel,
+      rollup.status,
+      rollup.subLabel,
+      url || '',
+      snapshotStale,
+    ]);
+    if (nextHeaderKey !== drawerHeaderKey) {
+      drawerHeaderKey = nextHeaderKey;
+      if (crumbs) {
+        const frag = document.createDocumentFragment();
+        frag.append(
+          node('span', 'project-chip', projLabel),
+          node('span', '', '/'),
+          node('span', '', '业务任务'),
+          node('span', 'meta-code', 'v' + biz.version),
+        );
+        crumbs.replaceChildren(frag);
+      }
+      if (titleEl) titleEl.textContent = biz.title;
+      if (badgeEl) {
+        badgeEl.className = 'status-badge ' + rollup.status;
+        const freshBadge = createStatusBadge(rollup.status, rollup.subLabel, false);
+        badgeEl.replaceChildren(...Array.from(freshBadge.childNodes));
+      }
+      if (idEl) { idEl.hidden = false; idEl.textContent = biz.id; }
+      if (identityEl) { identityEl.hidden = true; }
+      if (sourceLink) {
+        sourceLink.hidden = !url;
+        if (url) sourceLink.href = url;
+        else if (typeof sourceLink.removeAttribute === 'function') sourceLink.removeAttribute('href');
+      }
     }
-    if (titleEl) titleEl.textContent = biz.title;
-    if (badgeEl) {
-      badgeEl.className = 'status-badge ' + rollup.status;
-      const freshBadge = createStatusBadge(rollup.status, rollup.subLabel, false);
-      badgeEl.replaceChildren(...Array.from(freshBadge.childNodes));
-    }
-    if (idEl) { idEl.hidden = false; idEl.textContent = biz.id; }
-    if (identityEl) { identityEl.hidden = true; }
-    if (updatedEl) updatedEl.textContent = '更新于 ' + relativeTime(biz.updatedAt);
-    if (sourceLink) {
-      const url = biz.source?.kind === 'issue' ? safeHttpUrl(biz.source.url) : null;
-      sourceLink.hidden = !url;
-      if (url) sourceLink.href = url;
-      else if (typeof sourceLink.removeAttribute === 'function') sourceLink.removeAttribute('href');
-    }
+    const nextUpdated = '更新于 ' + relativeTime(biz.updatedAt);
+    if (updatedEl && updatedEl.textContent !== nextUpdated) updatedEl.textContent = nextUpdated;
   }
 
   renderGuidanceSlot(target);
@@ -1698,14 +1910,14 @@ function disconnectActor() {
   selectedId = null;
   detail = null;
   entries = [];
+  ++entriesRevision;
   lastSeq = '';
   detailLoading = false;
   needsDetail = false;
   detailRetryDelay = 1000;
   followingBottom = true;
   unreadLiveCount = 0;
-  timelineRenderKey = null;
-  detailRenderRef = null;
+  resetDrawerRenderKeys();
   disclosureState.clear();
   if ($('stream-status')) $('stream-status').textContent = '只读态势检视';
   if (!snapshotStale) showError('');
@@ -1755,6 +1967,7 @@ function mergeEvent(event) {
     entries[index] = next;
   }
   entries = entries.slice(-500);
+  ++entriesRevision;
   renderTimeline(true);
   if ($('last-event')) $('last-event').textContent = '最后事件 ' + formatClock(event.createdAt);
 }
@@ -1775,6 +1988,7 @@ async function loadDetail(id, generation) {
   entries = (detail.history?.kind === 'unavailable'
     ? [...new Map([...entries, ...timeline].map(entry => [entry.id, entry])).values()]
     : timeline).slice(-500);
+  ++entriesRevision;
   timelineRenderKey = null;
   lastSeq = detail.cursor || '';
   if (detail.history?.kind === 'unavailable') {
@@ -1802,9 +2016,9 @@ async function connectActor(id, recovering = false) {
   if (!recovering) {
     detail = null;
     entries = [];
+    ++entriesRevision;
     lastSeq = '';
-    timelineRenderKey = null;
-    detailRenderRef = null;
+    resetDrawerRenderKeys();
     disclosureState.clear();
     needsDetail = false;
     detailRetryDelay = 1000;
@@ -1819,6 +2033,7 @@ async function connectActor(id, recovering = false) {
       events: [],
     };
     entries = [];
+    ++entriesRevision;
     lastSeq = '';
     timelineRenderKey = null;
     disclosureState.clear();
@@ -1875,6 +2090,7 @@ async function connectActor(id, recovering = false) {
       events: [],
     };
     entries = [];
+    ++entriesRevision;
     unreadLiveCount = 0;
     timelineRenderKey = null;
     disclosureState.clear();

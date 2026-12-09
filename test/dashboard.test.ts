@@ -13,11 +13,12 @@ import { createConnection } from 'node:net';
 import { test } from 'node:test';
 import { z } from 'zod';
 import { startDashboard } from '../src/dashboard/server.js';
-import { dashboardHtml, dashboardScript } from '../src/dashboard/page.js';
+import { dashboardCss, dashboardHtml, dashboardScript } from '../src/dashboard/page.js';
 import { deriveActorOperational } from '../src/dashboard/view-model.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { configSchema } from '../src/config.js';
 import { CodexAppServer } from './helpers/codex.js';
+import { MockNodeList } from './helpers/dom-node-list.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import { executionEventSchema } from '../src/execution-events.js';
 import { codexExecutionEvent } from '../src/adapters/codex-events.js';
@@ -72,7 +73,7 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
   assert.doesNotMatch(dashboardHtml + dashboardScript, /btn-scheme|btn-live-sim|btn-stale-sim|btn-push-sample-log/);
 
   class DomElement {
-    childNodes: DomElement[] = [];
+    private _children: DomElement[] = [];
     private _text = '';
     className = '';
     value = '';
@@ -102,18 +103,33 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
       contains: (name: string) => this.className.split(/\s+/).filter(Boolean).includes(name),
     };
     constructor(readonly tagName = '') {}
+    private flatten(children: DomElement[]): DomElement[] {
+      const result: DomElement[] = [];
+      for (const child of children) {
+        if (child.tagName === 'fragment') {
+          result.push(...child._children);
+          child._children = [];
+        } else {
+          result.push(child);
+        }
+      }
+      return result;
+    }
+    get childNodes(): MockNodeList<DomElement> {
+      return new MockNodeList(this._children);
+    }
     get textContent(): string {
-      return this.childNodes.length ? this.childNodes.map(child => child.textContent).join('') : this._text;
+      return this._children.length ? this._children.map(child => child.textContent).join('') : this._text;
     }
     set textContent(value: string) {
       this._text = String(value ?? '');
-      this.childNodes = [];
+      this._children = [];
     }
     get innerText(): string {
-      return this.childNodes.length ? this.childNodes.map(child => child.innerText).join('\n') : this._text;
+      return this._children.length ? this._children.map(child => child.innerText).join('\n') : this._text;
     }
-    append(...children: DomElement[]) { this.childNodes.push(...children); }
-    replaceChildren(...children: DomElement[]) { this._text = ''; this.childNodes = children; }
+    append(...children: DomElement[]) { this._children.push(...this.flatten(children)); }
+    replaceChildren(...children: DomElement[]) { this._text = ''; this._children = this.flatten(children); }
     setAttribute(name: string, value: string) { this.attributes.set(name, value); }
     removeAttribute(name: string) { this.attributes.delete(name); if (name === 'href') this.href = ''; }
     addEventListener(name: string, listener: (event?: unknown) => void) {
@@ -125,7 +141,7 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
       for (const listener of this.listeners.get(name) ?? []) listener(event);
     }
     scrollTo(opts: { top: number }) { this.scrollTop = opts.top; }
-    descendants(): DomElement[] { return this.childNodes.flatMap(child => [child, ...child.descendants()]); }
+    descendants(): DomElement[] { return this._children.flatMap(child => [child, ...child.descendants()]); }
   }
 
   class FakeStream {
@@ -185,7 +201,7 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
       getElementById: getEl,
       createElement: (tag: string) => new DomElement(tag),
       createDocumentFragment: () => new DomElement('fragment'),
-      querySelectorAll: () => [],
+      querySelectorAll: () => new MockNodeList<DomElement>(),
       addEventListener() {},
       activeElement: null,
     },
@@ -233,11 +249,14 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
   assert.match(getEl('output').innerText, /Checks passed for B/);
   assert.doesNotMatch(getEl('output').innerText, /Stale response from A/);
 
-  // Collapsed tool-group preserves manual toggle across SSE arrivals
+  // Collapsed tool-group preserves manual toggle across SSE arrivals and keeps summary label nowrap
+  assert.match(dashboardCss, /\.tool-sum-label\s*\{[^}]*white-space:\s*nowrap;[^}]*flex-shrink:\s*0;/s);
   const toolGroupsBefore = getEl('output').descendants().filter(el => el.classList.contains('tool-group'));
   assert.equal(toolGroupsBefore.length, 1);
   assert.equal(toolGroupsBefore[0]!.open, false);
-  assert.match(toolGroupsBefore[0]!.innerText, /已折叠 2 次工具调用/);
+  const toolSumLabel = toolGroupsBefore[0]!.descendants().find(el => el.classList.contains('tool-sum-label'));
+  assert.ok(toolSumLabel);
+  assert.equal(toolSumLabel.textContent, '已折叠 2 次工具调用');
   toolGroupsBefore[0]!.open = true;
   toolGroupsBefore[0]!.dispatch('toggle');
 
@@ -261,6 +280,15 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
   const toolGroupsAfter = getEl('output').descendants().filter(el => el.classList.contains('tool-group'));
   assert.equal(toolGroupsAfter.length, 1);
   assert.equal(toolGroupsAfter[0]!.open, true);
+
+  // Mid-list upsert updates existing timeline entry rather than skipping render
+  activeStream.emit('execution', { taskId: 'worker-b', threadId: 'thr-b', key: 'live-1', turnId: 'turn-b1', kind: 'agent_message', label: 'Agent', text: 'Streaming line 1 revised', createdAt: 204 });
+  assert.match(getEl('output').innerText, /Streaming line 1 revised/);
+
+  // Idle polling with unchanged snapshot preserves timeline DOM node identity
+  const outputChildrenBeforePoll = Array.from(outputEl.childNodes);
+  await runInContext('refresh()', context);
+  assert.deepEqual(Array.from(outputEl.childNodes), outputChildrenBeforePoll);
 
   getEl('jump-latest-btn').dispatch('click');
   assert.equal(getEl('jump-latest-btn').hidden, true);

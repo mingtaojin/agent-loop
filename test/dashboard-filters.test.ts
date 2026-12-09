@@ -5,9 +5,10 @@ import { businessTaskIdSchema } from '../src/domain.js';
 import type { BusinessTaskCard, BusinessWorkerRow, ProjectDashboard, ProjectTaskCard } from '../src/dashboard/reader.js';
 import { deriveActorOperational, deriveBusinessRollup } from '../src/dashboard/view-model.js';
 import { dashboardScript } from '../src/dashboard/page.js';
+import { MockNodeList } from './helpers/dom-node-list.js';
 
 class Element {
-  childNodes: Element[] = [];
+  private _children: Element[] = [];
   private _text = '';
   id = '';
   className = '';
@@ -33,18 +34,33 @@ class Element {
     contains: (name: string) => this.className.split(/\s+/).filter(Boolean).includes(name),
   };
   constructor(readonly tagName = '') {}
+  private flatten(children: Element[]): Element[] {
+    const result: Element[] = [];
+    for (const child of children) {
+      if (child.tagName === 'fragment') {
+        result.push(...child._children);
+        child._children = [];
+      } else {
+        result.push(child);
+      }
+    }
+    return result;
+  }
+  get childNodes(): MockNodeList<Element> {
+    return new MockNodeList(this._children);
+  }
   get textContent(): string {
-    return this.childNodes.length ? this.childNodes.map(child => child.textContent).join('') : this._text;
+    return this._children.length ? this._children.map(child => child.textContent).join('') : this._text;
   }
   set textContent(value: string) {
     this._text = String(value ?? '');
-    this.childNodes = [];
+    this._children = [];
   }
   get innerText(): string {
-    return this.childNodes.length ? this.childNodes.map(child => child.innerText).join('\n') : this._text;
+    return this._children.length ? this._children.map(child => child.innerText).join('\n') : this._text;
   }
-  append(...children: Element[]) { this.childNodes.push(...children); }
-  replaceChildren(...children: Element[]) { this._text = ''; this.childNodes = children; }
+  append(...children: Element[]) { this._children.push(...this.flatten(children)); }
+  replaceChildren(...children: Element[]) { this._text = ''; this._children = this.flatten(children); }
   setAttribute(name: string, value: string) { this.attributes.set(name, value); }
   removeAttribute(name: string) { this.attributes.delete(name); }
   addEventListener(name: string, listener: (event?: unknown) => void) {
@@ -54,7 +70,7 @@ class Element {
   }
   click() { for (const listener of this.listeners.get('click') ?? []) listener({}); }
   dispatch(name: string) { for (const listener of this.listeners.get(name) ?? []) listener({}); }
-  descendants(): Element[] { return this.childNodes.flatMap(child => [child, ...child.descendants()]); }
+  descendants(): Element[] { return this._children.flatMap(child => [child, ...child.descendants()]); }
 }
 
 function makeTaskCard(input: {
@@ -68,11 +84,14 @@ function makeTaskCard(input: {
   reason?: string | null;
   updatedAt?: number;
   formalCompletion?: 'open' | 'delivered' | 'terminated';
+  nextReminder?: ProjectTaskCard['nextReminder'];
+  workSummary?: ProjectTaskCard['workSummary'];
 }): ProjectTaskCard {
   const executionStatus = input.executionStatus ?? (input.status === 'running' ? 'running' : input.status === 'failed' ? 'failed' : 'idle');
   const formalCompletion = input.formalCompletion ?? 'open';
   const requests = input.requests ?? [];
   const reason = input.reason ?? null;
+  const nextReminder = input.nextReminder ?? null;
   const lifecycle: ProjectTaskCard['lifecycle'] = formalCompletion === 'open'
     ? { kind: 'open' }
     : { kind: 'completed', outcome: formalCompletion, summary: 'Done', deliveryReferences: [], at: 100, operationId: 'op', inboxSequence: 0, pendingInputIds: [] };
@@ -85,6 +104,7 @@ function makeTaskCard(input: {
     requests,
     recovery: { attempts: input.status === 'failed' ? 2 : 0, lastError: input.status === 'failed' ? 'Connection lost' : null },
     chatId: 'oc_' + input.id,
+    nextReminder,
   });
   return {
     id: input.id,
@@ -100,7 +120,7 @@ function makeTaskCard(input: {
     executionStatus,
     reason,
     lifecycle,
-    workSummary: { kind: 'no-record' },
+    workSummary: input.workSummary ?? { kind: 'no-record' },
     threadId: 'thr-' + input.id,
     threadBackend: 'codex',
     turnId: null,
@@ -116,12 +136,18 @@ function makeTaskCard(input: {
     completionHistory: [],
     execution: { backend: 'codex', model: 'gpt-5.4', reasoningEffort: 'high' },
     interruptCards: [],
-    nextReminder: null,
+    nextReminder,
     operational,
   };
 }
 
 function workerRowFromCard(card: ProjectTaskCard): BusinessWorkerRow {
+  const work = card.workSummary;
+  const summary: BusinessWorkerRow['summary'] = work.kind === 'event'
+    ? { kind: work.kind, source: '最近可见事件 · ' + work.event.label, text: work.event.text, at: work.event.createdAt }
+    : work.kind === 'waiting'
+      ? { kind: work.kind, source: '等待或阻塞原因', text: work.text, at: null }
+      : { kind: work.kind, source: '无可用记录', text: '', at: null };
   return {
     id: card.id,
     title: card.title,
@@ -129,7 +155,7 @@ function workerRowFromCard(card: ProjectTaskCard): BusinessWorkerRow {
     status: card.status,
     executionStatus: card.executionStatus,
     formalCompletion: card.lifecycle.kind === 'completed' ? card.lifecycle.outcome : 'open',
-    summary: { kind: 'no-record', source: '无可用记录', text: '', at: null },
+    summary,
     updatedAt: card.updatedAt,
     execution: card.execution,
     operational: card.operational,
@@ -182,15 +208,28 @@ function makeBusiness(
   };
 }
 
-async function browser() {
+async function browser(options?: {
+  extraTasks?: ProjectTaskCard[];
+  extraBusinessTasks?: BusinessTaskCard[];
+}) {
   const elements = new Map<string, Element>();
   const element = (id: string) => {
     let value = elements.get(id);
     if (!value) { value = new Element('div'); value.id = id; elements.set(id, value); }
     return value;
   };
+  // Seed initial <select id="project-filter"> with a realistic text node + default option
+  const initialSelect = element('project-filter');
+  const initialWhitespace = new Element('#text');
+  (initialWhitespace as unknown as { value?: string }).value = undefined;
+  const initialOption = new Element('option');
+  initialOption.value = '';
+  initialOption.textContent = '全部项目';
+  initialSelect.append(initialWhitespace, initialOption);
+
   const requests: string[] = [];
   const streams: string[] = [];
+  let now = 1000;
 
   const orchid = { id: 'proj-orchid', name: 'Orchid' };
   const maple = { id: 'proj-maple', name: 'Maple' };
@@ -203,7 +242,7 @@ async function browser() {
   const wReview = makeTaskCard({ id: 'w-review', projectId: maple.id, role: 'worker', title: 'Review runtime', status: 'idle', updatedAt: 320 });
   const legacyFailed = makeTaskCard({ id: 'legacy-failed', projectId: orchid.id, role: 'worker', title: 'Legacy cleanup job', status: 'failed', executionStatus: 'failed', updatedAt: 480 });
 
-  const tasks = [coordOrchid, coordMaple, wAttn, wRunSib, wRelease, wReview, legacyFailed];
+  const tasks = [coordOrchid, coordMaple, wAttn, wRunSib, wRelease, wReview, legacyFailed, ...(options?.extraTasks ?? [])];
   const projects: ProjectDashboard[] = [
     { id: orchid.id, name: orchid.name, directory: '/orchid', coordinatorTaskId: coordOrchid.id, members: [], tasks: tasks.filter(t => t.projectId === orchid.id) },
     { id: maple.id, name: maple.name, directory: '/maple', coordinatorTaskId: coordMaple.id, members: [], tasks: tasks.filter(t => t.projectId === maple.id) },
@@ -213,6 +252,7 @@ async function browser() {
     makeBusiness('running-biz', 'Release goal', maple, [wRelease, wReview]),
     makeBusiness('empty-biz', 'Plan next goal', orchid, []),
     makeBusiness('done-biz', 'Archived delivery', maple, [], { kind: 'historical', outcome: 'delivered', summary: 'Shipped v1', at: 200, authorTaskId: coordMaple.id }),
+    ...(options?.extraBusinessTasks ?? []),
   ];
 
   const context = createContext({
@@ -220,10 +260,11 @@ async function browser() {
       getElementById: element,
       createElement: (tag: string) => new Element(tag),
       createDocumentFragment: () => new Element('fragment'),
-      querySelectorAll: () => [],
+      querySelectorAll: () => new MockNodeList<Element>(),
       addEventListener() {},
       activeElement: null,
     },
+    Date: class extends Date { static override now() { return now; } },
     window: { addEventListener() {}, removeEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {}, innerWidth: 1440 },
     EventSource: class {
       static readonly OPEN = 1;
@@ -238,7 +279,7 @@ async function browser() {
         return {
           ok: true,
           status: 200,
-          json: async () => ({ tasks, projects, businessTasks, unassociatedWorkers: [legacyFailed], now: 1000, runtime: null, dataDir: '/test' }),
+          json: async () => ({ tasks, projects, businessTasks, unassociatedWorkers: [legacyFailed], now, runtime: null, dataDir: '/test' }),
         };
       }
       const id = decodeURIComponent(url.replace('/api/tasks/', ''));
@@ -263,8 +304,14 @@ async function browser() {
     element,
     requests,
     streams,
+    tasks,
+    businessTasks,
     laneById,
     laneTargets,
+    async refresh(elapsed = 0) {
+      now += elapsed;
+      await runInContext('refresh()', context);
+    },
     setSearch(query: string) {
       element('search').value = query;
       element('search').dispatch('input');
@@ -357,4 +404,196 @@ test('business task overview opens without fetching task detail until a Worker o
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(page.requests.filter(url => url === '/api/tasks/coord-proj-orchid').length, 1);
   assert.equal(page.element('task-id').textContent, 'coord-proj-orchid');
+});
+
+test('idle polling preserves DOM node identity across drawer sub-regions and updates when snapshot data changes', async () => {
+  const page = await browser();
+
+  // Verify <select id="project-filter"> synced cleanly from non-Array NodeList and keeps stable option nodes across polls
+  const projectOptionsBefore = Array.from(page.element('project-filter').childNodes);
+  assert.deepEqual(projectOptionsBefore.map(opt => opt.value), ['', 'proj-orchid', 'proj-maple']);
+  await page.refresh(1000);
+  assert.deepEqual(Array.from(page.element('project-filter').childNodes), projectOptionsBefore);
+
+  // Open business task overview drawer and verify repeated unchanged polls do not rebuild DOM
+  const bizRow = page.laneById('lane-running')!.descendants().find(el => el.dataset.selectBusiness === 'running-biz');
+  assert.ok(bizRow);
+  bizRow.click();
+
+  const overviewNodesBefore = Array.from(page.element('business-overview').childNodes);
+  const bizTabsBefore = Array.from(page.element('drawer-tabs').childNodes);
+  const bizCrumbsBefore = Array.from(page.element('drawer-crumbs').childNodes);
+  const bizBadgeBefore = Array.from(page.element('task-badge').childNodes);
+  assert.ok(overviewNodesBefore.length > 0);
+  assert.ok(bizTabsBefore.length > 0);
+
+  await page.refresh(1000);
+  await page.refresh(15000);
+
+  assert.deepEqual(Array.from(page.element('business-overview').childNodes), overviewNodesBefore);
+  assert.deepEqual(Array.from(page.element('drawer-tabs').childNodes), bizTabsBefore);
+  assert.deepEqual(Array.from(page.element('drawer-crumbs').childNodes), bizCrumbsBefore);
+  assert.deepEqual(Array.from(page.element('task-badge').childNodes), bizBadgeBefore);
+  assert.match(page.element('updated-at').textContent, /秒前/);
+
+  // Open a multi-worker actor and switch to the raw runtime metadata tab (#meta-view)
+  const workerCard = page.element('business-overview').descendants().find(el => el.dataset.selectActor === 'w-release');
+  assert.ok(workerCard);
+  workerCard.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  const metaTab = page.element('drawer-tabs').descendants().find(el => el.dataset.drawerTab === 'meta');
+  assert.ok(metaTab);
+  metaTab.click();
+  assert.equal(page.element('meta-view').hidden, false);
+
+  const metaNodesBefore = Array.from(page.element('meta-view').childNodes);
+  const actorTabsBefore = Array.from(page.element('drawer-tabs').childNodes);
+  const memberNodesBefore = Array.from(page.element('drawer-member-slot').childNodes);
+  const filterNodesBefore = Array.from(page.element('stream-filters').childNodes);
+  const actorCrumbsBefore = Array.from(page.element('drawer-crumbs').childNodes);
+  assert.ok(metaNodesBefore.length > 0);
+  assert.ok(memberNodesBefore.length > 0);
+
+  await page.refresh(1000);
+  await page.refresh(1000);
+
+  assert.deepEqual(Array.from(page.element('meta-view').childNodes), metaNodesBefore);
+  assert.deepEqual(Array.from(page.element('drawer-tabs').childNodes), actorTabsBefore);
+  assert.deepEqual(Array.from(page.element('drawer-member-slot').childNodes), memberNodesBefore);
+  assert.deepEqual(Array.from(page.element('stream-filters').childNodes), filterNodesBefore);
+  assert.deepEqual(Array.from(page.element('drawer-crumbs').childNodes), actorCrumbsBefore);
+
+  // Genuine state change in snapshot refreshes #meta-view and #drawer-member-slot
+  const wRelease = page.tasks.find(t => t.id === 'w-release');
+  assert.ok(wRelease);
+  wRelease.status = 'idle';
+  wRelease.executionStatus = 'completed';
+  wRelease.operational = deriveActorOperational({
+    role: 'worker',
+    status: 'idle',
+    executionStatus: 'completed',
+    formalCompletion: 'open',
+    reason: null,
+    requests: [],
+    recovery: { attempts: 0, lastError: null },
+    chatId: wRelease.chatId,
+  });
+  await page.refresh(1000);
+
+  assert.notDeepEqual(Array.from(page.element('meta-view').childNodes), metaNodesBefore);
+  assert.match(page.element('meta-view').innerText, /completed · 本轮结束/);
+  assert.notDeepEqual(Array.from(page.element('drawer-member-slot').childNodes), memberNodesBefore);
+});
+
+test('idle business rows surface scheduled reminder and Chinese fallbacks while preserving raw lifecycle summary in overview', async () => {
+  const orchid = { id: 'proj-orchid', name: 'Orchid' };
+  const dueAt = new Date(2026, 5, 1, 14, 30, 0).getTime();
+
+  const wReminder = makeTaskCard({
+    id: 'w-reminder',
+    projectId: orchid.id,
+    role: 'worker',
+    title: 'CI watch worker',
+    status: 'idle',
+    updatedAt: 260,
+    nextReminder: { dueAt, text: '复查 PR 门禁结果' },
+  });
+  const wIdleSummary = makeTaskCard({
+    id: 'w-idle-summary',
+    projectId: orchid.id,
+    role: 'worker',
+    title: 'Release prep worker',
+    status: 'idle',
+    updatedAt: 250,
+    workSummary: {
+      kind: 'event',
+      event: {
+        key: 'ev-1',
+        seq: 1,
+        taskId: 'w-idle-summary',
+        threadId: 'thr-w-idle-summary',
+        turnId: null,
+        itemId: null,
+        kind: 'agent_message',
+        type: 'NARRATIVE',
+        label: 'Agent',
+        text: '等待上游依赖发布后继续',
+        createdAt: 250,
+      },
+    },
+  });
+  const wIdleBlank = makeTaskCard({
+    id: 'w-idle-blank',
+    projectId: orchid.id,
+    role: 'worker',
+    title: 'Standby worker',
+    status: 'idle',
+    updatedAt: 240,
+  });
+
+  const reminderBiz = makeBusiness(
+    'reminder-biz',
+    'Scheduled reminder task',
+    orchid,
+    [wReminder],
+    { kind: 'active', summary: 'Registered by coordinator', at: 260, authorTaskId: 'coord-proj-orchid' },
+  );
+  const idleSummaryBiz = makeBusiness(
+    'idle-summary-biz',
+    'Idle summary task',
+    orchid,
+    [wIdleSummary],
+    { kind: 'active', summary: 'Registered by coordinator', at: 250, authorTaskId: 'coord-proj-orchid' },
+  );
+  const idleBlankBiz = makeBusiness(
+    'idle-blank-biz',
+    'Idle standby task',
+    orchid,
+    [wIdleBlank],
+    { kind: 'active', summary: 'Registered by coordinator', at: 240, authorTaskId: 'coord-proj-orchid' },
+  );
+  const rollupReminderOnlyBiz = makeBusiness(
+    'rollup-reminder-biz',
+    'Rollup reminder task',
+    orchid,
+    [],
+    { kind: 'active', summary: 'Registered by coordinator', at: 230, authorTaskId: 'coord-proj-orchid' },
+  );
+  rollupReminderOnlyBiz.rollup = {
+    status: 'idle',
+    subLabel: '定时唤醒 09:45',
+    rank: 2,
+    counts: { attention: 0, failed: 0, running: 0, idle: 1, completed: 0 },
+    note: '',
+  };
+
+  const page = await browser({
+    extraTasks: [wReminder, wIdleSummary, wIdleBlank],
+    extraBusinessTasks: [reminderBiz, idleSummaryBiz, idleBlankBiz, rollupReminderOnlyBiz],
+  });
+
+  const idleRowText = (bizId: string) => {
+    const row = page.laneById('lane-idle')!.descendants().find(el => el.dataset.selectBusiness === bizId);
+    assert.ok(row, 'missing idle row for ' + bizId);
+    const sub = row.descendants().find(el => el.classList.contains('compact-row-sub'));
+    assert.ok(sub, 'missing summary span for ' + bizId);
+    return { row, summary: sub.textContent };
+  };
+
+  const reminderEntry = idleRowText('reminder-biz');
+  assert.equal(reminderEntry.summary, '定时唤醒 14:30 · 复查 PR 门禁结果');
+  assert.doesNotMatch(reminderEntry.summary, /Registered by coordinator/);
+
+  assert.equal(idleRowText('idle-summary-biz').summary, '等待上游依赖发布后继续');
+
+  const blankEntry = idleRowText('idle-blank-biz');
+  assert.equal(blankEntry.summary, '运行等待');
+  assert.doesNotMatch(blankEntry.summary, /Registered by coordinator/);
+
+  assert.equal(idleRowText('rollup-reminder-biz').summary, '定时唤醒 09:45');
+
+  // Opening Business Overview keeps the raw lifecycle summary intact in the metadata card
+  reminderEntry.row.click();
+  assert.match(page.element('business-overview').innerText, /Registered by coordinator/);
 });
