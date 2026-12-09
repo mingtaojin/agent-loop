@@ -1,4 +1,12 @@
 import { LiveExecution, type ExecutionObservation } from './live-execution.js';
+import {
+  deriveActorOperational,
+  deriveBusinessRollup,
+  type ActorOperationalView,
+  type BusinessRollupView,
+  type InterruptCardSummary,
+  type NextReminderSummary,
+} from './view-model.js';
 import { presentTaskSource, type BusinessTask, type ProjectState, type Task, type TaskCompletionLedger } from '../domain.js';
 import type { VisibleExecution } from '../execution-events.js';
 import type { ControlPlaneStore, DiagnosticEntry, Inbox, Outbox } from '../storage/index.js';
@@ -73,6 +81,10 @@ export interface ProjectTaskCard {
   updatedAt: number;
   completion: TaskCompletionLedger['lifecycle'];
   completionHistory: TaskCompletionLedger['completionHistory'];
+  execution: { backend: string; model: string; reasoningEffort: string } | null;
+  interruptCards: InterruptCardSummary[];
+  nextReminder: NextReminderSummary | null;
+  operational: ActorOperationalView;
 }
 
 export interface ProjectDashboard {
@@ -93,6 +105,8 @@ export interface BusinessWorkerRow {
   formalCompletion: 'open' | 'delivered' | 'terminated';
   summary: { kind: DashboardWorkSummary['kind']; source: string; text: string; at: number | null };
   updatedAt: number;
+  execution: { backend: string; model: string; reasoningEffort: string } | null;
+  operational: ActorOperationalView;
 }
 
 export interface BusinessTaskCard {
@@ -110,6 +124,8 @@ export interface BusinessTaskCard {
     executionStatus: Record<Task['executionStatus'], number>;
     formalCompletion: Record<BusinessWorkerRow['formalCompletion'], number>;
   };
+  rollup: BusinessRollupView;
+  updatedAt: number;
 }
 
 export interface DashboardOverview {
@@ -130,6 +146,7 @@ function businessWorker(task: ProjectTaskCard): BusinessWorkerRow {
   return {
     id: task.id, title: compactText(task.title), role: 'worker', status: task.status, executionStatus: task.executionStatus,
     formalCompletion: task.lifecycle.kind === 'completed' ? task.lifecycle.outcome : 'open', summary, updatedAt: task.updatedAt,
+    execution: task.execution, operational: task.operational,
   };
 }
 
@@ -173,6 +190,7 @@ interface DashboardContext {
   tasks: Task[];
   states: Map<string, ProjectState>;
   ownership: Map<string, DashboardOwnership>;
+  coordinatorChatIds: Map<string, string | null>;
 }
 
 export class ProjectDashboardReader {
@@ -181,6 +199,7 @@ export class ProjectDashboardReader {
   private context(tasks: Task[]): DashboardContext {
     const states = new Map<string, ProjectState>();
     const ownership = new Map<string, DashboardOwnership>();
+    const byId = new Map(tasks.map(task => [task.id, task]));
     for (const task of tasks) {
       const member = this.store.actors.membership(task.id);
       if (!member) continue;
@@ -190,12 +209,19 @@ export class ProjectDashboardReader {
         if (state) states.set(member.projectId, state);
       }
     }
-    return { tasks, states, ownership };
+    const coordinatorChatIds = new Map<string, string | null>();
+    for (const [projectId, state] of states) {
+      const coordinator = byId.get(state.coordinatorTaskId) ?? this.store.actors.findTask(state.coordinatorTaskId);
+      coordinatorChatIds.set(projectId, coordinator?.chatId ?? null);
+    }
+    return { tasks, states, ownership, coordinatorChatIds };
   }
 
   private card(task: Task, context: DashboardContext, issueId: string | null = null): ProjectTaskCard {
     const ownership = context.ownership.get(task.id);
-    const state = ownership ? context.states.get(ownership.projectId) : null;
+    const projectId = ownership?.projectId ?? null;
+    const role = ownership?.role ?? null;
+    const state = projectId ? context.states.get(projectId) : null;
     const issue = issueId ? state?.issues.find(item => item.id === issueId) ?? null : null;
     const latestActivity = this.execution.latestPublished(task.id, task.threadId, this.store);
     const visibleActivity = latestActivity ? dashboardEvent(latestActivity) : null;
@@ -205,18 +231,53 @@ export class ProjectDashboardReader {
       : waitingReason ? { kind: 'waiting', text: waitingReason, createdAt: null } : { kind: 'no-record' };
     const source = presentTaskSource(task.source, 200);
     const completion = this.store.actors.readCompletion(task.id);
+    const profile = task.workerExecution?.profile ?? null;
+    const execution = profile ? { backend: profile.backend, model: profile.model, reasoningEffort: profile.reasoningEffort } : null;
+    const interruptCards: InterruptCardSummary[] = this.store.outbox.openInterruptCardsForActor(task.id).map(card => ({
+      id: card.id,
+      requestId: card.requestId,
+      chatId: card.chatId,
+      cardId: card.cardId,
+      status: card.status,
+      expiresAt: card.expiresAt,
+    }));
+    const scheduledReminder = projectId
+      ? this.store.mailbox.reminders({ projectId, taskId: task.id, offset: 0, limit: 20 }).reminders.find(item => item.status === 'scheduled') ?? null
+      : null;
+    const nextReminder: NextReminderSummary | null = scheduledReminder
+      ? { dueAt: scheduledReminder.dueAt, text: boundedDashboardText(scheduledReminder.text) }
+      : null;
+    const reason = task.reason ? boundedDashboardText(task.reason) : null;
+    const requests = task.requests.map(request => ({ kind: request.kind, prompt: boundedDashboardText(request.prompt) }));
+    const sourceUrl = issue?.url ?? source.url;
+    const formalCompletion = completion.lifecycle.kind === 'completed' ? completion.lifecycle.outcome : 'open';
+    const operational = deriveActorOperational({
+      role,
+      status: task.status,
+      executionStatus: task.executionStatus,
+      formalCompletion,
+      reason,
+      requests,
+      recovery: task.recovery,
+      chatId: task.chatId,
+      coordinatorChatId: projectId ? (context.coordinatorChatIds.get(projectId) ?? null) : null,
+      sourceUrl,
+      interruptCards,
+      nextReminder,
+    });
     return {
       completion: completion.lifecycle,
       completionHistory: completion.completionHistory,
-      id: task.id, projectId: ownership?.projectId ?? null, role: ownership?.role ?? null,
+      id: task.id, projectId, role,
       title: source.title, sourceLabel: issue ? 'GitHub' : source.label, sourceKind: task.source.kind,
-      sourceUrl: issue?.url ?? source.url, repository: issue?.repository ?? null, issueId,
+      sourceUrl, repository: issue?.repository ?? null, issueId,
       status: task.status, executionStatus: task.executionStatus, currentTurn: task.turnId,
-      reason: task.reason ? boundedDashboardText(task.reason) : null, lifecycle: completion.lifecycle, workSummary,
+      reason, lifecycle: completion.lifecycle, workSummary,
       threadId: task.threadId, threadBackend: task.threadBackend ?? null, turnId: task.turnId, chatId: task.chatId,
       latestActivity: visibleActivity, waitingReason,
-      requests: task.requests.map(request => ({ kind: request.kind, prompt: boundedDashboardText(request.prompt) })),
+      requests,
       recovery: task.recovery, createdAt: task.createdAt, updatedAt: task.updatedAt,
+      execution, interruptCards, nextReminder, operational,
     };
   }
 
@@ -244,11 +305,13 @@ export class ProjectDashboardReader {
         formalCompletion: { open: 0, delivered: 0, terminated: 0 },
       };
       for (const worker of workers) { counts.taskStatus[worker.status]++; counts.executionStatus[worker.executionStatus]++; counts.formalCompletion[worker.formalCompletion]++; }
+      const rollup = deriveBusinessRollup(business.lifecycle, workers.map(worker => worker.operational));
+      const updatedAt = Math.max(business.updatedAt, ...workers.map(worker => worker.updatedAt));
       return {
         id: business.id, projectId: project.id, title: business.title, source: business.source,
         lifecycle: business.lifecycle, version: business.version,
         owner: { taskId: project.coordinatorTaskId, title: byTask.get(project.coordinatorTaskId)?.title ?? project.coordinatorTaskId },
-        project: { id: project.id, name: project.name, directory: project.directory }, workers, counts,
+        project: { id: project.id, name: project.name, directory: project.directory }, workers, counts, rollup, updatedAt,
       };
     }));
     const assigned = new Set(businessTasks.flatMap(task => task.workers.map(worker => worker.id)));

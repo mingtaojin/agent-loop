@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { createContext, runInContext } from 'node:vm';
 import { businessTaskIdSchema } from '../src/domain.js';
 import type { BusinessTaskCard, BusinessWorkerRow } from '../src/dashboard/reader.js';
+import { deriveActorOperational, deriveBusinessRollup } from '../src/dashboard/view-model.js';
 import { dashboardScript } from '../src/dashboard/page.js';
 
 class Element {
@@ -23,18 +24,24 @@ class Element {
 }
 
 function worker(id: string, title: string, status: BusinessWorkerRow['status']): BusinessWorkerRow {
-  return { id, title, status, role: 'worker', executionStatus: status === 'running' ? 'running' : 'idle',
-    formalCompletion: 'open', summary: { kind: 'no-record', source: '无可用记录', text: '', at: null }, updatedAt: 0 };
+  const executionStatus = status === 'running' ? 'running' : 'idle';
+  return { id, title, status, role: 'worker', executionStatus,
+    formalCompletion: 'open', summary: { kind: 'no-record', source: '无可用记录', text: '', at: null }, updatedAt: 0,
+    execution: null,
+    operational: deriveActorOperational({ role: 'worker', status, executionStatus, formalCompletion: 'open', reason: null, requests: [], recovery: { attempts: 0, lastError: null }, chatId: null }) };
 }
 
 function business(id: string, title: string, projectName: string, workers: BusinessWorkerRow[]): BusinessTaskCard {
+  const lifecycle = { kind: 'active' as const, summary: title, at: 0, authorTaskId: 'coordinator' };
   return { id: businessTaskIdSchema.parse(id), title, projectId: id + '-project', version: 1,
     source: { kind: 'coordinator-goal', coordinatorTaskId: 'coordinator', version: 1, key: id, text: title, createdAt: 0 },
-    lifecycle: { kind: 'active', summary: title, at: 0, authorTaskId: 'coordinator' },
+    lifecycle,
     owner: { taskId: 'coordinator', title: 'Coordinator' }, project: { id: id + '-project', name: projectName, directory: '/test' }, workers,
     counts: { taskStatus: { pending: 0, running: workers.filter(value => value.status === 'running').length, idle: workers.filter(value => value.status === 'idle').length, paused: 0, failed: 0 },
       executionStatus: { unbound: 0, idle: workers.filter(value => value.executionStatus === 'idle').length, running: workers.filter(value => value.executionStatus === 'running').length, completed: 0, interrupted: 0, failed: 0, unknown: 0 },
-      formalCompletion: { open: workers.length, delivered: 0, terminated: 0 } } };
+      formalCompletion: { open: workers.length, delivered: 0, terminated: 0 } },
+    rollup: deriveBusinessRollup(lifecycle, workers.map(value => value.operational)),
+    updatedAt: 0 };
 }
 
 async function browser() {
