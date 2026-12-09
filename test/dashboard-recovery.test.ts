@@ -5,19 +5,43 @@ import { dashboardScript } from '../src/dashboard/page.js';
 
 class Element {
   childNodes: Element[] = [];
-  textContent = '';
+  private _text = '';
   className = '';
   value = '';
   hidden = false;
   checked = false;
-  dataset = {};
-  classList = { toggle() {}, add() {} };
+  open = false;
+  style: Record<string, string> = {};
+  dataset: Record<string, string> = {};
+  classList = {
+    toggle: (name: string, force?: boolean) => {
+      const s = new Set(this.className.split(/\s+/).filter(Boolean));
+      const next = force !== undefined ? force : !s.has(name);
+      if (next) s.add(name); else s.delete(name);
+      this.className = [...s].join(' ');
+    },
+    add: (name: string) => {
+      const s = new Set(this.className.split(/\s+/).filter(Boolean));
+      s.add(name);
+      this.className = [...s].join(' ');
+    },
+  };
+  get textContent(): string {
+    return this.childNodes.length ? this.childNodes.map(child => child.textContent).join('') : this._text;
+  }
+  set textContent(value: string) {
+    this._text = String(value ?? '');
+    this.childNodes = [];
+  }
   append(...children: Element[]) { this.childNodes.push(...children); }
-  replaceChildren(...children: Element[]) { this.childNodes = children; }
+  replaceChildren(...children: Element[]) { this._text = ''; this.childNodes = children; }
   addEventListener() {}
+  setAttribute() {}
   removeAttribute() {}
   scrollIntoView() {}
-  get innerText(): string { return [this.textContent, ...this.childNodes.map(child => child.innerText)].join('\n'); }
+  get innerText(): string {
+    return this.childNodes.length ? this.childNodes.map(child => child.innerText).join('\n') : this._text;
+  }
 }
 
 async function browser(options: { threadId: string | null; unavailable?: boolean; beforeDetail?: () => Promise<void>; runtime?: { pid: number; lastSeenAt: number; intervalMs: number; status: 'running' | 'stopped' } }) {
@@ -112,7 +136,7 @@ test('reset retains business messages and shows recovery through snapshot pollin
   await page.refresh(500);
   assert.match(page.element('history').innerText, /Business input/);
   assert.match(page.element('history').innerText, /Business output/);
-  assert.match(page.element('task-summary').innerText, /Business report/);
+  assert.match(page.element('drawer-guidance-slot').innerText, /业务消息与诊断仍可查阅/);
   assert.equal(page.element('event-count').textContent, '0 条事件');
   assert.doesNotMatch(page.element('output').innerText, /Recovered answer/);
   assert.equal(page.element('page-error').hidden, false);
@@ -153,7 +177,7 @@ test('Thread rebind during reset recovery retains business facts while the new d
   try {
     assert.match(page.element('history').innerText, /Business input/);
     assert.match(page.element('history').innerText, /Business output/);
-    assert.match(page.element('task-summary').innerText, /Business report/);
+    assert.match(page.element('drawer-guidance-slot').innerText, /业务消息与诊断仍可查阅/);
     assert.equal(page.element('event-count').textContent, '0 条事件');
     assert.doesNotMatch(page.element('output').innerText, /Recovered answer/);
     assert.equal(page.element('page-error').hidden, false);
