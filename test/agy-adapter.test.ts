@@ -62,6 +62,16 @@ interface FakeAcpHooks {
   silentIgnoreThoughtSet?: boolean;
   resetOnAttach?: boolean;
   onPrompt?: (control: ActivePromptControl, session: FakeSession, harness: FakeAcpHarness) => void | Promise<void>;
+  onAttach?: (
+    method: 'session/load' | 'session/resume',
+    sessionId: string,
+    session: FakeSession,
+  ) => void | Promise<void>;
+  onClose?: (
+    sessionId: string,
+    session: FakeSession | undefined,
+    controls: { reply: (result: unknown) => void; fail: (code: number, message: string) => void },
+  ) => void | Promise<void>;
   onClientResponse?: (
     response: { id: string | number; result: unknown },
     harness: FakeAcpHarness,
@@ -253,6 +263,10 @@ class FakeAcpHarness {
           session.currentMode = this.hooks.initialMode ?? 'default';
         }
 
+        if (this.hooks.onAttach) {
+          await this.hooks.onAttach(method, sessionId, session);
+        }
+
         if (method === 'session/load') {
           for (const update of session.historyUpdates) {
             handlers.message(JSON.stringify({
@@ -305,6 +319,10 @@ class FakeAcpHarness {
       case 'session/close': {
         const sessionId = String(params.sessionId ?? '');
         const session = this.sessions.get(sessionId);
+        if (this.hooks.onClose) {
+          await this.hooks.onClose(sessionId, session, { reply, fail });
+          return;
+        }
         if (session) session.closed = true;
         reply({});
         return;
@@ -1398,4 +1416,176 @@ test('fresh AgyAppServer after restart passes project cwd to session/load instea
   const loadCall = harness.calls.findLast(call => call.method === 'session/load');
   assert.equal(loadCall?.params?.cwd, projectDir);
   assert.equal(harness.sessions.get(sessionId)?.cwd, projectDir);
+});
+
+test('releaseThread closes session, revokes MCP token, drops local state, retries on transient close error, and handles -32002 cleanly', async t => {
+  let closeAttempts = 0;
+  let closeMode: 'ok' | 'transient-once' | 'not-found' = 'ok';
+  const harness = new FakeAcpHarness({
+    onClose: (_sessionId, session, { reply, fail }) => {
+      closeAttempts += 1;
+      if (closeMode === 'transient-once' && closeAttempts === 1) {
+        fail(-32603, 'Temporary session close failure');
+        return;
+      }
+      if (closeMode === 'not-found') {
+        fail(-32002, 'Session not found');
+        return;
+      }
+      if (session) session.closed = true;
+      reply({});
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness);
+
+  const s1 = await server.createThread({
+    taskId: 'task-rel-1',
+    role: 'worker',
+    cwd: anchorCwd,
+    instructions: 'Release contract',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'low',
+  });
+  const s1Mcp = harness.sessions.get(s1)!.mcpServers[0]!;
+  assert.equal(await server.executionUse(s1), 'idle');
+  assert.equal(
+    (await postMcp(s1Mcp.url, { jsonrpc: '2.0', id: 1, method: 'tools/list' }, { Authorization: s1Mcp.headers[0]!.value })).status,
+    200,
+  );
+
+  await server.releaseThread(s1);
+  assert.equal(harness.sessions.get(s1)?.closed, true);
+  assert.equal(await server.executionUse(s1), 'unknown');
+  assert.equal(
+    (await postMcp(s1Mcp.url, { jsonrpc: '2.0', id: 2, method: 'tools/list' }, { Authorization: s1Mcp.headers[0]!.value })).status,
+    403,
+  );
+
+  closeAttempts = 0;
+  closeMode = 'transient-once';
+  const s2 = await server.createThread({
+    taskId: 'task-rel-2',
+    role: 'worker',
+    cwd: anchorCwd,
+    instructions: 'Retry close contract',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'low',
+  });
+  const s2Mcp = harness.sessions.get(s2)!.mcpServers[0]!;
+  const connectionsBefore = harness.connections;
+
+  await assert.rejects(server.releaseThread(s2), /Temporary session close failure/);
+  assert.equal(harness.connections, connectionsBefore, 'transient close RPC error must keep transport healthy');
+  assert.equal(await server.executionUse(s2), 'idle', 'session entry must be retained for retry');
+  assert.equal(
+    (await postMcp(s2Mcp.url, { jsonrpc: '2.0', id: 3, method: 'tools/list' }, { Authorization: s2Mcp.headers[0]!.value })).status,
+    200,
+  );
+
+  await server.releaseThread(s2);
+  assert.equal(closeAttempts, 2);
+  assert.equal(harness.sessions.get(s2)?.closed, true);
+  assert.equal(await server.executionUse(s2), 'unknown');
+  assert.equal(
+    (await postMcp(s2Mcp.url, { jsonrpc: '2.0', id: 4, method: 'tools/list' }, { Authorization: s2Mcp.headers[0]!.value })).status,
+    403,
+  );
+
+  closeMode = 'not-found';
+  const s3 = await server.createThread({
+    taskId: 'task-rel-3',
+    role: 'worker',
+    cwd: anchorCwd,
+    instructions: 'Already closed contract',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'low',
+  });
+  const s3Mcp = harness.sessions.get(s3)!.mcpServers[0]!;
+  await server.releaseThread(s3);
+  assert.equal(await server.executionUse(s3), 'unknown');
+  assert.equal(
+    (await postMcp(s3Mcp.url, { jsonrpc: '2.0', id: 5, method: 'tools/list' }, { Authorization: s3Mcp.headers[0]!.value })).status,
+    403,
+  );
+});
+
+test('releaseThread waits for pending session/load before closing and reloads cleanly via session/load and session/resume with fresh MCP tokens', async t => {
+  let loadStarted = false;
+  let releaseLoadGate: (() => void) | null = null;
+  let blockNextLoad = false;
+
+  const harness = new FakeAcpHarness({
+    onAttach: async method => {
+      if (method === 'session/load' && blockNextLoad) {
+        blockNextLoad = false;
+        loadStarted = true;
+        await new Promise<void>(resolve => { releaseLoadGate = resolve; });
+      }
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness);
+
+  const sessionId = await server.createThread({
+    taskId: 'task-rel-load',
+    role: 'worker',
+    cwd: anchorCwd,
+    instructions: 'Reload contract',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'high',
+  });
+  const initialMcp = harness.sessions.get(sessionId)!.mcpServers[0]!;
+  await server.releaseThread(sessionId);
+  assert.equal(await server.executionUse(sessionId), 'unknown');
+
+  blockNextLoad = true;
+  const inspectPromise = server.inspect(sessionId, 'Reload contract', 'gemini-4-neon', 'high', 'task-rel-load', 'worker', anchorCwd);
+  await waitFor(() => loadStarted);
+
+  const closesBeforeRelease = harness.calls.filter(call => call.method === 'session/close').length;
+  const releasePromise = server.releaseThread(sessionId);
+  await delay(10);
+  assert.equal(harness.calls.filter(call => call.method === 'session/close').length, closesBeforeRelease, 'must wait for pending load to settle');
+
+  releaseLoadGate!();
+  await Promise.all([inspectPromise, releasePromise]);
+
+  const duringLoadMcp = harness.sessions.get(sessionId)!.mcpServers[0]!;
+  assert.notEqual(duringLoadMcp.url, initialMcp.url);
+  assert.equal(harness.calls.filter(call => call.method === 'session/close').length, closesBeforeRelease + 1);
+  assert.equal(harness.sessions.get(sessionId)?.closed, true);
+  assert.equal(await server.executionUse(sessionId), 'unknown');
+  assert.equal(
+    (await postMcp(duringLoadMcp.url, { jsonrpc: '2.0', id: 1, method: 'tools/list' }, { Authorization: duringLoadMcp.headers[0]!.value })).status,
+    403,
+    'MCP token issued by the in-flight load must be revoked once released',
+  );
+
+  const callsBeforeInspectReload = harness.calls.length;
+  await server.inspect(sessionId, 'Reload contract', 'gemini-4-neon', 'high', 'task-rel-load', 'worker', anchorCwd);
+  assert.ok(harness.calls.slice(callsBeforeInspectReload).some(call => call.method === 'session/load'));
+  const reloadedMcp = harness.sessions.get(sessionId)!.mcpServers[0]!;
+  assert.notEqual(reloadedMcp.url, duringLoadMcp.url);
+  assert.equal(
+    (await postMcp(reloadedMcp.url, { jsonrpc: '2.0', id: 2, method: 'tools/list' }, { Authorization: reloadedMcp.headers[0]!.value })).status,
+    200,
+  );
+  assert.equal(await server.executionUse(sessionId), 'idle');
+
+  await server.releaseThread(sessionId);
+  const callsBeforeResumeReload = harness.calls.length;
+  const events: ExecutionEvent[] = [];
+  server.setEventHandler(event => events.push(event));
+  await server.startTurn({
+    threadId: sessionId,
+    deliveryId: 'after-release-resume',
+    input: [{ kind: 'text', text: 'Continue after release' }],
+  });
+  await waitFor(() => events.some(event => event.threadId === sessionId && event.kind === 'turn_end'));
+  assert.ok(harness.calls.slice(callsBeforeResumeReload).some(call => call.method === 'session/resume'));
+  const resumedMcp = harness.sessions.get(sessionId)!.mcpServers[0]!;
+  assert.notEqual(resumedMcp.url, reloadedMcp.url);
+  assert.equal(
+    (await postMcp(resumedMcp.url, { jsonrpc: '2.0', id: 3, method: 'tools/list' }, { Authorization: resumedMcp.headers[0]!.value })).status,
+    200,
+  );
 });
