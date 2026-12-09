@@ -6,17 +6,19 @@ import { once } from 'node:events';
 import { mkdtemp, mkdir, rm, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { Script } from 'node:vm';
+import { Script, createContext, runInContext } from 'node:vm';
 import { networkInterfaces } from 'node:os';
 import { request } from 'node:http';
 import { createConnection } from 'node:net';
 import { test } from 'node:test';
 import { z } from 'zod';
 import { startDashboard } from '../src/dashboard/server.js';
-import { dashboardScript } from '../src/dashboard/page.js';
+import { dashboardCss, dashboardHtml, dashboardScript } from '../src/dashboard/page.js';
+import { deriveActorOperational } from '../src/dashboard/view-model.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { configSchema } from '../src/config.js';
 import { CodexAppServer } from './helpers/codex.js';
+import { MockNodeList } from './helpers/dom-node-list.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import { executionEventSchema } from '../src/execution-events.js';
 import { codexExecutionEvent } from '../src/adapters/codex-events.js';
@@ -65,12 +67,240 @@ test('dashboard serves a read-only local page before the runtime database exists
   assert.doesNotThrow(() => new Script(dashboardScript));
 });
 
-test('Dashboard v1 UI guards stale Worker switches and preserves collapsed stages', () => {
-  assert.match(dashboardScript, /selectionGeneration = 0/);
-  assert.match(dashboardScript, /generation !== selectionGeneration \|\| selectedId !== id/);
-  assert.match(dashboardScript, /stageDisclosure\.get\(group\.key\) \?\? true/);
-  assert.match(dashboardScript, /stageDisclosure\.set\(group\.key, stage\.open\)/);
-  assert.doesNotMatch(dashboardScript, /stage\.open = true;/);
+test('Scheme B UI ships read-only production markup, guards stale switches, preserves collapsed tool groups, and manages live-tail auto-follow', async () => {
+  assert.doesNotMatch(dashboardScript, /innerHTML|outerHTML|insertAdjacentHTML/);
+  assert.doesNotMatch(dashboardHtml, /\bstyle\s*=/);
+  assert.doesNotMatch(dashboardHtml + dashboardScript, /btn-scheme|btn-live-sim|btn-stale-sim|btn-push-sample-log/);
+
+  class DomElement {
+    private _children: DomElement[] = [];
+    private _text = '';
+    className = '';
+    value = '';
+    hidden = false;
+    open = false;
+    type = '';
+    href = '';
+    target = '';
+    rel = '';
+    title = '';
+    scrollTop = 0;
+    scrollHeight = 600;
+    clientHeight = 200;
+    style: Record<string, string> = {};
+    dataset: Record<string, string> = {};
+    attributes = new Map<string, string>();
+    listeners = new Map<string, ((event?: unknown) => void)[]>();
+    classList = {
+      add: (name: string) => { const s = new Set(this.className.split(/\s+/).filter(Boolean)); s.add(name); this.className = [...s].join(' '); },
+      remove: (name: string) => { const s = new Set(this.className.split(/\s+/).filter(Boolean)); s.delete(name); this.className = [...s].join(' '); },
+      toggle: (name: string, force?: boolean) => {
+        const s = new Set(this.className.split(/\s+/).filter(Boolean));
+        const next = force !== undefined ? force : !s.has(name);
+        if (next) s.add(name); else s.delete(name);
+        this.className = [...s].join(' ');
+      },
+      contains: (name: string) => this.className.split(/\s+/).filter(Boolean).includes(name),
+    };
+    constructor(readonly tagName = '') {}
+    private flatten(children: DomElement[]): DomElement[] {
+      const result: DomElement[] = [];
+      for (const child of children) {
+        if (child.tagName === 'fragment') {
+          result.push(...child._children);
+          child._children = [];
+        } else {
+          result.push(child);
+        }
+      }
+      return result;
+    }
+    get childNodes(): MockNodeList<DomElement> {
+      return new MockNodeList(this._children);
+    }
+    get textContent(): string {
+      return this._children.length ? this._children.map(child => child.textContent).join('') : this._text;
+    }
+    set textContent(value: string) {
+      this._text = String(value ?? '');
+      this._children = [];
+    }
+    get innerText(): string {
+      return this._children.length ? this._children.map(child => child.innerText).join('\n') : this._text;
+    }
+    append(...children: DomElement[]) { this._children.push(...this.flatten(children)); }
+    replaceChildren(...children: DomElement[]) { this._text = ''; this._children = this.flatten(children); }
+    setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+    removeAttribute(name: string) { this.attributes.delete(name); if (name === 'href') this.href = ''; }
+    addEventListener(name: string, listener: (event?: unknown) => void) {
+      const list = this.listeners.get(name) ?? [];
+      list.push(listener);
+      this.listeners.set(name, list);
+    }
+    dispatch(name: string, event?: unknown) {
+      for (const listener of this.listeners.get(name) ?? []) listener(event);
+    }
+    scrollTo(opts: { top: number }) { this.scrollTop = opts.top; }
+    descendants(): DomElement[] { return this._children.flatMap(child => [child, ...child.descendants()]); }
+  }
+
+  class FakeStream {
+    static readonly OPEN = 1;
+    static readonly CLOSED = 2;
+    readyState = 0;
+    closed = false;
+    onopen = () => {};
+    onerror = () => {};
+    listeners = new Map<string, (message: { data: string }) => void>();
+    constructor(readonly url: string) { streams.push(this); }
+    close() { this.closed = true; this.readyState = FakeStream.CLOSED; }
+    open() { this.readyState = FakeStream.OPEN; this.onopen(); }
+    addEventListener(name: string, listener: (message: { data: string }) => void) { this.listeners.set(name, listener); }
+    emit(name: string, value: unknown) { this.listeners.get(name)?.({ data: JSON.stringify(value) }); }
+  }
+
+  const streams: FakeStream[] = [];
+  const elements = new Map<string, DomElement>();
+  const getEl = (id: string) => {
+    let el = elements.get(id);
+    if (!el) { el = new DomElement('div'); elements.set(id, el); }
+    return el;
+  };
+
+  const attentionOp = deriveActorOperational({
+    role: 'worker',
+    status: 'paused',
+    executionStatus: 'interrupted',
+    formalCompletion: 'open',
+    reason: null,
+    requests: [{ kind: 'approval', prompt: 'Approve DDL staging migration' }],
+    recovery: { attempts: 0, lastError: null },
+    chatId: 'oc_task_a',
+    sourceUrl: 'https://github.com/org/repo/issues/42',
+    interruptCards: [{ id: 'native:a', requestId: 'req-1', chatId: 'oc_task_a', cardId: 'IC-8821', status: 'pending', expiresAt: 1_900_000_000_000 }],
+  });
+  const runningOp = deriveActorOperational({
+    role: 'worker',
+    status: 'running',
+    executionStatus: 'running',
+    formalCompletion: 'open',
+    reason: null,
+    requests: [],
+    recovery: { attempts: 0, lastError: null },
+    chatId: 'oc_task_b',
+  });
+
+  const taskA = { id: 'worker-a', projectId: 'proj', role: 'worker', title: 'Worker A', status: 'paused', executionStatus: 'interrupted', threadId: 'thr-a', updatedAt: 100, operational: attentionOp, execution: { backend: 'codex', model: 'gpt-5.4', reasoningEffort: 'high' } };
+  const taskB = { id: 'worker-b', projectId: 'proj', role: 'worker', title: 'Worker B', status: 'running', executionStatus: 'running', threadId: 'thr-b', updatedAt: 200, operational: runningOp, execution: { backend: 'agy', model: 'gemini-4-neon', reasoningEffort: 'high' } };
+
+  let releaseA!: () => void;
+  const gateA = new Promise<void>(resolve => { releaseA = resolve; });
+
+  const context = createContext({
+    document: {
+      getElementById: getEl,
+      createElement: (tag: string) => new DomElement(tag),
+      createDocumentFragment: () => new DomElement('fragment'),
+      querySelectorAll: () => new MockNodeList<DomElement>(),
+      addEventListener() {},
+      activeElement: null,
+    },
+    window: { addEventListener() {}, removeEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {}, innerWidth: 1440 },
+    EventSource: FakeStream,
+    fetch: async (url: string) => {
+      if (url === '/api/snapshot') {
+        return { ok: true, status: 200, json: async () => ({ tasks: [taskA, taskB], projects: [{ id: 'proj', name: 'App', directory: '/app', coordinatorTaskId: 'coord', members: [], tasks: [taskA, taskB] }], businessTasks: [], unassociatedWorkers: [taskA, taskB], now: 500, runtime: null, dataDir: '/data' }) };
+      }
+      if (url === '/api/tasks/worker-a') {
+        await gateA;
+        return { ok: true, status: 200, json: async () => ({ task: taskA, threadId: 'thr-a', cursor: 'ep:1', history: { kind: 'available' }, timeline: [{ id: 'ev-a', seq: 1, taskId: 'worker-a', threadId: 'thr-a', turnId: 'turn-a', type: 'NARRATIVE', label: 'Agent', text: 'Stale response from A', createdAt: 100 }], inputs: [], outputs: [], diagnostics: [] }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          task: taskB,
+          threadId: 'thr-b',
+          cursor: 'ep:2',
+          history: { kind: 'available' },
+          timeline: [
+            { id: 'ev-b1', seq: 1, taskId: 'worker-b', threadId: 'thr-b', turnId: 'turn-b1', type: 'TOOL_CALL', label: '命令 · completed', text: '$ npm test', createdAt: 201 },
+            { id: 'ev-b2', seq: 2, taskId: 'worker-b', threadId: 'thr-b', turnId: 'turn-b1', type: 'TOOL_CALL', label: '命令 · completed', text: '$ npm run check', createdAt: 202 },
+            { id: 'ev-b3', seq: 3, taskId: 'worker-b', threadId: 'thr-b', turnId: 'turn-b1', type: 'NARRATIVE', label: 'AI 叙述', text: 'Checks passed for B', createdAt: 203 },
+          ],
+          inputs: [],
+          outputs: [],
+          diagnostics: [],
+        }),
+      };
+    },
+  });
+
+  runInContext(dashboardScript, context);
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  const firstSelect = runInContext('selectTask("worker-a")', context);
+  await runInContext('selectTask("worker-b")', context);
+  releaseA();
+  await firstSelect;
+
+  assert.equal(getEl('task-id').textContent, 'worker-b');
+  assert.match(getEl('output').innerText, /Checks passed for B/);
+  assert.doesNotMatch(getEl('output').innerText, /Stale response from A/);
+
+  assert.match(dashboardCss, /\.tool-sum-label\s*\{[^}]*white-space:\s*nowrap;[^}]*flex-shrink:\s*0;/s);
+  const toolGroupsBefore = getEl('output').descendants().filter(el => el.classList.contains('tool-group'));
+  assert.equal(toolGroupsBefore.length, 1);
+  assert.equal(toolGroupsBefore[0]!.open, false);
+  const toolSumLabel = toolGroupsBefore[0]!.descendants().find(el => el.classList.contains('tool-sum-label'));
+  assert.ok(toolSumLabel);
+  assert.equal(toolSumLabel.textContent, '已折叠 2 次工具调用');
+  toolGroupsBefore[0]!.open = true;
+  toolGroupsBefore[0]!.dispatch('toggle');
+
+  const activeStream = streams.at(-1)!;
+  activeStream.open();
+
+  const outputEl = getEl('output');
+  outputEl.scrollHeight = 800;
+  outputEl.clientHeight = 200;
+  outputEl.scrollTop = 100;
+  outputEl.dispatch('scroll');
+  assert.equal(getEl('jump-latest-btn').hidden, false);
+  assert.match(getEl('follow-pill').textContent, /已暂停跟底/);
+
+  activeStream.emit('execution', { taskId: 'worker-b', threadId: 'thr-b', key: 'live-1', turnId: 'turn-b1', kind: 'agent_message', label: 'Agent', text: 'Streaming line 1', createdAt: 204 });
+  activeStream.emit('execution', { taskId: 'worker-b', threadId: 'thr-b', key: 'live-2', turnId: 'turn-b1', kind: 'agent_message', text: 'Streaming line 2', createdAt: 205 });
+
+  assert.equal(getEl('jump-latest-count').hidden, false);
+  assert.equal(getEl('jump-latest-count').textContent, '2 条新输出');
+  const toolGroupsAfter = getEl('output').descendants().filter(el => el.classList.contains('tool-group'));
+  assert.equal(toolGroupsAfter.length, 1);
+  assert.equal(toolGroupsAfter[0]!.open, true);
+
+  activeStream.emit('execution', { taskId: 'worker-b', threadId: 'thr-b', key: 'live-1', turnId: 'turn-b1', kind: 'agent_message', label: 'Agent', text: 'Streaming line 1 revised', createdAt: 204 });
+  assert.match(getEl('output').innerText, /Streaming line 1 revised/);
+
+  const outputChildrenBeforePoll = Array.from(outputEl.childNodes);
+  await runInContext('refresh()', context);
+  assert.deepEqual(Array.from(outputEl.childNodes), outputChildrenBeforePoll);
+
+  getEl('jump-latest-btn').dispatch('click');
+  assert.equal(getEl('jump-latest-btn').hidden, true);
+  assert.equal(getEl('jump-latest-count').hidden, true);
+  assert.match(getEl('follow-pill').textContent, /粘底追踪中/);
+  assert.equal(outputEl.scrollTop, outputEl.scrollHeight);
+
+  await runInContext('selectTask("worker-a")', context);
+  const guidanceSlot = getEl('drawer-guidance-slot');
+  assert.match(guidanceSlot.innerText, /Approve DDL staging migration/);
+  assert.match(guidanceSlot.innerText, /IC-8821/);
+  assert.match(guidanceSlot.innerText, /只读边界/);
+  const buttons = guidanceSlot.descendants().filter(el => el.tagName === 'button').map(el => el.textContent);
+  assert.ok(buttons.every(label => !/批准|驳回|派发|重试/.test(label)));
+  const links = guidanceSlot.descendants().filter(el => el.tagName === 'a').map(el => el.href);
+  assert.ok(links.includes('https://applink.feishu.cn/client/chat/open?openChatId=oc_task_a'));
+  assert.ok(links.includes('https://github.com/org/repo/issues/42'));
 });
 
 test('group and dashboard titles share normalization while persisted dispatch prompt stays original', async t => {
