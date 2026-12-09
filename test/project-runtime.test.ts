@@ -12,7 +12,7 @@ import { sourceCommentSchema, taskSchema, type IncomingMessage, type PendingRequ
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { FeishuApiError, GroupCreationRejected, type ExecutionPort } from '../src/ports.js';
 import { groupGeneration, retireTaskGroup, GroupManager } from '../src/control/group-manager.js';
-import { type ProjectAction, type ProjectToolCall } from '../src/tools.js';
+import { agentMessageMaxChars, type ProjectAction, type ProjectToolCall } from '../src/tools.js';
 import { projectStateSchema } from '../src/domain.js';
 import type { ReasoningEffort } from '../src/execution.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
@@ -1088,6 +1088,15 @@ test('message references preserve actual owner provenance and reject forged sour
   for (const target of [worker.id, sibling.id, foreign.id, f.coordinator('docs').id])
     await assert.rejects(nativeMessage(f, worker.id, { tool: 'send_agent_message', arguments: { requestId: `forbidden:${target}`, taskId: target, text: 'Cannot route here.' } }), /coordinator.*Workers/);
   await assert.rejects(f.loop.projects.call(worker.id, { tool: 'send_agent_message', arguments: { requestId: 'spoof', taskId: f.coordinator().id, text: 'Spoof', fromTaskId: sibling.id } }));
+  await assert.rejects(
+    f.loop.projects.call(worker.id, { tool: 'send_agent_message', arguments: { requestId: 'too-long', taskId: f.coordinator().id, text: 'x'.repeat(agentMessageMaxChars + 1) } }),
+    /at most 1500 characters.*referenced by path/,
+  );
+  const boundaryReceipt = agentReceipt.parse(await nativeMessage(f, worker.id, {
+    tool: 'send_agent_message',
+    arguments: { requestId: 'exact-limit', taskId: f.coordinator().id, text: 'x'.repeat(agentMessageMaxChars) },
+  }));
+  assert.ok(boundaryReceipt.inputId);
   const page = z.object({ items: z.array(z.unknown()) }).parse(await f.loop.projectAction(worker.id, { action: 'status', section: 'messages' }));
   assert.ok(JSON.stringify(page).includes('actual-owner-decision'));
   assert.ok(!JSON.stringify(page).includes(foreign.id));
