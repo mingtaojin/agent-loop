@@ -1454,10 +1454,15 @@ export class AgyAppServer implements ExecutionPort {
   }
 
   async releaseThread(threadId: string): Promise<void> {
-    const entry = this.sessions.get(threadId);
-    if (!entry) return;
+    let current = this.sessions.get(threadId);
+    if (!current) return;
+    while (current.load.kind === 'pending') {
+      await current.load.request.catch(() => undefined);
+      current = this.sessions.get(threadId);
+      if (!current) return;
+    }
 
-    const hasActive = entry.activeTurn !== null || this.activeTurns.has(threadId);
+    const hasActive = current.activeTurn !== null || this.activeTurns.has(threadId);
     if (hasActive && this.transport && !this.failure && !this.closed) {
       await this.write({
         jsonrpc: '2.0',
@@ -1465,15 +1470,24 @@ export class AgyAppServer implements ExecutionPort {
         params: { sessionId: threadId },
       }).catch(() => undefined);
     }
-    if (entry.load.kind === 'ready' && this.transport && !this.failure && !this.closed) {
-      await this.rpc('session/close', { sessionId: threadId }).catch(() => undefined);
+    if (current.load.kind === 'ready' && this.transport && !this.failure && !this.closed) {
+      try {
+        await this.rpc('session/close', { sessionId: threadId });
+      } catch (error) {
+        const gone = (error instanceof RpcError && error.code === -32002)
+          || !this.transport
+          || Boolean(this.failure)
+          || this.closed;
+        if (!gone) throw error;
+      }
     }
-    if (entry.mcpToken) {
-      this.mcpBridge.revokeSession(entry.mcpToken);
-      entry.mcpToken = null;
+    if (this.sessions.get(threadId) !== current) return;
+    if (current.mcpToken) {
+      this.mcpBridge.revokeSession(current.mcpToken);
+      current.mcpToken = null;
     }
     this.activeTurns.delete(threadId);
-    entry.activeTurn = null;
+    current.activeTurn = null;
     this.clearRequestsForSession(threadId, false);
     this.replayCollectors.delete(threadId);
     this.sessions.delete(threadId);

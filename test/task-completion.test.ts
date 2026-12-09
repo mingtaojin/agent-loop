@@ -155,3 +155,157 @@ test('local project actions leave no stale intent on validation failure and comm
   assert.equal(f.loop.store.actors.isCompleted(worker.id), false);
   assert.equal(f.loop.store.projects.receipt('fixture', f.coordinatorId, 'atomic-complete-1'), null);
 });
+
+test('idle completed Workers (delivered and terminated) release their session immediately, preserve threadId for reopen, and never release coordinator', async t => {
+  const f = await fixture(t);
+  const coordinatorThreadId = f.loop.store.actors.task(f.coordinatorId).threadId;
+  assert.ok(coordinatorThreadId);
+
+  for (const outcome of ['delivered', 'terminated'] as const) {
+    const worker = await dispatchWorker(f.loop, `Deliver ${outcome} work.`, { openGroup: true });
+    const threadId = f.loop.store.actors.task(worker.id).threadId!;
+    f.codex.complete(threadId, `Finished ${outcome}.`);
+    await f.loop.tick();
+    assert.equal(f.loop.store.actors.task(worker.id).status, 'idle');
+    assert.ok(!f.codex.releasedThreads.includes(threadId));
+
+    await f.loop.projectAction(f.coordinatorId, {
+      action: 'complete_task',
+      requestId: `complete-${outcome}`,
+      taskId: worker.id,
+      outcome,
+      summary: `Marked ${outcome}.`,
+      deliveryReferences: [],
+    });
+    await f.loop.lanes.drain();
+
+    assert.ok(f.codex.releasedThreads.includes(threadId), `${outcome} idle worker must release immediately`);
+    assert.equal(f.loop.store.actors.task(worker.id).threadId, threadId);
+    assert.ok(!f.codex.releasedThreads.includes(coordinatorThreadId));
+
+    const startsBeforeReopen = f.codex.starts.filter(call => call.threadId === threadId).length;
+    await instructWorker(f.loop, worker.id, `reopen-${outcome}`, `Follow up after ${outcome}.`);
+    assert.equal(f.loop.store.actors.isCompleted(worker.id), false);
+    assert.equal(f.loop.store.actors.task(worker.id).threadId, threadId);
+    assert.equal(f.codex.starts.filter(call => call.threadId === threadId).length, startsBeforeReopen + 1);
+  }
+});
+
+test('running Worker marked complete_task is not released mid-turn and releases immediately on turn_end', async t => {
+  const f = await fixture(t);
+  const worker = await dispatchWorker(f.loop, 'Run long task.');
+  const running = f.loop.store.actors.task(worker.id);
+  const threadId = running.threadId!;
+  const turnId = running.turnId!;
+  assert.equal(running.executionStatus, 'running');
+
+  await f.loop.projectAction(f.coordinatorId, {
+    action: 'complete_task',
+    requestId: 'complete-while-running',
+    taskId: worker.id,
+    outcome: 'delivered',
+    summary: 'Complete once turn wraps.',
+    deliveryReferences: [],
+  });
+  await f.loop.lanes.drain();
+  assert.ok(!f.codex.releasedThreads.includes(threadId), 'running worker must not release mid-turn');
+
+  f.codex.complete(threadId, 'Turn finished cleanly.');
+  f.codex.onEvent?.({
+    threadId,
+    turnId,
+    itemId: null,
+    kind: 'turn_end',
+    label: '本轮结束',
+    text: 'completed',
+    createdAt: Date.now(),
+  });
+  await f.loop.lanes.drain();
+
+  assert.ok(f.codex.releasedThreads.includes(threadId), 'worker must release immediately after turn_end');
+  assert.equal(f.loop.store.actors.task(worker.id).executionStatus, 'completed');
+  assert.equal(f.loop.store.actors.task(worker.id).status, 'idle');
+});
+
+test('transient releaseThread error records diagnostic without faulting completed Worker, retries on tick, and tolerates idempotent complete_task retry', async t => {
+  const f = await fixture(t);
+  const worker = await dispatchWorker(f.loop, 'Finish cleanly.', { openGroup: true });
+  const threadId = f.loop.store.actors.task(worker.id).threadId!;
+  f.codex.complete(threadId, 'Done.');
+  await f.loop.tick();
+
+  f.codex.releaseErrors.set(threadId, new Error('transient session/close timeout'));
+  const sentBefore = f.feishu.sent.length;
+  const completeAction = {
+    action: 'complete_task' as const,
+    requestId: 'complete-retry-1',
+    taskId: worker.id,
+    outcome: 'delivered' as const,
+    summary: 'Delivered.',
+    deliveryReferences: ['ref-1'],
+  };
+  await f.loop.projectAction(f.coordinatorId, completeAction);
+  await f.loop.lanes.drain();
+
+  assert.ok(!f.codex.releasedThreads.includes(threadId));
+  assert.equal(f.loop.store.actors.task(worker.id).status, 'idle');
+  assert.equal(f.feishu.sent.length, sentBefore, 'transient release failure must not emit failure notice');
+  assert.ok(
+    f.loop.store.diagnostics().some(entry => entry.scope === worker.id && entry.message.includes('transient session/close timeout')),
+  );
+
+  f.codex.releaseErrors.delete(threadId);
+  await f.loop.tick();
+  assert.deepEqual(f.codex.releasedThreads.filter(id => id === threadId), [threadId]);
+  assert.equal(f.loop.store.actors.task(worker.id).status, 'idle');
+
+  await f.loop.tick();
+  assert.equal(f.codex.releasedThreads.filter(id => id === threadId).length, 1);
+
+  const diagnosticsBeforeIdempotent = f.loop.store.diagnostics().length;
+  await f.loop.projectAction(f.coordinatorId, completeAction);
+  await f.loop.lanes.drain();
+  assert.equal(f.loop.store.diagnostics().length, diagnosticsBeforeIdempotent);
+  assert.equal(f.loop.store.actors.task(worker.id).status, 'idle');
+});
+
+test('paused Worker with held continuation input releases session on complete_task and resumes on same threadId', async t => {
+  const f = await fixture(t);
+  const worker = await dispatchWorker(f.loop, 'Initial work.', { openGroup: true });
+  const threadId = f.loop.store.actors.task(worker.id).threadId!;
+  f.codex.complete(threadId, 'Initial done.');
+  await f.loop.tick();
+  assert.equal(f.loop.store.actors.task(worker.id).status, 'idle');
+
+  await f.loop.control(worker.id, 'pause');
+  f.loop.store.mailbox.receive(worker.id, {
+    id: 'held-after-pause',
+    chatId: f.loop.store.actors.task(worker.id).chatId!,
+    senderId: 'owner',
+    chatType: 'group',
+    text: 'Wait until resumed.',
+    attachments: [],
+    createdAt: Date.now(),
+  }, 'user');
+  await f.loop.tick();
+  assert.equal(f.loop.store.mailbox.input(worker.id, 'held-after-pause')?.status, 'held');
+
+  await f.loop.projectAction(f.coordinatorId, {
+    action: 'complete_task',
+    requestId: 'complete-paused-held',
+    taskId: worker.id,
+    outcome: 'terminated',
+    summary: 'Terminated while paused.',
+    deliveryReferences: [],
+  });
+  await f.loop.lanes.drain();
+
+  assert.ok(f.codex.releasedThreads.includes(threadId), 'paused completed worker with held input must release immediately');
+  assert.equal(f.loop.store.actors.isCompleted(worker.id), true);
+
+  const startsBeforeResume = f.codex.starts.filter(call => call.threadId === threadId).length;
+  await f.loop.control(worker.id, 'resume');
+  assert.equal(f.loop.store.actors.isCompleted(worker.id), false);
+  assert.equal(f.loop.store.mailbox.input(worker.id, 'held-after-pause')?.status, 'delivered');
+  assert.equal(f.codex.starts.filter(call => call.threadId === threadId).length, startsBeforeResume + 1);
+});

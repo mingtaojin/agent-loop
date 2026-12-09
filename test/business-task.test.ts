@@ -365,3 +365,178 @@ test('business HTTP rows use live event, reason, and no-record facts without rea
   assert.ok(!JSON.stringify(rows).includes('RAW_PRIVATE_OUTPUT'));
   assert.deepEqual(feed.reads, []);
 });
+
+test('archiving a business task to historical releases idle bound workers while preserving open completion state (ADR 0026)', async t => {
+  const f = await fixture(t);
+  const deliveredGoal = f.original('goal-delivered', 'Business goal delivered');
+  const terminatedGoal = f.original('goal-terminated', 'Business goal terminated');
+  await f.loop.tick();
+  const coordinatorThreadId = f.loop.store.actors.task(f.coordinator()).threadId!;
+  assert.ok(coordinatorThreadId);
+
+  for (const [outcome, goal] of [['delivered', deliveredGoal], ['terminated', terminatedGoal]] as const) {
+    const dispatchedWorker = await f.dispatchSource(`dispatch-${outcome}`, { kind: 'input', inputId: goal.id });
+    await f.loop.tick();
+    const workerThreadId = f.loop.store.actors.task(dispatchedWorker.taskId).threadId!;
+    f.codex.complete(workerThreadId, `Done ${outcome}`);
+    for (let i = 0; i < 4 && f.loop.store.actors.task(dispatchedWorker.taskId).status !== 'idle'; i++) {
+      await f.loop.tick();
+    }
+    assert.equal(f.loop.store.actors.task(dispatchedWorker.taskId).status, 'idle');
+
+    const current = f.businessTask(dispatchedWorker.businessTaskId);
+    await f.action({
+      action: 'set_business_task_lifecycle',
+      requestId: `archive-${outcome}`,
+      businessTaskId: current.id,
+      expectedVersion: current.version,
+      lifecycle: { kind: 'historical', outcome, summary: `Archived ${outcome}` },
+    });
+    await f.loop.lanes.drain();
+
+    assert.ok(f.codex.releasedThreads.includes(workerThreadId), `idle worker under ${outcome} business task must release`);
+    assert.equal(f.loop.store.actors.readCompletion(dispatchedWorker.taskId).lifecycle.kind, 'open');
+    assert.equal(f.loop.store.actors.task(dispatchedWorker.taskId).threadId, workerThreadId);
+    assert.ok(!f.codex.releasedThreads.includes(coordinatorThreadId));
+  }
+});
+
+test('historical business task waits for running worker and pending input before releasing, and releases paused worker with held input', async t => {
+  const f = await fixture(t);
+  f.original('mixed-archive-goal', 'Coordinate multiple workers');
+  const runningDispatched = await f.dispatchSource('w-running', { kind: 'input', inputId: 'mixed-archive-goal' });
+  const businessId = runningDispatched.businessTaskId;
+  const pendingDispatched = await f.dispatch(businessId, 'w-pending');
+  const pausedDispatched = await f.dispatch(businessId, 'w-paused');
+  await f.loop.tick();
+
+  const runningThread = f.loop.store.actors.task(runningDispatched.taskId).threadId!;
+  const runningTurn = f.loop.store.actors.task(runningDispatched.taskId).turnId!;
+  const pendingThread = f.loop.store.actors.task(pendingDispatched.taskId).threadId!;
+  const pausedThread = f.loop.store.actors.task(pausedDispatched.taskId).threadId!;
+
+  f.codex.complete(pendingThread, 'Initial done');
+  f.codex.complete(pausedThread, 'Initial done');
+  for (let i = 0; i < 4 && (
+    f.loop.store.actors.task(pendingDispatched.taskId).status !== 'idle'
+    || f.loop.store.actors.task(pausedDispatched.taskId).status !== 'idle'
+  ); i++) {
+    await f.loop.tick();
+  }
+  assert.equal(f.loop.store.actors.task(pendingDispatched.taskId).status, 'idle');
+  assert.equal(f.loop.store.actors.task(pausedDispatched.taskId).status, 'idle');
+
+  await f.loop.control(pausedDispatched.taskId, 'pause');
+  f.loop.store.mailbox.receive(pausedDispatched.taskId, {
+    id: 'held-for-paused',
+    chatId: '',
+    senderId: 'owner',
+    chatType: 'group',
+    text: 'Wait until resumed',
+    attachments: [],
+    createdAt: Date.now(),
+  }, 'user');
+  await f.loop.tick();
+  assert.equal(f.loop.store.mailbox.input(pausedDispatched.taskId, 'held-for-paused')?.status, 'held');
+
+  f.loop.store.mailbox.receive(pendingDispatched.taskId, {
+    id: 'pending-before-archive',
+    chatId: '',
+    senderId: 'owner',
+    chatType: 'group',
+    text: 'Handle this before releasing',
+    attachments: [],
+    createdAt: Date.now(),
+  }, 'user');
+
+  const current = f.businessTask(businessId);
+  await f.action({
+    action: 'set_business_task_lifecycle',
+    requestId: 'archive-mixed',
+    businessTaskId: businessId,
+    expectedVersion: current.version,
+    lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Archived while work finishes' },
+  });
+  await f.loop.lanes.drain();
+
+  assert.ok(!f.codex.releasedThreads.includes(runningThread), 'running worker must not release mid-turn');
+  assert.ok(!f.codex.releasedThreads.includes(pendingThread), 'worker with pending input must deliver it instead of releasing');
+  assert.equal(f.loop.store.mailbox.input(pendingDispatched.taskId, 'pending-before-archive')?.status, 'delivered');
+  assert.ok(f.codex.releasedThreads.includes(pausedThread), 'paused worker with only held input must release');
+
+  f.codex.complete(runningThread, 'Running worker finished');
+  f.codex.onEvent?.({
+    threadId: runningThread,
+    turnId: runningTurn,
+    itemId: null,
+    kind: 'turn_end',
+    label: '本轮结束',
+    text: 'completed',
+    createdAt: Date.now(),
+  });
+  const pendingTurn = f.loop.store.actors.task(pendingDispatched.taskId).turnId!;
+  f.codex.complete(pendingThread, 'Pending message handled');
+  f.codex.onEvent?.({
+    threadId: pendingThread,
+    turnId: pendingTurn,
+    itemId: null,
+    kind: 'turn_end',
+    label: '本轮结束',
+    text: 'completed',
+    createdAt: Date.now(),
+  });
+  await f.loop.lanes.drain();
+
+  assert.ok(f.codex.releasedThreads.includes(runningThread));
+  assert.ok(f.codex.releasedThreads.includes(pendingThread));
+
+  const startsBeforeResume = f.codex.starts.filter(call => call.threadId === pausedThread).length;
+  await f.loop.control(pausedDispatched.taskId, 'resume');
+  assert.equal(f.loop.store.mailbox.input(pausedDispatched.taskId, 'held-for-paused')?.status, 'delivered');
+  assert.equal(f.codex.starts.filter(call => call.threadId === pausedThread).length, startsBeforeResume + 1);
+});
+
+test('service restart recover() does not re-attach idle historical workers and new input reloads on the same threadId', async t => {
+  const f = await fixture(t);
+  f.original('restart-goal', 'Survive restart without re-attaching');
+  await f.loop.tick();
+  const coordinatorThreadId = f.loop.store.actors.task(f.coordinator()).threadId!;
+  const dispatchedWorker = await f.dispatchSource('w-restart', { kind: 'input', inputId: 'restart-goal' });
+  await f.loop.tick();
+  const workerThreadId = f.loop.store.actors.task(dispatchedWorker.taskId).threadId!;
+  f.codex.complete(workerThreadId, 'All done');
+  for (let i = 0; i < 4 && f.loop.store.actors.task(dispatchedWorker.taskId).status !== 'idle'; i++) {
+    await f.loop.tick();
+  }
+  assert.equal(f.loop.store.actors.task(dispatchedWorker.taskId).status, 'idle');
+
+  const current = f.businessTask(dispatchedWorker.businessTaskId);
+  await f.action({
+    action: 'set_business_task_lifecycle',
+    requestId: 'archive-restart',
+    businessTaskId: current.id,
+    expectedVersion: current.version,
+    lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Completed goal' },
+  });
+  await f.loop.lanes.drain();
+  assert.ok(f.codex.releasedThreads.includes(workerThreadId));
+
+  await f.restart();
+  f.codex.inspected.length = 0;
+  await f.loop.recover();
+
+  assert.ok(f.codex.inspected.includes(coordinatorThreadId), 'recover() must still inspect active coordinator');
+  assert.ok(!f.codex.inspected.includes(workerThreadId), 'recover() must not re-inspect idle historical worker');
+
+  const startsBefore = f.codex.starts.filter(call => call.threadId === workerThreadId).length;
+  await f.loop.projectCall(f.coordinator(), {
+    tool: 'send_agent_message',
+    arguments: { requestId: 'follow-up-historical', taskId: dispatchedWorker.taskId, text: 'Quick follow-up question' },
+  });
+  await f.loop.lanes.drain();
+
+  assert.ok(f.codex.inspected.includes(workerThreadId), 'continuation input must reload released worker on demand');
+  assert.equal(f.loop.store.actors.task(dispatchedWorker.taskId).threadId, workerThreadId);
+  assert.equal(f.codex.starts.filter(call => call.threadId === workerThreadId).length, startsBefore + 1);
+  assert.equal(f.loop.store.actors.readCompletion(dispatchedWorker.taskId).lifecycle.kind, 'open');
+});

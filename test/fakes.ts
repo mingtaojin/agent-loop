@@ -113,10 +113,14 @@ export class CodexFake implements ExecutionPort {
   readonly replies: Parameters<ExecutionPort['reply']>[0][] = [];
   readonly interrupts: Parameters<ExecutionPort['interrupt']>[0][] = [];
   readonly approvals: Parameters<ExecutionPort['respondApproval']>[0][] = [];
+  readonly inspected: string[] = [];
+  readonly releasedThreads: string[] = [];
   recoveries = 0;
   recoveryError: Error | null = null;
   inspectError: Error | null = null;
   readonly inspectErrors = new Map<string, Error>();
+  releaseError: Error | null = null;
+  readonly releaseErrors = new Map<string, Error>();
   async recover(): Promise<void> { this.recoveries++; if (this.recoveryError) throw this.recoveryError; }
   async respondApproval(input: Parameters<ExecutionPort['respondApproval']>[0]): Promise<'confirmed' | 'uncertain'> {
     this.approvals.push(structuredClone(input));
@@ -154,6 +158,7 @@ export class CodexFake implements ExecutionPort {
     return ['idle', 'completed', 'interrupted', 'failed'].includes(snapshot.status) ? 'idle' : 'unknown';
   }
   async inspect(...[threadId]: Parameters<ExecutionPort['inspect']>): Promise<ExecutionSnapshot> {
+    this.inspected.push(threadId);
     const error = this.inspectErrors.get(threadId) ?? this.inspectError;
     if (error) throw error;
     return structuredClone(this.snapshot(threadId));
@@ -202,6 +207,11 @@ export class CodexFake implements ExecutionPort {
   async interrupt(input: Parameters<ExecutionPort['interrupt']>[0]): Promise<void> {
     this.interrupts.push(input);
     Object.assign(this.snapshot(input.threadId), { status: 'interrupted', requests: [] });
+  }
+  async releaseThread(threadId: string): Promise<void> {
+    const error = this.releaseErrors.get(threadId) ?? this.releaseError;
+    if (error) throw error;
+    this.releasedThreads.push(threadId);
   }
   async close(): Promise<void> {}
 }

@@ -361,7 +361,6 @@ class ContractCodexBackend extends CodexFake {
   projectHandler: ((request: ProjectRequest) => Promise<unknown>) | null = null;
   respondApprovalOutcome: 'confirmed' | 'uncertain' = 'confirmed';
   hideSeenInputIds = new Set<string>();
-  releasedThreads: string[] = [];
   readonly observedProfiles: { threadId: string; model?: string; reasoningEffort?: string }[] = [];
 
   setProjectHandler(handler: (request: ProjectRequest) => Promise<unknown>): void {
@@ -400,10 +399,6 @@ class ContractCodexBackend extends CodexFake {
     const snap = this.snapshot(input.request.threadId);
     snap.requests = snap.requests.filter(req => req.id !== input.request.id);
     return 'confirmed';
-  }
-
-  async releaseThread(threadId: string): Promise<void> {
-    this.releasedThreads.push(threadId);
   }
 
   emitEvent(event: ExecutionEvent): void {

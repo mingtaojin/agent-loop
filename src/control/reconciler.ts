@@ -17,10 +17,15 @@ const recoveryState = () => ({ attempts: 0, nextAttemptAt: null, lastError: null
 
 export type ControlAction = 'pause' | 'resume' | 'status' | 'release_uncertain';
 
+type ThreadReleaseDecision =
+  | { kind: 'keep' }
+  | { kind: 'release'; reason: 'worker_completed' | 'business_task_historical'; threadId: string };
+
 export class ActorReconciler {
   private readonly sweeps = new Map<string, Promise<void>>();
   private readonly sweepConcurrency = 4;
   private readonly settledCompletedAt = new Map<string, number>();
+  private readonly pendingThreadReleases = new Set<string>();
   private urgentCursor = 0;
   private sweepCursor = 0;
 
@@ -144,14 +149,74 @@ export class ActorReconciler {
     return true;
   }
 
+  private threadReleaseDecision(task: Task): ThreadReleaseDecision {
+    if (!task.threadId || this.store.actors.membership(task.id)?.role !== 'worker') {
+      return { kind: 'keep' };
+    }
+    if (task.executionStatus === 'running') return { kind: 'keep' };
+    if (this.store.outbox.approvals(task.id).some(approval =>
+      approval.status === 'pending' || approval.status === 'processing' || approval.status === 'uncertain')) {
+      return { kind: 'keep' };
+    }
+    if (this.mailbox.hasUnknownInput(task)) return { kind: 'keep' };
+    if (this.store.actors.isCompleted(task.id)) {
+      const hasContinuation = this.mailbox.pendingInputs(task.id).some(
+        input => (input.status === 'pending' || (task.status !== 'paused' && input.status === 'held'))
+          && isContinuationProvenance(input.provenance),
+      );
+      if (hasContinuation) return { kind: 'keep' };
+      return { kind: 'release', reason: 'worker_completed', threadId: task.threadId };
+    }
+    if (this.store.actors.isBusinessTaskHistorical(task.id)) {
+      if (this.store.mailbox.hasInputs(task.id, { statuses: ['pending', 'delivering', 'uncertain'] })) {
+        return { kind: 'keep' };
+      }
+      return { kind: 'release', reason: 'business_task_historical', threadId: task.threadId };
+    }
+    return { kind: 'keep' };
+  }
+
+  private async releaseTerminalThread(task: Task): Promise<boolean> {
+    const decision = this.threadReleaseDecision(task);
+    if (decision.kind !== 'release') {
+      this.pendingThreadReleases.delete(task.id);
+      return false;
+    }
+    const backend = this.prompts.threadBackend(task);
+    if (!this.executionRouter.hasBackend(backend)) {
+      this.pendingThreadReleases.delete(task.id);
+      return true;
+    }
+    try {
+      await this.executionRouter.releaseThread(decision.threadId);
+      this.pendingThreadReleases.delete(task.id);
+      return true;
+    } catch (error) {
+      this.pendingThreadReleases.add(task.id);
+      this.reportProblem(task.id, error);
+      return false;
+    }
+  }
+
+  needsTurnEndAdvance(taskId: string): boolean {
+    if (this.store.actors.membership(taskId)?.role !== 'worker') return false;
+    return this.store.actors.isCompleted(taskId) || this.store.actors.isBusinessTaskHistorical(taskId);
+  }
+
   async advance(id: string, reconcile = false): Promise<void> {
     this.reopenOnInput(id);
-    const completed = this.store.actors.isCompleted(id);
-    if (completed && this.store.actors.task(id).executionStatus !== 'running') {
+    let task = this.store.actors.task(id);
+    if (this.threadReleaseDecision(task).kind === 'release') {
+      await this.releaseTerminalThread(task);
       await this.outbox.flush(this.store.actors.task(id));
       return;
     }
-    let task = this.store.actors.task(id);
+    this.pendingThreadReleases.delete(id);
+    const completed = this.store.actors.isCompleted(id);
+    if (completed && task.executionStatus !== 'running') {
+      await this.outbox.flush(this.store.actors.task(id));
+      return;
+    }
     try {
       this.prompts.requireMember(task);
       if (task.status === 'failed' && this.store.mailbox.inputs(task.id, { statuses: ['pending'] }).some(input =>
@@ -165,6 +230,9 @@ export class ActorReconciler {
       }
       if (task.status === 'paused') {
         for (const input of this.store.mailbox.inputs(task.id)) if (input.status === 'pending') this.store.mailbox.markInput(input.id, 'held');
+        if (this.threadReleaseDecision(task).kind === 'release') {
+          await this.releaseTerminalThread(task);
+        }
         await this.outbox.flush(task);
         return;
       }
@@ -196,6 +264,11 @@ export class ActorReconciler {
         await this.interrupts.processApprovals(task, snapshot);
         await this.observe(task, snapshot);
         task = this.store.actors.task(id);
+        if (this.threadReleaseDecision(task).kind === 'release') {
+          await this.releaseTerminalThread(task);
+          await this.outbox.flush(this.store.actors.task(id));
+          return;
+        }
         if (this.projects.rotateIfThresholdReached(task)) {
           await this.outbox.flush(this.store.actors.task(id));
           return;
@@ -284,7 +357,8 @@ export class ActorReconciler {
     const existing = this.sweeps.get(taskId);
     if (existing) return existing;
     const work = Promise.resolve().then(async () => {
-      if (this.store.actors.isCompleted(taskId) && this.store.actors.task(taskId).executionStatus !== 'running') {
+      const retryRelease = this.pendingThreadReleases.has(taskId);
+      if (!retryRelease && this.store.actors.isCompleted(taskId) && this.store.actors.task(taskId).executionStatus !== 'running') {
         const now = Date.now();
         const hasInput = this.store.mailbox.hasInputs(taskId, { statuses: ['pending', 'delivering', 'uncertain', 'failed', 'held'] });
         const hasOutput = this.store.outbox.hasActionableOutputs(taskId, now);
@@ -298,11 +372,11 @@ export class ActorReconciler {
       if (this.lifecycle.isStopping() || this.lanes.has(taskId)) return;
       const task = this.store.actors.task(taskId);
       const now = Date.now();
-      if (task.status === 'failed'
+      if (!retryRelease && task.status === 'failed'
         && !this.store.mailbox.inputs(taskId, { statuses: ['pending'] }).some(input => isContinuationProvenance(input.provenance)
           && (task.recovery.lastUserInputSeq === null ? input.message.createdAt > task.updatedAt : input.seq > task.recovery.lastUserInputSeq))
         && !this.store.outbox.hasActionableOutputs(taskId, now)) return;
-      if (task.status === 'idle' && task.executionStatus === 'completed'
+      if (!retryRelease && task.status === 'idle' && task.executionStatus === 'completed'
         && !this.store.mailbox.hasInputs(taskId, { statuses: ['pending', 'delivering', 'uncertain', 'held'] })
         && !this.store.outbox.hasActionableOutputs(taskId, now)
         && !this.store.outbox.approvals(taskId).some(item => ['processing', 'uncertain', 'pending'].includes(item.status))) return;
@@ -367,16 +441,18 @@ export class ActorReconciler {
     await Promise.all(tasks.map(task => this.lanes.run(task.id, async () => {
       try {
         this.reopenOnInput(task.id);
-        if (this.store.actors.isCompleted(task.id) && task.executionStatus !== 'running') {
-          await this.outbox.flush(task);
+        const current = this.store.actors.task(task.id);
+        if ((this.store.actors.isCompleted(task.id) && current.executionStatus !== 'running')
+          || this.threadReleaseDecision(current).kind === 'release') {
+          await this.outbox.flush(current);
           return;
         }
-        this.prompts.requireMember(task);
-        await mkdir(task.contextDirectory, { recursive: true, mode: 0o700 });
-        if (task.chatId) {
-          try { await this.feishu.verifyGroup(task.chatId); }
+        this.prompts.requireMember(current);
+        await mkdir(current.contextDirectory, { recursive: true, mode: 0o700 });
+        if (current.chatId) {
+          try { await this.feishu.verifyGroup(current.chatId); }
           catch (error) {
-            if (error instanceof TaskGroupUnavailable) this.groups.retire(task);
+            if (error instanceof TaskGroupUnavailable) this.groups.retire(current);
             else throw error;
           }
         }
