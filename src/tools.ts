@@ -112,10 +112,15 @@ export type WorkerAction = z.infer<typeof workerActionSchema>;
 export type CoordinatorAction = z.infer<typeof coordinatorActionSchema>;
 export type ProjectAction = z.infer<typeof projectActionSchema>;
 
+export const agentMessageMaxChars = 1_500;
+const agentMessageTextSchema = z.string()
+  .max(agentMessageMaxChars, `Agent message text must be at most ${agentMessageMaxChars} characters; keep send_agent_message to a 300-500 character structured summary and write detailed reports or logs to a file referenced by path`)
+  .refine(value => value.trim().length > 0, 'Text must not be blank');
+
 export const agentMessageSchema = z.strictObject({
   requestId: idSchema,
   taskId: idSchema,
-  text: textSchema,
+  text: agentMessageTextSchema,
   references: z.array(z.union([
     textSchema,
     z.strictObject({ messageId: idSchema, chatId: idSchema, senderId: idSchema }),
@@ -159,11 +164,11 @@ export const projectActionDescriptions: Record<ProjectRole, string> = {
 
 export const messageToolDescriptions: Record<ProjectRole, Record<Exclude<HostToolName, 'project_action'>, string>> = {
   coordinator: {
-    send_agent_message: 'Send concise, actionable text and optional factual references to one of your Workers for explicit instructions, decisions, scope changes, or answers to blockers—not routine progress or bare acknowledgements. taskId is the recipient Worker. Delivery is durable and starts promptly, without waiting for your turn to end. Returns the original input ID and its current delivery state. Keep requestId stable for identical retries.',
+    send_agent_message: `Send a concise structured summary (target 300-500 chars, hard limit ${agentMessageMaxChars} chars) and optional factual references to one of your Workers for explicit instructions, decisions, scope changes, or answers to blockers—never repeat long known checklists or send bare acknowledgements. Write lengthy materials to a file and reference its path. taskId is the recipient Worker. Delivery is durable and starts promptly, without waiting for your turn to end. Returns the original input ID and its current delivery state. Keep requestId stable for identical retries.`,
     send_group_message: 'Send text for people to your currently bound project group. This does not deliver an Agent input. Coordinator replies to users require this tool. Returns the original output ID and its current delivery state. Keep requestId stable for identical retries.',
   },
   worker: {
-    send_agent_message: 'Send concise, actionable text and optional factual references to your project coordinator for completed deliverables, blockers, decisions, or scope changes—not routine progress or bare acknowledgements. taskId must be your coordinator taskId. Delivery is durable and starts promptly, without waiting for your turn to end. Returns the original input ID and its current delivery state. Keep requestId stable for identical retries.',
+    send_agent_message: `Send a concise structured summary (target 300-500 chars, hard limit ${agentMessageMaxChars} chars) and optional factual references to your project coordinator for completed deliverables, blockers, decisions, or scope changes—never paste full reports/logs or send bare acknowledgements. Write detailed reports to an artifact file and reference its path. taskId must be your coordinator taskId. Delivery is durable and starts promptly, without waiting for your turn to end. Returns the original input ID and its current delivery state. Keep requestId stable for identical retries.`,
     send_group_message: 'Send explicit text for people to your currently bound task group. This does not deliver an Agent input. Ordinary Worker replies already appear in its task group. Returns the original output ID and its current delivery state. Keep requestId stable for identical retries.',
   },
 };
