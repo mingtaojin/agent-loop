@@ -101,7 +101,6 @@ test('deriveActorOperational prioritizes pending requests and paused reasons as 
     });
   }
 
-  // Non-Feishu chatId omits Feishu applink URL; non-http sourceUrl is dropped; cardId null falls back to card.id
   const nonFeishu = deriveActorOperational(actorInput({
     requests: [{ kind: 'approval', prompt: 'Approve local' }],
     interruptCards: [{ id: 'card-local', requestId: 'r1', chatId: 'chat:local', cardId: null, status: 'queued', expiresAt: 100 }],
@@ -111,7 +110,6 @@ test('deriveActorOperational prioritizes pending requests and paused reasons as 
   assert.equal(nonFeishu.guidance?.destinations[0]?.url, null);
   assert.equal(nonFeishu.guidance?.destinations[0]?.cardId, 'card-local');
 
-  // Paused with non-empty reason falls back to project coordinator group when worker has no chatId
   const paused = deriveActorOperational(actorInput({
     status: 'paused',
     executionStatus: 'interrupted',
@@ -126,7 +124,6 @@ test('deriveActorOperational prioritizes pending requests and paused reasons as 
   assert.equal(paused.guidance?.destinations[0]?.chatId, 'oc_project_coord_1');
   assert.equal(paused.guidance?.destinations[0]?.url, 'https://applink.feishu.cn/client/chat/open?openChatId=oc_project_coord_1');
 
-  // Paused with blank reason is NOT P0 attention
   const pausedBlank = deriveActorOperational(actorInput({ status: 'paused', reason: '   ' }));
   assert.equal(pausedBlank.status, 'idle');
 });

@@ -218,7 +218,6 @@ async function browser(options?: {
     if (!value) { value = new Element('div'); value.id = id; elements.set(id, value); }
     return value;
   };
-  // Seed initial <select id="project-filter"> with a realistic text node + default option
   const initialSelect = element('project-filter');
   const initialWhitespace = new Element('#text');
   (initialWhitespace as unknown as { value?: string }).value = undefined;
@@ -409,13 +408,11 @@ test('business task overview opens without fetching task detail until a Worker o
 test('idle polling preserves DOM node identity across drawer sub-regions and updates when snapshot data changes', async () => {
   const page = await browser();
 
-  // Verify <select id="project-filter"> synced cleanly from non-Array NodeList and keeps stable option nodes across polls
   const projectOptionsBefore = Array.from(page.element('project-filter').childNodes);
   assert.deepEqual(projectOptionsBefore.map(opt => opt.value), ['', 'proj-orchid', 'proj-maple']);
   await page.refresh(1000);
   assert.deepEqual(Array.from(page.element('project-filter').childNodes), projectOptionsBefore);
 
-  // Open business task overview drawer and verify repeated unchanged polls do not rebuild DOM
   const bizRow = page.laneById('lane-running')!.descendants().find(el => el.dataset.selectBusiness === 'running-biz');
   assert.ok(bizRow);
   bizRow.click();
@@ -436,7 +433,6 @@ test('idle polling preserves DOM node identity across drawer sub-regions and upd
   assert.deepEqual(Array.from(page.element('task-badge').childNodes), bizBadgeBefore);
   assert.match(page.element('updated-at').textContent, /秒前/);
 
-  // Open a multi-worker actor and switch to the raw runtime metadata tab (#meta-view)
   const workerCard = page.element('business-overview').descendants().find(el => el.dataset.selectActor === 'w-release');
   assert.ok(workerCard);
   workerCard.click();
@@ -464,7 +460,6 @@ test('idle polling preserves DOM node identity across drawer sub-regions and upd
   assert.deepEqual(Array.from(page.element('stream-filters').childNodes), filterNodesBefore);
   assert.deepEqual(Array.from(page.element('drawer-crumbs').childNodes), actorCrumbsBefore);
 
-  // Genuine state change in snapshot refreshes #meta-view and #drawer-member-slot
   const wRelease = page.tasks.find(t => t.id === 'w-release');
   assert.ok(wRelease);
   wRelease.status = 'idle';
@@ -593,7 +588,6 @@ test('idle business rows surface scheduled reminder and Chinese fallbacks while 
 
   assert.equal(idleRowText('rollup-reminder-biz').summary, '定时唤醒 09:45');
 
-  // Opening Business Overview keeps the raw lifecycle summary intact in the metadata card
   reminderEntry.row.click();
   assert.match(page.element('business-overview').innerText, /Registered by coordinator/);
 });

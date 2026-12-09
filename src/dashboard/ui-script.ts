@@ -26,7 +26,7 @@ let searchQuery = '';
 let includeArchived = false;
 let archiveDisclosureOpen = null;
 
-let selectedEntity = null; // { kind: 'actor' | 'business', id: string } | null
+let selectedEntity = null;
 let drawerTab = 'live';
 let streamFilter = 'all';
 let drawerWidth = 580;
@@ -636,7 +636,6 @@ function computeFilteredProjection() {
       continue;
     }
 
-    // statusFilter === 'all'
     if (rollup.status === 'attention' || rollup.status === 'failed') {
       const visibleWorkers = searchQuery.trim() ? matchedWorkers : workers;
       const flagged = visibleWorkers.filter(w => {
@@ -1461,7 +1460,6 @@ function renderTimeline(force = false) {
 
   const prevScrollTop = target.scrollTop || 0;
 
-  // Group contiguous entries by Turn / Phase
   const turns = [];
   for (const entry of visible) {
     const key = entry.phase || (entry.turnId ? 'TURN ' + entry.turnId.slice(0, 8) : '执行记录');

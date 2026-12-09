@@ -85,7 +85,6 @@ a { color: inherit; text-decoration: none; }
   overflow: hidden;
 }
 
-/* 1. Compact Topbar (46px) */
 .topbar {
   height: 46px;
   flex-shrink: 0;
@@ -192,7 +191,6 @@ a { color: inherit; text-decoration: none; }
   color: var(--text-faint);
 }
 
-/* Status Dots & Pulse */
 .dot {
   width: 7px;
   height: 7px;
@@ -231,7 +229,6 @@ a { color: inherit; text-decoration: none; }
   75%, 100% { transform: scale(1.9); opacity: 0; }
 }
 
-/* 2. Stale / Error Degraded Banner */
 .stale-banner {
   flex-shrink: 0;
   background: #fffbeb;
@@ -245,7 +242,6 @@ a { color: inherit; text-decoration: none; }
   z-index: 25;
 }
 
-/* 3. Persistent Project Coordinators Strip */
 .coordinator-strip {
   flex-shrink: 0;
   background: #fbfcfd;
@@ -338,7 +334,6 @@ a { color: inherit; text-decoration: none; }
 }
 .coord-pill:hover .coord-inspect-hint { color: var(--brand-accent); }
 
-/* 4. Compact KPI Filter & Search Bar */
 .control-bar {
   flex-shrink: 0;
   background: var(--surface);
@@ -496,7 +491,6 @@ a { color: inherit; text-decoration: none; }
   font-weight: 550;
 }
 
-/* 5. Master-Detail Workspace */
 .workspace {
   flex: 1;
   min-height: 0;
@@ -513,7 +507,6 @@ a { color: inherit; text-decoration: none; }
   padding: 12px 16px 28px;
 }
 
-/* Shared Status Badges & Chips */
 .status-badge {
   display: inline-flex;
   align-items: center;
@@ -596,7 +589,6 @@ a { color: inherit; text-decoration: none; }
   white-space: nowrap;
 }
 
-/* Scheme B Urgency-Tiered 2-Column Layout */
 .scheme-b-grid {
   display: grid;
   grid-template-columns: minmax(340px, 41%) minmax(0, 1fr);
@@ -660,7 +652,6 @@ a { color: inherit; text-decoration: none; }
   white-space: nowrap;
 }
 
-/* Urgent Alert Rows (Left Column) */
 .urgent-item {
   width: 100%;
   text-align: left;
@@ -737,7 +728,6 @@ a { color: inherit; text-decoration: none; }
   margin-top: 2px;
 }
 
-/* Compact Rows (Right Column: Running / Idle / Archived) */
 .compact-row {
   width: 100%;
   text-align: left;
@@ -795,7 +785,6 @@ a { color: inherit; text-decoration: none; }
   white-space: nowrap;
 }
 
-/* Archived Collapsible Section */
 .secondary-section {
   background: var(--surface);
   border: 1px solid var(--line);
@@ -834,7 +823,6 @@ a { color: inherit; text-decoration: none; }
   border-radius: var(--radius-md);
 }
 
-/* 6. Right Slide-over Inspector Drawer */
 .drawer-backdrop {
   display: none;
   position: fixed;
@@ -964,7 +952,6 @@ a { color: inherit; text-decoration: none; }
 }
 .source-ext-link:hover { text-decoration: underline; }
 
-/* Read-only Action Guidance Banner */
 .guidance-banner {
   flex-shrink: 0;
   margin: 8px 16px 0;
@@ -1081,7 +1068,6 @@ a { color: inherit; text-decoration: none; }
   opacity: 0.9;
 }
 
-/* Sibling / Coordinator Member Switcher */
 .member-switcher {
   flex-shrink: 0;
   padding: 7px 16px;
@@ -1119,7 +1105,6 @@ a { color: inherit; text-decoration: none; }
   color: #ffffff;
 }
 
-/* Drawer Tabs */
 .drawer-tabs {
   flex-shrink: 0;
   display: flex;
@@ -1163,7 +1148,6 @@ a { color: inherit; text-decoration: none; }
 }
 .tab-badge.err { background: var(--p1-bg); color: var(--p1-text); }
 
-/* Live Tail Toolbar & Scroll Area */
 .stream-toolbar {
   flex-shrink: 0;
   padding: 6px 16px;
@@ -1262,7 +1246,6 @@ a { color: inherit; text-decoration: none; }
   line-height: 17px;
 }
 
-/* Turn Grouping, Collapsed Tool Calls & Narrative Blocks */
 .turn-block {
   margin-bottom: 14px;
 }
@@ -1467,7 +1450,6 @@ a { color: inherit; text-decoration: none; }
   color: #7f1d1d;
 }
 
-/* Drawer Footer */
 .drawer-footer {
   flex-shrink: 0;
   height: 32px;
@@ -1482,7 +1464,6 @@ a { color: inherit; text-decoration: none; }
   color: var(--text-muted);
 }
 
-/* Business Overview, Messages, Diagnostics & Metadata Cards */
 .kv-card {
   background: var(--surface-subtle);
   border: 1px solid var(--line);
@@ -1676,7 +1657,6 @@ a { color: inherit; text-decoration: none; }
   margin-bottom: 4px;
 }
 
-/* Runtime Heartbeat Popover */
 .popover {
   position: fixed;
   top: 50px;
@@ -1713,7 +1693,6 @@ a { color: inherit; text-decoration: none; }
   word-break: break-all;
 }
 
-/* Toast */
 .toast {
   position: fixed;
   bottom: 18px;
@@ -1732,7 +1711,6 @@ a { color: inherit; text-decoration: none; }
 }
 .toast.show { opacity: 1; }
 
-/* Responsive Collapse */
 @media (max-width: 1280px) {
   .workspace.drawer-open .scheme-b-grid {
     grid-template-columns: 1fr;

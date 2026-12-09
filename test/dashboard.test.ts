@@ -239,7 +239,6 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
   runInContext(dashboardScript, context);
   await new Promise<void>(resolve => setImmediate(resolve));
 
-  // Stale switch guard: start selecting A (slow), switch immediately to B (fast), then resolve A
   const firstSelect = runInContext('selectTask("worker-a")', context);
   await runInContext('selectTask("worker-b")', context);
   releaseA();
@@ -249,7 +248,6 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
   assert.match(getEl('output').innerText, /Checks passed for B/);
   assert.doesNotMatch(getEl('output').innerText, /Stale response from A/);
 
-  // Collapsed tool-group preserves manual toggle across SSE arrivals and keeps summary label nowrap
   assert.match(dashboardCss, /\.tool-sum-label\s*\{[^}]*white-space:\s*nowrap;[^}]*flex-shrink:\s*0;/s);
   const toolGroupsBefore = getEl('output').descendants().filter(el => el.classList.contains('tool-group'));
   assert.equal(toolGroupsBefore.length, 1);
@@ -263,7 +261,6 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
   const activeStream = streams.at(-1)!;
   activeStream.open();
 
-  // Scroll up >36px pauses auto-follow, incoming events increment unread badge, jump button resumes follow
   const outputEl = getEl('output');
   outputEl.scrollHeight = 800;
   outputEl.clientHeight = 200;
@@ -281,11 +278,9 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
   assert.equal(toolGroupsAfter.length, 1);
   assert.equal(toolGroupsAfter[0]!.open, true);
 
-  // Mid-list upsert updates existing timeline entry rather than skipping render
   activeStream.emit('execution', { taskId: 'worker-b', threadId: 'thr-b', key: 'live-1', turnId: 'turn-b1', kind: 'agent_message', label: 'Agent', text: 'Streaming line 1 revised', createdAt: 204 });
   assert.match(getEl('output').innerText, /Streaming line 1 revised/);
 
-  // Idle polling with unchanged snapshot preserves timeline DOM node identity
   const outputChildrenBeforePoll = Array.from(outputEl.childNodes);
   await runInContext('refresh()', context);
   assert.deepEqual(Array.from(outputEl.childNodes), outputChildrenBeforePoll);
@@ -296,7 +291,6 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
   assert.match(getEl('follow-pill').textContent, /粘底追踪中/);
   assert.equal(outputEl.scrollTop, outputEl.scrollHeight);
 
-  // Read-only action guidance for P0 attention worker shows external destination without write buttons
   await runInContext('selectTask("worker-a")', context);
   const guidanceSlot = getEl('drawer-guidance-slot');
   assert.match(guidanceSlot.innerText, /Approve DDL staging migration/);
