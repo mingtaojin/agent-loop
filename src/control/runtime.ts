@@ -132,7 +132,7 @@ export class ControlPlaneRuntime {
         this.execution.publish(taskId, event);
         this.outbox.onWorkerEvent(taskId, event, threadId => this.reconciler.inspect(threadId));
         if (event.kind === 'turn_end' && !this.stopping && (this.running || !this.started)
-          && this.store.mailbox.hasInputs(taskId, { statuses: ['pending'] })) {
+          && (this.store.mailbox.hasInputs(taskId, { statuses: ['pending'] }) || this.reconciler.needsTurnEndAdvance(taskId))) {
           void this.lanes.run(taskId, () => this.reconciler.advance(taskId)).catch(error => this.problem(taskId, error));
         }
       } catch (error) { this.problem('debug:' + event.threadId, error); }
@@ -169,6 +169,21 @@ export class ControlPlaneRuntime {
     } else if (call.tool === 'send_group_message') {
       void this.lanes.run(taskId, () => this.outbox.flush(this.store.actors.task(taskId)))
         .catch(error => this.problem(taskId, error));
+    } else if (call.tool === 'project_action' && call.arguments.action === 'complete_task') {
+      const targetId = call.arguments.taskId;
+      void this.lanes.run(targetId, () => this.reconciler.advance(targetId))
+        .catch(error => this.problem(targetId, error));
+    } else if (call.tool === 'project_action'
+      && call.arguments.action === 'set_business_task_lifecycle'
+      && call.arguments.lifecycle.kind === 'historical') {
+      const member = this.store.actors.membership(taskId);
+      if (member) {
+        const businessTask = this.store.projects.getBusinessTask(member.projectId, call.arguments.businessTaskId);
+        for (const workerId of businessTask.workerTaskIds) {
+          void this.lanes.run(workerId, () => this.reconciler.advance(workerId))
+            .catch(error => this.problem(workerId, error));
+        }
+      }
     }
     return result;
   }

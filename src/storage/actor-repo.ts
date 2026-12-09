@@ -957,6 +957,13 @@ export class ActorRepository {
     return row?.completion_state === 'delivered' || row?.completion_state === 'terminated';
   }
 
+  isBusinessTaskHistorical(actorId: string): boolean {
+    if (!this.db.isAvailable()) return false;
+    return this.db.prepare(
+      "SELECT 1 FROM actors a JOIN business_tasks b ON b.id = a.business_task_id WHERE a.id = ? AND b.lifecycle_kind = 'historical' LIMIT 1",
+    ).get(actorId) !== undefined;
+  }
+
   reopenCompletion(actorId: string): void {
     this.db.prepare("UPDATE actors SET completion_state = 'open', updated_at = ? WHERE id = ?").run(Date.now(), actorId);
   }
