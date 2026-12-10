@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -13,9 +13,13 @@ import {
   type AgyTransportHandlers,
 } from '../src/adapters/agy.js';
 import { AgyMcpBridge, type AgyMcpServerConfig } from '../src/adapters/agy-mcp.js';
+import { configSchema } from '../src/config.js';
+import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { RejectedInputError, UncertainOperationError } from '../src/domain.js';
 import { InvalidExecutionProfileError } from '../src/execution.js';
 import type { ExecutionEvent } from '../src/execution-events.js';
+import { ControlPlaneStore } from '../src/storage/index.js';
+import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
 
 interface RecordedRpc {
   connection: number;
@@ -66,6 +70,12 @@ interface FakeAcpHooks {
     method: 'session/load' | 'session/resume',
     sessionId: string,
     session: FakeSession,
+    controls: { fail: (code: number, message: string) => void },
+  ) => void | Promise<void>;
+  onSetConfigOption?: (
+    params: { sessionId: string; configId: string; value: string },
+    session: FakeSession | undefined,
+    controls: { fail: (code: number, message: string) => void },
   ) => void | Promise<void>;
   onClose?: (
     sessionId: string,
@@ -264,7 +274,14 @@ class FakeAcpHarness {
         }
 
         if (this.hooks.onAttach) {
-          await this.hooks.onAttach(method, sessionId, session);
+          let failed = false;
+          await this.hooks.onAttach(method, sessionId, session, {
+            fail: (code, message) => {
+              failed = true;
+              fail(code, message);
+            },
+          });
+          if (failed) return;
         }
 
         if (method === 'session/load') {
@@ -282,12 +299,26 @@ class FakeAcpHarness {
       case 'session/set_config_option': {
         const sessionId = String(params.sessionId ?? '');
         const session = this.sessions.get(sessionId);
+        const configId = String(params.configId ?? '');
+        const value = String(params.value ?? '');
+        if (this.hooks.onSetConfigOption) {
+          let failed = false;
+          await this.hooks.onSetConfigOption(
+            { sessionId, configId, value },
+            session,
+            {
+              fail: (code, message) => {
+                failed = true;
+                fail(code, message);
+              },
+            },
+          );
+          if (failed) return;
+        }
         if (!session) {
           fail(-32002, 'Session not found');
           return;
         }
-        const configId = String(params.configId ?? '');
-        const value = String(params.value ?? '');
         if (configId === 'model') {
           if (this.hooks.rejectModelSet) {
             fail(-32602, `Model ${value} rejected`);
@@ -1587,5 +1618,479 @@ test('releaseThread waits for pending session/load before closing and reloads cl
   assert.equal(
     (await postMcp(resumedMcp.url, { jsonrpc: '2.0', id: 3, method: 'tools/list' }, { Authorization: resumedMcp.headers[0]!.value })).status,
     200,
+  );
+});
+
+test('idle per-session worker exit (-32002 before update) reloads via session/load, restores profile/MCP/cwd, avoids spurious events, and isolates sibling sessions', async t => {
+  const projectCwd = await realpath(await mkdtemp(join(tmpdir(), 'agy-idle-reload-cwd-')));
+  t.after(() => rm(projectCwd, { recursive: true, force: true }));
+
+  const pending = new Map<string, ActivePromptControl>();
+  const observedPrompts: {
+    sessionId: string;
+    cwd: string;
+    model: string;
+    thought: string | null;
+    mode: string;
+    instructions: string;
+    mcpUrl: string;
+  }[] = [];
+
+  const harness = new FakeAcpHarness({
+    resetOnAttach: true,
+    initialModel: 'gemini-4-carbon',
+    initialThoughtLevel: 'low',
+    initialMode: 'default',
+    onPrompt: (control, session) => {
+      observedPrompts.push({
+        sessionId: control.sessionId,
+        cwd: session.cwd,
+        model: session.currentModel,
+        thought: session.currentThoughtLevel,
+        mode: session.currentMode,
+        instructions: session.systemPromptAppend,
+        mcpUrl: session.mcpServers[0]?.url ?? '',
+      });
+      if (control.sessionId === 'agy-session-2') {
+        pending.set(control.sessionId, control);
+        control.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 's2 running' } });
+        return;
+      }
+      const blocks = (control.prompt as { type: string; text?: string }[] | undefined) ?? [];
+      const userText = blocks.filter(b => b.type === 'text').map(b => b.text ?? '').join('\n');
+      session.historyUpdates.push(
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: userText } },
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 's1 ok' } },
+      );
+      control.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 's1 ok' } });
+      control.complete('end_turn');
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness, { permissionMode: 'accept-edits' });
+  const events: ExecutionEvent[] = [];
+  server.setEventHandler(event => events.push(event));
+  server.setProjectHandler(async req => ({ ok: true, threadId: req.threadId }));
+
+  const s1 = await server.createThread({
+    taskId: 'task-idle-s1',
+    role: 'worker',
+    cwd: projectCwd,
+    instructions: 'Strict S1 instructions',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'xhigh',
+  });
+  const s2 = await server.createThread({
+    taskId: 'task-active-s2',
+    role: 'worker',
+    cwd: anchorCwd,
+    instructions: 'Sibling S2 instructions',
+    model: 'claude-opus-5-5',
+    reasoningEffort: 'medium',
+  });
+
+  const s1Turn1 = await server.startTurn({
+    threadId: s1,
+    deliveryId: 'idle-s1-msg-1',
+    input: [{ kind: 'text', text: 'Initial S1 message' }],
+  });
+  await waitFor(() => events.some(event => event.threadId === s1 && event.turnId === s1Turn1 && event.kind === 'turn_end'));
+
+  const s2Turn1 = await server.startTurn({
+    threadId: s2,
+    deliveryId: 'sibling-s2-msg-1',
+    input: [{ kind: 'text', text: 'Long sibling turn' }],
+  });
+  await waitFor(() => pending.has(s2));
+
+  const oldS1Mcp = harness.sessions.get(s1)!.mcpServers[0]!;
+  const s2Mcp = harness.sessions.get(s2)!.mcpServers[0]!;
+  const connectionsBefore = harness.connections;
+  const callsBefore = harness.calls.length;
+  const eventsBefore = events.length;
+
+  harness.sessions.get(s1)!.closed = true;
+
+  const s1Turn2 = await server.startTurn({
+    threadId: s1,
+    deliveryId: 'idle-s1-msg-2',
+    input: [{ kind: 'text', text: 'After idle worker exit' }],
+  });
+  await waitFor(() => events.slice(eventsBefore).some(event => event.threadId === s1 && event.turnId === s1Turn2 && event.kind === 'turn_end'));
+
+  assert.equal(harness.connections, connectionsBefore, 'shared ACP router must stay alive');
+  const s1Calls = harness.calls
+    .slice(callsBefore)
+    .filter(call => call.params?.sessionId === s1)
+    .map(call => call.method === 'session/set_config_option' ? `${call.method}:${call.params?.configId}=${call.params?.value}` : call.method);
+  assert.deepEqual(s1Calls, [
+    'session/prompt',
+    'session/load',
+    'session/set_config_option:model=gemini-4-neon',
+    'session/set_config_option:thought_level=xhigh',
+    'session/set_mode',
+    'session/prompt',
+  ]);
+
+  const newS1Mcp = harness.sessions.get(s1)!.mcpServers[0]!;
+  assert.notEqual(newS1Mcp.url, oldS1Mcp.url, 'reload must issue a fresh MCP token');
+  assert.equal(
+    (await postMcp(oldS1Mcp.url, { jsonrpc: '2.0', id: 1, method: 'tools/list' }, { Authorization: oldS1Mcp.headers[0]!.value })).status,
+    403,
+    'previous MCP token must be revoked',
+  );
+  assert.equal(
+    (await postMcp(newS1Mcp.url, { jsonrpc: '2.0', id: 2, method: 'tools/list' }, { Authorization: newS1Mcp.headers[0]!.value })).status,
+    200,
+    'reloaded MCP token must be active',
+  );
+
+  const s1SecondPrompt = observedPrompts.filter(item => item.sessionId === s1).at(-1);
+  assert.deepEqual(s1SecondPrompt, {
+    sessionId: s1,
+    cwd: projectCwd,
+    model: 'gemini-4-neon',
+    thought: 'xhigh',
+    mode: 'accept-edits',
+    instructions: 'Strict S1 instructions',
+    mcpUrl: newS1Mcp.url,
+  });
+
+  const s1Events = events.slice(eventsBefore).filter(event => event.threadId === s1);
+  assert.equal(s1Events.some(event => event.kind === 'error'), false, 'silent dead-worker reload must emit zero error events');
+  assert.deepEqual(
+    s1Events.filter(event => event.kind === 'turn_start' || event.kind === 'turn_end').map(event => ({ kind: event.kind, turnId: event.turnId })),
+    [
+      { kind: 'turn_start', turnId: s1Turn2 },
+      { kind: 'turn_end', turnId: s1Turn2 },
+    ],
+  );
+
+  assert.equal(await server.executionUse(s2), 'busy', 'sibling S2 must remain unaffected');
+  const s2McpRes = await postMcp(
+    s2Mcp.url,
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'send_group_message', arguments: { requestId: 'sib-1', text: 'alive' } } },
+    { Authorization: s2Mcp.headers[0]!.value },
+  );
+  assert.equal(s2McpRes.status, 200);
+  assert.equal((s2McpRes.json.result as { isError: boolean }).isError, false);
+  pending.get(s2)!.complete('end_turn');
+  await waitFor(() => events.some(event => event.threadId === s2 && event.turnId === s2Turn1 && event.kind === 'turn_end'));
+});
+
+test('ControlPlaneRuntime + AgyAppServer recovers dead idle coordinator worker across follow-up messages without uncertain deadlock or false notices', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'agent-agy-dead-worker-e2e-')));
+  const deliveredTexts: string[] = [];
+  const harness = new FakeAcpHarness({
+    resetOnAttach: true,
+    onPrompt: (control, session) => {
+      const blocks = (control.prompt as { type: string; text?: string }[] | undefined) ?? [];
+      const userText = blocks.filter(b => b.type === 'text').map(b => b.text ?? '').join('\n');
+      deliveredTexts.push(userText);
+      const replyText = `handled-${deliveredTexts.length}`;
+      session.historyUpdates.push(
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: userText } },
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: replyText } },
+      );
+      control.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: replyText } });
+      control.complete('end_turn');
+    },
+  });
+  const agy = new AgyAppServer(
+    { anchorCwd: root, requestTimeoutMs: 400, promptAckDelayMs: 5, permissionMode: 'default' },
+    { transportFactory: harness.transportFactory, titleRunner: async ({ text }) => text.slice(0, 24) || 'Task' },
+  );
+  const feishu = new FeishuFake();
+  const config = configSchema.parse({
+    dataDir: root,
+    execution: {
+      coordinator: { backend: 'agy', model: 'gemini-4-neon', reasoningEffort: 'xhigh' },
+      worker: [{ backend: 'agy', model: 'claude-opus-5-5', reasoningEffort: 'high' }],
+    },
+    feishu: { userOpenId: 'owner' },
+    projects: [{ id: 'app', name: 'App', directory: root, repositories: [] }],
+  });
+  const loop = new ControlPlaneRuntime(
+    config,
+    { github: new GitHubFake(), feishu, codex: new CodexFake(), agy },
+    new ControlPlaneStore(root),
+  );
+  t.after(async () => {
+    await loop.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await loop.collect();
+  await loop.tick();
+  const project = loop.store.projects.project('app');
+  assert.ok(project);
+  const coordinatorId = project.coordinatorTaskId;
+  const coordinatorBefore = loop.store.actors.task(coordinatorId);
+  assert.ok(coordinatorBefore.chatId);
+
+  const waitCoordinatorIdle = async () => {
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      await loop.tick();
+      const task = loop.store.actors.task(coordinatorId);
+      if (task.threadId && task.status === 'idle') return task;
+      await delay(10);
+    }
+    assert.fail('Coordinator did not reach idle within timeout');
+  };
+
+  await waitCoordinatorIdle();
+  deliveredTexts.length = 0;
+
+  await loop.receive({
+    id: 'coord-msg-1',
+    chatId: coordinatorBefore.chatId,
+    senderId: 'owner',
+    chatType: 'group',
+    text: 'Message one before idle exit',
+    attachments: [],
+    createdAt: Date.now(),
+  });
+  const afterMsg1 = await waitCoordinatorIdle();
+  assert.ok(afterMsg1.threadId);
+  assert.equal(loop.store.mailbox.input(coordinatorId, 'coord-msg-1')?.status, 'delivered');
+
+  const connectionsBefore = harness.connections;
+  const loadsBefore = harness.calls.filter(call => call.method === 'session/load').length;
+  harness.sessions.get(afterMsg1.threadId)!.closed = true;
+
+  await loop.receive({
+    id: 'coord-msg-2',
+    chatId: coordinatorBefore.chatId,
+    senderId: 'owner',
+    chatType: 'group',
+    text: 'Message two after idle worker exit',
+    attachments: [],
+    createdAt: Date.now() + 1,
+  });
+  await waitCoordinatorIdle();
+
+  await loop.receive({
+    id: 'coord-msg-3',
+    chatId: coordinatorBefore.chatId,
+    senderId: 'owner',
+    chatType: 'group',
+    text: 'Message three proves mailbox unblocked',
+    attachments: [],
+    createdAt: Date.now() + 2,
+  });
+  await waitCoordinatorIdle();
+
+  assert.equal(loop.store.mailbox.input(coordinatorId, 'coord-msg-1')?.status, 'delivered');
+  assert.equal(loop.store.mailbox.input(coordinatorId, 'coord-msg-2')?.status, 'delivered');
+  assert.equal(loop.store.mailbox.input(coordinatorId, 'coord-msg-3')?.status, 'delivered');
+  assert.equal(loop.store.mailbox.hasInputs(coordinatorId, { statuses: ['delivering', 'uncertain'] }), false);
+  assert.equal(harness.connections, connectionsBefore);
+  assert.equal(harness.calls.filter(call => call.method === 'session/load').length, loadsBefore + 1);
+  assert.equal(deliveredTexts.length, 3);
+  assert.match(deliveredTexts[0]!, /Message one before idle exit/);
+  assert.match(deliveredTexts[1]!, /Message two after idle worker exit/);
+  assert.match(deliveredTexts[2]!, /Message three proves mailbox unblocked/);
+  assert.equal(
+    feishu.sent.some(msg => /不确定|未自动重发|Session not found/.test(msg.text)),
+    false,
+    'must not post false uncertain delivery notices to Feishu',
+  );
+});
+
+test('dead-session reload idempotency guard skips duplicate prompt when replay already contains deliveryId and throws uncertain on partial batch', async t => {
+  const harness = new FakeAcpHarness({ resetOnAttach: true });
+  const { server, anchorCwd } = await createServer(t, harness);
+  const events: ExecutionEvent[] = [];
+  server.setEventHandler(event => events.push(event));
+
+  const sessionId = await server.createThread({
+    taskId: 'task-idemp',
+    role: 'worker',
+    cwd: anchorCwd,
+    instructions: 'Idempotency guard',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'high',
+  });
+
+  const session = harness.sessions.get(sessionId)!;
+  session.historyUpdates.push(
+    { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '[agent-loop-delivery:already-persisted-1]\nAlready saved' } },
+    { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Persisted answer' } },
+  );
+  session.closed = true;
+
+  const callsBeforeFull = harness.calls.length;
+  const eventsBeforeFull = events.length;
+  const reconciledTurnId = await server.startTurn({
+    threadId: sessionId,
+    deliveryId: 'already-persisted-1',
+    input: [{ kind: 'text', text: 'Already saved' }],
+  });
+
+  const callsAfterFull = harness.calls.slice(callsBeforeFull);
+  assert.equal(callsAfterFull.filter(call => call.method === 'session/prompt').length, 1, 'must not resend prompt once deliveryId is found in replay');
+  assert.equal(callsAfterFull.filter(call => call.method === 'session/load').length, 1);
+  assert.match(reconciledTurnId, /^reconciled:/);
+  assert.equal(events.slice(eventsBeforeFull).length, 0, 'reconciled already-persisted delivery must not emit bogus turn events');
+
+  const inspected = await server.inspect(sessionId);
+  assert.ok(inspected.seenInputIds.includes('already-persisted-1'));
+  assert.ok(inspected.outputs.some(out => out.text === 'Persisted answer'));
+
+  session.historyUpdates.push(
+    { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '[agent-loop-delivery:partial-1]\nBatch start' } },
+    { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial answer' } },
+  );
+  session.closed = true;
+  const callsBeforePartial = harness.calls.length;
+
+  await assert.rejects(
+    server.startTurn({
+      threadId: sessionId,
+      deliveryId: 'partial-1',
+      additionalDeliveryIds: ['partial-2'],
+      input: [{ kind: 'text', text: 'Partial batch' }],
+    }),
+    UncertainOperationError,
+  );
+  const callsAfterPartial = harness.calls.slice(callsBeforePartial);
+  assert.equal(callsAfterPartial.filter(call => call.method === 'session/prompt').length, 1, 'partial batch must not resend prompt');
+  assert.equal(callsAfterPartial.filter(call => call.method === 'session/load').length, 1);
+});
+
+test('dead-session reload is bounded to one retry when session/load returns -32002 or second session/prompt also returns -32002', async t => {
+  let failLoadWithNotFound = false;
+  let forcePromptNotFound = false;
+
+  const harness = new FakeAcpHarness({
+    onAttach: (method, _sessionId, _session, controls) => {
+      if (method === 'session/load' && failLoadWithNotFound) {
+        controls.fail(-32002, 'Session not found on disk');
+      }
+    },
+    onPrompt: control => {
+      if (forcePromptNotFound) {
+        control.fail(-32002, 'Session not found after reload');
+        return;
+      }
+      control.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } });
+      control.complete('end_turn');
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness);
+  const events: ExecutionEvent[] = [];
+  server.setEventHandler(event => events.push(event));
+
+  const missingDiskSession = await server.createThread({
+    taskId: 'task-missing-disk',
+    cwd: anchorCwd,
+    instructions: 'Missing on disk',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'low',
+  });
+  harness.sessions.get(missingDiskSession)!.closed = true;
+  failLoadWithNotFound = true;
+  const callsBeforeMissing = harness.calls.length;
+
+  await assert.rejects(
+    server.startTurn({
+      threadId: missingDiskSession,
+      deliveryId: 'missing-disk-1',
+      input: [{ kind: 'text', text: 'Hello' }],
+    }),
+    /Session not found on disk/,
+  );
+  const missingCalls = harness.calls.slice(callsBeforeMissing);
+  assert.equal(missingCalls.filter(call => call.method === 'session/prompt').length, 1);
+  assert.equal(missingCalls.filter(call => call.method === 'session/load').length, 1);
+
+  failLoadWithNotFound = false;
+  const persistentFailSession = await server.createThread({
+    taskId: 'task-double-fail',
+    cwd: anchorCwd,
+    instructions: 'Double fail',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'low',
+  });
+  harness.sessions.get(persistentFailSession)!.closed = true;
+  forcePromptNotFound = true;
+  const callsBeforeDouble = harness.calls.length;
+
+  await assert.rejects(
+    server.startTurn({
+      threadId: persistentFailSession,
+      deliveryId: 'double-fail-1',
+      input: [{ kind: 'text', text: 'Hello again' }],
+    }),
+    /Session not found after reload/,
+  );
+  const doubleCalls = harness.calls.slice(callsBeforeDouble);
+  assert.equal(doubleCalls.filter(call => call.method === 'session/prompt').length, 2, 'must retry prompt at most once');
+  assert.equal(doubleCalls.filter(call => call.method === 'session/load').length, 1, 'must reload session at most once');
+  assert.ok(events.some(event => event.threadId === persistentFailSession && event.kind === 'error' && event.text.includes('Session not found after reload')));
+});
+
+test('applyAndVerifyConfig does not wrap -32002 session-not-found on session/set_config_option into InvalidExecutionProfileError', async t => {
+  let failConfigId: 'model' | 'thought_level' | null = null;
+  let failCode = -32002;
+  let failMessage = 'Session not found';
+
+  const harness = new FakeAcpHarness({
+    onSetConfigOption: ({ configId }, _session, controls) => {
+      if (failConfigId === configId) {
+        controls.fail(failCode, failMessage);
+      }
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness);
+
+  failConfigId = 'model';
+  failCode = -32002;
+  failMessage = 'Session not found';
+  await assert.rejects(
+    server.createThread({
+      taskId: 'task-cfg-model-gone',
+      cwd: anchorCwd,
+      instructions: 'Model config session gone',
+      model: 'gemini-4-neon',
+      reasoningEffort: 'xhigh',
+    }),
+    error => {
+      assert.equal(error instanceof InvalidExecutionProfileError, false, '-32002 on model set_config_option must not become InvalidExecutionProfileError');
+      assert.match(error instanceof Error ? error.message : String(error), /Session not found/);
+      return true;
+    },
+  );
+
+  failConfigId = 'thought_level';
+  failCode = -32002;
+  failMessage = 'Session not found';
+  await assert.rejects(
+    server.createThread({
+      taskId: 'task-cfg-effort-gone',
+      cwd: anchorCwd,
+      instructions: 'Effort config session gone',
+      model: 'gemini-4-neon',
+      reasoningEffort: 'xhigh',
+    }),
+    error => {
+      assert.equal(error instanceof InvalidExecutionProfileError, false, '-32002 on thought_level set_config_option must not become InvalidExecutionProfileError');
+      assert.match(error instanceof Error ? error.message : String(error), /Session not found/);
+      return true;
+    },
+  );
+
+  failConfigId = 'thought_level';
+  failCode = -32602;
+  failMessage = 'Invalid thought_level';
+  await assert.rejects(
+    server.createThread({
+      taskId: 'task-cfg-effort-invalid',
+      cwd: anchorCwd,
+      instructions: 'Effort config genuinely invalid',
+      model: 'gemini-4-neon',
+      reasoningEffort: 'xhigh',
+    }),
+    InvalidExecutionProfileError,
   );
 });
