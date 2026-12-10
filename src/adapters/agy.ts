@@ -207,6 +207,10 @@ class RpcError extends Error {
   }
 }
 
+function isSessionNotFoundError(error: unknown): boolean {
+  return error instanceof RpcError && error.code === -32002;
+}
+
 interface ElicitationOption {
   readonly value: string;
   readonly label: string;
@@ -253,6 +257,8 @@ interface ActiveTurnState {
   segmentIndex: number;
   currentText: string;
   promptSettled: boolean;
+  sawServerActivity: boolean;
+  turnStartEmitted: boolean;
   ackNotifiers: Set<(error?: Error) => void>;
 }
 
@@ -1323,8 +1329,6 @@ export class AgyAppServer implements ExecutionPort {
       throw new UncertainOperationError(`agy session ${input.threadId} is not ready for prompt execution`);
     }
 
-    const epoch = this.epoch;
-    const turnId = randomUUID();
     const deliveryIds = [input.deliveryId, ...(input.additionalDeliveryIds ?? [])];
     const promptBlocks = await buildPromptBlocks(
       input.input,
@@ -1332,10 +1336,24 @@ export class AgyAppServer implements ExecutionPort {
       input.additionalDeliveryIds,
       input.additionalContext,
     );
-    if (epoch !== this.epoch || this.failure || this.closed) {
+    return await this.dispatchPromptTurn(entry, deliveryIds, promptBlocks, true);
+  }
+
+  private async dispatchPromptTurn(
+    entry: SessionEntry,
+    deliveryIds: string[],
+    promptBlocks: AcpPromptBlock[],
+    allowSessionReload: boolean,
+  ): Promise<string> {
+    const epoch = this.epoch;
+    if (this.sessions.get(entry.sessionId) !== entry || entry.load.kind !== 'ready' || this.failure || this.closed) {
       throw this.failure ?? new UncertainOperationError('agy connection changed before prompt dispatch');
     }
+    if (entry.activeTurn && entry.activeTurn.connectionEpoch === epoch) {
+      throw new RejectedInputError('agy session already has an active turn; wait for turn end before sending new input');
+    }
 
+    const turnId = randomUUID();
     const activeTurn: ActiveTurnState = {
       turnId,
       connectionEpoch: epoch,
@@ -1343,70 +1361,108 @@ export class AgyAppServer implements ExecutionPort {
       segmentIndex: 0,
       currentText: '',
       promptSettled: false,
+      sawServerActivity: false,
+      turnStartEmitted: false,
       ackNotifiers: new Set(),
     };
     entry.untouched = false;
     entry.activeTurn = activeTurn;
-    this.activeTurns.set(input.threadId, turnId);
-    this.emitEvent({
-      threadId: input.threadId,
-      turnId,
-      itemId: null,
-      kind: 'turn_start',
-      label: '本轮开始',
-      text: 'inProgress',
-      createdAt: Date.now(),
-    });
+    this.activeTurns.set(entry.sessionId, turnId);
 
-    let settleAck: ((outcome: { kind: 'ack' } | { kind: 'error'; error: Error }) => void) | undefined;
-    const ackPromise = new Promise<{ kind: 'ack' } | { kind: 'error'; error: Error }>(resolve => {
-      settleAck = resolve;
+    type PromptAckOutcome = { kind: 'ack' } | { kind: 'error'; error: Error; reloadSession?: boolean };
+    let ackSettled = false;
+    let settleAck!: (outcome: PromptAckOutcome) => void;
+    const ackPromise = new Promise<PromptAckOutcome>(resolve => {
+      settleAck = outcome => {
+        if (ackSettled) return;
+        ackSettled = true;
+        resolve(outcome);
+      };
     });
 
     const onAckSignal = (error?: Error) => {
       if (error || epoch !== this.epoch || this.failure || this.closed) {
-        settleAck?.({
+        settleAck({
           kind: 'error',
           error: error ?? this.failure ?? new UncertainOperationError('agy connection closed during prompt start'),
         });
         return;
       }
-      settleAck?.({ kind: 'ack' });
+      settleAck({ kind: 'ack' });
     };
     activeTurn.ackNotifiers.add(onAckSignal);
     const ackTimer = setTimeout(() => {
       if (epoch !== this.epoch || this.failure || this.closed) {
-        settleAck?.({ kind: 'error', error: this.failure ?? new UncertainOperationError('agy connection closed during prompt start') });
+        settleAck({ kind: 'error', error: this.failure ?? new UncertainOperationError('agy connection closed during prompt start') });
         return;
       }
-      settleAck?.({ kind: 'ack' });
+      settleAck({ kind: 'ack' });
     }, this.promptAckDelayMs);
 
     const promptRpc = this.rpc('session/prompt', {
-      sessionId: input.threadId,
+      sessionId: entry.sessionId,
       prompt: promptBlocks,
     }, { timeoutMs: null });
 
     void promptRpc.then(
       rawResult => {
         this.finalizePromptSuccess(entry, activeTurn, rawResult);
-        settleAck?.({ kind: 'ack' });
+        settleAck({ kind: 'ack' });
       },
       rawError => {
         const error = rawError instanceof Error ? rawError : new Error(String(rawError));
+        const shouldReload = !ackSettled
+          && allowSessionReload
+          && isSessionNotFoundError(error)
+          && !activeTurn.sawServerActivity
+          && activeTurn.connectionEpoch === this.epoch
+          && !this.failure
+          && !this.closed;
+        if (shouldReload) {
+          this.discardUnacceptedTurn(entry, activeTurn);
+          settleAck({ kind: 'error', error, reloadSession: true });
+          return;
+        }
         this.finalizePromptFailure(entry, activeTurn, error);
-        settleAck?.({ kind: 'error', error });
+        settleAck({ kind: 'error', error });
       },
     );
 
+    let outcome: PromptAckOutcome;
     try {
-      const outcome = await ackPromise;
-      if (outcome.kind === 'error') throw outcome.error;
-      return turnId;
+      outcome = await ackPromise;
     } finally {
       clearTimeout(ackTimer);
       activeTurn.ackNotifiers.delete(onAckSignal);
     }
+
+    if (outcome.kind === 'ack') {
+      this.ensureTurnStarted(entry, activeTurn);
+      return turnId;
+    }
+
+    if (!outcome.reloadSession) {
+      throw outcome.error;
+    }
+
+    if (this.sessions.get(entry.sessionId) !== entry || this.failure || this.closed) {
+      throw this.failure ?? new UncertainOperationError(`agy session ${entry.sessionId} is unavailable before reload`);
+    }
+
+    const reconciled = await this.attachSession(entry.sessionId, 'load', {});
+    if (this.sessions.get(entry.sessionId) !== entry || entry.load.kind !== 'ready' || this.failure || this.closed) {
+      throw this.failure ?? new UncertainOperationError(`agy session ${entry.sessionId} is not ready after reload`);
+    }
+
+    const seenCount = deliveryIds.filter(id => entry.seenInputIds.has(id)).length;
+    if (seenCount === deliveryIds.length) {
+      return reconciled?.turnId ?? turnId;
+    }
+    if (seenCount > 0) {
+      throw new UncertainOperationError(`agy session ${entry.sessionId} partially persisted delivery batch after reload`);
+    }
+
+    return await this.dispatchPromptTurn(entry, deliveryIds, promptBlocks, false);
   }
 
   async steer(_input: Parameters<ExecutionPort['steer']>[0]): Promise<void> {
@@ -1474,7 +1530,7 @@ export class AgyAppServer implements ExecutionPort {
       try {
         await this.rpc('session/close', { sessionId: threadId });
       } catch (error) {
-        const gone = (error instanceof RpcError && error.code === -32002)
+        const gone = isSessionNotFoundError(error)
           || !this.transport
           || Boolean(this.failure)
           || this.closed;
@@ -1704,7 +1760,7 @@ export class AgyAppServer implements ExecutionPort {
     const activeTurn = entry?.activeTurn;
     if (!entry || !activeTurn || activeTurn.connectionEpoch !== this.epoch) return;
 
-    this.notifyAck(activeTurn);
+    this.markTurnServerActivity(entry, activeTurn);
     this.confirmRespondedRequests(sessionId);
 
     switch (update.sessionUpdate) {
@@ -1788,6 +1844,12 @@ export class AgyAppServer implements ExecutionPort {
         ?? params.options.find(option => option.optionId !== allowOption.optionId)
         ?? allowOption;
 
+      const entry = this.sessions.get(params.sessionId);
+      const activeTurn = entry?.activeTurn;
+      if (entry && activeTurn && activeTurn.connectionEpoch === this.epoch) {
+        this.markTurnServerActivity(entry, activeTurn);
+      }
+
       const toolName = params.toolCall.name ?? '';
       if (this.mcpBridge.isOwnMcpPermissionTool(toolName)) {
         const epoch = this.epoch;
@@ -1801,8 +1863,6 @@ export class AgyAppServer implements ExecutionPort {
         return;
       }
 
-      const activeTurn = this.sessions.get(params.sessionId)?.activeTurn;
-      if (activeTurn) this.notifyAck(activeTurn);
       this.confirmRespondedRequests(params.sessionId);
 
       const activeTurnId = activeTurn?.turnId ?? this.activeTurns.get(params.sessionId) ?? '';
@@ -1843,8 +1903,11 @@ export class AgyAppServer implements ExecutionPort {
     if (method === 'elicitation/create') {
       const params = elicitationRequestParamsSchema.parse(payload);
       const questions = parseElicitationQuestions(params.requestedSchema);
-      const activeTurn = this.sessions.get(params.sessionId)?.activeTurn;
-      if (activeTurn) this.notifyAck(activeTurn);
+      const entry = this.sessions.get(params.sessionId);
+      const activeTurn = entry?.activeTurn;
+      if (entry && activeTurn && activeTurn.connectionEpoch === this.epoch) {
+        this.markTurnServerActivity(entry, activeTurn);
+      }
       this.confirmRespondedRequests(params.sessionId);
 
       const activeTurnId = activeTurn?.turnId ?? this.activeTurns.get(params.sessionId) ?? '';
@@ -1874,6 +1937,11 @@ export class AgyAppServer implements ExecutionPort {
     const scoped = z.object({ sessionId: z.string() }).safeParse(payload);
     if (!scoped.success) {
       throw new Error(`Unsupported unscoped agy server request ${method}`);
+    }
+    const scopedEntry = this.sessions.get(scoped.data.sessionId);
+    const scopedTurn = scopedEntry?.activeTurn;
+    if (scopedEntry && scopedTurn && scopedTurn.connectionEpoch === this.epoch) {
+      this.markTurnServerActivity(scopedEntry, scopedTurn);
     }
     const activeTurnId = this.activeTurns.get(scoped.data.sessionId) ?? '';
     const request: PendingRequest = {
@@ -2069,7 +2137,9 @@ export class AgyAppServer implements ExecutionPort {
           value: matchedModel.value,
         }));
       } catch (error) {
-        if (error instanceof RpcError) throw new InvalidExecutionProfileError(error.message);
+        if (error instanceof RpcError && !isSessionNotFoundError(error)) {
+          throw new InvalidExecutionProfileError(error.message);
+        }
         throw error;
       }
       configOptions = afterModel.configOptions ?? configOptions;
@@ -2102,7 +2172,9 @@ export class AgyAppServer implements ExecutionPort {
             value: resolved.effort,
           }));
         } catch (error) {
-          if (error instanceof RpcError) throw new InvalidExecutionProfileError(error.message);
+          if (error instanceof RpcError && !isSessionNotFoundError(error)) {
+            throw new InvalidExecutionProfileError(error.message);
+          }
           throw error;
         }
         configOptions = afterEffort.configOptions ?? configOptions;
@@ -2165,6 +2237,7 @@ export class AgyAppServer implements ExecutionPort {
     const status: 'completed' | 'interrupted' = stopReason === 'cancelled' ? 'interrupted' : 'completed';
 
     if (entry.activeTurn !== activeTurn) return;
+    this.ensureTurnStarted(entry, activeTurn);
     this.flushAssistantSegment(entry, activeTurn, status === 'completed');
     for (const id of activeTurn.deliveryIds) entry.seenInputIds.add(id);
 
@@ -2204,6 +2277,8 @@ export class AgyAppServer implements ExecutionPort {
     if (activeTurn.connectionEpoch !== this.epoch || this.failure || this.closed) {
       return;
     }
+
+    this.ensureTurnStarted(entry, activeTurn);
 
     // Per-session failure (e.g. -32002 Session not found after per-session worker crash):
     // isolate strictly to this session without disturbing the ACP router or sibling sessions.
@@ -2353,6 +2428,44 @@ export class AgyAppServer implements ExecutionPort {
     return [...this.requests.values()]
       .map(live => live.request)
       .filter(request => request.threadId === threadId && (request.turnId === turnId || (request.kind === 'unsupported' && !request.turnId)));
+  }
+
+  private ensureTurnStarted(entry: SessionEntry, activeTurn: ActiveTurnState): void {
+    if (activeTurn.turnStartEmitted) return;
+    activeTurn.turnStartEmitted = true;
+    this.emitEvent({
+      threadId: entry.sessionId,
+      turnId: activeTurn.turnId,
+      itemId: null,
+      kind: 'turn_start',
+      label: '本轮开始',
+      text: 'inProgress',
+      createdAt: Date.now(),
+    });
+  }
+
+  private markTurnServerActivity(entry: SessionEntry, activeTurn: ActiveTurnState): void {
+    activeTurn.sawServerActivity = true;
+    this.ensureTurnStarted(entry, activeTurn);
+    this.notifyAck(activeTurn);
+  }
+
+  private discardUnacceptedTurn(entry: SessionEntry, activeTurn: ActiveTurnState): void {
+    activeTurn.promptSettled = true;
+    if (entry.activeTurn === activeTurn) {
+      entry.activeTurn = null;
+    }
+    if (this.activeTurns.get(entry.sessionId) === activeTurn.turnId) {
+      this.activeTurns.delete(entry.sessionId);
+    }
+    this.clearRequestsForTurn(entry.sessionId, activeTurn.turnId, false);
+    if (entry.mcpToken) {
+      this.mcpBridge.revokeSession(entry.mcpToken);
+      entry.mcpToken = null;
+    }
+    if (this.sessions.get(entry.sessionId) === entry) {
+      entry.load = { kind: 'unloaded' };
+    }
   }
 
   private notifyAck(activeTurn: ActiveTurnState): void {
