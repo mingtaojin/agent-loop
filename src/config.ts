@@ -1,9 +1,22 @@
 import { access, readFile, stat } from 'node:fs/promises';
 import { constants, watch, type FSWatcher } from 'node:fs';
-import { basename, dirname, isAbsolute, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { projectConfigSchema } from './domain.js';
-import { assertSupportedExecutionBackends, daemonSettingsSchema, executionConfigSchema, normalizeDaemonSettings } from './execution.js';
+import {
+  agyAppDataDirSchema,
+  agyPermissionModeSchema,
+  assertSupportedExecutionBackends,
+  daemonSettingsSchema,
+  DEFAULT_EXECUTION_NODE,
+  executionConfigSchema,
+  executionNodesSchema,
+  isWildcardHost,
+  normalizeDaemonSettings,
+  normalizeExecutionNode,
+  type ExecutionNodeConfig,
+} from './execution.js';
 
 const environmentName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'Use an environment variable name, not a credential');
 const positiveMilliseconds = z.number().int().positive();
@@ -45,6 +58,7 @@ export const configSchema = z.strictObject({
     userOpenId: z.string().min(1),
   }),
   execution: executionConfigSchema.extend({
+    nodes: executionNodesSchema.optional(),
     backends: z.strictObject({
       codex: z.strictObject({
         ...daemonSettingsSchema.shape,
@@ -58,20 +72,48 @@ export const configSchema = z.strictObject({
       }).prefault({}),
       agy: z.strictObject({
         executable: z.string().min(1).default('agy'),
-        permissionMode: z.enum(['bypass', 'default', 'accept-edits', 'auto']).default('default'),
+        permissionMode: agyPermissionModeSchema.default('default'),
         sandbox: z.boolean().default(false),
         includeDefaultCustomizations: z.boolean().default(true),
-        appDataDir: z.string().min(1).refine(
-          value => value.trim().length > 0 && value !== '.' && !isAbsolute(value) && !value.includes('..') && !value.includes('/') && !value.includes('\\'),
-          'execution.backends.agy.appDataDir must be a relative directory name',
-        ).optional(),
+        appDataDir: agyAppDataDirSchema.optional(),
         requestTimeoutMs: positiveMilliseconds.default(120_000),
         titleTimeoutMs: positiveMilliseconds.default(60_000),
+        mcpHost: z.string().trim().min(1).default('0.0.0.0'),
+        mcpPort: z.number().int().min(0).max(65535).default(0),
+        mcpPublicHost: z.string().trim().min(1).optional(),
       }).prefault({}),
     }).prefault({ codex: {}, agy: {} }),
   }).superRefine((execution, context) => {
     try { assertSupportedExecutionBackends(execution); }
     catch (error) { context.addIssue({ code: 'custom', message: error instanceof Error ? error.message : String(error), path: ['coordinator'] }); }
+    const nodes = execution.nodes ?? {};
+    const profiles = [['coordinator', execution.coordinator] as const, ...execution.worker.map((profile, index) => [`worker[${index}]`, profile] as const)];
+    for (const [role, profile] of profiles) {
+      const node = normalizeExecutionNode(profile.node);
+      if (node === DEFAULT_EXECUTION_NODE) continue;
+      if (!nodes[node]) {
+        context.addIssue({ code: 'custom', message: `${role} references undeclared execution node "${node}"`, path: ['nodes'] });
+      } else if (profile.backend !== 'agy') {
+        context.addIssue({ code: 'custom', message: `${role} uses backend "${profile.backend}" on remote node "${node}"; remote SSH nodes support only agy`, path: ['nodes', node] });
+      }
+    }
+    const remoteNodes = Object.keys(nodes);
+    if (remoteNodes.length === 0) return;
+    const publicHost = execution.backends.agy.mcpPublicHost;
+    if (!publicHost || isWildcardHost(publicHost)) {
+      context.addIssue({
+        code: 'custom',
+        message: 'execution.backends.agy.mcpPublicHost must name a LAN address of this host that remote execution nodes can reach',
+        path: ['backends', 'agy', 'mcpPublicHost'],
+      });
+    }
+    if (remoteNodes.length > 1 && execution.backends.agy.mcpPort !== 0) {
+      context.addIssue({
+        code: 'custom',
+        message: 'execution.backends.agy.mcpPort must be 0 when several remote nodes are configured, because each node bridge listens on its own port',
+        path: ['backends', 'agy', 'mcpPort'],
+      });
+    }
   }),
   pollIntervalMs: positiveMilliseconds.default(30_000),
   executionPollMs: positiveMilliseconds.default(2_000),
@@ -79,6 +121,11 @@ export const configSchema = z.strictObject({
 });
 
 export type Config = z.infer<typeof configSchema>;
+
+export function remoteNodeAgySettings(execution: Config['execution'], node: ExecutionNodeConfig) {
+  const { mcpHost: _host, mcpPort: _port, mcpPublicHost: _publicHost, ...inherited } = execution.backends.agy;
+  return { ...inherited, ...node.agy };
+}
 
 export async function loadConfig(path: string): Promise<Config> {
   const configPath = resolve(path);
@@ -105,6 +152,9 @@ export async function loadConfig(path: string): Promise<Config> {
 }
 
 export function applyReloadableConfig(target: Config, next: Config): void {
+  if (!isDeepStrictEqual(target.execution.nodes ?? {}, next.execution.nodes ?? {})) {
+    throw new Error('execution.nodes changed; restart Agent Loop to register remote execution nodes');
+  }
   target.execution = next.execution;
   const nextPromptPath = next.engineering?.coordinatorPromptPath;
   if (nextPromptPath !== undefined) {

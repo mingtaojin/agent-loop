@@ -26,11 +26,16 @@ import type { ExecutionEvent, ExecutionHistory } from '../execution-events.js';
 import type { Activity, ExecutionPort, ProjectRequest, TurnIdentity } from '../ports.js';
 import { coordinatorToolCallSchema, workerToolCallSchema, type ProjectRole } from '../tools.js';
 import { taskTitleInput, taskTitleInstructions, taskTitleOutputSchema } from '../task-title.js';
-import { AgyMcpBridge, type AgyMcpToolCallInput } from './agy-mcp.js';
+import { AgyMcpBridge, type AgyMcpBridgeOptions, type AgyMcpToolCallInput } from './agy-mcp.js';
+import { remoteExecCommand, remoteRemoveAgyConversationCommand, runSsh, sshArguments } from './ssh.js';
 
 export type AgyPermissionMode = 'bypass' | 'default' | 'accept-edits' | 'auto';
 
+export type AgyTransportSpec = { kind: 'local' } | { kind: 'ssh'; target: string; args?: string[] };
+
 export interface AgyOptions {
+  transport?: AgyTransportSpec;
+  mcp?: AgyMcpBridgeOptions;
   executable?: string;
   permissionMode?: AgyPermissionMode;
   sandbox?: boolean;
@@ -307,6 +312,24 @@ export function buildAgyAcpArgs(options: Pick<AgyOptions, 'permissionMode' | 'sa
   if (options.includeDefaultCustomizations === false) args.push('--include-default-customizations=false');
   if (options.appDataDir) args.push('--app-data-dir', options.appDataDir);
   return args;
+}
+
+export interface AgyProcessLaunch {
+  command: string;
+  args: string[];
+  localCwd: string | null;
+}
+
+export function buildAgyProcessLaunch(options: Pick<AgyOptions, 'transport' | 'executable' | 'anchorCwd'>, agyArgs: readonly string[]): AgyProcessLaunch {
+  const executable = options.executable ?? 'agy';
+  if (options.transport?.kind === 'ssh') {
+    return {
+      command: 'ssh',
+      args: sshArguments(options.transport, remoteExecCommand(options.anchorCwd, [executable, ...agyArgs])),
+      localCwd: null,
+    };
+  }
+  return { command: executable, args: [...agyArgs], localCwd: options.anchorCwd };
 }
 
 export function extractDeliveryIdsFromText(text: string): string[] {
@@ -803,12 +826,11 @@ async function cleanupHeadlessConversation(env: NodeJS.ProcessEnv, appDataDir: s
 
 function createSpawnAgyTransportFactory(options: AgyOptions): AgyTransportFactory {
   return async handlers => {
-    mkdirSync(options.anchorCwd, { recursive: true });
-    const executable = options.executable ?? 'agy';
-    const args = buildAgyAcpArgs(options);
+    const launch = buildAgyProcessLaunch(options, buildAgyAcpArgs(options));
+    if (launch.localCwd) mkdirSync(launch.localCwd, { recursive: true });
     const env = options.env ?? process.env;
-    const child: ChildProcessByStdio<Writable, Readable, Readable> = spawn(executable, args, {
-      cwd: options.anchorCwd,
+    const child: ChildProcessByStdio<Writable, Readable, Readable> = spawn(launch.command, launch.args, {
+      ...(launch.localCwd ? { cwd: launch.localCwd } : {}),
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
@@ -942,8 +964,6 @@ function createSpawnAgyTransportFactory(options: AgyOptions): AgyTransportFactor
 function createDefaultTitleRunner(options: AgyOptions): AgyTitleRunner {
   return async input => {
     input.signal?.throwIfAborted();
-    mkdirSync(options.anchorCwd, { recursive: true });
-    const executable = options.executable ?? 'agy';
     const env = options.env ?? process.env;
     const { $schema: _schema, ...titleSchema } = z.toJSONSchema(taskTitleOutputSchema, { io: 'input' }) as Record<string, unknown>;
     const promptBody = taskTitleInput(input.text).map(part => part.kind === 'text' ? part.text : '').join('\n');
@@ -959,12 +979,14 @@ function createDefaultTitleRunner(options: AgyOptions): AgyTitleRunner {
       ...(options.appDataDir ? ['--app-data-dir', options.appDataDir] : []),
       `-p=${taskTitleInstructions}\n\n${promptBody}`,
     ];
+    const launch = buildAgyProcessLaunch(options, args);
+    if (launch.localCwd) mkdirSync(launch.localCwd, { recursive: true });
 
     let conversationId: string | null = null;
     try {
       const stdout = await new Promise<string>((resolve, reject) => {
-        const child = spawn(executable, args, {
-          cwd: options.anchorCwd,
+        const child = spawn(launch.command, launch.args, {
+          ...(launch.localCwd ? { cwd: launch.localCwd } : {}),
           env,
           stdio: ['ignore', 'pipe', 'pipe'],
           windowsHide: true,
@@ -1009,7 +1031,13 @@ function createDefaultTitleRunner(options: AgyOptions): AgyTitleRunner {
       conversationId = parsed.conversationId;
       return parsed.title;
     } finally {
-      await cleanupHeadlessConversation(env, options.appDataDir, conversationId);
+      if (options.transport?.kind === 'ssh') {
+        if (conversationId) {
+          await runSsh(options.transport, remoteRemoveAgyConversationCommand(options.appDataDir, conversationId), { env }).catch(() => undefined);
+        }
+      } else {
+        await cleanupHeadlessConversation(env, options.appDataDir, conversationId);
+      }
     }
   };
 }
@@ -1109,13 +1137,16 @@ export class AgyAppServer implements ExecutionPort {
     if (options.promptAckDelayMs !== undefined && (!Number.isFinite(options.promptAckDelayMs) || options.promptAckDelayMs < 0)) {
       throw new Error('Non-negative agy promptAckDelayMs is required');
     }
+    if (options.transport?.kind === 'ssh' && !deps.mcpBridge && !options.mcp?.publicHost) {
+      throw new Error('Remote agy over SSH requires an MCP publicHost reachable from the remote node');
+    }
 
     this.permissionMode = options.permissionMode ?? 'default';
     this.titleTimeoutMs = options.titleTimeoutMs ?? defaultTitleTimeoutMs;
     this.promptAckDelayMs = options.promptAckDelayMs ?? defaultPromptAckDelayMs;
     this.transportFactory = deps.transportFactory ?? createSpawnAgyTransportFactory(options);
     this.titleRunner = deps.titleRunner ?? createDefaultTitleRunner(options);
-    this.mcpBridge = deps.mcpBridge ?? new AgyMcpBridge();
+    this.mcpBridge = deps.mcpBridge ?? new AgyMcpBridge(undefined, options.mcp);
     this.mcpBridge.setToolHandler(call => this.handleMcpToolCall(call));
   }
 

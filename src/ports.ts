@@ -68,8 +68,13 @@ export class TaskGroupUnavailable extends FeishuApiError {}
 export class GroupCreationRejected extends FeishuApiError {}
 export class TaskGroupBindingChanged extends Error {}
 
+export interface RemoteFilesPort {
+  ensureDirectory(node: string, path: string): Promise<void>;
+  stageFile(node: string, localPath: string, remotePath: string): Promise<void>;
+}
+
 export interface ExecutionHistoryPort {
-  readHistory(threadId: string, options?: { taskId?: string; backend?: string }): Promise<ExecutionHistory>;
+  readHistory(threadId: string, options?: { taskId?: string; backend?: string; node?: string }): Promise<ExecutionHistory>;
   ownsCanonicalHistory?(backend?: string): boolean;
 }
 
