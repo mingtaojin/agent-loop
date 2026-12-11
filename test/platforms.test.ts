@@ -14,6 +14,7 @@ import { configSchema } from '../src/config.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { CodexAppServer } from './helpers/codex.js';
 import { GitHubFake } from './fakes.js';
+import * as ports from '../src/ports.js';
 import { FeishuApiError, GroupCreationRejected, TaskGroupUnavailable } from '../src/ports.js';
 
 const repository = collectionRepositorySchema.parse({ name: 'owner/repo' });
@@ -680,4 +681,292 @@ test('GitHub comments reject repeated pages, credential escapes, malformed facts
   await assert.rejects(collectComments(new GitHubAdapter({ token: 'test' }, async url =>
     Response.json(String(url).endsWith('/issues/1') ? issue : [{ ...comment, node_id: '' }]))));
   await assert.rejects(collectComments(new GitHubAdapter({ token: 'test' }, async () => Response.json({ ...issue, pull_request: {} }))), /only accepts Issues/);
+});
+
+test('GitHub conditional cache sends If-None-Match or If-Modified-Since, serves 304 pages with pagination, refreshes headers, and evicts via LRU', async () => {
+  const seenHeaders: Array<{ url: string; ifNoneMatch: string | null; ifModifiedSince: string | null }> = [];
+  const secondIssue = { ...issue, node_id: 'I_2', number: 2, html_url: 'https://github.com/owner/repo/issues/2', title: 'Second' };
+  let pass = 1;
+  const github = new GitHubAdapter({ token: 'test' }, async (url, init) => {
+    const headers = new Headers(init?.headers);
+    const href = String(url);
+    seenHeaders.push({
+      url: href,
+      ifNoneMatch: headers.get('if-none-match'),
+      ifModifiedSince: headers.get('if-modified-since'),
+    });
+    if (href.includes('page=2')) {
+      if (pass === 1) {
+        return new Response(JSON.stringify([secondIssue]), {
+          headers: { 'last-modified': 'Wed, 04 Nov 2026 00:00:00 GMT' },
+        });
+      }
+      return new Response(null, { status: 304 });
+    }
+    if (pass === 1) {
+      return new Response(JSON.stringify([issue]), {
+        headers: {
+          etag: '"v1"',
+          'last-modified': 'Wed, 04 Nov 2026 00:00:00 GMT',
+          link: '<https://api.github.com/repos/owner/repo/issues?page=2>; rel="next"',
+        },
+      });
+    }
+    if (pass === 2) {
+      return new Response(null, { status: 304, headers: { etag: '"v2"' } });
+    }
+    return new Response(null, { status: 304 });
+  });
+
+  const first = await collect(github);
+  assert.deepEqual(first.map(item => item.id), ['I_1', 'I_2']);
+  pass = 2;
+  const second = await collect(github);
+  assert.deepEqual(second, first);
+  pass = 3;
+  const third = await collect(github);
+  assert.deepEqual(third, first);
+
+  assert.equal(seenHeaders.length, 6);
+  assert.equal(seenHeaders[0]?.ifNoneMatch, null);
+  assert.equal(seenHeaders[0]?.ifModifiedSince, null);
+  assert.equal(seenHeaders[2]?.ifNoneMatch, '"v1"');
+  assert.equal(seenHeaders[2]?.ifModifiedSince, null);
+  assert.equal(seenHeaders[3]?.ifNoneMatch, null);
+  assert.equal(seenHeaders[3]?.ifModifiedSince, 'Wed, 04 Nov 2026 00:00:00 GMT');
+  assert.equal(seenHeaders[4]?.ifNoneMatch, '"v2"');
+
+  const lruHeaders: Array<string | null> = [];
+  const bounded = new GitHubAdapter({ token: 'test', cacheLimit: 1 }, async (url, init) => {
+    lruHeaders.push(new Headers(init?.headers).get('if-none-match'));
+    const num = String(url).endsWith('/1') ? 1 : 2;
+    return Response.json({ ...issue, node_id: `I_${num}`, number: num }, { headers: { etag: `"e${num}"` } });
+  });
+  await bounded.get('owner/repo', 1);
+  await bounded.get('owner/repo', 2);
+  await bounded.get('owner/repo', 1);
+  assert.deepEqual(lruHeaders, [null, null, null]);
+
+  const uncachedHeaders: Array<string | null> = [];
+  let badAttempt = 0;
+  const uncached = new GitHubAdapter({ token: 'test' }, async (_url, init) => {
+    uncachedHeaders.push(new Headers(init?.headers).get('if-none-match'));
+    badAttempt++;
+    if (badAttempt === 1) return new Response(JSON.stringify([{ bad: true }]), { headers: { etag: '"bad-json"' } });
+    if (badAttempt === 2) {
+      return new Response(JSON.stringify([issue]), {
+        headers: { etag: '"bad-link"', link: '<https://evil.example/page>; rel="next"' },
+      });
+    }
+    return Response.json([issue], { headers: { etag: '"good"' } });
+  });
+  await assert.rejects(collect(uncached));
+  await assert.rejects(collect(uncached), /escaped/);
+  assert.equal((await collect(uncached)).length, 1);
+  assert.deepEqual(uncachedHeaders, [null, null, null]);
+});
+
+test('GitHub list uses sort=updated with since, comments with sourceId skips get, and repositoryComments validates issue_url and paginates with 304', async () => {
+  const listUrls: URL[] = [];
+  const listAdapter = new GitHubAdapter({ token: 'test' }, async url => {
+    listUrls.push(new URL(String(url)));
+    return Response.json([issue]);
+  });
+  const listed = [];
+  for await (const item of listAdapter.list(repository, { since: '2026-11-04T00:00:00Z' })) listed.push(item);
+  assert.equal(listed.length, 1);
+  assert.equal(listUrls[0]?.searchParams.get('sort'), 'updated');
+  assert.equal(listUrls[0]?.searchParams.get('direction'), 'asc');
+  assert.equal(listUrls[0]?.searchParams.get('since'), '2026-11-04T00:00:00Z');
+
+  const commentUrls: URL[] = [];
+  const commentAdapter = new GitHubAdapter({ token: 'test' }, async url => {
+    commentUrls.push(new URL(String(url)));
+    return Response.json([comment]);
+  });
+  const directComments = [];
+  for await (const item of commentAdapter.comments('owner/repo', 1, { sourceId: 'I_KNOWN', since: '2026-11-04T01:00:00Z' })) {
+    directComments.push(item);
+  }
+  assert.equal(commentUrls.length, 1);
+  assert.equal(commentUrls[0]?.pathname, '/repos/owner/repo/issues/1/comments');
+  assert.equal(commentUrls[0]?.searchParams.get('per_page'), '100');
+  assert.equal(commentUrls[0]?.searchParams.get('since'), '2026-11-04T01:00:00Z');
+  assert.equal(directComments[0]?.sourceId, 'I_KNOWN');
+
+  const repoCommentCalls: Array<{ url: URL; ifNoneMatch: string | null }> = [];
+  let repoPass = 1;
+  const repoAdapter = new GitHubAdapter({ token: 'test' }, async (url, init) => {
+    const parsed = new URL(String(url));
+    repoCommentCalls.push({ url: parsed, ifNoneMatch: new Headers(init?.headers).get('if-none-match') });
+    if (parsed.searchParams.get('page') === '2') {
+      if (repoPass === 2) return new Response(null, { status: 304 });
+      return Response.json([{
+        ...comment,
+        node_id: 'IC_2',
+        issue_url: 'https://api.github.com/repos/owner/repo/issues/99',
+        user: null,
+        body: 'Second page comment',
+      }], { headers: { etag: '"rc-p2"' } });
+    }
+    if (repoPass === 2) return new Response(null, { status: 304 });
+    return Response.json([{
+      ...comment,
+      issue_url: 'https://api.github.com/repos/Owner/Repo/issues/42',
+    }], {
+      headers: {
+        etag: '"rc-p1"',
+        link: '<https://api.github.com/repos/owner/repo/issues/comments?page=2&per_page=100&sort=updated&direction=asc&since=2026-11-04T01%3A00%3A00Z>; rel="next"',
+      },
+    });
+  });
+
+  const collectRepoComments = async () => {
+    const out = [];
+    for await (const item of repoAdapter.repositoryComments('owner/repo', { since: '2026-11-04T01:00:00Z' })) out.push(item);
+    return out;
+  };
+  const firstRepoComments = await collectRepoComments();
+  repoPass = 2;
+  const cachedRepoComments = await collectRepoComments();
+
+  assert.deepEqual(firstRepoComments, [
+    {
+      id: 'IC_1',
+      repository: 'owner/repo',
+      issueNumber: 42,
+      url: comment.html_url,
+      author: 'reviewer',
+      body: 'The new evidence',
+      createdAt: comment.created_at,
+      updatedAt: comment.updated_at,
+    },
+    {
+      id: 'IC_2',
+      repository: 'owner/repo',
+      issueNumber: 99,
+      url: comment.html_url,
+      author: '[deleted]',
+      body: 'Second page comment',
+      createdAt: comment.created_at,
+      updatedAt: comment.updated_at,
+    },
+  ]);
+  assert.deepEqual(cachedRepoComments, firstRepoComments);
+  assert.equal(repoCommentCalls[0]?.url.pathname, '/repos/owner/repo/issues/comments');
+  assert.equal(repoCommentCalls[0]?.url.searchParams.get('per_page'), '100');
+  assert.equal(repoCommentCalls[0]?.url.searchParams.get('sort'), 'updated');
+  assert.equal(repoCommentCalls[0]?.url.searchParams.get('direction'), 'asc');
+  assert.equal(repoCommentCalls[0]?.url.searchParams.get('since'), '2026-11-04T01:00:00Z');
+  assert.equal(repoCommentCalls[2]?.ifNoneMatch, '"rc-p1"');
+  assert.equal(repoCommentCalls[3]?.ifNoneMatch, '"rc-p2"');
+
+  for (const badIssueUrl of [
+    'https://api.github.com/repos/other/repo/issues/42',
+    'https://api.github.com/repos/owner/repo/issues/0',
+    'https://api.github.com/repos/owner/repo/pulls/42',
+    'https://evil.example/repos/owner/repo/issues/42',
+  ]) {
+    const badHeaders: Array<string | null> = [];
+    let attempt = 0;
+    const rejecting = new GitHubAdapter({ token: 'test' }, async (_url, init) => {
+      badHeaders.push(new Headers(init?.headers).get('if-none-match'));
+      attempt++;
+      if (attempt === 1) {
+        return Response.json([{ ...comment, issue_url: badIssueUrl }], { headers: { etag: '"bad-rc"' } });
+      }
+      return Response.json([]);
+    });
+    await assert.rejects(async () => {
+      for await (const _ of rejecting.repositoryComments('owner/repo', { since: '2026-11-04T01:00:00Z' })) {}
+    });
+    for await (const _ of rejecting.repositoryComments('owner/repo', { since: '2026-11-04T01:00:00Z' })) {}
+    assert.deepEqual(badHeaders, [null, null]);
+  }
+});
+
+test('GitHub detects rate limits, parses Retry-After and X-RateLimit-Reset, short-circuits during cooldown, and preserves plain 403 errors', async () => {
+  assert.equal(typeof ports.GitHubRateLimitError, 'function');
+  const RateLimitError = ports.GitHubRateLimitError;
+
+  let now = 1_700_000_000_000;
+  let calls = 0;
+  const retryAfterAdapter = new GitHubAdapter({ token: 'test', now: () => now }, async () => {
+    calls++;
+    if (calls === 1) return new Response('', { status: 429, headers: { 'retry-after': '120' } });
+    return Response.json([issue]);
+  });
+
+  await assert.rejects(
+    collect(retryAfterAdapter),
+    error => error instanceof RateLimitError && error.status === 429 && error.resetAtMs === 1_700_000_120_000,
+  );
+  assert.equal(calls, 1);
+
+  now += 60_000;
+  await assert.rejects(
+    retryAfterAdapter.get('owner/repo', 1),
+    error => error instanceof RateLimitError && error.resetAtMs === 1_700_000_120_000,
+  );
+  assert.equal(calls, 1);
+
+  now += 60_000;
+  assert.equal((await collect(retryAfterAdapter)).length, 1);
+  assert.equal(calls, 2);
+
+  let resetNow = 1_700_000_000_000;
+  let resetCalls = 0;
+  const resetUnixSec = Math.floor((resetNow + 90_000) / 1000);
+  const resetAdapter = new GitHubAdapter({ token: 'test', now: () => resetNow }, async () => {
+    resetCalls++;
+    return new Response('', {
+      status: 403,
+      headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(resetUnixSec) },
+    });
+  });
+  await assert.rejects(
+    resetAdapter.get('owner/repo', 1),
+    error => error instanceof RateLimitError && error.status === 403 && error.resetAtMs === resetUnixSec * 1000,
+  );
+  await assert.rejects(resetAdapter.get('owner/repo', 1), RateLimitError);
+  assert.equal(resetCalls, 1);
+
+  const httpDateNow = Date.parse('2026-11-04T00:00:00Z');
+  const httpDateTarget = Date.parse('2026-11-04T00:05:00Z');
+  const httpDateAdapter = new GitHubAdapter({ token: 'test', now: () => httpDateNow }, async () => new Response('', {
+    status: 403,
+    headers: { 'retry-after': new Date(httpDateTarget).toUTCString() },
+  }));
+  await assert.rejects(
+    httpDateAdapter.get('owner/repo', 1),
+    error => error instanceof RateLimitError && error.status === 403 && error.resetAtMs === httpDateTarget,
+  );
+
+  const fallbackNow = 1_700_000_000_000;
+  const fallbackAdapter = new GitHubAdapter({ token: 'test', now: () => fallbackNow }, async () => new Response('', { status: 429 }));
+  await assert.rejects(
+    fallbackAdapter.get('owner/repo', 1),
+    error => error instanceof RateLimitError && error.status === 429 && error.resetAtMs === fallbackNow + 60_000,
+  );
+
+  const clampedAdapter = new GitHubAdapter({ token: 'test', now: () => fallbackNow }, async () => new Response('', {
+    status: 429,
+    headers: { 'retry-after': '0' },
+  }));
+  await assert.rejects(
+    clampedAdapter.get('owner/repo', 1),
+    error => error instanceof RateLimitError && error.resetAtMs === fallbackNow + 1_000,
+  );
+
+  let plain403Calls = 0;
+  const plain403Adapter = new GitHubAdapter({ token: 'test', now: () => fallbackNow }, async () => {
+    plain403Calls++;
+    return new Response('', { status: 403, headers: { 'x-ratelimit-remaining': '4999' } });
+  });
+  await assert.rejects(
+    plain403Adapter.get('owner/repo', 1),
+    error => error instanceof Error && !(error instanceof RateLimitError) && /GitHub request failed with HTTP 403/.test(error.message),
+  );
+  await assert.rejects(plain403Adapter.get('owner/repo', 1), /GitHub request failed with HTTP 403/);
+  assert.equal(plain403Calls, 2);
 });

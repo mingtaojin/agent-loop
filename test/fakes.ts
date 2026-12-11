@@ -13,26 +13,103 @@ export function issue(number: number, changes: Partial<Source> = {}): Source {
   };
 }
 
+function matchesSince(updatedAt: string, since?: string): boolean {
+  if (!since) return true;
+  const sinceMs = Date.parse(since);
+  if (!Number.isFinite(sinceMs)) return true;
+  const updatedMs = Date.parse(updatedAt);
+  if (!Number.isFinite(updatedMs)) return true;
+  return updatedMs >= sinceMs;
+}
+
 export class GitHubFake implements GitHubPort {
   sources: Source[] = [];
   sourceComments: SourceComment[] = [];
-  async *comments(repository: string, number: number): AsyncIterable<SourceComment> {
-    const source = this.sources.find(item => item.repository === repository && item.number === number);
-    for (const comment of this.sourceComments.filter(item => item.sourceId === source?.id)) yield structuredClone(comment);
-  }
+  readonly listCalls: Array<{ repository: string; since?: string }> = [];
+  readonly getCalls: Array<{ repository: string; number: number }> = [];
+  readonly commentCalls: Array<{ repository: string; number: number; sourceId?: string; since?: string }> = [];
+  readonly repositoryCommentCalls: Array<{ repository: string; since: string }> = [];
   listFailureAfter: number | null = null;
+  listError: Error | null = null;
   getError: Error | null = null;
-  async *list(repository: Parameters<GitHubPort['list']>[0]): AsyncIterable<Source> {
+  commentsError: Error | null = null;
+  repositoryCommentsError: Error | null = null;
+
+  async *comments(repository: string, number: number, options?: { sourceId?: string; since?: string }): AsyncIterable<SourceComment> {
+    this.commentCalls.push({
+      repository,
+      number,
+      ...(options?.sourceId !== undefined ? { sourceId: options.sourceId } : {}),
+      ...(options?.since !== undefined ? { since: options.since } : {}),
+    });
+    if (this.commentsError) throw this.commentsError;
+    const sourceId = options?.sourceId ?? this.sources.find(item => item.repository === repository && item.number === number)?.id;
+    for (const comment of this.sourceComments.filter(item => item.sourceId === sourceId && matchesSince(item.updatedAt, options?.since))) {
+      yield structuredClone(comment);
+    }
+  }
+
+  async *repositoryComments(repository: string, options: { since: string }): AsyncIterable<{
+    id: string;
+    repository: string;
+    issueNumber: number;
+    url: string;
+    author: string;
+    body: string;
+    createdAt: string;
+    updatedAt: string;
+  }> {
+    this.repositoryCommentCalls.push({ repository, since: options.since });
+    if (this.repositoryCommentsError) throw this.repositoryCommentsError;
+    const issuesById = new Map<string, number>();
+    for (const source of this.sources) {
+      if (source.repository.toLowerCase() === repository.toLowerCase()) {
+        issuesById.set(source.id, source.number);
+      }
+    }
+    const matching = this.sourceComments.flatMap(comment => {
+      const issueNumber = issuesById.get(comment.sourceId);
+      if (issueNumber === undefined || !matchesSince(comment.updatedAt, options.since)) return [];
+      return [{ comment, issueNumber }];
+    });
+    matching.sort((a, b) => {
+      const aMs = Date.parse(a.comment.updatedAt);
+      const bMs = Date.parse(b.comment.updatedAt);
+      if (Number.isFinite(aMs) && Number.isFinite(bMs)) return aMs - bMs;
+      return 0;
+    });
+    for (const { comment, issueNumber } of matching) {
+      yield {
+        id: comment.id,
+        repository,
+        issueNumber,
+        url: comment.url,
+        author: comment.author,
+        body: comment.body,
+        createdAt: comment.createdAt,
+        updatedAt: comment.updatedAt,
+      };
+    }
+  }
+
+  async *list(repository: Parameters<GitHubPort['list']>[0], options?: { since?: string }): AsyncIterable<Source> {
+    this.listCalls.push({
+      repository: repository.name,
+      ...(options?.since !== undefined ? { since: options.since } : {}),
+    });
+    if (this.listError) throw this.listError;
     let emitted = 0;
-    for (const source of this.sources.filter(source => source.repository === repository.name)) {
+    for (const source of this.sources.filter(item => item.repository === repository.name && matchesSince(item.updatedAt, options?.since))) {
       if (emitted === this.listFailureAfter) throw new Error('GitHub collection interrupted');
       emitted++;
       yield structuredClone(source);
     }
   }
+
   async get(repository: string, number: number): Promise<Source> {
+    this.getCalls.push({ repository, number });
     if (this.getError) throw this.getError;
-    const source = this.sources.find(source => source.repository === repository && source.number === number);
+    const source = this.sources.find(item => item.repository === repository && item.number === number);
     if (!source) throw new Error('Issue unavailable');
     return structuredClone(source);
   }
