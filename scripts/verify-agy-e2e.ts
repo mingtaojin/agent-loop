@@ -278,7 +278,7 @@ async function main(): Promise<void> {
     agy1.setEventHandler(event => {
       allEvents.push(event);
       if (threadId && event.threadId === threadId) {
-        store.actors.recordExecutionEvent(taskId, 'agy', event);
+        store.actors.recordExecutionEvent(taskId, { backend: 'agy', node: 'local' }, event);
         liveExecution.publish(taskId, event);
       }
     });

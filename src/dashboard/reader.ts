@@ -8,6 +8,7 @@ import {
   type NextReminderSummary,
 } from './view-model.js';
 import { presentTaskSource, type BusinessTask, type ProjectState, type Task, type TaskCompletionLedger } from '../domain.js';
+import { normalizeExecutionNode } from '../execution.js';
 import type { VisibleExecution } from '../execution-events.js';
 import type { ControlPlaneStore, DiagnosticEntry, Inbox, Outbox } from '../storage/index.js';
 
@@ -70,6 +71,7 @@ export interface ProjectTaskCard {
   workSummary: DashboardWorkSummary;
   threadId: string | null;
   threadBackend: string | null;
+  threadNode: string | null;
   turnId: string | null;
   chatId: string | null;
   currentTurn: string | null;
@@ -81,10 +83,17 @@ export interface ProjectTaskCard {
   updatedAt: number;
   completion: TaskCompletionLedger['lifecycle'];
   completionHistory: TaskCompletionLedger['completionHistory'];
-  execution: { backend: string; model: string; reasoningEffort: string } | null;
+  execution: DashboardExecutionIdentity | null;
   interruptCards: InterruptCardSummary[];
   nextReminder: NextReminderSummary | null;
   operational: ActorOperationalView;
+}
+
+export interface DashboardExecutionIdentity {
+  backend: string;
+  node: string;
+  model: string;
+  reasoningEffort: string;
 }
 
 export interface ProjectDashboard {
@@ -105,7 +114,7 @@ export interface BusinessWorkerRow {
   formalCompletion: 'open' | 'delivered' | 'terminated';
   summary: { kind: DashboardWorkSummary['kind']; source: string; text: string; at: number | null };
   updatedAt: number;
-  execution: { backend: string; model: string; reasoningEffort: string } | null;
+  execution: DashboardExecutionIdentity | null;
   operational: ActorOperationalView;
 }
 
@@ -232,7 +241,9 @@ export class ProjectDashboardReader {
     const source = presentTaskSource(task.source, 200);
     const completion = this.store.actors.readCompletion(task.id);
     const profile = task.workerExecution?.profile ?? null;
-    const execution = profile ? { backend: profile.backend, model: profile.model, reasoningEffort: profile.reasoningEffort } : null;
+    const execution = profile
+      ? { backend: profile.backend, node: normalizeExecutionNode(profile.node), model: profile.model, reasoningEffort: profile.reasoningEffort }
+      : null;
     const interruptCards: InterruptCardSummary[] = this.store.outbox.openInterruptCardsForActor(task.id).map(card => ({
       id: card.id,
       requestId: card.requestId,
@@ -273,7 +284,7 @@ export class ProjectDashboardReader {
       sourceUrl, repository: issue?.repository ?? null, issueId,
       status: task.status, executionStatus: task.executionStatus, currentTurn: task.turnId,
       reason, lifecycle: completion.lifecycle, workSummary,
-      threadId: task.threadId, threadBackend: task.threadBackend ?? null, turnId: task.turnId, chatId: task.chatId,
+      threadId: task.threadId, threadBackend: task.threadBackend ?? null, threadNode: task.threadNode ?? null, turnId: task.turnId, chatId: task.chatId,
       latestActivity: visibleActivity, waitingReason,
       requests,
       recovery: task.recovery, createdAt: task.createdAt, updatedAt: task.updatedAt,
@@ -345,13 +356,15 @@ export class ProjectDashboardReader {
     const task = tasks.find(candidate => candidate.id === taskId);
     if (!task) return null;
     const threadBackend = task.threadBackend ?? null;
+    const threadNode = task.threadNode ?? null;
     const observation: ExecutionObservation = task.threadId
-      ? await this.execution.read(taskId, task.threadId, { backend: threadBackend ?? undefined, store: this.store })
+      ? await this.execution.read(taskId, task.threadId, { backend: threadBackend ?? undefined, node: threadNode ?? undefined, store: this.store })
       : { cursor: this.execution.cursor, canonicalTurnIds: [], history: { kind: 'available' }, entries: [] };
     const current = this.store.actors.findTask(taskId);
     if (!current) return null;
-    const currentBackend = current.threadBackend ?? null;
-    if (current.threadId !== task.threadId || currentBackend !== threadBackend) return this.taskDetail(taskId);
+    if (current.threadId !== task.threadId || (current.threadBackend ?? null) !== threadBackend || (current.threadNode ?? null) !== threadNode) {
+      return this.taskDetail(taskId);
+    }
     const archived = this.store.actors.readExecutionEvents(taskId)
       .filter(event => event.threadId !== task.threadId)
       .map(event => event.kind === 'agent_start' ? { ...event, kind: 'agent_delta' as const } : event);

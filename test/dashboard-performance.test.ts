@@ -153,8 +153,8 @@ test('in-memory live execution publish does not mutate sqlite while normalized e
   source.publish('task', event('agent_message', 'TRACE_SENTINEL'));
   assert.deepEqual(db.prepare('PRAGMA data_version').get(), version);
   assert.equal(store.actors.readExecutionEvents('task').length, 0);
-  store.actors.recordExecutionEvent('task', 'agy', event('agent_delta', 'DELTA_SKIPPED'));
-  store.actors.recordExecutionEvent('task', 'agy', event('tool_output', 'PRIVATE_TOOL_OUTPUT'));
+  store.actors.recordExecutionEvent('task', { backend: 'agy', node: 'local' }, event('agent_delta', 'DELTA_SKIPPED'));
+  store.actors.recordExecutionEvent('task', { backend: 'agy', node: 'local' }, event('tool_output', 'PRIVATE_TOOL_OUTPUT'));
   assert.equal(store.actors.readExecutionEvents('task').length, 0);
   source.restart();
   assert.deepEqual(source.execution.current('task'), []);

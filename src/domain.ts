@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { workerExecutionIdentitySchema } from './execution.js';
+import { normalizeExecutionNode, workerExecutionIdentitySchema } from './execution.js';
 
 export const idSchema = z.string().min(1).max(512)
   .refine(value => value.trim().length > 0 && !/[\u0000-\u001f\u007f]/u.test(value), 'Invalid identifier');
@@ -355,7 +355,8 @@ const taskObjectSchema = z.object({
   contextDirectory: z.string(),
   status: z.enum(['pending', 'running', 'idle', 'paused', 'failed']),
   reason: z.string().nullable(), skillPath: z.string().nullable(),
-  chatId: z.string().nullable(), threadId: z.string().nullable(), threadBackend: z.string().nullable().optional(), turnId: z.string().nullable(),
+  chatId: z.string().nullable(), threadId: z.string().nullable(), threadBackend: z.string().nullable().optional(),
+  threadNode: z.string().nullable().optional(), turnId: z.string().nullable(),
   workerExecution: workerExecutionIdentitySchema.optional(),
   executionStatus: z.enum(['unbound', 'idle', 'running', 'completed', 'interrupted', 'failed', 'unknown']).default('unbound'),
   lastHandledTurnId: z.string().nullable(), requests: z.array(requestSchema),
@@ -367,6 +368,7 @@ export const taskSchema = Object.assign(
   taskObjectSchema.transform((task): Task => ({
     ...task,
     threadBackend: task.threadId !== null ? (task.threadBackend || 'codex') : null,
+    threadNode: task.threadId !== null ? normalizeExecutionNode(task.threadNode) : null,
   })),
   {
     shape: taskObjectSchema.shape,

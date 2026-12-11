@@ -36,6 +36,7 @@ async function fixture(t: TestContext) {
     chatId: 'chat',
     threadId: 'thread',
     threadBackend: 'codex',
+    threadNode: 'local',
     turnId: null,
     updatedAt: 1,
   };

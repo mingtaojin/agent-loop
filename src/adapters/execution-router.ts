@@ -1,76 +1,105 @@
 import { errorMessage, type ExecutionSnapshot, type PendingRequest } from '../domain.js';
-import { defaultExecutionCapabilities, isSupportedExecutionBackend, supportedExecutionBackends, type ExecutionBackend, type ExecutionCapabilities, type ReasoningEffort } from '../execution.js';
+import {
+  DEFAULT_EXECUTION_NODE,
+  defaultExecutionCapabilities,
+  executionRouteKey,
+  isSupportedExecutionBackend,
+  normalizeExecutionNode,
+  parseExecutionRouteKey,
+  supportedExecutionBackends,
+  type ExecutionBackend,
+  type ExecutionCapabilities,
+  type ExecutionRoute,
+  type ReasoningEffort,
+} from '../execution.js';
 import type { ExecutionEvent, ExecutionHistory } from '../execution-events.js';
 import type { Activity, ExecutionPort, TurnIdentity } from '../ports.js';
 import type { ProjectRole } from '../tools.js';
 
 export interface ExecutionRouterOptions {
-  backends: Partial<Record<ExecutionBackend, ExecutionPort>>;
-  resolveBackend: (threadId: string) => ExecutionBackend;
+  backends?: Partial<Record<ExecutionBackend, ExecutionPort>>;
+  routes?: Readonly<Record<string, ExecutionPort>>;
+  resolveBackend?: (threadId: string) => ExecutionBackend;
+  resolveRoute?: (threadId: string) => ExecutionRoute;
   defaultBackend?: () => ExecutionBackend;
   titleBackend?: () => ExecutionBackend;
 }
 
 export type CreateRoutedThreadInput = Parameters<ExecutionPort['createThread']>[0] & {
   backend?: ExecutionBackend;
+  node?: string;
 };
 
 export class ExecutionRouter implements ExecutionPort {
-  private readonly backends = new Map<ExecutionBackend, ExecutionPort>();
-  private readonly threadBackends = new Map<string, ExecutionBackend>();
+  private readonly ports = new Map<string, ExecutionPort>();
+  private readonly threadRoutes = new Map<string, ExecutionRoute>();
+  private readonly resolveRoute: (threadId: string) => ExecutionRoute;
 
   constructor(private readonly options: ExecutionRouterOptions) {
     for (const backend of supportedExecutionBackends) {
-      const port = options.backends[backend];
-      if (port) this.backends.set(backend, port);
+      const port = options.backends?.[backend];
+      if (port) this.ports.set(backend, port);
     }
+    for (const [key, port] of Object.entries(options.routes ?? {})) {
+      const route = parseExecutionRouteKey(key);
+      this.ports.set(executionRouteKey(route.backend, route.node), port);
+    }
+    const { resolveRoute, resolveBackend } = options;
+    if (resolveRoute) this.resolveRoute = resolveRoute;
+    else if (resolveBackend) this.resolveRoute = threadId => ({ backend: resolveBackend(threadId), node: DEFAULT_EXECUTION_NODE });
+    else throw new Error('ExecutionRouter requires resolveRoute or resolveBackend');
   }
 
-  hasBackend(backend: ExecutionBackend): boolean {
-    return this.backends.has(backend);
+  routeKeys(): string[] {
+    return [...this.ports.keys()];
   }
 
-  backendFor(backend: ExecutionBackend): ExecutionPort {
-    const port = this.backends.get(backend);
+  hasBackend(backend: ExecutionBackend, node?: string | null): boolean {
+    return this.ports.has(executionRouteKey(backend, node));
+  }
+
+  backendFor(backend: ExecutionBackend, node?: string | null): ExecutionPort {
+    const key = executionRouteKey(backend, node);
+    const port = this.ports.get(key);
     if (!port) {
-      throw new Error(`Execution backend "${backend}" is not registered`);
+      throw new Error(`Execution backend "${key}" is not registered`);
     }
     return port;
   }
 
-  capabilitiesFor(backend: ExecutionBackend): ExecutionCapabilities {
-    const port = this.backendFor(backend);
+  capabilitiesFor(backend: ExecutionBackend, node?: string | null): ExecutionCapabilities {
+    const port = this.backendFor(backend, node);
     return port.capabilities ?? defaultExecutionCapabilities(backend);
   }
 
-  promptGuidanceFor(backend: ExecutionBackend): string | undefined {
-    return this.backends.get(backend)?.promptGuidance;
+  promptGuidanceFor(backend: ExecutionBackend, node?: string | null): string | undefined {
+    return this.ports.get(executionRouteKey(backend, node))?.promptGuidance;
   }
 
   titleTimeoutMsFor(backend: ExecutionBackend): number | undefined {
-    return this.backends.get(backend)?.titleTimeoutMs;
+    return this.ports.get(backend)?.titleTimeoutMs;
   }
 
   ownsCanonicalHistory(backend?: string): boolean {
     if (!isSupportedExecutionBackend(backend)) return true;
-    const port = this.backends.get(backend);
+    const port = this.ports.get(backend);
     return (port?.capabilities ?? defaultExecutionCapabilities(backend)).ownsCanonicalHistory;
   }
 
   capabilitiesForThread(threadId: string): ExecutionCapabilities {
-    return this.capabilitiesFor(this.resolveThreadBackend(threadId));
+    const route = this.threadRoute(threadId);
+    return this.capabilitiesFor(route.backend, route.node);
   }
 
-  registerThreadBackend(threadId: string, backend: ExecutionBackend): void {
-    this.threadBackends.set(threadId, backend);
+  registerThreadBackend(threadId: string, backend: ExecutionBackend, node?: string | null): void {
+    this.threadRoutes.set(threadId, { backend, node: normalizeExecutionNode(node) });
   }
 
   async createThread(input: CreateRoutedThreadInput): Promise<string> {
-    const { backend: requestedBackend, ...threadInput } = input;
+    const { backend: requestedBackend, node, ...threadInput } = input;
     const backend = requestedBackend ?? this.resolveDefaultBackend();
-    const port = this.backendFor(backend);
-    const threadId = await port.createThread(threadInput);
-    this.threadBackends.set(threadId, backend);
+    const threadId = await this.backendFor(backend, node).createThread(threadInput);
+    this.registerThreadBackend(threadId, backend, node);
     return threadId;
   }
 
@@ -136,46 +165,42 @@ export class ExecutionRouter implements ExecutionPort {
     try {
       await port.releaseThread?.(threadId);
     } finally {
-      this.threadBackends.delete(threadId);
+      this.threadRoutes.delete(threadId);
     }
   }
 
-  readHistory(threadId: string, options?: { taskId?: string; backend?: string }): Promise<ExecutionHistory> {
-    const backend = isSupportedExecutionBackend(options?.backend)
-      ? options.backend
-      : this.resolveThreadBackend(threadId);
-    return this.backendFor(backend).readHistory(threadId, options);
+  readHistory(threadId: string, options?: { taskId?: string; backend?: string; node?: string }): Promise<ExecutionHistory> {
+    const route = isSupportedExecutionBackend(options?.backend)
+      ? { backend: options.backend, node: options.node }
+      : this.threadRoute(threadId);
+    return this.backendFor(route.backend, route.node).readHistory(threadId, options);
   }
 
-  async recover(backend?: ExecutionBackend): Promise<void> {
+  async recover(backend?: ExecutionBackend, node?: string | null): Promise<void> {
     if (backend !== undefined) {
-      await this.backendFor(backend).recover();
+      await this.backendFor(backend, node).recover();
       return;
     }
-    const entries = [...this.backends.entries()];
+    const entries = [...this.ports.entries()];
     if (entries.length === 0) return;
     const settled = await Promise.allSettled(entries.map(([, port]) => port.recover()));
     const failures = settled
-      .map((result, index) => ({ result, backend: entries[index]![0] }))
-      .filter((entry): entry is { result: PromiseRejectedResult; backend: ExecutionBackend } => entry.result.status === 'rejected');
+      .map((result, index) => ({ result, route: entries[index]![0] }))
+      .filter((entry): entry is { result: PromiseRejectedResult; route: string } => entry.result.status === 'rejected');
     if (failures.length === entries.length) {
       if (failures.length === 1) throw failures[0]!.result.reason;
       throw new AggregateError(
         failures.map(failure => failure.result.reason),
-        `Failed to recover execution backends: ${failures.map(failure => `${failure.backend}: ${errorMessage(failure.result.reason)}`).join('; ')}`,
+        `Failed to recover execution backends: ${failures.map(failure => `${failure.route}: ${errorMessage(failure.result.reason)}`).join('; ')}`,
       );
     }
   }
 
   async summarizeTitle(input: { taskId: string; cwd: string; text: string; signal?: AbortSignal }): Promise<string> {
-    const candidates: ExecutionBackend[] = [];
     const preferred = this.resolveTitleBackend();
-    if (preferred) candidates.push(preferred);
-    for (const backend of this.backends.keys()) {
-      if (!candidates.includes(backend)) candidates.push(backend);
-    }
-    for (const backend of candidates) {
-      const port = this.backends.get(backend);
+    const candidates = [...new Set([...(preferred ? [preferred] : []), ...this.ports.keys()])];
+    for (const key of candidates) {
+      const port = this.ports.get(key);
       if (port?.summarizeTitle) {
         return await port.summarizeTitle(input);
       }
@@ -184,49 +209,50 @@ export class ExecutionRouter implements ExecutionPort {
   }
 
   setEventHandler(handler: (event: ExecutionEvent) => void): void {
-    for (const port of this.backends.values()) {
+    for (const port of this.ports.values()) {
       port.setEventHandler?.(handler);
     }
   }
 
   setObservationResetHandler(handler: () => void): void {
-    for (const port of this.backends.values()) {
+    for (const port of this.ports.values()) {
       port.setObservationResetHandler?.(handler);
     }
   }
 
   setProjectHandler(handler: Parameters<NonNullable<ExecutionPort['setProjectHandler']>>[0]): void {
-    for (const port of this.backends.values()) {
+    for (const port of this.ports.values()) {
       port.setProjectHandler?.(handler);
     }
   }
 
   async close(): Promise<void> {
-    const entries = [...this.backends.entries()];
+    const entries = [...this.ports.entries()];
     if (entries.length === 0) return;
     const settled = await Promise.allSettled(entries.map(([, port]) => port.close()));
     const failures = settled
-      .map((result, index) => ({ result, backend: entries[index]![0] }))
-      .filter((entry): entry is { result: PromiseRejectedResult; backend: ExecutionBackend } => entry.result.status === 'rejected');
+      .map((result, index) => ({ result, route: entries[index]![0] }))
+      .filter((entry): entry is { result: PromiseRejectedResult; route: string } => entry.result.status === 'rejected');
     if (failures.length > 0) {
       throw new AggregateError(
         failures.map(failure => failure.result.reason),
-        `Failed to close execution backends: ${failures.map(failure => `${failure.backend}: ${errorMessage(failure.result.reason)}`).join('; ')}`,
+        `Failed to close execution backends: ${failures.map(failure => `${failure.route}: ${errorMessage(failure.result.reason)}`).join('; ')}`,
       );
     }
   }
 
-  private resolveThreadBackend(threadId: string): ExecutionBackend {
-    return this.threadBackends.get(threadId) ?? this.options.resolveBackend(threadId);
+  private threadRoute(threadId: string): ExecutionRoute {
+    return this.threadRoutes.get(threadId) ?? this.resolveRoute(threadId);
   }
 
   private portForThread(threadId: string): ExecutionPort {
-    return this.backendFor(this.resolveThreadBackend(threadId));
+    const route = this.threadRoute(threadId);
+    return this.backendFor(route.backend, route.node);
   }
 
   private resolveDefaultBackend(): ExecutionBackend {
     if (this.options.defaultBackend) return this.options.defaultBackend();
-    const first = this.backends.keys().next().value;
+    const first = supportedExecutionBackends.find(backend => this.ports.has(backend));
     if (!first) throw new Error('No execution backends are registered');
     return first;
   }
@@ -234,6 +260,6 @@ export class ExecutionRouter implements ExecutionPort {
   private resolveTitleBackend(): ExecutionBackend | null {
     if (this.options.titleBackend) return this.options.titleBackend();
     if (this.options.defaultBackend) return this.options.defaultBackend();
-    return this.backends.keys().next().value ?? null;
+    return supportedExecutionBackends.find(backend => this.ports.has(backend)) ?? null;
   }
 }

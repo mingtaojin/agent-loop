@@ -276,6 +276,14 @@ function businessRollup(biz) {
   return { status: top.status, subLabel: top.subLabel, rank: top.rank, counts, note: '' };
 }
 
+function executionRouteLabel(execution) {
+  return execution.node && execution.node !== 'local' ? execution.backend + '@' + execution.node : execution.backend;
+}
+
+function executionIdentityText(execution) {
+  return executionRouteLabel(execution) + ' · ' + execution.model + ' (' + execution.reasoningEffort + ')';
+}
+
 function conciseActorSummary(actor) {
   if (!actor) return '无可用记录';
   const op = fallbackActorOperational(actor);
@@ -586,6 +594,8 @@ function computeFilteredProjection() {
         worker.sourceLabel,
         worker.repository,
         worker.execution?.backend,
+        worker.execution?.node,
+        worker.execution ? executionRouteLabel(worker.execution) : null,
         worker.execution?.model,
         op.subLabel,
       ]);
@@ -673,7 +683,7 @@ function computeFilteredProjection() {
     const op = fallbackActorOperational(worker);
     const statusHit = statusFilter === 'all' || op.status === statusFilter;
     const projName = projectName(worker.projectId);
-    const textHit = matchesSearch([worker.id, worker.title, projName, worker.sourceLabel, worker.repository, worker.execution?.backend, worker.execution?.model, op.subLabel]);
+    const textHit = matchesSearch([worker.id, worker.title, projName, worker.sourceLabel, worker.repository, worker.execution?.backend, worker.execution?.node, worker.execution ? executionRouteLabel(worker.execution) : null, worker.execution?.model, op.subLabel]);
     if (!statusHit || !textHit) continue;
 
     const entry = { kind: 'actor', actor: worker, biz: null, projectName: projName, operational: op };
@@ -1181,7 +1191,7 @@ function renderBusinessOverview(target) {
       const top = node('div', 'biz-worker-head');
       top.append(createStatusBadge(op.status, op.subLabel, false));
       if (worker.execution) {
-        top.append(node('span', 'identity-chip', worker.execution.backend + ' · ' + worker.execution.model + ' (' + worker.execution.reasoningEffort + ')'));
+        top.append(node('span', 'identity-chip', executionIdentityText(worker.execution)));
       }
       card.append(
         top,
@@ -1219,6 +1229,7 @@ function renderMetadataView(actor) {
     op.subLabel,
     actor.execution,
     actor.threadBackend,
+    actor.threadNode,
     actor.projectId ? projectName(actor.projectId) : '',
     biz ? [biz.id, biz.version] : null,
     actor.threadId,
@@ -1279,8 +1290,8 @@ function renderMetadataView(actor) {
   };
 
   const execText = actor.execution
-    ? actor.execution.backend + ' · ' + actor.execution.model + ' (' + actor.execution.reasoningEffort + ')'
-    : (actor.threadBackend || '尚未关联');
+    ? executionIdentityText(actor.execution)
+    : (actor.threadBackend ? actor.threadBackend + (actor.threadNode && actor.threadNode !== 'local' ? '@' + actor.threadNode : '') : '尚未关联');
   const completionHistoryText = (actor.completionHistory || []).length
     ? actor.completionHistory.map(item => formatExactTime(item.at) + ' · [' + item.outcome + '] ' + item.summary).join('\n')
     : '尚无正式结束记录';
@@ -1822,7 +1833,7 @@ function renderDrawer() {
       if (identityEl) {
         if (actor.execution) {
           identityEl.hidden = false;
-          identityEl.textContent = actor.execution.backend + ' · ' + actor.execution.model + ' (' + actor.execution.reasoningEffort + ')';
+          identityEl.textContent = executionIdentityText(actor.execution);
         } else {
           identityEl.hidden = true;
         }
