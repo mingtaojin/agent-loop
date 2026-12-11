@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { SchemaVersionMismatchError, projectConfigSchema, type PendingRequest } from '../src/domain.js';
-import { ControlPlaneStore, REQUIRED_V4_TABLES, SCHEMA_VERSION } from '../src/storage/index.js';
+import { ControlPlaneStore, REQUIRED_TABLES, SCHEMA_VERSION } from '../src/storage/index.js';
+import { createV4Database } from './schema-v4.js';
 import { testExecution } from './test-config.js';
 
 function pendingRequest(overrides: Partial<PendingRequest> = {}): PendingRequest {
@@ -23,69 +24,64 @@ function pendingRequest(overrides: Partial<PendingRequest> = {}): PendingRequest
   };
 }
 
-test('fresh v4 database creates exact 25 STRICT tables with user_version=4 and no legacy tables', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v4-schema-'));
+test('fresh v5 database creates exact 25 STRICT tables with user_version=5 and node columns', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v5-schema-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const store = new ControlPlaneStore(dir);
   t.after(() => store.close());
 
   const versionRow = store.db.prepare('PRAGMA user_version').get() as { user_version: number };
-  assert.equal(versionRow.user_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 4);
+  assert.equal(versionRow.user_version, 5);
+  assert.equal(SCHEMA_VERSION, 5);
 
   const tables = (store.db.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string; sql: string }>);
   assert.deepEqual(
     tables.map(row => row.name),
-    [...REQUIRED_V4_TABLES].sort(),
+    [...REQUIRED_TABLES].sort(),
   );
   assert.equal(tables.length, 25);
   for (const row of tables) {
     assert.match(row.sql, /\)\s*STRICT\s*$/i, `table ${row.name} must be STRICT`);
   }
   assert.equal(tables.some(row => ['meta', 'tasks', 'diagnostics'].includes(row.name)), false);
+  const columns = (table: string) => (store.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(row => row.name);
+  assert.ok(columns('actors').includes('execution_node') && columns('actors').includes('thread_node'));
+  assert.ok(columns('actor_thread_history').includes('node'));
+  for (const column of ['from_node', 'to_node', 'previous_thread_node']) assert.ok(columns('execution_migrations').includes(column));
+  assert.ok(columns('execution_events').includes('thread_node'));
 });
 
 test('incompatible schema versions, stray meta table, or missing tables fail fast and release owner lock', async t => {
-  const cases: Array<{ name: string; setup: (db: DatabaseSync) => void; expectedFound: number }> = [
+  const cases: Array<{ name: string; seed: 'none' | 'v4' | 'v5'; setup: (db: DatabaseSync) => void; expectedFound: number; readOnly?: boolean }> = [
     {
       name: 'old user_version=3 database',
+      seed: 'none',
       setup: db => {
         db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
         db.exec('PRAGMA user_version = 3');
       },
       expectedFound: 3,
     },
-    {
-      name: 'v4 database with stray meta table',
-      setup: db => {
-        db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
-      },
-      expectedFound: 4,
-    },
-    {
-      name: 'v4 database missing required table',
-      setup: db => {
-        db.exec('DROP TABLE execution_events');
-      },
-      expectedFound: 4,
-    },
+    { name: 'v5 database with stray meta table', seed: 'v5', setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 5 },
+    { name: 'v5 database missing required table', seed: 'v5', setup: db => db.exec('DROP TABLE execution_events'), expectedFound: 5 },
+    { name: 'v4 database with stray meta table', seed: 'v4', setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 4 },
+    { name: 'v4 database missing required table', seed: 'v4', setup: db => db.exec('DROP TABLE execution_events'), expectedFound: 4 },
+    { name: 'read-only open of an unmigrated v4 database', seed: 'v4', setup: () => undefined, expectedFound: 4, readOnly: true },
   ];
 
   for (const scenario of cases) {
-    const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v4-mismatch-'));
+    const dir = await mkdtemp(join(tmpdir(), 'agent-loop-schema-mismatch-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
 
-    if (scenario.expectedFound === 4) {
-      const seed = new ControlPlaneStore(dir);
-      seed.close();
-    }
+    if (scenario.seed === 'v5') new ControlPlaneStore(dir).close();
+    if (scenario.seed === 'v4') await createV4Database(dir);
     const raw = new DatabaseSync(join(dir, 'tasks.sqlite'));
     scenario.setup(raw);
     raw.close();
 
     assert.throws(
-      () => new ControlPlaneStore(dir),
+      () => new ControlPlaneStore(dir, { readOnly: scenario.readOnly ?? false }),
       error => error instanceof SchemaVersionMismatchError
         && error.foundVersion === scenario.expectedFound
         && error.expectedVersion === SCHEMA_VERSION,
@@ -95,6 +91,9 @@ test('incompatible schema versions, stray meta table, or missing tables fail fas
     const ownerCheck = new DatabaseSync(join(dir, 'owner.sqlite'));
     ownerCheck.exec('PRAGMA busy_timeout=0; BEGIN EXCLUSIVE; ROLLBACK;');
     ownerCheck.close();
+    const version = new DatabaseSync(join(dir, 'tasks.sqlite'), { readOnly: true });
+    assert.equal((version.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, scenario.expectedFound, `${scenario.name} must stay untouched`);
+    version.close();
   }
 });
 

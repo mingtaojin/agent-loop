@@ -280,7 +280,7 @@ test('ProjectDashboardReader projects execution profile, interruptCards, nextRem
 
   const cardA = overview.tasks.find(item => item.id === workerA.id);
   assert.ok(cardA);
-  assert.deepEqual(cardA.execution, testExecution.worker);
+  assert.deepEqual(cardA.execution, { ...testExecution.worker, node: 'local' });
   assert.equal(cardA.interruptCards.length, 1);
   assert.equal(cardA.interruptCards[0]?.cardId, 'IC-9001');
   assert.equal(cardA.operational.status, 'attention');
@@ -301,6 +301,6 @@ test('ProjectDashboardReader projects execution profile, interruptCards, nextRem
   assert.deepEqual(bizCard.rollup.counts, { attention: 1, failed: 0, running: 0, idle: 1, completed: 0 });
   assert.equal('status' in bizCard, false);
   assert.equal('percentage' in bizCard, false);
-  assert.deepEqual(bizCard.workers[0]?.execution, testExecution.worker);
+  assert.deepEqual(bizCard.workers[0]?.execution, { ...testExecution.worker, node: 'local' });
   assert.deepEqual(bizCard.workers[0]?.operational, cardA.operational);
 });

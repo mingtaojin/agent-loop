@@ -1,14 +1,24 @@
 import { parseArgs } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { access, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { ExecutionConfigWatcher, loadConfig, type Config } from './config.js';
+import { ExecutionConfigWatcher, loadConfig, remoteNodeAgySettings, type Config } from './config.js';
 import { ControlPlaneRuntime } from './control/runtime.js';
 import { GitHubAdapter } from './adapters/github.js';
 import { FeishuAdapter } from './adapters/feishu.js';
 import { CodexAppServer } from './adapters/codex.js';
 import { AgyAppServer } from './adapters/agy.js';
-import { executionProfileSchema } from './execution.js';
+import { SshRemoteFiles } from './adapters/ssh.js';
+import {
+  executionProfileSchema,
+  executionRouteKey,
+  remoteAnchorCwd,
+  remoteDataRoot,
+  remoteProjectDirectory,
+  remoteSkillPath,
+} from './execution.js';
+import type { ExecutionPort } from './ports.js';
 import { ControlPlaneStore } from './storage/index.js';
 import { errorMessage } from './domain.js';
 import { startDashboard } from './dashboard/server.js';
@@ -28,7 +38,7 @@ const usage = `Agent Loop
   npm start -- pause --config config.json --task-id <id> [--reason <text>]
   npm start -- resume --config config.json --task-id <id>
   npm start -- retry-attachment --config config.json --task-id <id> --input-id <id>
-  npm start -- migrate-execution --config config.json --task-id <id> --backend <codex|agy> --model <model> --effort <effort> [--request-id <id>] [--force-offline-abandon]
+  npm start -- migrate-execution --config config.json --task-id <id> --backend <codex|agy> [--node <name>] --model <model> --effort <effort> [--request-id <id>] [--force-offline-abandon]
   npm start -- release-uncertain --config config.json --task-id <id> [--reason <text>]
 
 doctor validates local configuration without starting execution.
@@ -41,6 +51,41 @@ retry-attachment requeues a failed attachment input while the service is stopped
 migrate-execution explicitly migrates a paused or offline failed actor to a target execution profile.
 release-uncertain explicitly drops uncertain/delivering mailbox barriers for an actor while the service is stopped.
 `;
+
+function remoteExecution(config: Config): { routes: Record<string, ExecutionPort>; remoteFiles: SshRemoteFiles } {
+  const nodes = Object.entries(config.execution.nodes ?? {});
+  const { mcpHost, mcpPort, mcpPublicHost } = config.execution.backends.agy;
+  const routes: Record<string, ExecutionPort> = {};
+  for (const [name, node] of nodes) {
+    routes[executionRouteKey('agy', name)] = new AgyAppServer({
+      ...remoteNodeAgySettings(config.execution, node),
+      anchorCwd: remoteAnchorCwd(node),
+      transport: { kind: 'ssh', target: node.sshTarget, args: node.sshArgs },
+      mcp: { listenHost: mcpHost, listenPort: mcpPort, ...(mcpPublicHost ? { publicHost: mcpPublicHost } : {}) },
+    });
+  }
+  const endpoints = Object.fromEntries(nodes.map(([name, node]) => [name, { target: node.sshTarget, args: node.sshArgs }]));
+  return { routes, remoteFiles: new SshRemoteFiles(endpoints) };
+}
+
+function describeExecutionNodes(config: Config) {
+  const localHome = homedir();
+  const skillPath = config.engineering?.skillPath;
+  return Object.entries(config.execution.nodes ?? {}).map(([name, node]) => ({
+    name,
+    transport: node.transport,
+    sshTarget: node.sshTarget,
+    sshArgs: node.sshArgs,
+    agyExecutable: remoteNodeAgySettings(config.execution, node).executable,
+    remoteDataDir: remoteDataRoot(node),
+    skillPath: skillPath ? remoteSkillPath(node, skillPath, localHome) : null,
+    projects: config.projects.map(project => ({
+      id: project.id,
+      localDirectory: project.directory,
+      remoteDirectory: remoteProjectDirectory(node, project.id, project.directory, localHome),
+    })),
+  }));
+}
 
 async function doctor(config: Config): Promise<void> {
   const credentials = [
@@ -67,7 +112,11 @@ async function doctor(config: Config): Promise<void> {
     credentials,
     feishuUserConfigured: userConfigured,
     execution: { coordinator: config.execution.coordinator, worker: config.execution.worker },
-    note: '此检查未验证远端权限，也未创建群或启动执行任务。',
+    executionNodes: describeExecutionNodes(config),
+    mcpCallback: config.execution.nodes && Object.keys(config.execution.nodes).length
+      ? { listenHost: config.execution.backends.agy.mcpHost, listenPort: config.execution.backends.agy.mcpPort, publicHost: config.execution.backends.agy.mcpPublicHost ?? null }
+      : null,
+    note: '此检查未验证远端权限和远端节点连通性，也未创建群或启动执行任务。',
   });
   if (!ready) process.exitCode = 1;
 }
@@ -82,6 +131,7 @@ async function main(): Promise<void> {
       'task-id': { type: 'string' },
       'input-id': { type: 'string' },
       backend: { type: 'string' },
+      node: { type: 'string' },
       model: { type: 'string' },
       effort: { type: 'string' },
       reason: { type: 'string' },
@@ -95,8 +145,8 @@ async function main(): Promise<void> {
   if (args.positionals.length !== 1) throw new Error('多余的位置参数');
   if (args.values['request-id'] && command !== 'migrate-execution') throw new Error('--request-id 只适用于 migrate-execution');
   if (args.values['input-id'] && command !== 'retry-attachment') throw new Error('--input-id 只适用于 retry-attachment');
-  if (command !== 'migrate-execution' && (args.values.backend || args.values.model || args.values.effort || args.values['force-offline-abandon'])) {
-    throw new Error('--backend/--model/--effort/--force-offline-abandon 只适用于 migrate-execution');
+  if (command !== 'migrate-execution' && (args.values.backend || args.values.node || args.values.model || args.values.effort || args.values['force-offline-abandon'])) {
+    throw new Error('--backend/--node/--model/--effort/--force-offline-abandon 只适用于 migrate-execution');
   }
   if (!['pause', 'resume', 'retry-attachment', 'migrate-execution', 'release-uncertain'].includes(command) && args.values['task-id']) {
     throw new Error('--task-id 只适用于 pause、resume、retry-attachment、migrate-execution 或 release-uncertain');
@@ -174,6 +224,7 @@ async function main(): Promise<void> {
   if (command === 'migrate-execution') {
     const taskId = args.values['task-id']?.trim();
     const backend = args.values.backend?.trim();
+    const node = args.values.node?.trim();
     const model = args.values.model?.trim();
     const effort = args.values.effort?.trim();
     if (!taskId || !backend || !model || !effort) {
@@ -181,7 +232,7 @@ async function main(): Promise<void> {
     }
     migrationRequest = {
       taskId,
-      targetProfile: executionProfileSchema.parse({ backend, model, reasoningEffort: effort }),
+      targetProfile: executionProfileSchema.parse({ backend, ...(node ? { node } : {}), model, reasoningEffort: effort }),
       requestId: args.values['request-id']?.trim() || `cli-migrate:${randomUUID()}`,
       ...(args.values.reason?.trim() ? { reason: args.values.reason.trim() } : {}),
       forceOfflineAbandon: args.values['force-offline-abandon'],
@@ -192,11 +243,14 @@ async function main(): Promise<void> {
   const appId = command === 'run' ? secret(config.feishu.appIdEnv) : '';
   const appSecret = command === 'run' ? secret(config.feishu.appSecretEnv) : '';
   const store = new ControlPlaneStore(config.dataDir);
+  const remote = remoteExecution(config);
   const loop = new ControlPlaneRuntime(config, {
     github: new GitHubAdapter({ token, apiUrl: config.github.apiUrl, requestTimeoutMs: config.github.requestTimeoutMs }),
     feishu: new FeishuAdapter({ appId, appSecret, userOpenId: config.feishu.userOpenId }),
     codex: new CodexAppServer(config.execution.backends.codex),
     agy: new AgyAppServer({ ...config.execution.backends.agy, anchorCwd: join(config.dataDir, 'agy-runtime-cwd') }),
+    routes: remote.routes,
+    remoteFiles: remote.remoteFiles,
   }, store);
 
   if (migrationRequest) {

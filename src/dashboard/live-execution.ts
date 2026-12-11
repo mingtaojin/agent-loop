@@ -6,6 +6,7 @@ import type { ControlPlaneStore } from '../storage/index.js';
 
 export interface ExecutionReadOptions {
   backend?: string;
+  node?: string;
   store?: ControlPlaneStore;
   includeArchived?: boolean;
 }
@@ -114,7 +115,7 @@ export class LiveExecution {
         history = { kind: 'available' };
       } else {
         if (!this.history) throw new Error('Execution history is unavailable');
-        entries = (await this.history.readHistory(threadId, { taskId, backend: options?.backend }))
+        entries = (await this.history.readHistory(threadId, { taskId, backend: options?.backend, node: options?.node }))
           .map(event => ({ ...event, taskId, seq: startedAtSequence }));
         history = { kind: 'available' };
       }

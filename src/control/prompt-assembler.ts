@@ -1,9 +1,23 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import type { Config } from '../config.js';
 import { errorMessage, ExecutionBackendMismatchError, presentTaskSource, type ProjectConfig, type Task } from '../domain.js';
-import { supportedExecutionBackends, type ExecutionBackend, type ExecutionProfile } from '../execution.js';
+import {
+  DEFAULT_EXECUTION_NODE,
+  executionProfileRoute,
+  executionRouteKey,
+  normalizeExecutionNode,
+  remoteProjectDirectory,
+  remoteSkillPath,
+  remoteTaskDirectory,
+  supportedExecutionBackends,
+  type ExecutionBackend,
+  type ExecutionNodeConfig,
+  type ExecutionProfile,
+  type ExecutionRoute,
+} from '../execution.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
 import type { ControlPlaneStore } from '../storage/index.js';
 import { fitsTaskTitle, parseTaskTitle } from '../task-title.js';
@@ -48,15 +62,13 @@ export class PromptAssembler {
     return this.resolveDefaultBackend();
   }
 
-  resolveThreadBackend(threadId: string): ExecutionBackend {
-    const resolved = this.store.actors.resolveThreadBackend(threadId);
-    if (resolved) return resolved;
-    return this.resolveDefaultBackend();
+  resolveThreadRoute(threadId: string): ExecutionRoute {
+    return this.store.actors.resolveThreadRoute(threadId) ?? { backend: this.resolveDefaultBackend(), node: DEFAULT_EXECUTION_NODE };
   }
 
-  threadBackend(task: Task): ExecutionBackend {
-    if (task.threadBackend) return task.threadBackend as ExecutionBackend;
-    if (!task.threadId) return this.executionProfile(task).backend as ExecutionBackend;
+  threadRoute(task: Task): ExecutionRoute {
+    if (task.threadBackend) return { backend: task.threadBackend as ExecutionBackend, node: normalizeExecutionNode(task.threadNode) };
+    if (!task.threadId) return this.executionRoute(task);
     throw new Error(`Thread ${task.threadId} on task ${task.id} is missing persisted threadBackend`);
   }
 
@@ -66,10 +78,35 @@ export class PromptAssembler {
     throw new Error('Task has no execution role');
   }
 
+  executionRoute(task: Task): ExecutionRoute {
+    return executionProfileRoute(this.executionProfile(task));
+  }
+
+  remoteExecutionNode(task: Task): { name: string; config: ExecutionNodeConfig } | null {
+    const { node } = this.executionRoute(task);
+    if (node === DEFAULT_EXECUTION_NODE) return null;
+    const config = this.config.execution.nodes?.[node];
+    if (!config) throw new Error(`Execution node "${node}" is not configured`);
+    return { name: node, config };
+  }
+
   executionDirectory(task: Task): string {
     const project = this.projects.config(task.id);
     if (!project) throw new Error('The execution project is unavailable');
-    return project.directory;
+    const remote = this.remoteExecutionNode(task);
+    return remote ? remoteProjectDirectory(remote.config, project.id, project.directory, homedir()) : project.directory;
+  }
+
+  executionContextDirectory(task: Task): string {
+    const remote = this.remoteExecutionNode(task);
+    return remote ? remoteTaskDirectory(remote.config, task.id) : task.contextDirectory;
+  }
+
+  executionSkillPath(task: Task): string | null {
+    const skill = this.config.engineering?.skillPath;
+    if (!skill) return null;
+    const remote = this.remoteExecutionNode(task);
+    return remote ? remoteSkillPath(remote.config, skill, homedir()) : skill;
   }
 
   requireMember(task: Task) {
@@ -79,11 +116,14 @@ export class PromptAssembler {
     return member;
   }
 
-  assertThreadBackendMatches(task: Task, profile: ExecutionProfile): void {
+  assertThreadRouteMatches(task: Task, profile: ExecutionProfile): void {
     if (!task.threadId) return;
-    const bound = this.threadBackend(task);
-    if (bound !== profile.backend) {
-      throw new ExecutionBackendMismatchError(task.id, task.threadId, bound, profile.backend);
+    const bound = this.threadRoute(task);
+    const expected = executionProfileRoute(profile);
+    const boundKey = executionRouteKey(bound.backend, bound.node);
+    const expectedKey = executionRouteKey(expected.backend, expected.node);
+    if (boundKey !== expectedKey) {
+      throw new ExecutionBackendMismatchError(task.id, task.threadId, boundKey, expectedKey);
     }
   }
 
@@ -113,14 +153,15 @@ export class PromptAssembler {
   async instructions(task: Task): Promise<string> {
     const membership = this.requireMember(task);
     const rolePrompt = await this.rolePrompt(membership.role);
-    const backend = this.executionProfile(task).backend as ExecutionBackend;
-    const guidance = this.executionRouter.promptGuidanceFor(backend);
+    const route = this.executionRoute(task);
+    const guidance = this.executionRouter.promptGuidanceFor(route.backend, route.node);
     const backendNote = guidance ? `\n${guidance}` : '';
     const delegation = membership.role === 'worker' && task.source.kind === 'dispatch' ? task.source.prompt : null;
     const prompt = rolePrompt + (delegation ? `\nDelegation from your project coordinator:\n${delegation}` : '')
       + this.projects.instructions(task.id) + backendNote;
-    const skill = this.config.engineering?.skillPath;
-    return `${prompt}\nExecution environment: ${JSON.stringify({ cwd: this.executionDirectory(task), taskDataDirectory: task.contextDirectory })}. Follow the project instructions in the current working directory.${skill ? ` Engineering skill path: ${JSON.stringify(skill)}.` : ''}`;
+    const skill = this.executionSkillPath(task);
+    const environment = { cwd: this.executionDirectory(task), taskDataDirectory: this.executionContextDirectory(task) };
+    return `${prompt}\nExecution environment: ${JSON.stringify(environment)}. Follow the project instructions in the current working directory.${skill ? ` Engineering skill path: ${JSON.stringify(skill)}.` : ''}`;
   }
 
   async groupTitle(task: Task, isStopping: () => boolean, abortSignal: AbortSignal): Promise<string> {

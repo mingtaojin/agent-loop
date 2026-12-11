@@ -5,9 +5,9 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { z } from 'zod';
 import { SchemaVersionMismatchError } from '../domain.js';
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
-export const REQUIRED_V4_TABLES = [
+export const REQUIRED_TABLES = [
   'runtime_state',
   'diagnostic_rollups',
   'projects',
@@ -35,7 +35,200 @@ export const REQUIRED_V4_TABLES = [
   'execution_events',
 ] as const;
 
-const REQUIRED_V4_TABLE_SET = new Set<string>(REQUIRED_V4_TABLES);
+const REQUIRED_TABLE_SET = new Set<string>(REQUIRED_TABLES);
+
+const V5_REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
+  actors: ['execution_node', 'thread_node'],
+  actor_thread_history: ['node'],
+  execution_migrations: ['from_node', 'to_node', 'previous_thread_node'],
+  execution_events: ['thread_node'],
+};
+
+function actorsTableDdl(tableName: string): string {
+  return `CREATE TABLE ${tableName} (
+  id                              TEXT    PRIMARY KEY,
+  project_id                      TEXT    NOT NULL REFERENCES projects(id),
+  source_id                       TEXT    NOT NULL UNIQUE,
+  role                            TEXT    NOT NULL CHECK (role IN ('coordinator', 'worker')),
+  context_directory               TEXT    NOT NULL,
+  skill_path                      TEXT,
+  lifecycle_status                TEXT    NOT NULL CHECK (lifecycle_status IN ('pending', 'running', 'idle', 'paused', 'failed')),
+  execution_status                TEXT    NOT NULL CHECK (execution_status IN ('unbound', 'idle', 'running', 'completed', 'interrupted', 'failed', 'unknown')),
+  reason                          TEXT,
+
+  coordinator_prompt              TEXT,
+
+  delegation_prompt               TEXT,
+  dispatched_at                   INTEGER,
+  dispatch_request_id             TEXT,
+  dispatched_by_actor_id          TEXT    REFERENCES actors(id),
+  issue_id                        TEXT,
+  business_task_id                TEXT    REFERENCES business_tasks(id),
+  predecessor_actor_id            TEXT    REFERENCES actors(id),
+  execution_backend               TEXT    CHECK (execution_backend IS NULL OR execution_backend IN ('codex', 'agy')),
+  execution_model                 TEXT,
+  execution_effort                TEXT    CHECK (execution_effort IS NULL OR execution_effort IN ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh')),
+  execution_node                  TEXT    CHECK (execution_node IS NULL OR length(trim(execution_node)) > 0),
+
+  chat_id                         TEXT    UNIQUE,
+  group_generation                INTEGER NOT NULL DEFAULT 0 CHECK (group_generation >= 0),
+
+  thread_id                       TEXT    UNIQUE,
+  thread_backend                  TEXT    CHECK (thread_backend IS NULL OR thread_backend IN ('codex', 'agy')),
+  thread_node                     TEXT    CHECK (thread_node IS NULL OR length(trim(thread_node)) > 0),
+  turn_id                         TEXT,
+  last_handled_turn_id            TEXT,
+  session_generation              INTEGER NOT NULL DEFAULT 0 CHECK (session_generation >= 0),
+  last_rotated_generation         INTEGER,
+  session_turn_count              INTEGER NOT NULL DEFAULT 0 CHECK (session_turn_count >= 0),
+  last_counted_turn_id            TEXT,
+  delivered_instructions_hash     TEXT,
+  last_final_summary              TEXT,
+
+  completion_state                TEXT    NOT NULL DEFAULT 'open' CHECK (completion_state IN ('open', 'delivered', 'terminated')),
+
+  recovery_attempts               INTEGER NOT NULL DEFAULT 0 CHECK (recovery_attempts >= 0),
+  recovery_next_attempt_at        INTEGER,
+  recovery_last_error             TEXT,
+  recovery_interrupted_turn_id    TEXT,
+  recovery_last_continuation_seq  INTEGER,
+
+  created_at                      INTEGER NOT NULL,
+  updated_at                      INTEGER NOT NULL,
+
+  FOREIGN KEY (project_id, issue_id) REFERENCES project_issues(project_id, issue_id),
+  CHECK (
+    (thread_id IS NULL AND thread_backend IS NULL AND thread_node IS NULL)
+    OR (thread_id IS NOT NULL AND thread_backend IS NOT NULL AND thread_node IS NOT NULL)
+  ),
+  CHECK (
+    (
+      role = 'coordinator'
+      AND coordinator_prompt IS NOT NULL AND length(trim(coordinator_prompt)) > 0
+      AND delegation_prompt IS NULL
+      AND dispatched_at IS NULL
+      AND dispatch_request_id IS NULL
+      AND dispatched_by_actor_id IS NULL
+      AND issue_id IS NULL
+      AND business_task_id IS NULL
+      AND predecessor_actor_id IS NULL
+      AND execution_backend IS NULL
+      AND execution_model IS NULL
+      AND execution_effort IS NULL
+      AND execution_node IS NULL
+      AND completion_state = 'open'
+    )
+    OR (
+      role = 'worker'
+      AND coordinator_prompt IS NULL
+      AND delegation_prompt IS NOT NULL AND length(trim(delegation_prompt)) > 0
+      AND dispatched_at IS NOT NULL
+      AND dispatch_request_id IS NOT NULL
+      AND dispatched_by_actor_id IS NOT NULL
+      AND execution_backend IS NOT NULL
+      AND execution_model IS NOT NULL
+      AND execution_effort IS NOT NULL
+      AND execution_node IS NOT NULL
+    )
+  )
+) STRICT;`;
+}
+
+const ACTORS_INDEXES_DDL = `
+CREATE UNIQUE INDEX idx_actors_one_coordinator_per_project
+  ON actors (project_id)
+  WHERE role = 'coordinator';
+
+CREATE UNIQUE INDEX idx_actors_worker_dispatch_unique
+  ON actors (project_id, dispatched_by_actor_id, dispatch_request_id)
+  WHERE role = 'worker';
+
+CREATE INDEX idx_actors_project_role
+  ON actors (project_id, role, updated_at DESC);
+
+CREATE INDEX idx_actors_business_task
+  ON actors (business_task_id)
+  WHERE business_task_id IS NOT NULL;
+
+CREATE INDEX idx_actors_project_issue
+  ON actors (project_id, issue_id)
+  WHERE issue_id IS NOT NULL;
+`;
+
+function actorThreadHistoryTableDdl(tableName: string): string {
+  return `CREATE TABLE ${tableName} (
+  thread_id          TEXT    PRIMARY KEY,
+  actor_id           TEXT    NOT NULL REFERENCES actors(id),
+  backend            TEXT    NOT NULL CHECK (backend IN ('codex', 'agy')),
+  node               TEXT    NOT NULL DEFAULT 'local' CHECK (length(trim(node)) > 0),
+  session_generation INTEGER NOT NULL CHECK (session_generation >= 0),
+  archive_reason     TEXT    NOT NULL CHECK (archive_reason IN ('coordinator_rotation', 'execution_migration')),
+  archived_at        INTEGER NOT NULL
+) STRICT;`;
+}
+
+const ACTOR_THREAD_HISTORY_INDEXES_DDL = `
+CREATE INDEX idx_actor_thread_history_actor
+  ON actor_thread_history (actor_id, session_generation DESC);
+`;
+
+function executionMigrationsTableDdl(tableName: string): string {
+  return `CREATE TABLE ${tableName} (
+  id                      TEXT    PRIMARY KEY,
+  actor_id                TEXT    NOT NULL REFERENCES actors(id),
+  request_id              TEXT    NOT NULL,
+  fingerprint             TEXT    NOT NULL,
+  operator_actor          TEXT    NOT NULL,
+  reason                  TEXT,
+  force_offline_abandon   INTEGER NOT NULL DEFAULT 0 CHECK (force_offline_abandon IN (0, 1)),
+  from_backend            TEXT    CHECK (from_backend IS NULL OR from_backend IN ('codex', 'agy')),
+  from_model              TEXT,
+  from_effort             TEXT,
+  from_node               TEXT    CHECK (from_node IS NULL OR length(trim(from_node)) > 0),
+  to_backend              TEXT    NOT NULL CHECK (to_backend IN ('codex', 'agy')),
+  to_model                TEXT    NOT NULL,
+  to_effort               TEXT    NOT NULL,
+  to_node                 TEXT    NOT NULL DEFAULT 'local' CHECK (length(trim(to_node)) > 0),
+  previous_thread_id      TEXT,
+  previous_thread_backend TEXT,
+  previous_thread_node    TEXT    CHECK (previous_thread_node IS NULL OR length(trim(previous_thread_node)) > 0),
+  new_generation          INTEGER NOT NULL CHECK (new_generation > 0),
+  migrated_at             INTEGER NOT NULL,
+  UNIQUE (actor_id, request_id)
+) STRICT;`;
+}
+
+const EXECUTION_MIGRATIONS_INDEXES_DDL = `
+CREATE INDEX idx_execution_migrations_actor
+  ON execution_migrations (actor_id, migrated_at ASC);
+`;
+
+function executionEventsTableDdl(tableName: string): string {
+  return `CREATE TABLE ${tableName} (
+  actor_id        TEXT    NOT NULL REFERENCES actors(id),
+  thread_id       TEXT    NOT NULL,
+  thread_backend  TEXT    NOT NULL CHECK (thread_backend IN ('codex', 'agy')),
+  thread_node     TEXT    NOT NULL DEFAULT 'local' CHECK (length(trim(thread_node)) > 0),
+  turn_id         TEXT,
+  item_id         TEXT,
+  event_key       TEXT    NOT NULL,
+  seq             INTEGER NOT NULL,
+  kind            TEXT    NOT NULL CHECK (kind IN ('agent_start', 'agent_delta', 'agent_message', 'tool_start', 'tool_output', 'tool_end', 'turn_start', 'turn_end', 'turn_status', 'error')),
+  label           TEXT    NOT NULL,
+  text            TEXT    NOT NULL,
+  is_final_answer INTEGER NOT NULL DEFAULT 0 CHECK (is_final_answer IN (0, 1)),
+  created_at      INTEGER,
+  PRIMARY KEY (actor_id, thread_id, event_key)
+) STRICT;`;
+}
+
+const EXECUTION_EVENTS_INDEXES_DDL = `
+CREATE INDEX idx_execution_events_actor_seq
+  ON execution_events (actor_id, seq);
+
+CREATE INDEX idx_execution_events_thread_seq
+  ON execution_events (thread_id, seq);
+`;
 
 export const diagnosticRetentionLimit = 1_000;
 const diagnosticReadLimit = 100;
@@ -44,6 +237,7 @@ const diagnosticMessageLimit = 8_192;
 const userVersionRow = z.object({ user_version: z.number() });
 const dataVersionRow = z.object({ data_version: z.number() });
 const tableNameRow = z.object({ name: z.string() });
+const columnNameRow = z.object({ name: z.string() });
 const diagnosticRow = z.object({ created_at: z.number(), scope: z.string(), message: z.string() });
 const runtimeStateRow = z.object({
   pid: z.number(),
@@ -67,7 +261,7 @@ export interface DiagnosticEntry {
   message: string;
 }
 
-const V4_SCHEMA_DDL = `
+const V5_SCHEMA_DDL = `
 CREATE TABLE runtime_state (
   singleton          INTEGER PRIMARY KEY CHECK (singleton = 1),
   pid                INTEGER NOT NULL CHECK (pid > 0),
@@ -186,108 +380,8 @@ CREATE TABLE business_tasks (
 CREATE INDEX idx_business_tasks_project
   ON business_tasks (project_id, lifecycle_kind, updated_at DESC);
 
-CREATE TABLE actors (
-  id                              TEXT    PRIMARY KEY,
-  project_id                      TEXT    NOT NULL REFERENCES projects(id),
-  source_id                       TEXT    NOT NULL UNIQUE,
-  role                            TEXT    NOT NULL CHECK (role IN ('coordinator', 'worker')),
-  context_directory               TEXT    NOT NULL,
-  skill_path                      TEXT,
-  lifecycle_status                TEXT    NOT NULL CHECK (lifecycle_status IN ('pending', 'running', 'idle', 'paused', 'failed')),
-  execution_status                TEXT    NOT NULL CHECK (execution_status IN ('unbound', 'idle', 'running', 'completed', 'interrupted', 'failed', 'unknown')),
-  reason                          TEXT,
-
-  coordinator_prompt              TEXT,
-
-  delegation_prompt               TEXT,
-  dispatched_at                   INTEGER,
-  dispatch_request_id             TEXT,
-  dispatched_by_actor_id          TEXT    REFERENCES actors(id),
-  issue_id                        TEXT,
-  business_task_id                TEXT    REFERENCES business_tasks(id),
-  predecessor_actor_id            TEXT    REFERENCES actors(id),
-  execution_backend               TEXT    CHECK (execution_backend IS NULL OR execution_backend IN ('codex', 'agy')),
-  execution_model                 TEXT,
-  execution_effort                TEXT    CHECK (execution_effort IS NULL OR execution_effort IN ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh')),
-
-  chat_id                         TEXT    UNIQUE,
-  group_generation                INTEGER NOT NULL DEFAULT 0 CHECK (group_generation >= 0),
-
-  thread_id                       TEXT    UNIQUE,
-  thread_backend                  TEXT    CHECK (thread_backend IS NULL OR thread_backend IN ('codex', 'agy')),
-  turn_id                         TEXT,
-  last_handled_turn_id            TEXT,
-  session_generation              INTEGER NOT NULL DEFAULT 0 CHECK (session_generation >= 0),
-  last_rotated_generation         INTEGER,
-  session_turn_count              INTEGER NOT NULL DEFAULT 0 CHECK (session_turn_count >= 0),
-  last_counted_turn_id            TEXT,
-  delivered_instructions_hash     TEXT,
-  last_final_summary              TEXT,
-
-  completion_state                TEXT    NOT NULL DEFAULT 'open' CHECK (completion_state IN ('open', 'delivered', 'terminated')),
-
-  recovery_attempts               INTEGER NOT NULL DEFAULT 0 CHECK (recovery_attempts >= 0),
-  recovery_next_attempt_at        INTEGER,
-  recovery_last_error             TEXT,
-  recovery_interrupted_turn_id    TEXT,
-  recovery_last_continuation_seq  INTEGER,
-
-  created_at                      INTEGER NOT NULL,
-  updated_at                      INTEGER NOT NULL,
-
-  FOREIGN KEY (project_id, issue_id) REFERENCES project_issues(project_id, issue_id),
-  CHECK (
-    (thread_id IS NULL AND thread_backend IS NULL)
-    OR (thread_id IS NOT NULL AND thread_backend IS NOT NULL)
-  ),
-  CHECK (
-    (
-      role = 'coordinator'
-      AND coordinator_prompt IS NOT NULL AND length(trim(coordinator_prompt)) > 0
-      AND delegation_prompt IS NULL
-      AND dispatched_at IS NULL
-      AND dispatch_request_id IS NULL
-      AND dispatched_by_actor_id IS NULL
-      AND issue_id IS NULL
-      AND business_task_id IS NULL
-      AND predecessor_actor_id IS NULL
-      AND execution_backend IS NULL
-      AND execution_model IS NULL
-      AND execution_effort IS NULL
-      AND completion_state = 'open'
-    )
-    OR (
-      role = 'worker'
-      AND coordinator_prompt IS NULL
-      AND delegation_prompt IS NOT NULL AND length(trim(delegation_prompt)) > 0
-      AND dispatched_at IS NOT NULL
-      AND dispatch_request_id IS NOT NULL
-      AND dispatched_by_actor_id IS NOT NULL
-      AND execution_backend IS NOT NULL
-      AND execution_model IS NOT NULL
-      AND execution_effort IS NOT NULL
-    )
-  )
-) STRICT;
-
-CREATE UNIQUE INDEX idx_actors_one_coordinator_per_project
-  ON actors (project_id)
-  WHERE role = 'coordinator';
-
-CREATE UNIQUE INDEX idx_actors_worker_dispatch_unique
-  ON actors (project_id, dispatched_by_actor_id, dispatch_request_id)
-  WHERE role = 'worker';
-
-CREATE INDEX idx_actors_project_role
-  ON actors (project_id, role, updated_at DESC);
-
-CREATE INDEX idx_actors_business_task
-  ON actors (business_task_id)
-  WHERE business_task_id IS NOT NULL;
-
-CREATE INDEX idx_actors_project_issue
-  ON actors (project_id, issue_id)
-  WHERE issue_id IS NOT NULL;
+${actorsTableDdl('actors')}
+${ACTORS_INDEXES_DDL}
 
 CREATE TABLE business_task_events (
   business_task_id   TEXT    NOT NULL REFERENCES business_tasks(id),
@@ -374,17 +468,8 @@ CREATE TABLE actor_completions (
 CREATE INDEX idx_actor_completions_actor
   ON actor_completions (actor_id, completed_at ASC);
 
-CREATE TABLE actor_thread_history (
-  thread_id          TEXT    PRIMARY KEY,
-  actor_id           TEXT    NOT NULL REFERENCES actors(id),
-  backend            TEXT    NOT NULL CHECK (backend IN ('codex', 'agy')),
-  session_generation INTEGER NOT NULL CHECK (session_generation >= 0),
-  archive_reason     TEXT    NOT NULL CHECK (archive_reason IN ('coordinator_rotation', 'execution_migration')),
-  archived_at        INTEGER NOT NULL
-) STRICT;
-
-CREATE INDEX idx_actor_thread_history_actor
-  ON actor_thread_history (actor_id, session_generation DESC);
+${actorThreadHistoryTableDdl('actor_thread_history')}
+${ACTOR_THREAD_HISTORY_INDEXES_DDL}
 
 CREATE TABLE retired_groups (
   actor_id   TEXT    NOT NULL REFERENCES actors(id),
@@ -417,29 +502,8 @@ CREATE TABLE durable_operations (
   updated_at INTEGER NOT NULL
 ) STRICT;
 
-CREATE TABLE execution_migrations (
-  id                      TEXT    PRIMARY KEY,
-  actor_id                TEXT    NOT NULL REFERENCES actors(id),
-  request_id              TEXT    NOT NULL,
-  fingerprint             TEXT    NOT NULL,
-  operator_actor          TEXT    NOT NULL,
-  reason                  TEXT,
-  force_offline_abandon   INTEGER NOT NULL DEFAULT 0 CHECK (force_offline_abandon IN (0, 1)),
-  from_backend            TEXT    CHECK (from_backend IS NULL OR from_backend IN ('codex', 'agy')),
-  from_model              TEXT,
-  from_effort             TEXT,
-  to_backend              TEXT    NOT NULL CHECK (to_backend IN ('codex', 'agy')),
-  to_model                TEXT    NOT NULL,
-  to_effort               TEXT    NOT NULL,
-  previous_thread_id      TEXT,
-  previous_thread_backend TEXT,
-  new_generation          INTEGER NOT NULL CHECK (new_generation > 0),
-  migrated_at             INTEGER NOT NULL,
-  UNIQUE (actor_id, request_id)
-) STRICT;
-
-CREATE INDEX idx_execution_migrations_actor
-  ON execution_migrations (actor_id, migrated_at ASC);
+${executionMigrationsTableDdl('execution_migrations')}
+${EXECUTION_MIGRATIONS_INDEXES_DDL}
 
 CREATE TABLE actor_mailbox (
   seq                   INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -607,28 +671,111 @@ CREATE TABLE approval_actions (
 CREATE INDEX idx_approval_actions_actor_status
   ON approval_actions (actor_id, status, created_at);
 
-CREATE TABLE execution_events (
-  actor_id        TEXT    NOT NULL REFERENCES actors(id),
-  thread_id       TEXT    NOT NULL,
-  thread_backend  TEXT    NOT NULL CHECK (thread_backend IN ('codex', 'agy')),
-  turn_id         TEXT,
-  item_id         TEXT,
-  event_key       TEXT    NOT NULL,
-  seq             INTEGER NOT NULL,
-  kind            TEXT    NOT NULL CHECK (kind IN ('agent_start', 'agent_delta', 'agent_message', 'tool_start', 'tool_output', 'tool_end', 'turn_start', 'turn_end', 'turn_status', 'error')),
-  label           TEXT    NOT NULL,
-  text            TEXT    NOT NULL,
-  is_final_answer INTEGER NOT NULL DEFAULT 0 CHECK (is_final_answer IN (0, 1)),
-  created_at      INTEGER,
-  PRIMARY KEY (actor_id, thread_id, event_key)
-) STRICT;
-
-CREATE INDEX idx_execution_events_actor_seq
-  ON execution_events (actor_id, seq);
-
-CREATE INDEX idx_execution_events_thread_seq
-  ON execution_events (thread_id, seq);
+${executionEventsTableDdl('execution_events')}
+${EXECUTION_EVENTS_INDEXES_DDL}
 `;
+
+function migrateV4ToV5(db: DatabaseSync): void {
+  db.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(actorsTableDdl('actors__v5'));
+      db.exec(`
+        INSERT INTO actors__v5 (
+          id, project_id, source_id, role, context_directory, skill_path, lifecycle_status, execution_status, reason,
+          coordinator_prompt, delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+          issue_id, business_task_id, predecessor_actor_id,
+          execution_backend, execution_model, execution_effort, execution_node,
+          chat_id, group_generation, thread_id, thread_backend, thread_node, turn_id, last_handled_turn_id,
+          session_generation, last_rotated_generation, session_turn_count, last_counted_turn_id,
+          delivered_instructions_hash, last_final_summary, completion_state,
+          recovery_attempts, recovery_next_attempt_at, recovery_last_error, recovery_interrupted_turn_id,
+          recovery_last_continuation_seq, created_at, updated_at
+        )
+        SELECT
+          id, project_id, source_id, role, context_directory, skill_path, lifecycle_status, execution_status, reason,
+          coordinator_prompt, delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+          issue_id, business_task_id, predecessor_actor_id,
+          execution_backend, execution_model, execution_effort,
+          CASE WHEN role = 'worker' THEN 'local' ELSE NULL END,
+          chat_id, group_generation, thread_id, thread_backend,
+          CASE WHEN thread_id IS NOT NULL THEN 'local' ELSE NULL END,
+          turn_id, last_handled_turn_id,
+          session_generation, last_rotated_generation, session_turn_count, last_counted_turn_id,
+          delivered_instructions_hash, last_final_summary, completion_state,
+          recovery_attempts, recovery_next_attempt_at, recovery_last_error, recovery_interrupted_turn_id,
+          recovery_last_continuation_seq, created_at, updated_at
+        FROM actors;
+        DROP TABLE actors;
+        ALTER TABLE actors__v5 RENAME TO actors;
+      `);
+      db.exec(ACTORS_INDEXES_DDL);
+
+      db.exec(actorThreadHistoryTableDdl('actor_thread_history__v5'));
+      db.exec(`
+        INSERT INTO actor_thread_history__v5 (
+          thread_id, actor_id, backend, node, session_generation, archive_reason, archived_at
+        )
+        SELECT thread_id, actor_id, backend, 'local', session_generation, archive_reason, archived_at
+        FROM actor_thread_history;
+        DROP TABLE actor_thread_history;
+        ALTER TABLE actor_thread_history__v5 RENAME TO actor_thread_history;
+      `);
+      db.exec(ACTOR_THREAD_HISTORY_INDEXES_DDL);
+
+      db.exec(executionMigrationsTableDdl('execution_migrations__v5'));
+      db.exec(`
+        INSERT INTO execution_migrations__v5 (
+          id, actor_id, request_id, fingerprint, operator_actor, reason, force_offline_abandon,
+          from_backend, from_model, from_effort, from_node,
+          to_backend, to_model, to_effort, to_node,
+          previous_thread_id, previous_thread_backend, previous_thread_node,
+          new_generation, migrated_at
+        )
+        SELECT
+          id, actor_id, request_id, fingerprint, operator_actor, reason, force_offline_abandon,
+          from_backend, from_model, from_effort,
+          CASE WHEN from_backend IS NOT NULL THEN 'local' ELSE NULL END,
+          to_backend, to_model, to_effort, 'local',
+          previous_thread_id, previous_thread_backend,
+          CASE WHEN previous_thread_id IS NOT NULL THEN 'local' ELSE NULL END,
+          new_generation, migrated_at
+        FROM execution_migrations;
+        DROP TABLE execution_migrations;
+        ALTER TABLE execution_migrations__v5 RENAME TO execution_migrations;
+      `);
+      db.exec(EXECUTION_MIGRATIONS_INDEXES_DDL);
+
+      db.exec(executionEventsTableDdl('execution_events__v5'));
+      db.exec(`
+        INSERT INTO execution_events__v5 (
+          actor_id, thread_id, thread_backend, thread_node, turn_id, item_id, event_key, seq,
+          kind, label, text, is_final_answer, created_at
+        )
+        SELECT
+          actor_id, thread_id, thread_backend, 'local', turn_id, item_id, event_key, seq,
+          kind, label, text, is_final_answer, created_at
+        FROM execution_events;
+        DROP TABLE execution_events;
+        ALTER TABLE execution_events__v5 RENAME TO execution_events;
+      `);
+      db.exec(EXECUTION_EVENTS_INDEXES_DDL);
+
+      const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
+      if (fkViolations.length > 0) {
+        throw new Error(`v4 to v5 migration violated foreign key integrity (${fkViolations.length} issues)`);
+      }
+      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
+  } finally {
+    try { db.exec('PRAGMA foreign_keys = ON;'); } catch {}
+  }
+}
 
 export class ControlPlaneDatabase {
   private readonly db: DatabaseSync | null;
@@ -698,7 +845,7 @@ export class ControlPlaneDatabase {
       }
       db.exec('BEGIN IMMEDIATE');
       try {
-        db.exec(V4_SCHEMA_DDL);
+        db.exec(V5_SCHEMA_DDL);
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
         db.exec('COMMIT');
       } catch (error) {
@@ -709,18 +856,53 @@ export class ControlPlaneDatabase {
     }
 
     if (version === SCHEMA_VERSION) {
-      const missing = REQUIRED_V4_TABLES.filter(name => !tables.includes(name));
-      const extra = tables.filter(name => !REQUIRED_V4_TABLE_SET.has(name));
-      if (missing.length === 0 && extra.length === 0) return;
-      throw new SchemaVersionMismatchError(
-        `Corrupted or incompatible v${SCHEMA_VERSION} database schema in ${this.dataDir} (missing: ${missing.join(', ') || 'none'}; unexpected: ${extra.join(', ') || 'none'}). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
-        version,
-        SCHEMA_VERSION,
-      );
+      this.assertRequiredTables(tables, version);
+      this.assertRequiredColumns(db, version);
+      return;
+    }
+
+    if (version === 4) {
+      if (this.readOnly) {
+        throw new SchemaVersionMismatchError(
+          `Database at ${this.dataDir} uses schema v4; start Agent Loop read-write once to upgrade it to v${SCHEMA_VERSION}.`,
+          version,
+          SCHEMA_VERSION,
+        );
+      }
+      this.assertRequiredTables(tables, version);
+      migrateV4ToV5(db);
+      return;
     }
 
     throw new SchemaVersionMismatchError(
-      `Unsupported database schema in ${this.dataDir} (found user_version=${version}, expected ${SCHEMA_VERSION}). Automatic migration is removed. Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+      `Unsupported database schema in ${this.dataDir} (found user_version=${version}, expected ${SCHEMA_VERSION}). Only v4 databases upgrade automatically. Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+      version,
+      SCHEMA_VERSION,
+    );
+  }
+
+  private assertRequiredTables(tables: readonly string[], version: number): void {
+    const missing = REQUIRED_TABLES.filter(name => !tables.includes(name));
+    const extra = tables.filter(name => !REQUIRED_TABLE_SET.has(name));
+    if (missing.length === 0 && extra.length === 0) return;
+    throw new SchemaVersionMismatchError(
+      `Corrupted or incompatible v${version} database schema in ${this.dataDir} (missing: ${missing.join(', ') || 'none'}; unexpected: ${extra.join(', ') || 'none'}). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+      version,
+      SCHEMA_VERSION,
+    );
+  }
+
+  private assertRequiredColumns(db: DatabaseSync, version: number): void {
+    const missing: string[] = [];
+    for (const [table, requiredColumns] of Object.entries(V5_REQUIRED_COLUMNS)) {
+      const present = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(row => columnNameRow.parse(row).name));
+      for (const column of requiredColumns) {
+        if (!present.has(column)) missing.push(`${table}.${column}`);
+      }
+    }
+    if (missing.length === 0) return;
+    throw new SchemaVersionMismatchError(
+      `Corrupted or incompatible v${version} database schema in ${this.dataDir} (missing columns: ${missing.join(', ')}). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
       version,
       SCHEMA_VERSION,
     );

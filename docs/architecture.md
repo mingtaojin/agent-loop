@@ -26,7 +26,7 @@ CLI (src/cli.ts)
 | 层级 | 模块 | 职责 |
 | --- | --- | --- |
 | 核心领域 | `domain.ts`、`tools.ts`、`execution.ts`、`ports.ts`、`config.ts` | 核心任务/项目/信箱/发件箱/中断卡片领域模型、三工具 Schema、后端能力表、外部端口接口与配置校验 |
-| 存储层 | `storage/database.ts` | SQLite v4 25 张 STRICT 表初始化、排他锁、savepoint 事务、心跳与诊断聚合、`SchemaVersionMismatchError` fail-fast 守卫 |
+| 存储层 | `storage/database.ts` | SQLite v5 25 张 STRICT 表初始化（含 v4 到 v5 原子升级与必需列校验）、排他锁、savepoint 事务、心跳与诊断聚合、`SchemaVersionMismatchError` fail-fast 守卫 |
 | 存储层 | `storage/actor-repo.ts` | Actor 生命周期、待决原生请求全量同步、任务结束账本、线程归档、执行迁移记录、群退场与回补游标、执行事件 |
 | 存储层 | `storage/mailbox-repo.ts` | 顺序持久信箱、附件落盘单源记录、定时提醒触发与不确定障碍释放 |
 | 存储层 | `storage/outbox-repo.ts` | 事务型发件箱、人工中断卡片、审批动作队列与 Worker 回合终结单调索引 |
@@ -43,7 +43,7 @@ CLI (src/cli.ts)
 | 控制平面 | `control/runtime.ts` | 组合所有控制平面模块、入口与只读实时事件流，管理启停与定时器 |
 | 入口层 | `ingress/github-ingress.ts` | 按项目配置仓库轮询 Issue 与评论，记录过滤原因，仅将变化事件送入协调者信箱 |
 | 入口层 | `ingress/feishu-ingress.ts` | 飞书长连接消息路由、审批卡片回调分发、断线重连后的有效群历史回补 |
-| 数据平面 | `adapters/execution-router.ts`、`adapters/codex.ts`、`adapters/codex-events.ts`、`adapters/agy.ts`、`adapters/agy-mcp.ts` | 异构代理防腐层：Codex App Server（含 Codex RPC 事件解析）与 AGY ACP 会话管理、按角色注入三工具面、能力探测与本地回环鉴权桥 |
+| 数据平面 | `adapters/execution-router.ts`、`adapters/codex.ts`、`adapters/codex-events.ts`、`adapters/agy.ts`、`adapters/agy-mcp.ts`、`adapters/ssh.ts` | 异构代理防腐层：按 `(backend, node)` 路由本机 Codex/AGY 与远端 SSH AGY 会话、按角色注入三工具面、能力探测、本地回环及远端独立局域网鉴权桥与原子远端文件暂存 |
 | 只读看板 | `dashboard/live-execution.ts`、`dashboard/reader.ts`、`dashboard/page.ts`、`dashboard/server.ts` | 本机 HTTP/SSE 只读看板与有界实时执行事件缓冲 |
 
 ## 最小工具面与星型拓扑
@@ -58,9 +58,9 @@ CLI (src/cli.ts)
 
 所有写操作都要求调用方提供 `requestId`，并在 `action_receipts` 中校验请求指纹：相同参数重放返回已提交回执，不同参数复用同一 `requestId` 直接拒绝。
 
-## 25 张 STRICT 表 SQLite v4 存储
+## 25 张 STRICT 表 SQLite v5 存储
 
-数据库版本号固定为 `PRAGMA user_version = 4`，全程开启 `WAL` 与 `foreign_keys = ON`，彻底移除 `meta` 键值对表和旧版隐式迁移逻辑：
+数据库版本号固定为 `PRAGMA user_version = 5`，全程开启 `WAL` 与 `foreign_keys = ON`。在读写模式下打开完整 v4 库时，控制平面通过原子事务重建表自动升级至 v5（回填历史记录节点为 `local` 并校验外键完整性）；对于 v3 及更早版本、缺表、缺列、存在未登记残留表（如 `meta`）或只读模式打开未升级 v4 库，立即抛出 `SchemaVersionMismatchError` 并释放 `owner.sqlite` 独占锁：
 
 - **运行时与诊断（2 张）**：`runtime_state`、`diagnostic_rollups`
 - **项目、GitHub 与业务台账（8 张）**：`projects`、`project_issues`、`project_comments`、`github_revisions`、`business_tasks`、`business_task_events`、`project_records`、`action_receipts`
@@ -71,11 +71,11 @@ CLI (src/cli.ts)
 数据库层通过约束直接封堵非法状态：
 
 - `idx_actors_one_coordinator_per_project` 保证每个项目最多存在 1 个协调者。
-- `actors` 的 `CHECK` 约束禁止协调者写入 Worker 执行配置列，并强制 `thread_id` 与 `thread_backend` 成对出现。
+- `actors` 的 `CHECK` 约束禁止协调者写入 Worker 执行配置列（含 `execution_node`），并强制 `thread_id`、`thread_backend` 与 `thread_node` 三元成对出现。
 - `interrupt_cards` 的 `UNIQUE(actor_id, connection_epoch, request_id, group_generation)` 既防止同群代际重复发卡，又允许任务群解散重建后在同一原生请求上签发新代际卡片。
 - `idx_actor_outbox_worker_ended_unique` 保证同一 Worker 回合仅记录一次终结标记，且须等待该回合全部 `worker_body` 发送确认后才外发「本轮已结束」。
 
-启动或打开数据目录时，若检测到非 v4 版本、缺表或存在未登记的残留表（如 `meta`），立即抛出 `SchemaVersionMismatchError` 并释放 `owner.sqlite` 独占锁。只读模式面对尚不存在数据库文件的空目录时安全降级为空视图。
+启动或打开数据目录时，若检测到不支持的版本、缺表、缺列或存在未登记的残留表（如 `meta`），立即抛出 `SchemaVersionMismatchError` 并释放 `owner.sqlite` 独占锁。只读模式面对尚不存在数据库文件的空目录时安全降级为空视图。
 
 ## 投递、审批与恢复语义
 

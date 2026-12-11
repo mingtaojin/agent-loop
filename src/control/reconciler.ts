@@ -70,7 +70,7 @@ export class ActorReconciler {
     if (!task) throw new Error('Unbound Thread');
     const instructions = await this.prompts.instructions(task);
     const profile = this.prompts.executionProfile(task);
-    this.prompts.assertThreadBackendMatches(task, profile);
+    this.prompts.assertThreadRouteMatches(task, profile);
     const role = this.store.actors.membership(task.id)?.role;
     const cwd = this.prompts.executionDirectory(task);
     return this.executionRouter.inspect(threadId, instructions, profile.model, profile.reasoningEffort, task.id, role, cwd);
@@ -81,7 +81,7 @@ export class ActorReconciler {
     if (!reconcile && task.executionStatus === 'running' && !this.mailbox.hasUnknownInput(task)
       && !this.store.outbox.approvals(task.id).some(approval => approval.status === 'processing' || approval.status === 'uncertain')) {
       const profile = this.prompts.executionProfile(task);
-      this.prompts.assertThreadBackendMatches(task, profile);
+      this.prompts.assertThreadRouteMatches(task, profile);
       const role = this.store.actors.membership(task.id)?.role;
       const cwd = this.prompts.executionDirectory(task);
       const activity = await this.executionRouter.activity(
@@ -182,8 +182,8 @@ export class ActorReconciler {
       this.pendingThreadReleases.delete(task.id);
       return false;
     }
-    const backend = this.prompts.threadBackend(task);
-    if (!this.executionRouter.hasBackend(backend)) {
+    const route = this.prompts.threadRoute(task);
+    if (!this.executionRouter.hasBackend(route.backend, route.node)) {
       this.pendingThreadReleases.delete(task.id);
       return true;
     }
@@ -248,7 +248,10 @@ export class ActorReconciler {
         task.recovery.attempts++;
         task.recovery.nextAttemptAt = null;
         this.persist(task);
-        if (task.threadId) await this.executionRouter.recover(this.prompts.threadBackend(task));
+        if (task.threadId) {
+          const route = this.prompts.threadRoute(task);
+          await this.executionRouter.recover(route.backend, route.node);
+        }
         reconcile = true;
       }
       const needsSetup = task.status === 'pending'

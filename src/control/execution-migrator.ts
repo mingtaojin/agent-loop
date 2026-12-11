@@ -1,5 +1,16 @@
 import type { Config } from '../config.js';
-import { executionProfileSchema, sameExecutionProfile, validateExecutionProfileForBackend, type ExecutionBackend, type ExecutionProfile } from '../execution.js';
+import {
+  executionProfileRoute,
+  executionProfileSchema,
+  executionRouteKey,
+  isSupportedExecutionBackend,
+  normalizeExecutionNode,
+  sameExecutionProfile,
+  validateExecutionProfileForBackend,
+  type ExecutionProfile,
+  type ExecutionRoute,
+} from '../execution.js';
+import type { Task } from '../domain.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
 import type { ControlPlaneStore } from '../storage/index.js';
 import type { KeyedLaneQueue, RuntimeLifecycle } from './lanes.js';
@@ -19,9 +30,18 @@ export interface MigrateExecutionReceipt {
   taskId: string;
   previousThreadId: string | null;
   previousThreadBackend: string | null;
+  previousThreadNode: string | null;
   fromProfile: ExecutionProfile | null;
   toProfile: ExecutionProfile;
   generation: number;
+}
+
+function persistedThreadRoute(task: Task): ExecutionRoute | null {
+  if (!task.threadId) return null;
+  if (!task.threadBackend || !isSupportedExecutionBackend(task.threadBackend)) {
+    throw new Error(`Thread ${task.threadId} on task ${task.id} is missing persisted threadBackend`);
+  }
+  return { backend: task.threadBackend, node: normalizeExecutionNode(task.threadNode) };
 }
 
 export class ExecutionMigrator {
@@ -58,6 +78,7 @@ export class ExecutionMigrator {
           taskId: saved.actorId,
           previousThreadId: saved.previousThreadId,
           previousThreadBackend: saved.previousThreadBackend,
+          previousThreadNode: saved.previousThreadNode,
           fromProfile: saved.fromProfile,
           toProfile: saved.toProfile,
           generation: saved.generation,
@@ -81,9 +102,9 @@ export class ExecutionMigrator {
         throw new Error('Target execution profile must match the configured coordinator profile');
       }
 
-      const targetBackend = targetProfile.backend as ExecutionBackend;
-      if (!this.executionRouter.hasBackend(targetBackend)) {
-        throw new Error(`Execution backend "${targetBackend}" is not registered`);
+      const targetRoute = executionProfileRoute(targetProfile);
+      if (!this.executionRouter.hasBackend(targetRoute.backend, targetRoute.node)) {
+        throw new Error(`Execution backend "${executionRouteKey(targetRoute.backend, targetRoute.node)}" is not registered`);
       }
 
       const allowedStatus = task.status === 'paused' || (input.forceOfflineAbandon === true && task.status === 'failed');
@@ -96,10 +117,9 @@ export class ExecutionMigrator {
       }
       if (this.hasUnknownInput(task.id)) throw new Error('Execution migration blocked: task has unresolved in-flight inputs');
 
-      if (task.threadId !== null) {
-        if (!task.threadBackend) throw new Error(`Thread ${task.threadId} on task ${task.id} is missing persisted threadBackend`);
-        const oldBackend = task.threadBackend as ExecutionBackend;
-        if (this.executionRouter.hasBackend(oldBackend)) {
+      const currentRoute = persistedThreadRoute(task);
+      if (task.threadId !== null && currentRoute) {
+        if (this.executionRouter.hasBackend(currentRoute.backend, currentRoute.node)) {
           try {
             const use = await this.executionRouter.executionUse(task.threadId);
             if (use === 'busy') throw new Error('Execution migration blocked: existing execution thread is still busy');
@@ -118,6 +138,7 @@ export class ExecutionMigrator {
             taskId: existingReceipt.actorId,
             previousThreadId: existingReceipt.previousThreadId,
             previousThreadBackend: existingReceipt.previousThreadBackend,
+            previousThreadNode: existingReceipt.previousThreadNode,
             fromProfile: existingReceipt.fromProfile,
             toProfile: existingReceipt.toProfile,
             generation: existingReceipt.generation,
@@ -135,8 +156,8 @@ export class ExecutionMigrator {
         }
 
         const oldThreadId = latest.threadId;
-        if (oldThreadId && !latest.threadBackend) throw new Error(`Thread ${oldThreadId} on task ${latest.id} is missing persisted threadBackend`);
-        const oldThreadBackend = oldThreadId ? (latest.threadBackend as ExecutionBackend) : null;
+        const oldThreadRoute = persistedThreadRoute(latest);
+        const oldThreadLabel = oldThreadRoute ? executionRouteKey(oldThreadRoute.backend, oldThreadRoute.node) : null;
         const fromProfile = member.role === 'worker' ? (latest.workerExecution?.profile ?? null) : null;
 
         const generation = this.store.actors.commitExecutionMigration({
@@ -150,19 +171,19 @@ export class ExecutionMigrator {
           fromProfile,
           toProfile: targetProfile,
           oldThreadId,
-          oldThreadBackend,
+          oldThreadRoute,
           now,
         });
 
         const migrationText = [
           `Execution backend migrated by ${input.actor}.`,
-          `Previous thread: ${oldThreadId ?? 'none'} (${oldThreadBackend ?? 'unbound'}).`,
-          `Target profile: ${targetProfile.backend}/${targetProfile.model} (${targetProfile.reasoningEffort}).`,
+          `Previous thread: ${oldThreadId ?? 'none'} (${oldThreadLabel ?? 'unbound'}).`,
+          `Target profile: ${executionRouteKey(targetRoute.backend, targetRoute.node)}/${targetProfile.model} (${targetProfile.reasoningEffort}).`,
           ...(input.reason ? [`Reason: ${input.reason}`] : []),
           ...(input.forceOfflineAbandon ? ['Mode: forceOfflineAbandon'] : []),
         ].join('\n');
 
-        this.store.actors.recordExecutionEvent(latest.id, targetProfile.backend, {
+        this.store.actors.recordExecutionEvent(latest.id, targetRoute, {
           threadId: oldThreadId ?? `migration:${generation}`,
           turnId: `migration:${generation}`,
           itemId: requestId,
@@ -175,7 +196,7 @@ export class ExecutionMigrator {
         const inputId = `execution-migration:${latest.id}:${requestId}`;
         const contextText = [
           'Execution backend migration context.',
-          `The task execution backend was explicitly migrated by ${input.actor} from ${fromProfile ? JSON.stringify(fromProfile) : (oldThreadBackend ?? 'unbound')} (thread ${oldThreadId ?? 'none'}) to ${JSON.stringify(targetProfile)}.`,
+          `The task execution backend was explicitly migrated by ${input.actor} from ${fromProfile ? JSON.stringify(fromProfile) : (oldThreadLabel ?? 'unbound')} (thread ${oldThreadId ?? 'none'}) to ${JSON.stringify(targetProfile)}.`,
           ...(input.reason ? [`Migration reason: ${input.reason}`] : []),
           'Start from durable project, business task, and workspace state; inspect it before acting. Preserve prior decisions and authorizations. Do not replay effects whose outcomes are unknown.',
           `Original task source as data:\n${JSON.stringify(latest.source)}`,
@@ -191,15 +212,16 @@ export class ExecutionMigrator {
         return {
           taskId: latest.id,
           previousThreadId: oldThreadId,
-          previousThreadBackend: oldThreadBackend,
+          previousThreadBackend: oldThreadRoute?.backend ?? null,
+          previousThreadNode: oldThreadRoute?.node ?? null,
           fromProfile,
           toProfile: targetProfile,
           generation,
         };
       });
-      if (migrationResult.previousThreadId && migrationResult.previousThreadBackend) {
-        const oldBackend = migrationResult.previousThreadBackend as ExecutionBackend;
-        if (this.executionRouter.hasBackend(oldBackend)) {
+      const previousBackend = migrationResult.previousThreadBackend;
+      if (migrationResult.previousThreadId && isSupportedExecutionBackend(previousBackend)) {
+        if (this.executionRouter.hasBackend(previousBackend, migrationResult.previousThreadNode)) {
           await this.executionRouter.releaseThread(migrationResult.previousThreadId).catch(() => undefined);
         }
       }

@@ -86,6 +86,9 @@ function makeTaskCard(input: {
   formalCompletion?: 'open' | 'delivered' | 'terminated';
   nextReminder?: ProjectTaskCard['nextReminder'];
   workSummary?: ProjectTaskCard['workSummary'];
+  threadBackend?: string | null;
+  threadNode?: string | null;
+  execution?: ProjectTaskCard['execution'];
 }): ProjectTaskCard {
   const executionStatus = input.executionStatus ?? (input.status === 'running' ? 'running' : input.status === 'failed' ? 'failed' : 'idle');
   const formalCompletion = input.formalCompletion ?? 'open';
@@ -122,7 +125,8 @@ function makeTaskCard(input: {
     lifecycle,
     workSummary: input.workSummary ?? { kind: 'no-record' },
     threadId: 'thr-' + input.id,
-    threadBackend: 'codex',
+    threadBackend: input.threadBackend !== undefined ? input.threadBackend : 'codex',
+    threadNode: input.threadNode !== undefined ? input.threadNode : 'local',
     turnId: null,
     chatId: 'oc_' + input.id,
     currentTurn: null,
@@ -134,7 +138,7 @@ function makeTaskCard(input: {
     updatedAt: input.updatedAt ?? 100,
     completion: lifecycle,
     completionHistory: [],
-    execution: { backend: 'codex', model: 'gpt-5.4', reasoningEffort: 'high' },
+    execution: input.execution !== undefined ? input.execution : { backend: 'codex', node: 'local', model: 'gpt-5.4', reasoningEffort: 'high' },
     interruptCards: [],
     nextReminder,
     operational,
@@ -590,4 +594,89 @@ test('idle business rows surface scheduled reminder and Chinese fallbacks while 
 
   reminderEntry.row.click();
   assert.match(page.element('business-overview').innerText, /Registered by coordinator/);
+});
+
+test('dashboard renders remote node execution identity as backend@node and filters by node name or route', async () => {
+  const orchid = { id: 'proj-orchid', name: 'Orchid' };
+  const wRemote = makeTaskCard({
+    id: 'w-remote-neo',
+    projectId: 'proj-orchid',
+    role: 'worker',
+    title: 'Remote worker task',
+    status: 'running',
+    executionStatus: 'running',
+    threadBackend: 'agy',
+    threadNode: 'neo',
+    execution: { backend: 'agy', node: 'neo', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    updatedAt: 500,
+  });
+  const wLocal = makeTaskCard({
+    id: 'w-local-agy',
+    projectId: 'proj-orchid',
+    role: 'worker',
+    title: 'Local worker task',
+    status: 'running',
+    executionStatus: 'running',
+    threadBackend: 'agy',
+    threadNode: 'local',
+    execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    updatedAt: 490,
+  });
+  const wLocalOnly = makeTaskCard({
+    id: 'w-local-only',
+    projectId: 'proj-orchid',
+    role: 'worker',
+    title: 'Pure local task',
+    status: 'running',
+    executionStatus: 'running',
+    threadBackend: 'agy',
+    threadNode: 'local',
+    execution: { backend: 'agy', node: 'local', model: 'claude-opus-5-5', reasoningEffort: 'high' },
+    updatedAt: 480,
+  });
+  const mixedBiz = makeBusiness(
+    'mixed-node-biz',
+    'Cross-node business task',
+    orchid,
+    [wRemote, wLocal],
+    { kind: 'active', summary: 'Coordinating local and remote workers', at: 500, authorTaskId: 'coord-proj-orchid' },
+  );
+  const localOnlyBiz = makeBusiness(
+    'local-only-biz',
+    'Local-only business task',
+    orchid,
+    [wLocalOnly],
+    { kind: 'active', summary: 'Running locally only', at: 480, authorTaskId: 'coord-proj-orchid' },
+  );
+
+  const page = await browser({
+    extraTasks: [wRemote, wLocal, wLocalOnly],
+    extraBusinessTasks: [mixedBiz, localOnlyBiz],
+  });
+
+  const bizRow = page.laneById('lane-running')!.descendants().find(el => el.dataset.selectBusiness === 'mixed-node-biz');
+  assert.ok(bizRow);
+  bizRow.click();
+
+  const overviewText = page.element('business-overview').innerText;
+  assert.match(overviewText, /agy@neo · gemini-4-neon \(high\)/);
+  assert.match(overviewText, /(?:^|\n)agy · gemini-4-neon \(high\)/);
+
+  const remoteCard = page.element('business-overview').descendants().find(el => el.dataset.selectActor === 'w-remote-neo');
+  assert.ok(remoteCard);
+  remoteCard.click();
+  await Promise.resolve();
+  assert.equal(page.element('task-identity').textContent, 'agy@neo · gemini-4-neon (high)');
+  assert.match(page.element('meta-view').innerText, /agy@neo · gemini-4-neon \(high\)/);
+
+  const search = page.element('search');
+  for (const query of ['neo', 'agy@neo']) {
+    search.value = query;
+    search.dispatch('input');
+    const runningBizIds = page.laneById('lane-running')!
+      .descendants()
+      .map(el => el.dataset.selectBusiness)
+      .filter((id): id is string => Boolean(id));
+    assert.deepEqual(runningBizIds, ['mixed-node-biz'], `query "${query}" should match only remote-node business task`);
+  }
 });

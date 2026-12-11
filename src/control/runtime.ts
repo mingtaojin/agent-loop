@@ -1,7 +1,7 @@
 import type { Config } from '../config.js';
 import { errorMessage, type ApprovalAction, type IncomingMessage, type Task } from '../domain.js';
-import { supportedExecutionBackends, type ExecutionBackend } from '../execution.js';
-import type { ExecutionPort, FeishuPort, GitHubPort, TurnIdentity } from '../ports.js';
+import type { ExecutionBackend } from '../execution.js';
+import type { ExecutionPort, FeishuPort, GitHubPort, RemoteFilesPort, TurnIdentity } from '../ports.js';
 import { ExecutionRouter } from '../adapters/execution-router.js';
 import { ControlPlaneStore } from '../storage/index.js';
 import type { ProjectAction, ProjectToolCall } from '../tools.js';
@@ -25,6 +25,8 @@ export interface ControlPlanePorts {
   agy?: ExecutionPort;
   execution?: ExecutionRouter;
   backends?: Partial<Record<ExecutionBackend, ExecutionPort>>;
+  routes?: Readonly<Record<string, ExecutionPort>>;
+  remoteFiles?: RemoteFilesPort;
 }
 
 export class ControlPlaneRuntime {
@@ -66,12 +68,13 @@ export class ControlPlaneRuntime {
       };
       this.executionRouter = new ExecutionRouter({
         backends,
-        resolveBackend: threadId => this.prompts.resolveThreadBackend(threadId),
+        ...(ports.routes ? { routes: ports.routes } : {}),
+        resolveRoute: threadId => this.prompts.resolveThreadRoute(threadId),
         defaultBackend: () => this.prompts.resolveDefaultBackend(),
         titleBackend: () => this.prompts.resolveTitleBackend(),
       });
     }
-    if (!supportedExecutionBackends.some(backend => this.executionRouter.hasBackend(backend))) {
+    if (this.executionRouter.routeKeys().length === 0) {
       throw new Error('At least one execution backend must be registered');
     }
 
@@ -109,6 +112,7 @@ export class ControlPlaneRuntime {
     );
     this.mailbox = new MailboxDriver(
       config, this.store, ports.feishu, this.executionRouter, this.projects, this.groups, this.prompts, this.outbox, this.lanes, lifecycle,
+      ports.remoteFiles,
     );
     this.migrator = new ExecutionMigrator(config, this.store, this.executionRouter, this.projects, this.lanes, lifecycle);
     this.reconciler = new ActorReconciler(
@@ -126,8 +130,8 @@ export class ControlPlaneRuntime {
         const taskId = this.store.actors.taskIdForThread(event.threadId);
         if (!taskId) return;
         const task = this.store.actors.task(taskId);
-        const backend = task.threadBackend ?? this.prompts.resolveThreadBackend(event.threadId);
-        try { this.store.actors.recordExecutionEvent(taskId, backend, event); }
+        const route = task.threadBackend ? this.prompts.threadRoute(task) : this.prompts.resolveThreadRoute(event.threadId);
+        try { this.store.actors.recordExecutionEvent(taskId, route, event); }
         catch (error) { this.problem('execution-event:' + taskId, error); }
         this.execution.publish(taskId, event);
         this.outbox.onWorkerEvent(taskId, event, threadId => this.reconciler.inspect(threadId));

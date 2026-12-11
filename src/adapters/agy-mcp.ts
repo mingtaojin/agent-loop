@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { z } from 'zod';
 import { errorMessage } from '../domain.js';
+import { isWildcardHost } from '../execution.js';
 import { coordinatorToolCallSchema, hostToolNames, toolDescription, workerToolCallSchema, type HostToolName, type ProjectRole } from '../tools.js';
 
 export const agyHostToolNames = hostToolNames;
@@ -42,6 +43,16 @@ export interface AgyMcpToolDefinition {
 }
 
 const maxRequestBodyBytes = 4 * 1024 * 1024;
+
+export interface AgyMcpBridgeOptions {
+  listenHost?: string;
+  listenPort?: number;
+  publicHost?: string;
+}
+
+function formatUrlHost(host: string): string {
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+}
 
 const jsonRpcRequestSchema = z.object({
   jsonrpc: z.literal('2.0').optional(),
@@ -145,10 +156,23 @@ export class AgyMcpBridge {
   private starting: Promise<number> | undefined;
   private closing: Promise<void> | undefined;
   private closed = false;
+  private readonly listenHost: string;
+  private readonly listenPort: number;
+  private readonly publicHost: string;
 
-  constructor(onToolCall?: AgyMcpToolHandler) {
+  constructor(onToolCall?: AgyMcpToolHandler, options: AgyMcpBridgeOptions = {}) {
     this.onToolCall = onToolCall;
     this.ownPermissionToolNames = new Set(agyHostToolNames.map(tool => `mcp_${this.serverName}_${tool}`));
+    this.listenHost = options.listenHost ?? '127.0.0.1';
+    this.listenPort = options.listenPort ?? 0;
+    if (!Number.isInteger(this.listenPort) || this.listenPort < 0 || this.listenPort > 65535) {
+      throw new Error(`Invalid Agy MCP listen port: ${this.listenPort}`);
+    }
+    const publicHost = options.publicHost ?? this.listenHost;
+    if (isWildcardHost(publicHost)) {
+      throw new Error(`Agy MCP bridge listening on ${this.listenHost} requires a reachable, non-wildcard publicHost`);
+    }
+    this.publicHost = publicHost;
   }
 
   setToolHandler(handler: AgyMcpToolHandler): void {
@@ -180,7 +204,7 @@ export class AgyMcpBridge {
       config: {
         type: 'http',
         name: this.serverName,
-        url: `http://127.0.0.1:${port}/mcp/${token}`,
+        url: `http://${formatUrlHost(this.publicHost)}:${port}/mcp/${token}`,
         headers: [{ name: 'Authorization', value: `Bearer ${token}` }],
       },
     };
@@ -244,13 +268,13 @@ export class AgyMcpBridge {
         reject(error);
       };
       server.once('error', onError);
-      server.listen(0, '127.0.0.1', () => {
+      server.listen(this.listenPort, this.listenHost.replace(/^\[(.*)\]$/, '$1'), () => {
         server.off('error', onError);
         const address = server.address() as AddressInfo | null;
         if (!address || typeof address.port !== 'number') {
           server.close();
           this.starting = undefined;
-          reject(new Error('Failed to bind Agy MCP loopback server'));
+          reject(new Error(`Failed to bind Agy MCP server on ${this.listenHost}`));
           return;
         }
         this.server = server;

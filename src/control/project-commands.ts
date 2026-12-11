@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import type { Config } from '../config.js';
@@ -21,7 +22,14 @@ import {
   type Task,
   type TaskCompletionLedger,
 } from '../domain.js';
-import { sameExecutionProfile, type ExecutionProfile } from '../execution.js';
+import {
+  DEFAULT_EXECUTION_NODE,
+  isSupportedExecutionBackend,
+  normalizeExecutionNode,
+  remoteProjectDirectory,
+  sameExecutionProfile,
+  type ExecutionProfile,
+} from '../execution.js';
 import type { TurnIdentity } from '../ports.js';
 import type { ControlPlaneStore, Inbox } from '../storage/index.js';
 import {
@@ -188,12 +196,21 @@ export class ProjectCommandService {
     this.event(member.projectId, `${task.id}:${key}`, `Worker ${task.id} ${category}. A turn ending is not proof of completion.\n${text}`, task.id, category);
   }
 
+  private directoryForTask(taskId: string, projectId: string, localDirectory: string): string {
+    const profile = this.executionProfile(taskId);
+    const node = normalizeExecutionNode(profile?.node);
+    if (node === DEFAULT_EXECUTION_NODE) return localDirectory;
+    const remote = this.settings.execution.nodes?.[node];
+    return remote ? remoteProjectDirectory(remote, projectId, localDirectory, homedir()) : localDirectory;
+  }
+
   instructions(taskId: string): string {
     const member = this.store.actors.membership(taskId);
     if (!member) return '';
     const state = this.store.projects.routing(member.projectId), config = this.config(taskId);
     if (!state || !config) throw new Error('Project configuration unavailable');
-    return `\nProject role: ${member.role}. Project: ${state.id}. Your taskId: ${taskId}. Coordinator taskId: ${state.coordinatorTaskId}. Directory: ${state.directory}. Repositories: ${config.repositories.map(item => item.name).join(', ')}.
+    const directory = this.directoryForTask(taskId, state.id, state.directory);
+    return `\nProject role: ${member.role}. Project: ${state.id}. Your taskId: ${taskId}. Coordinator taskId: ${state.coordinatorTaskId}. Directory: ${directory}. Repositories: ${config.repositories.map(item => item.name).join(', ')}.
 Use project_action for role-allowed actions. Use send_agent_message({requestId,taskId,text,references?}) only for completed deliverables, blockers, decisions, scope changes, or explicit instructions (not routine progress or bare acknowledgements) to message your coordinator or your own Worker; keep text to a 300-500 char structured summary (hard limit 1500 chars) and put full reports or logs in a file referenced by path. Use send_group_message({requestId,text}) for people in your current group. Keep a stable requestId per operation and retry with identical content only. status section messages returns actual delivery state. References may be supporting text or actual owner message identifiers {messageId,chatId,senderId}; owner message references are verified against your saved input.
 ${member.role === 'coordinator'
     ? `Use open_group with an owned Worker taskId. Only the coordinator can dispatch. Describe the goal, background, scope, existing decisions, acceptance and delivery in the dispatch prompt, and select one full allowed execution profile. User discussion-only or investigation-only restrictions remain binding.
@@ -515,7 +532,7 @@ Project policy: ${config.instructions}`;
       const task = this.store.actors.task(member.taskId);
       return {
         ...member, completion: this.store.actors.readCompletion(task.id), status: task.status, executionStatus: task.executionStatus, reason: task.reason,
-        chatId: task.chatId, threadId: task.threadId, execution: this.executionProfile(task.id),
+        chatId: task.chatId, threadId: task.threadId, threadBackend: task.threadBackend ?? null, threadNode: task.threadNode ?? null, execution: this.executionProfile(task.id),
         ...(task.workerExecution ? { executionSource: task.workerExecution.source } : {}),
         requests: task.requests.map(request => ({ id: request.id, kind: request.kind, prompt: request.prompt })),
         outputs: this.store.outbox.outputs(task.id).slice(-3).map(output => ({ id: output.id, text: output.text.slice(0, 4000), truncated: output.text.length > 4000, status: output.status })),
@@ -524,7 +541,7 @@ Project policy: ${config.instructions}`;
     const counts = { tasks: tasks.length, issues: state.issues.length, comments: state.comments.length, records: state.records.length };
     const identity = {
       ...(callerId === state.coordinatorTaskId ? { workerExecutionProfiles: this.settings.execution.worker } : {}),
-      id: state.id, name: state.name, directory: state.directory, coordinatorTaskId: state.coordinatorTaskId, version: state.version, counts,
+      id: state.id, name: state.name, directory: this.directoryForTask(callerId, state.id, state.directory), coordinatorTaskId: state.coordinatorTaskId, version: state.version, counts,
     };
     const page = <T>(items: T[]) => ({
       ...identity, section, offset, items: items.slice(offset, offset + limit),
@@ -719,11 +736,13 @@ Project policy: ${config.instructions}`;
     const completedTurns = this.store.actors.coordinatorTurnCount(task.id);
     if (completedTurns < this.coordinatorTurnLimit) return false;
     const archivedThreadId = task.threadId;
-    if (!task.threadBackend) throw new Error(`Thread ${archivedThreadId} on task ${task.id} is missing persisted threadBackend`);
-    const archivedThreadBackend = task.threadBackend as 'codex' | 'agy';
-    this.store.actors.rotateCoordinatorSession(task.id, archivedThreadId, archivedThreadBackend);
+    if (!task.threadBackend || !isSupportedExecutionBackend(task.threadBackend)) {
+      throw new Error(`Thread ${archivedThreadId} on task ${task.id} is missing persisted threadBackend`);
+    }
+    this.store.actors.rotateCoordinatorSession(task.id, archivedThreadId, { backend: task.threadBackend, node: normalizeExecutionNode(task.threadNode) });
     task.threadId = null;
     task.threadBackend = null;
+    task.threadNode = null;
     task.turnId = null;
     task.lastHandledTurnId = null;
     task.executionStatus = 'completed';
