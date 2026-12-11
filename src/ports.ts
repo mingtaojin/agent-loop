@@ -22,10 +22,38 @@ export interface ProjectRequest {
   connectionEpoch: string;
 }
 
+export interface GitHubListOptions {
+  since?: string;
+}
+
+export interface GitHubCommentsOptions {
+  sourceId?: string;
+  since?: string;
+}
+
+export interface GitHubRepositoryComment {
+  id: string;
+  repository: string;
+  issueNumber: number;
+  url: string;
+  author: string;
+  body: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export class GitHubRateLimitError extends Error {
+  constructor(readonly status: number, readonly resetAtMs: number, message?: string) {
+    super(message ?? `GitHub rate limit exceeded (HTTP ${status}); retry after ${new Date(resetAtMs).toISOString()}`);
+    this.name = 'GitHubRateLimitError';
+  }
+}
+
 export interface GitHubPort {
-  list(repository: CollectionRepository): AsyncIterable<Source>;
+  list(repository: CollectionRepository, options?: GitHubListOptions): AsyncIterable<Source>;
   get(repository: string, number: number): Promise<Source>;
-  comments(repository: string, number: number): AsyncIterable<SourceComment>;
+  comments(repository: string, number: number, options?: GitHubCommentsOptions): AsyncIterable<SourceComment>;
+  repositoryComments?(repository: string, options: { since: string }): AsyncIterable<GitHubRepositoryComment>;
 }
 
 export interface FeishuPort {

@@ -159,6 +159,13 @@ export interface ActionReceipt {
   value: unknown;
 }
 
+export interface ActiveTrackedIssue {
+  id: string;
+  repository: string;
+  number: number;
+  updatedAt: string;
+}
+
 function hydrateIssue(row: z.infer<typeof issueRowSchema>): Source {
   return sourceSchema.parse({
     id: row.issue_id,
@@ -229,6 +236,33 @@ export class ProjectRepository {
       issues: issues.map(row => ({ id: row.issue_id, repository: row.repository, number: row.number })),
       members: this.actors.projectMembers(id),
     };
+  }
+
+  activeTrackedIssues(projectId: string): ActiveTrackedIssue[] {
+    if (!this.db.isAvailable()) return [];
+    const id = idSchema.parse(projectId);
+    const rows = this.db.prepare(`
+      SELECT pi.issue_id, pi.repository, pi.number, pi.updated_at
+      FROM project_issues pi
+      WHERE pi.project_id = ?
+        AND pi.match_status = 'tracked'
+        AND pi.state = 'open'
+        AND NOT EXISTS (
+          SELECT 1
+          FROM business_tasks bt
+          WHERE bt.project_id = pi.project_id
+            AND bt.source_kind = 'issue'
+            AND bt.source_identity = json_array('issue', pi.issue_id)
+            AND bt.lifecycle_kind = 'historical'
+        )
+      ORDER BY pi.first_seen_at ASC, pi.rowid ASC
+    `).all(id) as { issue_id: string; repository: string; number: number; updated_at: string }[];
+    return rows.map(row => ({
+      id: row.issue_id,
+      repository: row.repository,
+      number: row.number,
+      updatedAt: row.updated_at,
+    }));
   }
 
   project(projectId: string): ProjectState | null {
