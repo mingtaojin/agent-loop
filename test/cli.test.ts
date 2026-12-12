@@ -87,6 +87,129 @@ test('doctor reports resolved coordinatorPromptPath and rejects missing or empty
   });
 });
 
+test('doctor and status expose per-coordinator effective prompt sources, hashes, drift state, and isolated overlay errors', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-loop-cli-prompt-diag-'));
+  const canonicalRoot = await realpath(root);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dirA = join(canonicalRoot, 'proj-a');
+  const dirB = join(canonicalRoot, 'proj-b');
+  const promptsDir = join(canonicalRoot, 'prompts');
+  const basePath = join(promptsDir, 'base.md');
+  const overlayAPath = join(promptsDir, 'overlay-a.md');
+  await mkdir(dirA, { recursive: true });
+  await mkdir(dirB, { recursive: true });
+  await mkdir(promptsDir, { recursive: true });
+  await writeFile(basePath, 'DIAG_GLOBAL_BASE_V1');
+  await writeFile(overlayAPath, 'DIAG_OVERLAY_A_V1');
+  await writeFile(join(canonicalRoot, 'fixture.env'), '');
+
+  const configPath = join(canonicalRoot, 'config.json');
+  await writeFile(configPath, JSON.stringify({
+    execution,
+    dataDir: './data',
+    engineering: { coordinatorPromptPath: './prompts/base.md' },
+    projects: [
+      { id: 'proj-a', name: 'Project A', directory: './proj-a', repositories: [], instructions: 'Shared A', coordinatorPromptPath: './prompts/overlay-a.md' },
+      { id: 'proj-b', name: 'Project B', directory: './proj-b', repositories: [], instructions: 'Shared B' },
+    ],
+    feishu: { userOpenId: 'owner', appIdEnv: 'FIXTURE_DOCTOR_APP', appSecretEnv: 'FIXTURE_DOCTOR_SECRET' },
+  }));
+
+  const env = { ...process.env, FIXTURE_DOCTOR_APP: 'fixture', FIXTURE_DOCTOR_SECRET: 'fixture' };
+  const runCli = (cmd: 'doctor' | 'status') => execute(
+    process.execPath,
+    [cli, entry, cmd, '--config', configPath, '--env-file', join(canonicalRoot, 'fixture.env')],
+    { cwd: canonicalRoot, env },
+  );
+
+  // 1. doctor exposes base + per-project coordinator sources and role prompt hashes before DB exists
+  const docOut = JSON.parse((await runCli('doctor')).stdout);
+  assert.equal(docOut.ready, true);
+  assert.equal(docOut.coordinatorPrompt.mode, 'append');
+  assert.deepEqual(docOut.coordinatorPrompt.layerOrder, [
+    'tool_definitions',
+    'global_base',
+    'project_overlay',
+    'project_shared_context_and_runtime_environment',
+  ]);
+  assert.equal(docOut.coordinatorPrompt.base.kind, 'configured');
+  assert.equal(docOut.coordinatorPrompt.base.path, basePath);
+  assert.match(docOut.coordinatorPrompt.base.sha256, /^[a-f0-9]{64}$/);
+  assert.equal(docOut.coordinators.length, 2);
+
+  const docA = docOut.coordinators.find((item: { projectId: string }) => item.projectId === 'proj-a');
+  const docB = docOut.coordinators.find((item: { projectId: string }) => item.projectId === 'proj-b');
+  assert.ok(docA && docB);
+  assert.equal(docA.sources.base.path, basePath);
+  assert.equal(docA.sources.overlay.path, overlayAPath);
+  assert.equal(docB.sources.overlay, null);
+  assert.notEqual(docA.effectiveRolePromptHash, docB.effectiveRolePromptHash);
+  assert.deepEqual(docA.errors, []);
+  assert.deepEqual(docB.errors, []);
+
+  // 2. Seed persisted coordinators and verify status computes exact effectiveInstructionsHash and pendingRefresh
+  const store = new ControlPlaneStore(join(canonicalRoot, 'data'));
+  const coordAId = 'coord-a';
+  const coordBId = 'coord-b';
+  try {
+    store.projects.ensureProjectRow({ id: 'proj-a', name: 'Project A', directory: dirA, repositories: [], instructions: 'Shared A' });
+    store.projects.ensureProjectRow({ id: 'proj-b', name: 'Project B', directory: dirB, repositories: [], instructions: 'Shared B' });
+    store.actors.createCoordinator({
+      id: coordAId, projectId: 'proj-a', sourceId: 'project:proj-a:coordinator',
+      prompt: 'Coordinate Project A.', contextDirectory: join(canonicalRoot, 'data', 'tasks', coordAId), skillPath: null,
+    });
+    store.actors.createCoordinator({
+      id: coordBId, projectId: 'proj-b', sourceId: 'project:proj-b:coordinator',
+      prompt: 'Coordinate Project B.', contextDirectory: join(canonicalRoot, 'data', 'tasks', coordBId), skillPath: null,
+    });
+  } finally {
+    store.close();
+  }
+
+  const statusBefore = JSON.parse((await runCli('status')).stdout);
+  const statusA1 = statusBefore.coordinators.find((item: { projectId: string }) => item.projectId === 'proj-a');
+  const statusB1 = statusBefore.coordinators.find((item: { projectId: string }) => item.projectId === 'proj-b');
+  assert.equal(statusA1.coordinatorTaskId, coordAId);
+  assert.equal(statusB1.coordinatorTaskId, coordBId);
+  assert.match(statusA1.effectiveInstructionsHash, /^[a-f0-9]{64}$/);
+  assert.match(statusB1.effectiveInstructionsHash, /^[a-f0-9]{64}$/);
+  assert.equal(statusA1.deliveredInstructionsHash, null);
+  assert.equal(statusA1.pendingRefresh, true);
+
+  // Mark both delivered hashes equal to current effective hashes
+  const storeMark = new ControlPlaneStore(join(canonicalRoot, 'data'));
+  try {
+    storeMark.actors.setDeliveredInstructionsHash(coordAId, statusA1.effectiveInstructionsHash);
+    storeMark.actors.setDeliveredInstructionsHash(coordBId, statusB1.effectiveInstructionsHash);
+  } finally {
+    storeMark.close();
+  }
+
+  const statusSynced = JSON.parse((await runCli('status')).stdout);
+  assert.equal(statusSynced.coordinators.find((item: { projectId: string }) => item.projectId === 'proj-a').pendingRefresh, false);
+  assert.equal(statusSynced.coordinators.find((item: { projectId: string }) => item.projectId === 'proj-b').pendingRefresh, false);
+
+  // Edit proj-a overlay only: only proj-a reports pendingRefresh=true
+  await writeFile(overlayAPath, 'DIAG_OVERLAY_A_V2');
+  const statusDrifted = JSON.parse((await runCli('status')).stdout);
+  const driftedA = statusDrifted.coordinators.find((item: { projectId: string }) => item.projectId === 'proj-a');
+  const driftedB = statusDrifted.coordinators.find((item: { projectId: string }) => item.projectId === 'proj-b');
+  assert.equal(driftedA.pendingRefresh, true);
+  assert.notEqual(driftedA.effectiveInstructionsHash, statusA1.effectiveInstructionsHash);
+  assert.equal(driftedB.pendingRefresh, false);
+  assert.equal(driftedB.effectiveInstructionsHash, statusB1.effectiveInstructionsHash);
+
+  // Corrupt proj-a overlay file: status still succeeds and isolates the diagnostic error to proj-a
+  await writeFile(overlayAPath, '   \n  ');
+  const statusBroken = JSON.parse((await runCli('status')).stdout);
+  const brokenA = statusBroken.coordinators.find((item: { projectId: string }) => item.projectId === 'proj-a');
+  const healthyB = statusBroken.coordinators.find((item: { projectId: string }) => item.projectId === 'proj-b');
+  assert.equal(brokenA.sources.overlay, null);
+  assert.ok(brokenA.errors.some((message: string) => message.includes('nonempty file')));
+  assert.deepEqual(healthyB.errors, []);
+  assert.equal(healthyB.pendingRefresh, false);
+});
+
 for (const scenario of [
   { name: 'default Bug scope', taskTypes: undefined, expectedNumbers: [], classification: 'feature' },
   { name: 'enabled Feature scope', taskTypes: ['feature'], expectedNumbers: [1, 2], classification: 'feature' },

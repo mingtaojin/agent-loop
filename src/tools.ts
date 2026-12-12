@@ -17,94 +17,102 @@ import { executionProfileSchema } from './execution.js';
 
 export { idSchema, projectRoleSchema, recordRequestSchema, recordScopeSchema, textSchema, versionSchema, type ProjectRole, type RecordScope };
 
-const workerRecordScopeSchema = z.strictObject({ kind: z.literal('task'), taskId: idSchema });
+const workerRecordScopeSchema = z.strictObject({
+  kind: z.literal('task'),
+  taskId: idSchema.describe('Your own Worker taskId.'),
+});
 
-const statusSectionSchema = z.enum(['overview', 'issues', 'comments', 'records', 'tasks', 'messages', 'business_tasks']);
+const statusSectionSchema = z.enum(['overview', 'issues', 'comments', 'records', 'tasks', 'messages', 'business_tasks'])
+  .describe('Status partition to query. Use business_tasks for business task versions, messages for actual delivery state, or records/tasks/issues/comments for paginated history.');
 const sharedActionSchemas = [
   z.strictObject({
     action: z.literal('status'),
     section: statusSectionSchema.optional(),
-    offset: versionSchema.optional(),
-    limit: z.number().int().min(1).max(100).optional(),
-  }),
-  z.strictObject({ action: z.literal('schedule_reminder'), requestId: idSchema, dueAt: epochMillisecondsSchema, text: textSchema }),
-  z.strictObject({ action: z.literal('cancel_reminder'), requestId: idSchema, reminderId: idSchema }),
+    offset: versionSchema.describe('Zero-based pagination offset.').optional(),
+    limit: z.number().int().min(1).max(100).describe('Maximum items to return (1-100).').optional(),
+  }).describe('Query project state, active tasks, business tasks, delivery receipts, or records.'),
+  z.strictObject({
+    action: z.literal('schedule_reminder'),
+    requestId: idSchema.describe('Stable idempotency key for this reminder.'),
+    dueAt: epochMillisecondsSchema.describe('Epoch timestamp in milliseconds when the one-shot self-wakeup reminder should fire.'),
+    text: textSchema.describe('Reminder payload delivered back to your mailbox when due.'),
+  }).describe('Schedule a one-shot self-wakeup reminder.'),
+  z.strictObject({
+    action: z.literal('cancel_reminder'),
+    requestId: idSchema.describe('Stable idempotency key for this cancellation.'),
+    reminderId: idSchema.describe('Scheduled reminder ID from current context.'),
+  }).describe('Cancel a previously scheduled self-wakeup reminder.'),
 ] as const;
 
 export const workerActionSchema = z.discriminatedUnion('action', [
   ...sharedActionSchemas,
-  z.strictObject({ action: z.literal('open_group'), requestId: idSchema, taskId: idSchema.optional() }),
+  z.strictObject({
+    action: z.literal('open_group'),
+    requestId: idSchema.describe('Stable idempotency key.'),
+    taskId: idSchema.describe('Optional own Worker taskId; omit to open your own task group.').optional(),
+  }).describe('Open your own Worker task group when direct user discussion is required.'),
   z.strictObject({
     action: z.literal('record'),
-    requestId: idSchema,
-    key: idSchema,
-    text: textSchema,
-    expectedVersion: versionSchema,
-    scope: workerRecordScopeSchema.optional(),
-  }),
+    requestId: idSchema.describe('Stable idempotency key.'),
+    key: idSchema.describe('Logical record key.'),
+    text: textSchema.describe('Durable factual note or decision.'),
+    expectedVersion: versionSchema.describe('Current project record version for optimistic concurrency control.'),
+    scope: workerRecordScopeSchema.describe('Task-scoped record target (defaults to your own task).').optional(),
+  }).describe('Append a durable task-scoped record.'),
 ]);
+
+const dispatchActionSchema = z.strictObject({
+  action: z.literal('dispatch'),
+  requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
+  prompt: textSchema.describe('Self-contained delegation brief: goal, necessary background, scope and prohibitions, existing decisions, verifiable acceptance criteria, and delivery expectations.'),
+  source: businessSourceSelectorSchema.describe('Original source selector (input, issue, or coordinator-authored project-record) to atomically register or reuse a business task.').optional(),
+  businessTaskId: businessTaskIdSchema.describe('Existing active business task ID to attach a follow-up Worker to.').optional(),
+  predecessorTaskId: idSchema.describe('Completed Worker taskId whose verified handoff precedes this Worker.').optional(),
+  issueId: idSchema.describe('Tracked project issueId; must agree with source when both are supplied.').optional(),
+  role: z.literal('worker').default('worker'),
+  execution: executionProfileSchema.describe('One complete execution profile chosen from the coordinator runtime worker allowlist.'),
+}).describe('Dispatch a new Worker and optionally register or link a business task atomically.');
+
+const setBusinessTaskLifecycleActionSchema = z.strictObject({
+  action: z.literal('set_business_task_lifecycle'),
+  requestId: idSchema.describe('Stable idempotency key.'),
+  businessTaskId: businessTaskIdSchema.describe('Target business task ID from status section business_tasks.'),
+  expectedVersion: versionSchema.describe('Current business task version for optimistic concurrency control.'),
+  lifecycle: businessLifecycleChangeSchema.describe('Target lifecycle: archive as historical (delivered/terminated) or reopen as active with summary.'),
+}).describe('Explicitly archive or reopen a business task lifecycle.');
+
+const completeTaskActionSchema = z.strictObject({
+  action: z.literal('complete_task'),
+  requestId: idSchema.describe('Stable idempotency key.'),
+  taskId: idSchema.describe('Owned Worker taskId to mark completed.'),
+  outcome: z.enum(['delivered', 'terminated']).describe('Completion outcome for the Worker assignment.'),
+  summary: textSchema.describe('Verified completion conclusion.'),
+  deliveryReferences: z.array(textSchema).describe('Verifiable delivery references such as artifact paths, commits, or PR links.'),
+}).describe('Record formal completion for an owned Worker without deleting files.');
 
 export const coordinatorActionSchema = z.discriminatedUnion('action', [
   ...sharedActionSchemas,
+  dispatchActionSchema,
+  setBusinessTaskLifecycleActionSchema,
+  completeTaskActionSchema,
   z.strictObject({
-    action: z.literal('dispatch'),
-    requestId: idSchema,
-    prompt: textSchema,
-    source: businessSourceSelectorSchema.optional(),
-    businessTaskId: businessTaskIdSchema.optional(),
-    predecessorTaskId: idSchema.optional(),
-    issueId: idSchema.optional(),
-    role: z.literal('worker').default('worker'),
-    execution: executionProfileSchema,
-  }),
-  z.strictObject({
-    action: z.literal('set_business_task_lifecycle'),
-    requestId: idSchema,
-    businessTaskId: businessTaskIdSchema,
-    expectedVersion: versionSchema,
-    lifecycle: businessLifecycleChangeSchema,
-  }),
-  z.strictObject({
-    action: z.literal('complete_task'),
-    requestId: idSchema,
-    taskId: idSchema,
-    outcome: z.enum(['delivered', 'terminated']),
-    summary: textSchema,
-    deliveryReferences: z.array(textSchema),
-  }),
-  z.strictObject({ action: z.literal('open_group'), requestId: idSchema, taskId: idSchema }),
-  recordRequestSchema.extend({ action: z.literal('record') }),
+    action: z.literal('open_group'),
+    requestId: idSchema.describe('Stable idempotency key.'),
+    taskId: idSchema.describe('Owned Worker taskId whose task group should be opened.'),
+  }).describe('Open a task group for an owned Worker when direct user discussion is needed.'),
+  recordRequestSchema.extend({ action: z.literal('record') }).describe('Append a durable project, coordinator, or task-scoped record.'),
 ]);
 
 export const projectActionSchema = z.discriminatedUnion('action', [
   ...sharedActionSchemas,
+  dispatchActionSchema,
+  setBusinessTaskLifecycleActionSchema,
+  completeTaskActionSchema,
   z.strictObject({
-    action: z.literal('dispatch'),
-    requestId: idSchema,
-    prompt: textSchema,
-    source: businessSourceSelectorSchema.optional(),
-    businessTaskId: businessTaskIdSchema.optional(),
-    predecessorTaskId: idSchema.optional(),
-    issueId: idSchema.optional(),
-    role: z.literal('worker').default('worker'),
-    execution: executionProfileSchema,
+    action: z.literal('open_group'),
+    requestId: idSchema.describe('Stable idempotency key.'),
+    taskId: idSchema.describe('Target Worker taskId (optional for Worker opening its own group).').optional(),
   }),
-  z.strictObject({
-    action: z.literal('set_business_task_lifecycle'),
-    requestId: idSchema,
-    businessTaskId: businessTaskIdSchema,
-    expectedVersion: versionSchema,
-    lifecycle: businessLifecycleChangeSchema,
-  }),
-  z.strictObject({
-    action: z.literal('complete_task'),
-    requestId: idSchema,
-    taskId: idSchema,
-    outcome: z.enum(['delivered', 'terminated']),
-    summary: textSchema,
-    deliveryReferences: z.array(textSchema),
-  }),
-  z.strictObject({ action: z.literal('open_group'), requestId: idSchema, taskId: idSchema.optional() }),
   recordRequestSchema.extend({ action: z.literal('record') }),
 ]);
 
@@ -115,21 +123,23 @@ export type ProjectAction = z.infer<typeof projectActionSchema>;
 export const agentMessageMaxChars = 1_500;
 const agentMessageTextSchema = z.string()
   .max(agentMessageMaxChars, `Agent message text must be at most ${agentMessageMaxChars} characters; keep send_agent_message to a 300-500 character structured summary and write detailed reports or logs to a file referenced by path`)
-  .refine(value => value.trim().length > 0, 'Text must not be blank');
+  .refine(value => value.trim().length > 0, 'Text must not be blank')
+  .describe(`Concise structured summary (target 300-500 chars, hard limit ${agentMessageMaxChars} chars); write full reports or logs to a file and reference its path.`);
 
 export const agentMessageSchema = z.strictObject({
-  requestId: idSchema,
-  taskId: idSchema,
+  requestId: idSchema.describe('Stable idempotency key; retries must keep identical content.'),
+  taskId: idSchema.describe('Recipient actor taskId (owned Worker for coordinator; coordinator taskId for Worker).'),
   text: agentMessageTextSchema,
   references: z.array(z.union([
-    textSchema,
-    z.strictObject({ messageId: idSchema, chatId: idSchema, senderId: idSchema }),
-  ])).max(100).optional(),
+    textSchema.describe('Supporting factual reference such as an artifact path, commit, or run identifier.'),
+    z.strictObject({ messageId: idSchema, chatId: idSchema, senderId: idSchema })
+      .describe('Exact saved owner group message identifier verified against your inbox.'),
+  ])).max(100).describe('Optional supporting factual references or verified owner message identifiers.').optional(),
 });
 
 export const groupMessageSchema = z.strictObject({
-  requestId: idSchema,
-  text: textSchema,
+  requestId: idSchema.describe('Stable idempotency key; retries must keep identical content.'),
+  text: textSchema.describe('Visible message text for people in your currently bound group.'),
 });
 
 export const workerToolCallSchema = z.discriminatedUnion('tool', [

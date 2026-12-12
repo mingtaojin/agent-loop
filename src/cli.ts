@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { access, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { ExecutionConfigWatcher, loadConfig, remoteNodeAgySettings, type Config } from './config.js';
+import { ExecutionConfigWatcher, loadConfig, loadConfigWithoutPromptFileValidation, remoteNodeAgySettings, type Config } from './config.js';
+import { inspectCoordinatorPrompts } from './control/coordinator-prompts.js';
 import { ControlPlaneRuntime } from './control/runtime.js';
 import { GitHubAdapter } from './adapters/github.js';
 import { FeishuAdapter } from './adapters/feishu.js';
@@ -87,6 +88,19 @@ function describeExecutionNodes(config: Config) {
   }));
 }
 
+async function openReadOnlyStoreIfExists(dataDir: string): Promise<ControlPlaneStore | null> {
+  try {
+    await stat(join(dataDir, 'tasks.sqlite'));
+  } catch {
+    return null;
+  }
+  try {
+    return new ControlPlaneStore(dataDir, { readOnly: true });
+  } catch {
+    return null;
+  }
+}
+
 async function doctor(config: Config): Promise<void> {
   const credentials = [
     ...(hasGitHubRepositories(config) ? [config.github.tokenEnv] : []),
@@ -101,13 +115,28 @@ async function doctor(config: Config): Promise<void> {
       return { id: project.id, name: project.name, directory: project.directory, repositories: project.repositories.map(item => item.name), exists: false };
     }
   }));
+  const store = await openReadOnlyStoreIfExists(config.dataDir);
+  let promptSummary;
+  try {
+    promptSummary = await inspectCoordinatorPrompts(config, store);
+  } finally {
+    store?.close();
+  }
   const userConfigured = !config.feishu.userOpenId.startsWith('REPLACE_');
-  const ready = credentials.every(item => item.present) && projects.every(item => item.exists) && userConfigured;
+  const promptsReady = promptSummary.baseError === null && promptSummary.coordinators.every(item => item.errors.length === 0);
+  const ready = credentials.every(item => item.present) && projects.every(item => item.exists) && userConfigured && promptsReady;
   output({
     ready,
     node: process.version,
     dataDir: config.dataDir,
     coordinatorPromptPath: config.engineering?.coordinatorPromptPath ?? null,
+    coordinatorPrompt: {
+      mode: promptSummary.mode,
+      layerOrder: promptSummary.layerOrder,
+      base: promptSummary.base,
+      ...(promptSummary.baseError ? { baseError: promptSummary.baseError } : {}),
+    },
+    coordinators: promptSummary.coordinators,
     projects,
     credentials,
     feishuUserConfigured: userConfigured,
@@ -155,23 +184,48 @@ async function main(): Promise<void> {
     throw new Error('--reason 只适用于 pause、migrate-execution 或 release-uncertain');
   }
   const configPath = resolve(args.values.config);
-  const config = await loadConfig(configPath);
   if (command === 'status') {
-    try { await stat(join(config.dataDir, 'tasks.sqlite')); } catch { output({ tasks: [], diagnostics: [], note: '尚未建立任务数据库' }); return; }
+    const config = await loadConfigWithoutPromptFileValidation(configPath);
+    try { await stat(join(config.dataDir, 'tasks.sqlite')); } catch {
+      const promptSummary = await inspectCoordinatorPrompts(config, null);
+      output({
+        tasks: [],
+        coordinatorPrompt: {
+          mode: promptSummary.mode,
+          layerOrder: promptSummary.layerOrder,
+          base: promptSummary.base,
+          ...(promptSummary.baseError ? { baseError: promptSummary.baseError } : {}),
+        },
+        coordinators: promptSummary.coordinators,
+        diagnostics: [],
+        note: '尚未建立任务数据库',
+      });
+      return;
+    }
     const store = new ControlPlaneStore(config.dataDir, { readOnly: true });
     try {
+      const promptSummary = await inspectCoordinatorPrompts(config, store);
       output({
         tasks: store.actors.tasks().map(task => ({
           id: task.id, source: task.sourceId, status: task.status, reason: task.reason, chatId: task.chatId, threadId: task.threadId,
+          deliveredInstructionsHash: store.actors.deliveredInstructionsHash(task.id),
           messages: store.mailbox.inputs(task.id).map(item => ({ id: item.id, status: item.status, error: item.error })),
           outgoing: store.outbox.outputs(task.id).map(item => ({ id: item.id, status: item.status, error: item.error })),
           approvals: store.outbox.approvals(task.id).map(item => ({ id: item.id, requestId: item.action.requestId, decision: item.action.decision, status: item.status, error: item.error })),
         })),
+        coordinatorPrompt: {
+          mode: promptSummary.mode,
+          layerOrder: promptSummary.layerOrder,
+          base: promptSummary.base,
+          ...(promptSummary.baseError ? { baseError: promptSummary.baseError } : {}),
+        },
+        coordinators: promptSummary.coordinators,
         diagnostics: store.diagnostics(),
       });
     } finally { store.close(); }
     return;
   }
+  const config = await loadConfig(configPath);
   if (command === 'pause') {
     const taskId = args.values['task-id']?.trim();
     if (!taskId) throw new Error('pause 需要提供 --task-id');
@@ -279,7 +333,16 @@ async function main(): Promise<void> {
   }
 
   let dashboardStart: ReturnType<typeof startDashboard> | undefined;
-  const executionWatcher = new ExecutionConfigWatcher(configPath, config, error => process.stderr.write(`execution config reload rejected: ${errorMessage(error)}\n`));
+  const executionWatcher = new ExecutionConfigWatcher(
+    configPath,
+    config,
+    error => {
+      const message = errorMessage(error);
+      process.stderr.write(`execution config reload rejected: ${message}\n`);
+      try { loop.store.diagnostic('config-reload', message); } catch { /* ignore when store is closing */ }
+    },
+    () => loop.refreshPrompts(),
+  );
   let closing: Promise<void> | undefined;
   const close = () => {
     closing ??= (async () => {

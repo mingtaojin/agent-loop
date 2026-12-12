@@ -85,3 +85,11 @@ _Avoid_：把项目看板当作派单、审批或控制代理的操作面板。
 **可见执行说明（Visible Execution Narrative）**：执行代理面向用户输出的过程说明与工具调用摘要，不等同于模型隐藏推理链。
 
 **网络可访问看板（Network-accessible Dashboard）**：默认监听网络地址的全局只读看板，不提供登录或令牌鉴权。
+
+**协调者全局基座提示词（Coordinator Global Base Prompt）**：全项目共享、精简且不可被下层覆盖的协调者顶层提示词，以 Schema 工具定义为参数单一事实源，仅承载平台工具编排契约、角色权限边界与通用纪律。
+_Avoid_：将单个项目的工程流程偏好、仓库细则或重复手写的工具参数样板写入全局基座。
+
+**项目协调者叠加层（Project Coordinator Overlay）**：在项目配置中可选挂载、以追加（Append）方式叠加于全局基座之后的专属协调者指令（Scoped Instructions），仅注入该项目协调者、不泄漏给 Worker，且与全局基座冲突时以全局基座为准。
+_Avoid_：用整份替换（Replace）覆盖全局基座，或将其与面向协调者和 Worker 共享的项目背景说明混用。
+
+**项目共享背景说明（Project Shared Context）**：配置在项目 `instructions` 字段中、同时注入该项目协调者与所有 Worker 的共享项目背景信息，位于分层提示词最末层，从属于全局基座与角色边界。

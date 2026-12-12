@@ -1,7 +1,5 @@
-import { createHash } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { fileURLToPath } from 'node:url';
 import type { Config } from '../config.js';
 import { errorMessage, ExecutionBackendMismatchError, presentTaskSource, type ProjectConfig, type Task } from '../domain.js';
 import {
@@ -21,16 +19,33 @@ import {
 import type { ExecutionRouter } from '../adapters/execution-router.js';
 import type { ControlPlaneStore } from '../storage/index.js';
 import { fitsTaskTitle, parseTaskTitle } from '../task-title.js';
+import {
+  builtInRolePromptPath,
+  composeCoordinatorInstructions,
+  composeWorkerInstructions,
+  CoordinatorPromptRegistry,
+  sha256Hex,
+} from './coordinator-prompts.js';
 
-export const sha256Hex = (value: string | Uint8Array): string => createHash('sha256').update(value).digest('hex');
+export { sha256Hex };
 
 export interface PromptProjectLookup {
   config(taskId: string): ProjectConfig | null;
   executionProfile(taskId: string): ExecutionProfile | null;
-  instructions(taskId: string): string;
+  runtimeDescriptor(taskId: string): {
+    role: 'coordinator' | 'worker';
+    projectId: string;
+    taskId: string;
+    coordinatorTaskId: string;
+    directory: string;
+    repositories: string[];
+    projectInstructions: string;
+  } | null;
 }
 
 export class PromptAssembler {
+  private readonly coordinatorPrompts = new CoordinatorPromptRegistry();
+
   constructor(
     private readonly config: Config,
     private readonly store: ControlPlaneStore,
@@ -38,6 +53,10 @@ export class PromptAssembler {
     private readonly projects: PromptProjectLookup,
     private readonly reportProblem: (scope: string, error: unknown) => void,
   ) {}
+
+  async prime(): Promise<void> {
+    await this.coordinatorPrompts.prime(this.config, this.reportProblem);
+  }
 
   resolveDefaultBackend(): ExecutionBackend {
     const configured = this.config.execution.coordinator.backend as ExecutionBackend;
@@ -139,29 +158,37 @@ export class PromptAssembler {
     return { text, hash };
   }
 
-  async rolePrompt(role: 'coordinator' | 'worker'): Promise<string> {
-    const prefix = import.meta.url.endsWith('.ts') ? '../../' : '../../../';
-    const builtIn = new URL(`${prefix}prompts/${role === 'coordinator' ? 'coordinator' : 'worker'}.md`, import.meta.url);
-    if (role === 'worker') return readFile(builtIn, 'utf8');
-    const configured = this.config.engineering?.coordinatorPromptPath;
-    const source = configured ?? builtIn;
-    const content = await readFile(source, 'utf8');
-    if (!content.trim()) throw new Error(`Coordinator prompt file must be nonempty: ${configured ?? fileURLToPath(builtIn)}`);
-    return content;
-  }
-
   async instructions(task: Task): Promise<string> {
     const membership = this.requireMember(task);
-    const rolePrompt = await this.rolePrompt(membership.role);
+    const project = this.projects.config(task.id);
+    const descriptor = this.projects.runtimeDescriptor(task.id);
+    if (!project || !descriptor) throw new Error('Project configuration unavailable');
     const route = this.executionRoute(task);
-    const guidance = this.executionRouter.promptGuidanceFor(route.backend, route.node);
-    const backendNote = guidance ? `\n${guidance}` : '';
-    const delegation = membership.role === 'worker' && task.source.kind === 'dispatch' ? task.source.prompt : null;
-    const prompt = rolePrompt + (delegation ? `\nDelegation from your project coordinator:\n${delegation}` : '')
-      + this.projects.instructions(task.id) + backendNote;
-    const skill = this.executionSkillPath(task);
-    const environment = { cwd: this.executionDirectory(task), taskDataDirectory: this.executionContextDirectory(task) };
-    return `${prompt}\nExecution environment: ${JSON.stringify(environment)}. Follow the project instructions in the current working directory.${skill ? ` Engineering skill path: ${JSON.stringify(skill)}.` : ''}`;
+    const backendGuidance = this.executionRouter.promptGuidanceFor(route.backend, route.node) ?? null;
+    const runtime = {
+      projectId: descriptor.projectId,
+      taskId: descriptor.taskId,
+      coordinatorTaskId: descriptor.coordinatorTaskId,
+      directory: descriptor.directory,
+      cwd: this.executionDirectory(task),
+      repositories: descriptor.repositories,
+      projectInstructions: descriptor.projectInstructions,
+      backendGuidance,
+      taskDataDirectory: this.executionContextDirectory(task),
+      skillPath: this.executionSkillPath(task),
+    };
+    if (membership.role === 'coordinator') {
+      const base = await this.coordinatorPrompts.resolveBase(this.config, this.reportProblem);
+      const overlay = await this.coordinatorPrompts.resolveOverlay(project, this.reportProblem);
+      return composeCoordinatorInstructions({
+        baseContent: base.layer.content,
+        overlayContent: overlay.layer?.content ?? null,
+        runtime,
+      }).text;
+    }
+    const workerBaseContent = await readFile(builtInRolePromptPath('worker'), 'utf8');
+    const delegation = task.source.kind === 'dispatch' ? task.source.prompt : null;
+    return composeWorkerInstructions({ workerBaseContent, delegation, runtime });
   }
 
   async groupTitle(task: Task, isStopping: () => boolean, abortSignal: AbortSignal): Promise<string> {

@@ -15,6 +15,7 @@ import {
   type PendingRequest,
 } from '../domain.js';
 import {
+  AGY_PROMPT_GUIDANCE,
   InvalidExecutionProfileError,
   resolveAgyModelProfile,
   type AgyReasoningEffort,
@@ -1094,7 +1095,7 @@ export class AgyAppServer implements ExecutionPort {
     supportsStatelessTitle: true,
     ownsCanonicalHistory: false,
   };
-  readonly promptGuidance = 'The orchestrator provides project_action, send_agent_message, and send_group_message directly as MCP tools; invoke them directly rather than shell fallback scripts. Do not create background daemon schedules that outlive the current turn.';
+  readonly promptGuidance = AGY_PROMPT_GUIDANCE;
   readonly titleTimeoutMs: number;
   readonly mcpBridge: AgyMcpBridge;
 

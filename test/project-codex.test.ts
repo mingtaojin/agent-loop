@@ -210,6 +210,13 @@ test('coordinator and worker threads receive distinct role-scoped dynamic tool s
   assert.equal(coordinatorOpenGroup?.required?.includes('taskId'), true);
   assert.equal(Boolean(workerOpenGroup?.required?.includes('taskId')), false);
 
+  const dispatchBranch = coordinatorActions.find(item => item.name === 'dispatch')?.branch;
+  const dispatchProps = dispatchBranch?.properties as Record<string, { description?: string }> | undefined;
+  assert.ok(dispatchProps?.prompt?.description && dispatchProps?.execution?.description && dispatchProps?.source?.description);
+  const coordSendAgent = coordinatorTools.find(tool => tool.name === 'send_agent_message');
+  const sendAgentProps = (coordSendAgent?.inputSchema as { properties?: Record<string, { description?: string }> })?.properties;
+  assert.ok(sendAgentProps?.requestId?.description && sendAgentProps?.taskId?.description && sendAgentProps?.text?.description);
+
   const workerSerialized = JSON.stringify(workerTools);
   const coordinatorSerialized = JSON.stringify(coordinatorTools);
   for (const coordinatorOnly of ['dispatch', 'set_business_task_lifecycle', 'complete_task']) {
