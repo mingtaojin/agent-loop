@@ -15,12 +15,12 @@ cp config/example.json config.json
 
 编辑 `config.json`：
 
-- `projects`：显式列出托管项目，每项指定 `id`、`name`、`directory` 和可选的 `repositories`（含仓库名与 `criteria`）。本地项目可设置 `repositories: []`，无需 GitHub token。
+- `projects`：显式列出托管项目，每项指定 `id`、`name`、`directory`、可选的 `repositories`（含仓库名与 `criteria`）、可选的 `instructions`（项目共享背景说明，同时注入该项目协调者与所有 Worker）以及可选的 `coordinatorPromptPath`（项目协调者叠加层提示词文件路径，仅以追加方式注入该项目协调者，不泄漏给 Worker，且冲突时以全局基座为准）。本地项目可设置 `repositories: []`，无需 GitHub token。
 - `feishu.userOpenId`：改为当前飞书应用下的所有者 Open ID。
 - `execution.coordinator`：为项目协调者配置一套完整执行参数（`backend`、`model`、`reasoningEffort`）。
 - `execution.worker`：列出允许派发给 Worker 的完整执行参数组合。Worker 创建后保留自身选定的执行身份，后续修改允许列表不影响已有 Worker，变更需通过显式执行迁移完成。
 - `execution.backends`：配置 `codex` 与可选 `agy` 后端连接参数（`agy.permissionMode` 默认为 `default`，需经中断审批卡片确认高风险权限，避免默认放行）。
-- `engineering.coordinatorPromptPath` 与可选的 `engineering.skillPath`：配置协调者提示词文件路径及技能路径。
+- `engineering.coordinatorPromptPath` 与可选的 `engineering.skillPath`：配置全项目共享的协调者全局基座提示词文件路径（默认内置 `prompts/coordinator.md`）及技能路径。全局基座与各项目 `coordinatorPromptPath` 均支持免重启热更新、Last-Known-Good 兜底与按项目故障隔离，并按「工具定义 → 全局基座提示词 → 项目协调者叠加层 → 项目共享背景与动态运行环境」固定顺序装配。
 
 凭证仅通过环境变量提供，默认变量名为 `GITHUB_TOKEN`、`FEISHU_APP_ID`、`FEISHU_APP_SECRET`。程序自动加载当前目录的 `.env`（已有进程环境变量优先），也可通过 `--env-file` 指定其他文件。不要将真实密钥写入 JSON 或提示词文件。
 
@@ -47,9 +47,9 @@ npm start -- retry-attachment --config config.json --task-id <id> --input-id <in
 npm start -- release-uncertain --config config.json --task-id <id> [--reason <text>]
 ```
 
-- `doctor`：检查配置文件、项目目录、角色提示词和必要环境变量是否存在，不访问远端服务。
+- `doctor`：检查配置文件、项目目录、角色提示词和必要环境变量是否存在，并输出全局基座与每个项目协调者的有效装配来源与哈希，不访问远端服务。
 - `collect`：按项目仓库配置拉取 GitHub Issue 与评论，建立项目协调者并写入信箱，不自动派发 Worker。
-- `status`：以只读方式输出当前持久代理、输入输出、待决审批卡片和诊断记录。
+- `status`：以只读方式输出当前持久代理、输入输出、待决审批卡片、每个协调者的有效提示词装配来源/哈希/待刷新状态以及诊断记录。
 - `run`：取得数据目录排他锁，启动常驻控制平面、飞书长连接、对账循环以及内嵌只读看板。
 - `migrate-execution`：停服释放目录锁后，将暂停或离线失败的协调者或 Worker 显式迁移到目标执行配置。
 - `pause` / `resume`：停服释放目录锁后，显式暂停指定代理或恢复已暂停/失败的代理以便重启后继续对账。

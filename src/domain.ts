@@ -49,6 +49,7 @@ export const projectConfigSchema = z.strictObject({
   directory: z.string().min(1).max(4_096).refine(value => value.trim().length > 0 && !value.includes('\0'), 'Invalid project directory'),
   repositories: z.array(collectionRepositorySchema).max(1_000),
   instructions: z.string().max(131_072).default(''),
+  coordinatorPromptPath: z.string().trim().min(1).optional(),
 }).refine(
   value => new Set(value.repositories.map(repository => repository.name.toLowerCase())).size === value.repositories.length,
   'Duplicate project repository',

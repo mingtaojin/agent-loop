@@ -228,6 +228,10 @@ export class ControlPlaneRuntime {
     return this.migrator.migrateExecution(input);
   }
 
+  async refreshPrompts(): Promise<void> {
+    await this.prompts.prime();
+  }
+
   start(): Promise<void> {
     if (this.stopping) return Promise.reject(new Error('Agent Loop is closing'));
     this.starting ??= this.startService();
@@ -240,6 +244,7 @@ export class ControlPlaneRuntime {
     await this.feishuIngress.start();
     if (this.stopping) return;
     await this.projects.ensure();
+    await this.prompts.prime();
     await this.recover();
     if (this.stopping) return;
     this.running = true;
