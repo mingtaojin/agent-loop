@@ -395,7 +395,6 @@ test('command palette supports ⌘K shortcut, filtering, arrow navigation, Enter
   wb.dispatchDocKey({ metaKey: true, key: 'k', preventDefault() {} });
   assert.equal(wb.getEl('cmdk-modal').hidden, false);
 
-  // Verify ArrowDown/ArrowUp and Escape before filtering
   wb.getEl('cmdk-input').dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
   const activeAfterDown = wb.getEl('cmdk-list').descendants().find(el => el.classList.contains('active'));
   assert.equal(activeAfterDown?.dataset.cmdIdx, '1');
@@ -418,7 +417,6 @@ test('command palette supports ⌘K shortcut, filtering, arrow navigation, Enter
   assert.equal(wb.getEl('cmdk-modal').hidden, true);
   assert.equal(wb.getEl('tb-code').textContent, '#842');
 
-  // Toggle expand all tools via ⌘K
   wb.dispatchDocKey({ ctrlKey: true, key: 'k', preventDefault() {} });
   wb.getEl('cmdk-input').value = '展开全部工具';
   wb.getEl('cmdk-input').dispatch('input');
@@ -484,7 +482,6 @@ test('inline approval gate posts to /api/tasks/:id/approvals with Idempotency-Ke
   });
   assert.match(wb.getEl('output').innerText, /已批准执行/);
 
-  // 409 conflict converges cleanly
   const wbConflict = await createWorkbenchHarness({ interactive: true, approvalStatus: 409 });
   await runInContext('selectBusinessTask("biz-rt60")', wbConflict.context);
   const approveConflict = wbConflict.getEl('output').descendants().find(el => el.dataset.gateAction === 'approve');
@@ -496,7 +493,6 @@ test('inline approval gate posts to /api/tasks/:id/approvals with Idempotency-Ke
   assert.match(wbConflict.getEl('toast').textContent, /飞书或其他端处理/);
   assert.match(wbConflict.getEl('output').innerText, /已同步最新状态/);
 
-  // Read-only mode disables approval buttons
   const wbReadonly = await createWorkbenchHarness({ interactive: false });
   await runInContext('selectBusinessTask("biz-rt60")', wbReadonly.context);
   const roApprove = wbReadonly.getEl('output').descendants().find(el => el.dataset.gateAction === 'approve');

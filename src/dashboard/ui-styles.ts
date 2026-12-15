@@ -1,8 +1,6 @@
-export const dashboardCss = String.raw`/* ==================== Semantic Design Tokens (12-Step LCH Neutral Scale) ==================== */
-:root,
+export const dashboardCss = String.raw`:root,
 [data-theme="dark"] {
   color-scheme: dark;
-  /* Surface elevation steps (1-5) */
   --bg-canvas: #0d0e11;
   --bg-sidebar: #111216;
   --bg-surface: #15171c;
@@ -11,23 +9,19 @@ export const dashboardCss = String.raw`/* ==================== Semantic Design T
   --bg-active: rgba(255, 255, 255, 0.08);
   --bg-code: #0a0b0e;
 
-  /* Single-border hairlines (6-8) */
   --border-hairline: rgba(255, 255, 255, 0.075);
   --border-subtle: rgba(255, 255, 255, 0.12);
   --border-strong: rgba(255, 255, 255, 0.22);
 
-  /* Text hierarchy (11-12) */
   --fg-primary: #eceef2;
   --fg-secondary: #9ca3af;
   --fg-muted: #68707d;
   --fg-faint: #464c58;
 
-  /* High-contrast monochrome primary CTA */
   --cta-bg: #eceef2;
   --cta-fg: #0d0e11;
   --cta-hover: #ffffff;
 
-  /* Semantic signals (dots, 2px rails, glyph icons) */
   --sig-ok: #3dd68c;
   --sig-warn: #e5a93c;
   --sig-err: #e5534b;
@@ -113,7 +107,6 @@ a:hover { text-decoration: underline; }
 ::-webkit-scrollbar-thumb { background: var(--border-subtle); border-radius: 99px; }
 ::-webkit-scrollbar-thumb:hover { background: var(--border-strong); }
 
-/* ==================== Shell: Quiet Sidebar + Focused Transcript ==================== */
 .shell {
   display: grid;
   grid-template-columns: 268px minmax(0, 1fr);
@@ -126,7 +119,6 @@ a:hover { text-decoration: underline; }
   grid-template-columns: 0px minmax(0, 1fr);
 }
 
-/* ---------- Left Quiet Sidebar ---------- */
 .sidebar {
   background: var(--bg-sidebar);
   border-right: 1px solid var(--border-hairline);
@@ -342,7 +334,6 @@ a:hover { text-decoration: underline; }
 .mode-badge.interactive { color: var(--sig-ok); border-color: var(--border-subtle); }
 .mode-badge.readonly { color: var(--sig-warn); border-color: var(--border-subtle); }
 
-/* Status dots: 6px crisp signals */
 .dot {
   width: 6px;
   height: 6px;
@@ -363,7 +354,6 @@ a:hover { text-decoration: underline; }
   50% { opacity: 0.35; }
 }
 
-/* ---------- Right Focused Main Stage ---------- */
 .main {
   display: flex;
   flex-direction: column;
@@ -447,7 +437,6 @@ a:hover { text-decoration: underline; }
   line-height: 1.3;
 }
 
-/* Compact 34px member scope & metadata strip */
 .scope-bar {
   height: 34px;
   padding: 0 var(--sp-4);
@@ -497,7 +486,6 @@ a:hover { text-decoration: underline; }
 .follow-pill.following { color: var(--sig-ok); }
 .follow-pill.paused { color: var(--sig-warn); }
 
-/* Non-clearing notice bar */
 .notice-bar {
   padding: 6px var(--sp-4);
   border-bottom: 1px solid var(--border-hairline);
@@ -512,7 +500,6 @@ a:hover { text-decoration: underline; }
   flex-shrink: 0;
 }
 
-/* ==================== agy CLI Streaming Transcript ==================== */
 .stream-scroll {
   flex: 1;
   min-height: 0;
@@ -537,7 +524,6 @@ a:hover { text-decoration: underline; }
   line-height: 1.7;
 }
 
-/* Coordinator quiet active index */
 .coord-index {
   display: flex;
   flex-wrap: wrap;
@@ -560,7 +546,6 @@ a:hover { text-decoration: underline; }
 .coord-index-pill:hover { border-color: var(--border-strong); color: var(--fg-primary); }
 .coord-pill-flag { font-family: var(--mono); font-size: 11px; color: var(--sig-warn); }
 
-/* Source header */
 .source-block {
   padding-bottom: var(--sp-4);
   border-bottom: 1px solid var(--border-hairline);
@@ -583,7 +568,6 @@ a:hover { text-decoration: underline; }
   word-break: break-word;
 }
 
-/* 1. Prompt / User Input Block */
 .prompt-block {
   padding: 10px 14px;
   border-radius: var(--radius);
@@ -622,7 +606,6 @@ a:hover { text-decoration: underline; }
 .prompt-delivery.queued { color: var(--sig-warn); }
 .prompt-delivery.err { color: var(--sig-err); }
 
-/* 2. Agent Execution Stream */
 .turn-block {
   display: flex;
   flex-direction: column;
@@ -675,7 +658,6 @@ a:hover { text-decoration: underline; }
 }
 @keyframes blink { to { visibility: hidden; } }
 
-/* Compact single-line collapsible tool rail */
 .tool-stack {
   margin: 2px 0;
   padding-left: 12px;
@@ -750,7 +732,6 @@ a:hover { text-decoration: underline; }
   overflow-y: auto;
 }
 
-/* 3. Cross-Agent Collaboration Block */
 .collab-block {
   padding: 8px 14px;
   border-left: 2px solid var(--sig-info);
@@ -778,7 +759,6 @@ a:hover { text-decoration: underline; }
   word-break: break-word;
 }
 
-/* 4. Lifecycle / Phase Markers */
 .phase-line {
   display: flex;
   align-items: baseline;
@@ -795,7 +775,6 @@ a:hover { text-decoration: underline; }
 .phase-main { min-width: 0; word-break: break-word; }
 .phase-time { flex-shrink: 0; color: var(--fg-faint); }
 
-/* 5. Inline Terminal Decision Gates */
 .gate-block {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
@@ -894,7 +873,6 @@ a:hover { text-decoration: underline; }
   color: var(--fg-secondary);
 }
 
-/* Floating jump to bottom */
 .jump-btn {
   position: absolute;
   bottom: 92px;
@@ -917,7 +895,6 @@ a:hover { text-decoration: underline; }
 .jump-btn:hover { border-color: var(--border-strong); }
 .jump-count { color: var(--sig-warn); font-weight: 600; }
 
-/* ==================== Minimal CLI-Style Bottom Prompt Composer ==================== */
 .composer-area {
   border-top: 1px solid var(--border-hairline);
   padding: 10px var(--sp-6) 14px;
@@ -1017,7 +994,6 @@ a:hover { text-decoration: underline; }
   font-weight: 500;
 }
 
-/* ==================== On-Demand Inspector Drawer ==================== */
 .mask {
   position: fixed;
   inset: 0;
@@ -1143,7 +1119,6 @@ a:hover { text-decoration: underline; }
   word-break: break-word;
 }
 
-/* ==================== ⌘K Command Palette ==================== */
 .cmdk-modal {
   position: fixed;
   top: 14vh;
@@ -1218,7 +1193,6 @@ a:hover { text-decoration: underline; }
   font-size: 12px;
 }
 
-/* Toast */
 .toast {
   position: fixed;
   bottom: 20px;
@@ -1239,7 +1213,6 @@ a:hover { text-decoration: underline; }
 }
 .toast.show { opacity: 1; transform: translateY(0); }
 
-/* Responsive collapse on narrow screens */
 @media (max-width: 860px) {
   .shell { grid-template-columns: 0px minmax(0, 1fr); }
   .shell.sidebar-open-mobile { grid-template-columns: 268px minmax(0, 1fr); }

@@ -148,7 +148,6 @@ test('native approval from dashboard approves execution, closes Feishu card, sup
   const closedUpdate = fx.feishu.cardUpdates.find(update => update.cardId === openCard.cardId && update.closed === true);
   assert.ok(closedUpdate, 'Feishu interrupt card must be closed when approved from dashboard');
 
-  // Exact idempotent replay returns duplicate: true without re-invoking respondApproval
   const replay = await postJson(
     `${fx.dashboard.url}/api/tasks/${worker.id}/approvals`,
     payload,
@@ -161,7 +160,6 @@ test('native approval from dashboard approves execution, closes Feishu card, sup
   assert.equal(replay.body.status, 'confirmed');
   assert.equal(fx.codex.approvals.length, 1);
 
-  // Same key with conflicting decision returns 409
   const conflictKey = await postJson(
     `${fx.dashboard.url}/api/tasks/${worker.id}/approvals`,
     { ...payload, decision: 'reject' },
@@ -169,7 +167,6 @@ test('native approval from dashboard approves execution, closes Feishu card, sup
   );
   assert.equal(conflictKey.status, 409);
 
-  // Different key on already-handled request returns 409
   const otherKey = await postJson(
     `${fx.dashboard.url}/api/tasks/${worker.id}/approvals`,
     payload,
@@ -239,7 +236,6 @@ test('actor control supports release_uncertain (idempotent), pause, and resume v
   fx.codex.complete(worker.threadId, 'initial complete');
   await fx.loop.tick();
 
-  // Seed an uncertain barrier and a held follow-up input
   fx.loop.store.mailbox.receive(worker.id, {
     id: 'barrier-input-1',
     chatId: worker.chatId!,
@@ -285,7 +281,6 @@ test('actor control supports release_uncertain (idempotent), pause, and resume v
   assert.equal(deliveredFollowup?.status, 'delivered');
   assert.equal(fx.codex.starts.filter(call => call.threadId === worker.threadId).length, startsBefore + 1);
 
-  // Re-calling release_uncertain is idempotent
   const releasedAgain = await postJson(
     `${fx.dashboard.url}/api/tasks/${worker.id}/control`,
     { action: 'release_uncertain', reason: '已核对无副作用' },
@@ -294,7 +289,6 @@ test('actor control supports release_uncertain (idempotent), pause, and resume v
   assert.equal(releasedAgain.body.releasedCount, 0);
   assert.equal(releasedAgain.body.resumedHeldCount, 0);
 
-  // Pause running worker
   const paused = await postJson(
     `${fx.dashboard.url}/api/tasks/${worker.id}/control`,
     { action: 'pause', reason: '维护窗口暂停' },
@@ -304,7 +298,6 @@ test('actor control supports release_uncertain (idempotent), pause, and resume v
   assert.equal(fx.loop.store.actors.task(worker.id).reason, '维护窗口暂停');
   assert.ok(fx.codex.interrupts.some(item => item.threadId === worker.threadId));
 
-  // Resume paused worker
   const resumed = await postJson(
     `${fx.dashboard.url}/api/tasks/${worker.id}/control`,
     { action: 'resume' },
@@ -319,7 +312,6 @@ test('business task lifecycle updates version, releases idle worker thread, mirr
   const coordTask = fx.loop.store.actors.task(fx.coordinatorTaskId);
   assert.ok(coordTask.chatId);
 
-  // Create a coordinator project record as business source and dispatch a bound worker
   await fx.loop.projectAction(fx.coordinatorTaskId, {
     action: 'record',
     requestId: 'rec-biz-1',
@@ -347,7 +339,6 @@ test('business task lifecycle updates version, releases idle worker thread, mirr
   assert.ok(initialBiz);
   const initialVersion = initialBiz.version;
 
-  // Stale expectedVersion returns 409
   const stale = await postJson(
     `${fx.dashboard.url}/api/business-tasks/${encodeURIComponent(initialBiz.id)}/lifecycle`,
     {
@@ -360,7 +351,6 @@ test('business task lifecycle updates version, releases idle worker thread, mirr
   assert.equal(stale.status, 409);
 
   const feishuSentBefore = fx.feishu.sent.length;
-  // Transition to historical delivered with Feishu mirror
   const delivered = await postJson(
     `${fx.dashboard.url}/api/business-tasks/${encodeURIComponent(initialBiz.id)}/lifecycle`,
     {
@@ -378,7 +368,6 @@ test('business task lifecycle updates version, releases idle worker thread, mirr
   assert.equal(updatedBiz.lifecycle.kind, 'historical');
   assert.equal(updatedBiz.lifecycle.outcome, 'delivered');
 
-  // ADR 0026: idle bound worker thread is released automatically, and Feishu mirror is flushed
   await waitFor(
     () => fx.codex.releasedThreads.includes(worker.threadId!) && fx.feishu.sent.length > feishuSentBefore,
     3_000,
@@ -390,7 +379,6 @@ test('business task lifecycle updates version, releases idle worker thread, mirr
     msg.chatId === coordTask.chatId && msg.text.includes('已标记为已交付') && msg.text.includes('全部检查已通过，交付完成'));
   assert.equal(lifecycleMirrors.length, 1);
 
-  // Same requestId retry is idempotent (no duplicate version bump or Feishu mirror)
   const retry = await postJson(
     `${fx.dashboard.url}/api/business-tasks/${encodeURIComponent(initialBiz.id)}/lifecycle`,
     {
@@ -407,7 +395,6 @@ test('business task lifecycle updates version, releases idle worker thread, mirr
     msg.chatId === coordTask.chatId && msg.text.includes('已标记为已交付') && msg.text.includes('全部检查已通过，交付完成'));
   assert.equal(mirrorsAfterRetry.length, 1);
 
-  // Same requestId with different payload conflicts with 409
   const conflictingRetry = await postJson(
     `${fx.dashboard.url}/api/business-tasks/${encodeURIComponent(initialBiz.id)}/lifecycle`,
     {
@@ -419,7 +406,6 @@ test('business task lifecycle updates version, releases idle worker thread, mirr
   );
   assert.equal(conflictingRetry.status, 409);
 
-  // Reopen back to active
   const reopened = await postJson(
     `${fx.dashboard.url}/api/business-tasks/${encodeURIComponent(initialBiz.id)}/lifecycle`,
     {
@@ -444,7 +430,6 @@ test('coordinator chat persists dashboard input, correlates business task, mirro
   fx.codex.complete(coordTask.threadId, 'ready');
   await fx.loop.tick();
 
-  // Global message with Feishu mirror
   const globalRes = await postJson(
     `${fx.dashboard.url}/api/projects/${fx.projectId}/messages`,
     { text: '请汇总当前项目进展', mirrorToFeishu: true, interruptCurrentTurn: false },
@@ -469,13 +454,11 @@ test('coordinator chat persists dashboard input, correlates business task, mirro
   assert.equal(savedGlobal.message.senderId, 'owner');
   assert.equal(savedGlobal.provenance.kind, 'user');
 
-  // Verify dashboard read model tags channel as 'dashboard'
   const coordDetail = await (await fetch(`${fx.dashboard.url}/api/tasks/${fx.coordinatorTaskId}`)).json() as {
     messages: Array<{ id: string; channel: string }>;
   };
   assert.equal(coordDetail.messages.find(m => m.id === 'dashboard:msg-global-1')?.channel, 'dashboard');
 
-  // Duplicate Idempotency-Key with identical text returns duplicate: true and does not duplicate mirror
   const mirrorCountBefore = fx.feishu.sent.length;
   const dup = await postJson(
     `${fx.dashboard.url}/api/projects/${fx.projectId}/messages`,
@@ -487,7 +470,6 @@ test('coordinator chat persists dashboard input, correlates business task, mirro
   assert.equal(dup.body.mirrored, false);
   assert.equal(fx.feishu.sent.length, mirrorCountBefore);
 
-  // Conflicting text with same Idempotency-Key returns 409
   const conflict = await postJson(
     `${fx.dashboard.url}/api/projects/${fx.projectId}/messages`,
     { text: '完全不同的消息', mirrorToFeishu: false, interruptCurrentTurn: false },
@@ -495,7 +477,6 @@ test('coordinator chat persists dashboard input, correlates business task, mirro
   );
   assert.equal(conflict.status, 409);
 
-  // Simulate Feishu backfill seeing the bot-mirrored message -> must NOT loop back into mailbox
   const mirroredMsg = fx.feishu.sent.find(m => m.text.includes('[工作台 -> 协调者]'))!;
   fx.feishu.offline.push({
     id: 'om-bot-mirror-1',
@@ -510,7 +491,6 @@ test('coordinator chat persists dashboard input, correlates business task, mirro
   await fx.loop.recover();
   assert.equal(fx.loop.store.mailbox.inputs(fx.coordinatorTaskId).length, mailboxCountBefore);
 
-  // Task-scoped message correlates into GET /api/business-tasks/:id timeline
   const biz = fx.loop.store.projects.createBusinessTask(fx.projectId, fx.coordinatorTaskId, {
     kind: 'coordinator-goal', coordinatorTaskId: fx.coordinatorTaskId, version: 1, key: 'chat-biz', text: '索引优化任务', createdAt: Date.now(),
   });
@@ -548,7 +528,6 @@ test('coordinator chat respects interruptCurrentTurn=false on non-steer adapters
   assert.equal(fx.codex.snapshot(coordTask.threadId).status, 'running');
   const firstTurnId = fx.codex.snapshot(coordTask.threadId).turnId!;
 
-  // 1. Default interruptCurrentTurn=false queues without interrupting active turn
   const queuedRes = await postJson(
     `${fx.dashboard.url}/api/projects/${fx.projectId}/messages`,
     { text: '排队等待当前回合结束', mirrorToFeishu: false, interruptCurrentTurn: false },
@@ -563,7 +542,6 @@ test('coordinator chat respects interruptCurrentTurn=false on non-steer adapters
   assert.equal(fx.codex.snapshot(coordTask.threadId).turnId, firstTurnId);
   assert.equal(fx.loop.store.mailbox.input(fx.coordinatorTaskId, 'dashboard:msg-queue-1')?.status, 'pending');
 
-  // Once current turn finishes, queued message is delivered in next turn
   fx.codex.complete(coordTask.threadId, 'turn 1 done');
   await fx.loop.tick();
   assert.equal(fx.loop.store.mailbox.input(fx.coordinatorTaskId, 'dashboard:msg-queue-1')?.status, 'delivered');
@@ -571,7 +549,6 @@ test('coordinator chat respects interruptCurrentTurn=false on non-steer adapters
   assert.notEqual(secondTurnId, firstTurnId);
   assert.equal(fx.codex.snapshot(coordTask.threadId).status, 'running');
 
-  // 2. Explicit interruptCurrentTurn=true interrupts running turn, skips recovery fault, and immediately delivers new message
   const startsBeforeInterrupt = fx.codex.starts.filter(call => call.threadId === coordTask.threadId).length;
   const interruptRes = await postJson(
     `${fx.dashboard.url}/api/projects/${fx.projectId}/messages`,
@@ -599,7 +576,6 @@ test('coordinator chat respects interruptCurrentTurn=false on non-steer adapters
 });
 
 test('security, CSRF, content-type, size limit, 404, read-only compatibility, and ADR 0028 boundary', async t => {
-  // 1. Standalone read-only dashboard without commands
   const readOnlyRoot = await mkdtemp(join(tmpdir(), 'workbench-ro-'));
   const readOnly = await startDashboard({ dataDir: readOnlyRoot, port: 0, host: '127.0.0.1' });
   t.after(async () => {
@@ -619,17 +595,14 @@ test('security, CSRF, content-type, size limit, 404, read-only compatibility, an
   assert.equal(roPost.headers.get('allow'), 'GET');
   assert.deepEqual(await roPost.json(), { error: '调试面板只读' });
 
-  // 2. Interactive dashboard boundaries
   const fx = await workbenchFixture(t);
   const snap = await (await fetch(`${fx.dashboard.url}/api/snapshot`)).json() as { interactive: boolean };
   assert.equal(snap.interactive, true);
 
-  // Unsupported method returns 405 with Allow: GET, POST
   const delRes = await fetch(`${fx.dashboard.url}/api/projects/${fx.projectId}/messages`, { method: 'DELETE' });
   assert.equal(delRes.status, 405);
   assert.equal(delRes.headers.get('allow'), 'GET, POST');
 
-  // Cross-origin Origin header -> 403
   const evilOrigin = await fetch(`${fx.dashboard.url}/api/projects/${fx.projectId}/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', origin: 'http://evil.example' },
@@ -637,7 +610,6 @@ test('security, CSRF, content-type, size limit, 404, read-only compatibility, an
   });
   assert.equal(evilOrigin.status, 403);
 
-  // Sec-Fetch-Site: cross-site -> 403; same-origin -> allowed
   const crossSite = await fetch(`${fx.dashboard.url}/api/projects/${fx.projectId}/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'sec-fetch-site': 'cross-site' },
@@ -649,7 +621,6 @@ test('security, CSRF, content-type, size limit, 404, read-only compatibility, an
     200,
   );
 
-  // Non-JSON Content-Type -> 415
   const plainText = await fetch(`${fx.dashboard.url}/api/projects/${fx.projectId}/messages`, {
     method: 'POST',
     headers: { 'content-type': 'text/plain' },
@@ -657,7 +628,6 @@ test('security, CSRF, content-type, size limit, 404, read-only compatibility, an
   });
   assert.equal(plainText.status, 415);
 
-  // Invalid JSON -> 400
   const invalidJson = await fetch(`${fx.dashboard.url}/api/projects/${fx.projectId}/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -665,7 +635,6 @@ test('security, CSRF, content-type, size limit, 404, read-only compatibility, an
   });
   assert.equal(invalidJson.status, 400);
 
-  // Oversized JSON body (> 256 KiB) -> 413
   const hugeBody = JSON.stringify({ text: 'a'.repeat(300_000) });
   const oversized = await fetch(`${fx.dashboard.url}/api/projects/${fx.projectId}/messages`, {
     method: 'POST',
@@ -674,7 +643,6 @@ test('security, CSRF, content-type, size limit, 404, read-only compatibility, an
   });
   assert.equal(oversized.status, 413);
 
-  // Unknown resources -> 404
   assert.equal(
     (await postJson(`${fx.dashboard.url}/api/tasks/missing-task/control`, { action: 'pause' })).status,
     404,
@@ -702,7 +670,6 @@ test('security, CSRF, content-type, size limit, 404, read-only compatibility, an
     404,
   );
 
-  // ADR 0028 acyclic boundary: src/dashboard/* must never import from src/control/*
   const dashboardDir = resolve('src/dashboard');
   const dashboardFiles = (await readdir(dashboardDir)).filter(name => name.endsWith('.ts'));
   for (const file of dashboardFiles) {

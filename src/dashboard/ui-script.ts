@@ -187,7 +187,7 @@ function makeIdempotencyKey(prefix) {
     if (typeof crypto !== 'undefined' && crypto && typeof crypto.randomUUID === 'function') {
       return prefix + '-' + crypto.randomUUID();
     }
-  } catch { /* fallback below */ }
+  } catch {}
   return prefix + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
 }
 
@@ -242,7 +242,6 @@ function appendFormattedText(container, text) {
   container.replaceChildren(frag);
 }
 
-/* ==================== Theme Persistence ==================== */
 function applyTheme(next) {
   theme = next === 'light' ? 'light' : 'dark';
   const root = document.documentElement;
@@ -253,7 +252,7 @@ function applyTheme(next) {
     if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.setItem === 'function') {
       localStorage.setItem(THEME_STORAGE_KEY, theme);
     }
-  } catch { /* ignore storage restrictions */ }
+  } catch {}
 }
 
 function initTheme() {
@@ -262,7 +261,7 @@ function initTheme() {
     if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.getItem === 'function') {
       saved = localStorage.getItem(THEME_STORAGE_KEY);
     }
-  } catch { /* ignore */ }
+  } catch {}
   applyTheme(saved === 'light' ? 'light' : 'dark');
 }
 
@@ -272,7 +271,6 @@ function toggleTheme() {
   if (cmdkOpen) renderCmdk();
 }
 
-/* ==================== Snapshot Accessors ==================== */
 function allTasks() {
   if (!snapshot) return [];
   const map = new Map();
@@ -489,7 +487,6 @@ function currentBusinessCard() {
   return businessById(activeView.businessTaskId) || businessDetail?.businessTask || null;
 }
 
-/* ==================== Event Normalization ==================== */
 function inferEventType(ev) {
   if (ev.type) return ev.type;
   if (ev.kind === 'tool_start' || ev.kind === 'tool_end') return 'TOOL_CALL';
@@ -539,7 +536,6 @@ function computeSnapshotTargetSignature() {
   return JSON.stringify([actor.id, actor.threadId || '', actor.status, actor.executionStatus, reqIds, actor.uncertainBarrierCount || 0, actor.updatedAt || 0]);
 }
 
-/* ==================== Notice, Connection & Runtime ==================== */
 function renderNotice() {
   const bar = $('notice-bar');
   const textEl = $('notice-text');
@@ -611,7 +607,6 @@ function renderRuntime() {
   }
 }
 
-/* ==================== Sidebar Rendering ==================== */
 function syncProjectFilterOptions() {
   const select = $('project-filter');
   const brandProj = $('brand-proj');
@@ -875,7 +870,6 @@ function renderSidebar(force) {
   container.replaceChildren(frag);
 }
 
-/* ==================== Topbar & Scope Strip ==================== */
 function renderTopbar(force) {
   const codeEl = $('tb-code');
   const titleEl = $('tb-title');
@@ -1049,7 +1043,6 @@ function renderScopeBar(force) {
   updateFollowUI();
 }
 
-/* ==================== Stream Building Blocks ==================== */
 function toolFirstLine(text) {
   const line = String(text ?? '').split(/\r?\n/, 1)[0] || '';
   return line.length > 140 ? line.slice(0, 140) + '…' : line;
@@ -1198,7 +1191,6 @@ function buildTurnBlock(group) {
   return sec;
 }
 
-/* ==================== Inline Terminal Decision Gates ==================== */
 function buildResolvedReceiptCard(gateKey, receipt) {
   const sec = node('section', 'gate-block resolved');
   sec.dataset.gateKey = gateKey;
@@ -1427,7 +1419,6 @@ function buildBusinessLifecycleGate(biz) {
   return sec;
 }
 
-/* ==================== Write Command Handlers ==================== */
 async function postJson(url, body, idempotencyPrefix) {
   const key = makeIdempotencyKey(idempotencyPrefix);
   const response = await fetch(url, {
@@ -1571,7 +1562,6 @@ async function refreshActiveAfterWrite() {
   }
 }
 
-/* ==================== Stream Rendering ==================== */
 function filteredBusinessEntries() {
   if (!activeView || activeView.kind !== 'business') return [];
   const biz = currentBusinessCard();
@@ -1864,7 +1854,6 @@ function renderStream(force) {
     return;
   }
 
-  // Coordinator or single actor view
   const actor = currentActorCard();
   const pending = (actor?.pendingRequests || []).filter(r => r.kind === 'approval' || r.kind === 'permissions');
   const nextKey = JSON.stringify([
@@ -1979,7 +1968,6 @@ function renderStream(force) {
   if (followingBottom) scrollStreamToBottom(false);
 }
 
-/* ==================== Composer ==================== */
 function resolveComposerTarget() {
   if (!snapshot) return { projectId: null, businessTaskId: null, label: '等待连接工作台…' };
   if (activeView?.kind === 'business') {
@@ -2107,7 +2095,6 @@ async function submitComposer() {
   }
 }
 
-/* ==================== On-Demand Inspector Drawer ==================== */
 function openInspector() {
   inspectorOpen = true;
   renderInspector();
@@ -2170,7 +2157,6 @@ function renderInspector() {
         : '底层透视与投递审计';
   }
 
-  // 1. Execution identity & raw 3-state
   const stateSec = node('section', 'ins-section');
   stateSec.append(node('div', 'ins-sec-title', '底层三态与执行身份'));
   if (biz && !focusActor) {
@@ -2211,7 +2197,6 @@ function renderInspector() {
   }
   frag.append(stateSec);
 
-  // 2. Channel Delivery Audit
   const audit = isBiz ? businessDetail?.deliveryAudit : actorDetail?.deliveryAudit;
   const auditSec = node('section', 'ins-section');
   auditSec.append(node('div', 'ins-sec-title', '通道投递审计'));
@@ -2250,7 +2235,6 @@ function renderInspector() {
   }
   frag.append(auditSec);
 
-  // 3. Interactive controls
   if (isInteractive() && (focusActor || biz)) {
     const ctrlSec = node('section', 'ins-section');
     ctrlSec.append(node('div', 'ins-sec-title', '控制操作'));
@@ -2302,7 +2286,6 @@ function renderInspector() {
     frag.append(ctrlSec);
   }
 
-  // 4. Diagnostics & Runtime heartbeat
   const diagSec = node('section', 'ins-section');
   const diags = !isBiz && actorDetail?.diagnostics?.length ? actorDetail.diagnostics : (snapshot?.diagnostics || []);
   diagSec.append(node('div', 'ins-sec-title', '诊断与运行心跳 (' + diags.length + ')'));
@@ -2326,7 +2309,6 @@ function renderInspector() {
   body.replaceChildren(frag);
 }
 
-/* ==================== ⌘K Command Palette ==================== */
 function getCommands() {
   const byId = taskMap();
   const cmds = [];
@@ -2501,7 +2483,6 @@ function jumpNextUrgentGate() {
   }
 }
 
-/* ==================== Scroll & Sticky Follow ==================== */
 function scrollStreamToBottom(smooth) {
   const scroller = $('stream-scroll');
   if (!scroller) return;
@@ -2518,7 +2499,6 @@ function scrollStreamToBottom(smooth) {
   programmaticScroll = false;
 }
 
-/* ==================== Stream & Detail Lifecycle ==================== */
 function closeActiveStream() {
   if (stream) {
     stream.close();
@@ -2686,7 +2666,7 @@ async function refreshActorDetailInBackground(taskId, token) {
   if (detailLoading || activeActorId() !== taskId) return;
   try {
     await fetchActorDetail(taskId, token, true);
-  } catch { /* silent background poll */ }
+  } catch {}
 }
 
 async function connectActor(taskId, recovering) {
@@ -2780,7 +2760,7 @@ async function connectActor(taskId, recovering) {
     if (message && message.lastEventId) activeCursor = String(message.lastEventId);
     try {
       mergeActorLiveEvent(JSON.parse(message.data));
-    } catch { /* ignore malformed frame */ }
+    } catch {}
   });
 }
 
@@ -2835,7 +2815,7 @@ async function refreshBusinessDetailInBackground(businessTaskId, token) {
   if (detailLoading || activeView?.kind !== 'business' || activeView.businessTaskId !== businessTaskId) return;
   try {
     await fetchBusinessDetail(businessTaskId, token, true);
-  } catch { /* silent background poll */ }
+  } catch {}
 }
 
 async function connectBusiness(businessTaskId, recovering) {
@@ -2911,11 +2891,10 @@ async function connectBusiness(businessTaskId, recovering) {
     if (message && message.lastEventId) activeCursor = String(message.lastEventId);
     try {
       mergeBusinessLiveEvent(JSON.parse(message.data));
-    } catch { /* ignore malformed frame */ }
+    } catch {}
   });
 }
 
-/* ==================== Public Navigation Entry Points ==================== */
 async function selectCoordinator(projectId) {
   const project = projectById(projectId) || projectsList()[0];
   if (!project) return;
@@ -2955,7 +2934,6 @@ function renderAll(force) {
   if (cmdkOpen) renderCmdk();
 }
 
-/* ==================== Snapshot Polling ==================== */
 async function refresh() {
   if (polling) return;
   polling = true;
@@ -2970,7 +2948,6 @@ async function refresh() {
       noticeRight = '';
     }
 
-    // Auto-select primary coordinator only on first boot when a project exists
     if (!hasInitializedView && !activeView && projectsList().length > 0) {
       hasInitializedView = true;
       const initialProject = (projectFilter ? projectById(projectFilter) : null) || projectsList()[0];
@@ -3043,7 +3020,6 @@ async function refresh() {
   }
 }
 
-/* ==================== Event Bindings ==================== */
 function bindEvents() {
   const themeBtn = $('theme-btn');
   if (themeBtn) themeBtn.addEventListener('click', toggleTheme);

@@ -222,7 +222,6 @@ test('AGY streaming emits agent_start on segment start and streams through LiveE
   });
   await fake.waitForPrompt();
 
-  // Segment 0: first chunk must be agent_start, second chunk must be agent_delta
   fake.emitUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { text: '你好，' } });
   fake.emitUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { text: '世界！' } });
   await turnPromise;
@@ -231,7 +230,6 @@ test('AGY streaming emits agent_start on segment start and streams through LiveE
   assert.equal(midObservation.history.kind, 'available');
   assert.equal(midObservation.entries.find(e => e.kind === 'agent_delta')?.text, '你好，世界！');
 
-  // Tool call flushes segment 0, then segment 1 starts fresh with agent_start
   fake.emitUpdate(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'tool-1', kind: 'execute', name: 'run_command', status: 'in_progress', title: 'npm test' });
   fake.emitUpdate(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'tool-1', kind: 'execute', name: 'run_command', status: 'completed', title: 'npm test' });
   fake.emitUpdate(sessionId, { sessionUpdate: 'agent_message_chunk', content: { text: '检查' } });
@@ -325,7 +323,6 @@ test('bidirectional messages, typed delivery audit, uncertain barrier attention,
   store.projects.assignBusinessTask('app', biz.id, worker.id, coord.id);
   store.projects.assignBusinessTask('app', biz.id, workerBarrierOnly.id, coord.id);
 
-  // Inputs to worker: dashboard user input, feishu user input, coordinator -> worker message, uncertain barrier, failed input
   store.mailbox.receive(worker.id, {
     id: 'dashboard:u-1', chatId: '', chatType: 'group', senderId: 'operator', text: '请从工作台优先处理', attachments: [], createdAt: 200,
   }, 'user');
@@ -338,14 +335,12 @@ test('bidirectional messages, typed delivery audit, uncertain barrier attention,
     kind: 'agent_message', projectId: 'app', fromTaskId: coord.id, toTaskId: worker.id, requestId: 'msg-c-w', references: [], sources: [],
   });
 
-  // Outgoing collaboration message: worker -> coordinator
   store.mailbox.receive(coord.id, {
     id: 'agent-msg:w-to-c', chatId: 'oc_coord', chatType: 'group', senderId: worker.id, text: 'Worker 汇报：索引分析已完成', attachments: [], createdAt: 230,
   }, 'source', {
     kind: 'agent_message', projectId: 'app', fromTaskId: worker.id, toTaskId: coord.id, requestId: 'msg-w-c', references: [], sources: [],
   });
 
-  // Uncertain barrier and failed input on worker-barrier (no pending requests, so operational must surface attention!)
   store.mailbox.receive(workerBarrierOnly.id, {
     id: 'in-uncertain-1', chatId: '', chatType: 'group', senderId: 'owner', text: '可能未送达的指令', attachments: [], createdAt: 240,
   }, 'user');
@@ -356,7 +351,6 @@ test('bidirectional messages, typed delivery audit, uncertain barrier attention,
   }, 'user');
   store.mailbox.markInput('in-failed-1', 'failed', 'Attachment 404');
 
-  // Outbox rows on no-group worker: worker_body + worker_ended dropped (no group), retired binding, explicit_group sent
   store.outbox.enqueueWorkerOutput(worker.id, '无群进度正文', 'turn-1:body', { chat_id: null, turn_key: 'turn-1', kind: 'body' });
   store.outbox.enqueueWorkerOutput(worker.id, '无群结束标记', 'turn-1:ended', { chat_id: null, turn_key: 'turn-1', kind: 'ended' });
   const retiredId = store.outbox.enqueueGroupMessage(worker.id, '旧群消息', {
@@ -368,12 +362,10 @@ test('bidirectional messages, typed delivery audit, uncertain barrier attention,
   });
   store.outbox.markOutput(sentGroupId, 'sent');
 
-  // Record a persisted execution event on idle worker to verify businessTaskDetail reads projection without waking upstream
   store.actors.recordExecutionEvent(worker.id, { backend: 'codex', node: 'local' }, {
     threadId: 'thr-w1', turnId: 'turn-w1', itemId: 'exec-1', kind: 'agent_message', label: '最终回答', text: '索引分析结论', createdAt: 260,
   });
 
-  // Verify pure classifiers & audit directly
   const workerOutputs = store.outbox.outputs(worker.id);
   assert.equal(classifyOutboxDelivery(workerOutputs.find(o => o.kind === 'worker_body')!), 'filtered_no_group');
   assert.equal(classifyOutboxDelivery(workerOutputs.find(o => o.kind === 'worker_ended')!), 'filtered_no_group');
@@ -398,7 +390,6 @@ test('bidirectional messages, typed delivery audit, uncertain barrier attention,
   assert.equal(barrierOp.status, 'attention');
   assert.equal(barrierOp.guidance?.kind, 'uncertain_barrier');
 
-  // Verify /api/snapshot includes pendingRequests, barrier/failed/filtered counts, and attention status
   const snap = await (await fetch(`${dashboard.url}/api/snapshot`)).json();
   const snapWorker = snap.tasks.find((item: { id: string }) => item.id === worker.id);
   assert.ok(snapWorker);
@@ -421,7 +412,6 @@ test('bidirectional messages, typed delivery audit, uncertain barrier attention,
   assert.equal(snapBarrier.operational.status, 'attention');
   assert.equal(snapBarrier.operational.guidance?.kind, 'uncertain_barrier');
 
-  // Verify /api/tasks/:workerId messages + deliveryAudit
   const detail = await (await fetch(`${dashboard.url}/api/tasks/${worker.id}`)).json();
   assert.equal(detail.deliveryAudit.filteredNoGroupCount, 2);
   assert.equal(detail.deliveryAudit.retiredBindingCount, 1);
@@ -443,7 +433,6 @@ test('bidirectional messages, typed delivery audit, uncertain barrier attention,
   assert.equal(msgs.some(m => m.disposition === 'filtered_no_group'), false, 'filtered_no_group rows must never pollute messages');
   assert.equal(msgs.some(m => m.text.includes('无群进度正文')), false);
 
-  // Verify /api/business-tasks/:id aggregates both workers, deduplicates collaboration messages, and never wakes idle backends
   feed.reads.length = 0;
   const bizRes = await fetch(`${dashboard.url}/api/business-tasks/${encodeURIComponent(biz.id)}`);
   assert.equal(bizRes.status, 200);
@@ -505,7 +494,6 @@ test('/api/events?businessTaskId multiplexes coordinator, existing workers, and 
   });
   store.projects.assignBusinessTask('app', biz.id, w1.id, coord.id);
 
-  // Validation checks
   assert.equal((await fetch(`${dashboard.url}/api/events?businessTaskId=missing-biz`)).status, 404);
   assert.equal((await fetch(`${dashboard.url}/api/events?taskId=${w1.id}&businessTaskId=${encodeURIComponent(biz.id)}`)).status, 400);
 
@@ -521,7 +509,6 @@ test('/api/events?businessTaskId multiplexes coordinator, existing workers, and 
   execution.publish(w1.id, { threadId: 't-1', turnId: 'u-1', itemId: 'm1', kind: 'agent_start', label: 'Agent', text: 'w1-chunk', createdAt: 11 });
   execution.publish(outsider.id, { threadId: 't-o', turnId: 'u-o', itemId: 'o1', kind: 'agent_message', label: 'Agent', text: 'outsider-secret', createdAt: 12 });
 
-  // Assign w2 dynamically while SSE stream is open
   store.projects.assignBusinessTask('app', biz.id, w2.id, coord.id);
   execution.publish(w2.id, { threadId: 't-2', turnId: 'u-2', itemId: 'm2', kind: 'tool_start', label: '命令 · running', text: '$ npm test\nsecond line', createdAt: 13 });
 
@@ -539,7 +526,6 @@ test('/api/events?businessTaskId multiplexes coordinator, existing workers, and 
     ],
   );
 
-  // Resume with Last-Event-ID and confirm only newer events are delivered
   const resumeId = parsed.at(-1)!.id;
   execution.publish(w2.id, { threadId: 't-2', turnId: 'u-2', itemId: 'm2-final', kind: 'agent_message', label: '最终回答', text: 'w2-done', createdAt: 20 });
 
