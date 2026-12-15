@@ -143,9 +143,12 @@ export class InterruptManager {
     }
   }
 
-  async approve(action: ApprovalAction): Promise<void> {
+  async approve(action: ApprovalAction, options?: { channel?: 'feishu' | 'dashboard' }): Promise<void> {
+    const channel = options?.channel ?? 'feishu';
     if (this.lifecycle.isStopping()) throw new Error('Agent Loop is closing');
-    if (action.senderId !== this.config.feishu.userOpenId) throw new Error('Approval actor is not authorized');
+    if (channel !== 'dashboard' && action.senderId !== this.config.feishu.userOpenId) {
+      throw new Error('Approval actor is not authorized');
+    }
     const task = this.store.actors.task(action.taskId);
     this.prompts.requireMember(task);
     const generation = groupGeneration(this.store, task.id);
@@ -172,7 +175,8 @@ export class InterruptManager {
       throw new Error('Approval card expired');
     }
     const request = task.requests.find(item => item.id === action.requestId && item.connectionEpoch === action.epoch);
-    if (task.status === 'paused' || task.status === 'failed' || task.chatId !== action.chatId || task.threadId !== action.threadId
+    const chatMismatch = channel !== 'dashboard' && task.chatId !== action.chatId;
+    if (task.status === 'paused' || task.status === 'failed' || chatMismatch || task.threadId !== action.threadId
       || task.turnId !== action.turnId || !request || !['approval', 'permissions'].includes(request.kind)) {
       throw new Error('Approval task association expired');
     }

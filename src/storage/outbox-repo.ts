@@ -28,6 +28,7 @@ export interface Outbox {
   feishu_message_id: string | null;
   worker_turn_key: string | null;
   interrupt_card_id: string | null;
+  created_at: number;
 }
 
 export interface GroupDelivery {
@@ -67,7 +68,13 @@ const outboxRowSchema = z.object({
   feishu_message_id: z.string().nullable(),
   worker_turn_key: z.string().nullable(),
   interrupt_card_id: z.string().nullable(),
+  created_at: z.number(),
 });
+
+const countRowSchema = z.object({ count: z.number() });
+const actorCountRowSchema = z.object({ actor_id: z.string(), count: z.number() });
+
+export const NO_GROUP_SUPPRESSION_ERROR = '任务当前无群，不补发历史';
 
 const interruptCardRowSchema = z.object({
   id: z.string(),
@@ -128,6 +135,7 @@ function hydrateOutbox(raw: unknown): Outbox {
     feishu_message_id: row.feishu_message_id,
     worker_turn_key: row.worker_turn_key,
     interrupt_card_id: row.interrupt_card_id,
+    created_at: row.created_at,
   };
 }
 
@@ -309,6 +317,36 @@ export class OutboxRepository {
     return this.db.prepare(`SELECT * FROM actor_outbox WHERE actor_id = ?${condition} ORDER BY seq ASC`)
       .all(actorId, ...(statuses ?? []))
       .map(hydrateOutbox);
+  }
+
+  filteredNoGroupCount(actorId: string): number {
+    if (!this.db.isAvailable()) return 0;
+    return countRowSchema.parse(
+      this.db.prepare(`
+        SELECT COUNT(*) AS count
+        FROM actor_outbox
+        WHERE actor_id = ?
+          AND status = 'dropped'
+          AND (error = ? OR (target_chat_id IS NULL AND kind != 'approval_card'))
+      `).get(actorId, NO_GROUP_SUPPRESSION_ERROR),
+    ).count;
+  }
+
+  filteredNoGroupCountsByActor(): Map<string, number> {
+    const counts = new Map<string, number>();
+    if (!this.db.isAvailable()) return counts;
+    const rows = this.db.prepare(`
+      SELECT actor_id, COUNT(*) AS count
+      FROM actor_outbox
+      WHERE status = 'dropped'
+        AND (error = ? OR (target_chat_id IS NULL AND kind != 'approval_card'))
+      GROUP BY actor_id
+    `).all(NO_GROUP_SUPPRESSION_ERROR);
+    for (const raw of rows) {
+      const row = actorCountRowSchema.parse(raw);
+      counts.set(row.actor_id, row.count);
+    }
+    return counts;
   }
 
   hasOutputs(actorId: string, statuses: readonly OutboxStatus[]): boolean {

@@ -4,7 +4,7 @@ import type { Config } from '../config.js';
 import { errorMessage, isContinuationProvenance, type ExecutionSnapshot, type Task } from '../domain.js';
 import { TaskGroupUnavailable, type FeishuPort, type RunningActivity, type TurnIdentity } from '../ports.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
-import type { ControlPlaneStore } from '../storage/index.js';
+import type { ControlPlaneStore, UncertainBarrierReleaseResult } from '../storage/index.js';
 import { assertGroupBinding, type GroupManager } from './group-manager.js';
 import type { InterruptManager } from './interrupt-manager.js';
 import type { KeyedLaneQueue, RuntimeLifecycle } from './lanes.js';
@@ -497,18 +497,24 @@ export class ActorReconciler {
     }
   }
 
-  async control(taskId: string, action: ControlAction): Promise<void> {
+  async control(
+    taskId: string,
+    action: ControlAction,
+    options?: { reason?: string },
+  ): Promise<UncertainBarrierReleaseResult | undefined> {
+    let releaseResult: UncertainBarrierReleaseResult | undefined;
     await this.lanes.run(taskId, async () => {
       const task = this.store.actors.task(taskId);
       if (action === 'pause') {
-        await this.pause(task, 'Operator paused');
+        await this.pause(task, options?.reason?.trim() || 'Operator paused');
       } else if (action === 'status') {
         this.outbox.notify(task, `Task ${task.id}\n${task.status}\n${task.reason ?? ''}`, `status:${randomUUID()}`);
         await this.outbox.flush(task);
         return;
       } else if (action === 'release_uncertain') {
-        const released = this.store.mailbox.releaseUncertainBarrier(task.id);
-        if (released.releasedCount === 0) return;
+        const reason = options?.reason?.trim() || 'Operator released uncertain delivery barrier';
+        releaseResult = this.store.mailbox.releaseUncertainBarrier(task.id, reason);
+        if (releaseResult.releasedCount === 0) return;
       } else if (['paused', 'failed'].includes(task.status)) {
         task.status = task.threadId ? 'idle' : 'pending';
         task.reason = null;
@@ -518,6 +524,7 @@ export class ActorReconciler {
       }
       await this.advance(taskId);
     });
+    return releaseResult;
   }
 
   async drainSweeps(): Promise<void> {

@@ -1799,13 +1799,14 @@ export class AgyAppServer implements ExecutionPort {
       case 'agent_message_chunk': {
         const text = extractUpdateText(update);
         if (!text) return;
+        const isSegmentStart = activeTurn.currentText.length === 0;
         activeTurn.currentText += text;
         const itemId = `${activeTurn.turnId}:msg:${activeTurn.segmentIndex}`;
         this.emitEvent({
           threadId: sessionId,
           turnId: activeTurn.turnId,
           itemId,
-          kind: 'agent_delta',
+          kind: isSegmentStart ? 'agent_start' : 'agent_delta',
           label: 'Agent',
           text,
           createdAt: Date.now(),

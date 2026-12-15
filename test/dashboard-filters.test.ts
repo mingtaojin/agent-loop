@@ -14,10 +14,15 @@ class Element {
   className = '';
   value = '';
   hidden = false;
+  disabled = false;
+  checked = true;
   open = false;
   type = '';
   title = '';
   href = '';
+  target = '';
+  rel = '';
+  placeholder = '';
   style: Record<string, string> = {};
   dataset: Record<string, string> = {};
   attributes = new Map<string, string>();
@@ -68,8 +73,9 @@ class Element {
     list.push(listener);
     this.listeners.set(name, list);
   }
+  focus() {}
   click() { for (const listener of this.listeners.get('click') ?? []) listener({}); }
-  dispatch(name: string) { for (const listener of this.listeners.get(name) ?? []) listener({}); }
+  dispatch(name: string, event: unknown = {}) { for (const listener of this.listeners.get(name) ?? []) listener(event); }
   descendants(): Element[] { return this._children.flatMap(child => [child, ...child.descendants()]); }
 }
 
@@ -133,6 +139,18 @@ function makeTaskCard(input: {
     latestActivity: null,
     waitingReason: null,
     requests,
+    pendingRequests: requests.map((r, i) => ({
+      id: `req-${input.id}-${i}`,
+      kind: r.kind as 'approval',
+      prompt: r.prompt,
+      threadId: 'thr-' + input.id,
+      turnId: 'turn-1',
+      connectionEpoch: 'ep-1',
+      isBlocking: true,
+    })),
+    uncertainBarrierCount: 0,
+    failedInputCount: 0,
+    filteredOutboxCount: 0,
     recovery: { attempts: input.status === 'failed' ? 2 : 0, nextAttemptAt: null, lastError: input.status === 'failed' ? 'Connection lost' : null, interruptedTurnId: null, lastUserInputSeq: null },
     createdAt: 0,
     updatedAt: input.updatedAt ?? 100,
@@ -223,12 +241,10 @@ async function browser(options?: {
     return value;
   };
   const initialSelect = element('project-filter');
-  const initialWhitespace = new Element('#text');
-  (initialWhitespace as unknown as { value?: string }).value = undefined;
   const initialOption = new Element('option');
   initialOption.value = '';
   initialOption.textContent = '全部项目';
-  initialSelect.append(initialWhitespace, initialOption);
+  initialSelect.append(initialOption);
 
   const requests: string[] = [];
   const streams: string[] = [];
@@ -260,6 +276,7 @@ async function browser(options?: {
 
   const context = createContext({
     document: {
+      documentElement: new Element('html'),
       getElementById: element,
       createElement: (tag: string) => new Element(tag),
       createDocumentFragment: () => new Element('fragment'),
@@ -282,7 +299,25 @@ async function browser(options?: {
         return {
           ok: true,
           status: 200,
-          json: async () => ({ tasks, projects, businessTasks, unassociatedWorkers: [legacyFailed], now, runtime: null, dataDir: '/test' }),
+          json: async () => ({ interactive: true, tasks, projects, businessTasks, unassociatedWorkers: [legacyFailed], now, runtime: null, dataDir: '/test' }),
+        };
+      }
+      if (url.startsWith('/api/business-tasks/')) {
+        const bid = decodeURIComponent(url.replace('/api/business-tasks/', ''));
+        const biz = businessTasks.find(b => b.id === bid)!;
+        const coord = tasks.find(t => t.id === biz.owner.taskId) ?? null;
+        const workers = biz.workers.map(w => tasks.find(t => t.id === w.id)!).filter(Boolean);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            businessTask: biz,
+            coordinator: coord,
+            workers,
+            cursor: 'ep:1',
+            deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+            timeline: [],
+          }),
         };
       }
       const id = decodeURIComponent(url.replace('/api/tasks/', ''));
@@ -290,126 +325,76 @@ async function browser(options?: {
       return {
         ok: true,
         status: 200,
-        json: async () => ({ task, threadId: task?.threadId ?? null, cursor: 'ep:1', history: { kind: 'available' }, timeline: [], inputs: [], outputs: [], diagnostics: [] }),
+        json: async () => ({
+          task,
+          threadId: task?.threadId ?? null,
+          cursor: 'ep:1',
+          history: { kind: 'available' },
+          timeline: [],
+          inputs: [],
+          outputs: [],
+          messages: [],
+          deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+          diagnostics: [],
+        }),
       };
     },
   });
 
   runInContext(dashboardScript, context);
   await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
 
-  const laneById = (id: string) => element('primary-pane').descendants().find(el => el.id === id);
-  const laneTargets = (id: string) => (laneById(id)?.descendants() ?? [])
-    .filter(el => el.dataset.selectActor || el.dataset.selectBusiness)
-    .map(el => el.dataset.selectActor ? 'actor:' + el.dataset.selectActor : 'biz:' + el.dataset.selectBusiness);
+  const navGroup = (id: string) => element('sidebar-list').descendants().find(el => el.id === id);
+  const groupBusinessIds = (id: string) => (navGroup(id)?.descendants() ?? [])
+    .map(el => el.dataset.selectBusiness)
+    .filter((bid): bid is string => Boolean(bid));
+  const groupActorIds = (id: string) => (navGroup(id)?.descendants() ?? [])
+    .map(el => el.dataset.selectActor)
+    .filter((aid): aid is string => Boolean(aid));
 
   return {
+    context,
     element,
     requests,
     streams,
     tasks,
     businessTasks,
-    laneById,
-    laneTargets,
+    navGroup,
+    groupBusinessIds,
+    groupActorIds,
     async refresh(elapsed = 0) {
       now += elapsed;
       await runInContext('refresh()', context);
-    },
-    setSearch(query: string) {
-      element('search').value = query;
-      element('search').dispatch('input');
     },
     setProject(projectId: string) {
       element('project-filter').value = projectId;
       element('project-filter').dispatch('change');
     },
-    clickStatusFilter(status: string) {
-      const btn = element('kpi-filters').descendants().find(el => el.dataset.statusFilter === status);
-      assert.ok(btn, 'missing KPI filter ' + status);
-      btn.click();
-    },
-    toggleArchived() {
-      element('toggle-archived').click();
+    openCmdk(query = '') {
+      runInContext('openCmdk()', context);
+      element('cmdk-input').value = query;
+      element('cmdk-input').dispatch('input');
     },
   };
 }
 
-test('Scheme B tiers urgent actors by severity, retains running siblings, and collapses archived tasks by default', async () => {
-  const page = await browser();
-  assert.deepEqual(page.laneTargets('lane-urgent'), ['actor:w-attn', 'actor:legacy-failed']);
-  assert.deepEqual(page.laneTargets('lane-running'), ['actor:w-run-sib', 'biz:running-biz']);
-  assert.deepEqual(page.laneTargets('lane-idle'), ['biz:empty-biz']);
-  const archived = page.laneById('lane-archived');
-  assert.ok(archived);
-  assert.equal(archived.open, false);
-  assert.deepEqual(page.laneTargets('lane-archived'), ['biz:done-biz']);
-
-  page.toggleArchived();
-  assert.equal(page.laneById('lane-archived')?.open, true);
-});
-
-test('KPI status filters, project filter, and text search narrow Scheme B lanes without leaking unrelated siblings', async () => {
+test('two-pane sidebar groups business tasks by urgency, collapses archived by default, and surfaces unassociated workers', async () => {
   const page = await browser();
 
-  page.clickStatusFilter('attention');
-  assert.deepEqual(page.laneTargets('lane-urgent'), ['actor:w-attn']);
-  assert.deepEqual(page.laneTargets('lane-running'), []);
-  assert.deepEqual(page.laneTargets('lane-idle'), []);
+  assert.deepEqual(page.groupBusinessIds('nav-group-urgent'), ['urgent-biz']);
+  assert.deepEqual(page.groupBusinessIds('nav-group-running'), ['running-biz']);
+  assert.deepEqual(page.groupBusinessIds('nav-group-idle'), ['empty-biz']);
+  assert.deepEqual(page.groupBusinessIds('nav-group-archived'), []);
+  assert.deepEqual(page.groupActorIds('nav-group-unassociated'), ['legacy-failed']);
 
-  page.clickStatusFilter('failed');
-  assert.deepEqual(page.laneTargets('lane-urgent'), ['actor:legacy-failed']);
-
-  page.clickStatusFilter('completed');
-  assert.equal(page.laneById('lane-archived')?.open, true);
-  assert.deepEqual(page.laneTargets('lane-archived'), ['biz:done-biz']);
-  assert.deepEqual(page.laneTargets('lane-urgent'), []);
-
-  page.clickStatusFilter('all');
-  page.setProject('proj-maple');
-  assert.deepEqual(page.laneTargets('lane-urgent'), []);
-  assert.deepEqual(page.laneTargets('lane-running'), ['biz:running-biz']);
-  assert.deepEqual(page.laneTargets('lane-idle'), []);
-
-  page.setProject('');
-  page.setSearch('Review runtime');
-  assert.deepEqual(page.laneTargets('lane-running'), ['biz:running-biz']);
-  assert.deepEqual(page.laneTargets('lane-urgent'), []);
-  assert.deepEqual(page.laneTargets('lane-idle'), []);
-
-  page.setSearch('Plan next goal');
-  assert.deepEqual(page.laneTargets('lane-idle'), ['biz:empty-biz']);
-  page.clickStatusFilter('running');
-  assert.deepEqual(page.laneTargets('lane-idle'), []);
-  assert.deepEqual(page.laneTargets('lane-running'), []);
+  const toggleArch = page.navGroup('nav-group-archived')?.descendants().find(el => el.id === 'toggle-archived');
+  assert.ok(toggleArch);
+  toggleArch.click();
+  assert.deepEqual(page.groupBusinessIds('nav-group-archived'), ['done-biz']);
 });
 
-test('business task overview opens without fetching task detail until a Worker or live tab is opened, and coordinator pills inspect coordinators', async () => {
-  const page = await browser();
-  const bizRow = page.laneById('lane-running')!.descendants().find(el => el.dataset.selectBusiness === 'running-biz');
-  assert.ok(bizRow);
-  bizRow.click();
-
-  assert.equal(page.element('inspector-drawer').hidden, false);
-  assert.equal(page.element('business-overview').hidden, false);
-  assert.equal(page.requests.filter(url => url.startsWith('/api/tasks/')).length, 0);
-  assert.equal(page.streams.length, 0);
-
-  const liveTab = page.element('drawer-tabs').descendants().find(el => el.dataset.drawerTab === 'live');
-  assert.ok(liveTab);
-  liveTab.click();
-  await new Promise<void>(resolve => setImmediate(resolve));
-  assert.equal(page.requests.filter(url => url === '/api/tasks/w-release').length, 1);
-  assert.equal(page.streams.length, 1);
-
-  const coordPill = page.element('coordinator-strip-list').descendants().find(el => el.dataset.selectActor === 'coord-proj-orchid');
-  assert.ok(coordPill);
-  coordPill.click();
-  await new Promise<void>(resolve => setImmediate(resolve));
-  assert.equal(page.requests.filter(url => url === '/api/tasks/coord-proj-orchid').length, 1);
-  assert.equal(page.element('task-id').textContent, 'coord-proj-orchid');
-});
-
-test('idle polling preserves DOM node identity across drawer sub-regions and updates when snapshot data changes', async () => {
+test('multi-project selector filters sidebar coordinators, business tasks, and unassociated workers while keeping option nodes stable', async () => {
   const page = await browser();
 
   const projectOptionsBefore = Array.from(page.element('project-filter').childNodes);
@@ -417,186 +402,60 @@ test('idle polling preserves DOM node identity across drawer sub-regions and upd
   await page.refresh(1000);
   assert.deepEqual(Array.from(page.element('project-filter').childNodes), projectOptionsBefore);
 
-  const bizRow = page.laneById('lane-running')!.descendants().find(el => el.dataset.selectBusiness === 'running-biz');
-  assert.ok(bizRow);
-  bizRow.click();
+  page.setProject('proj-maple');
+  assert.deepEqual(page.groupBusinessIds('nav-group-urgent'), []);
+  assert.deepEqual(page.groupBusinessIds('nav-group-running'), ['running-biz']);
+  assert.deepEqual(page.groupBusinessIds('nav-group-idle'), []);
+  assert.deepEqual(page.groupActorIds('nav-group-unassociated'), []);
 
-  const overviewNodesBefore = Array.from(page.element('business-overview').childNodes);
-  const bizTabsBefore = Array.from(page.element('drawer-tabs').childNodes);
-  const bizCrumbsBefore = Array.from(page.element('drawer-crumbs').childNodes);
-  const bizBadgeBefore = Array.from(page.element('task-badge').childNodes);
-  assert.ok(overviewNodesBefore.length > 0);
-  assert.ok(bizTabsBefore.length > 0);
+  page.setProject('proj-orchid');
+  assert.deepEqual(page.groupBusinessIds('nav-group-urgent'), ['urgent-biz']);
+  assert.deepEqual(page.groupBusinessIds('nav-group-idle'), ['empty-biz']);
+  assert.deepEqual(page.groupActorIds('nav-group-unassociated'), ['legacy-failed']);
+});
 
-  await page.refresh(1000);
-  await page.refresh(15000);
+test('idle polling preserves sidebar and transcript DOM node identity and updates cleanly on snapshot change', async () => {
+  const page = await browser();
 
-  assert.deepEqual(Array.from(page.element('business-overview').childNodes), overviewNodesBefore);
-  assert.deepEqual(Array.from(page.element('drawer-tabs').childNodes), bizTabsBefore);
-  assert.deepEqual(Array.from(page.element('drawer-crumbs').childNodes), bizCrumbsBefore);
-  assert.deepEqual(Array.from(page.element('task-badge').childNodes), bizBadgeBefore);
-  assert.match(page.element('updated-at').textContent, /秒前/);
-
-  const workerCard = page.element('business-overview').descendants().find(el => el.dataset.selectActor === 'w-release');
-  assert.ok(workerCard);
-  workerCard.click();
+  const bizBtn = page.navGroup('nav-group-running')!.descendants().find(el => el.dataset.selectBusiness === 'running-biz');
+  assert.ok(bizBtn);
+  bizBtn.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
   await new Promise<void>(resolve => setImmediate(resolve));
 
-  const metaTab = page.element('drawer-tabs').descendants().find(el => el.dataset.drawerTab === 'meta');
-  assert.ok(metaTab);
-  metaTab.click();
-  assert.equal(page.element('meta-view').hidden, false);
-
-  const metaNodesBefore = Array.from(page.element('meta-view').childNodes);
-  const actorTabsBefore = Array.from(page.element('drawer-tabs').childNodes);
-  const memberNodesBefore = Array.from(page.element('drawer-member-slot').childNodes);
-  const filterNodesBefore = Array.from(page.element('stream-filters').childNodes);
-  const actorCrumbsBefore = Array.from(page.element('drawer-crumbs').childNodes);
-  assert.ok(metaNodesBefore.length > 0);
-  assert.ok(memberNodesBefore.length > 0);
+  const sidebarBefore = Array.from(page.element('sidebar-list').childNodes);
+  const outputBefore = Array.from(page.element('output').childNodes);
+  assert.ok(sidebarBefore.length > 0);
+  assert.ok(outputBefore.length > 0);
 
   await page.refresh(1000);
   await page.refresh(1000);
+  assert.deepEqual(Array.from(page.element('sidebar-list').childNodes), sidebarBefore);
+  assert.deepEqual(Array.from(page.element('output').childNodes), outputBefore);
 
-  assert.deepEqual(Array.from(page.element('meta-view').childNodes), metaNodesBefore);
-  assert.deepEqual(Array.from(page.element('drawer-tabs').childNodes), actorTabsBefore);
-  assert.deepEqual(Array.from(page.element('drawer-member-slot').childNodes), memberNodesBefore);
-  assert.deepEqual(Array.from(page.element('stream-filters').childNodes), filterNodesBefore);
-  assert.deepEqual(Array.from(page.element('drawer-crumbs').childNodes), actorCrumbsBefore);
-
-  const wRelease = page.tasks.find(t => t.id === 'w-release');
-  assert.ok(wRelease);
-  wRelease.status = 'idle';
-  wRelease.executionStatus = 'completed';
+  const wRelease = page.tasks.find(t => t.id === 'w-release')!;
+  wRelease.status = 'failed';
+  wRelease.executionStatus = 'failed';
   wRelease.operational = deriveActorOperational({
     role: 'worker',
-    status: 'idle',
-    executionStatus: 'completed',
+    status: 'failed',
+    executionStatus: 'failed',
     formalCompletion: 'open',
-    reason: null,
+    reason: 'Build crashed',
     requests: [],
-    recovery: { attempts: 0, lastError: null },
+    recovery: { attempts: 1, lastError: 'Build crashed' },
     chatId: wRelease.chatId,
   });
+  const runningBiz = page.businessTasks.find(b => b.id === 'running-biz')!;
+  runningBiz.rollup = deriveBusinessRollup(runningBiz.lifecycle, [wRelease.operational]);
   await page.refresh(1000);
+  await new Promise<void>(resolve => setImmediate(resolve));
 
-  assert.notDeepEqual(Array.from(page.element('meta-view').childNodes), metaNodesBefore);
-  assert.match(page.element('meta-view').innerText, /completed · 本轮结束/);
-  assert.notDeepEqual(Array.from(page.element('drawer-member-slot').childNodes), memberNodesBefore);
+  assert.notDeepEqual(Array.from(page.element('sidebar-list').childNodes), sidebarBefore);
+  assert.ok(page.groupBusinessIds('nav-group-urgent').includes('running-biz'));
 });
 
-test('idle business rows surface scheduled reminder and Chinese fallbacks while preserving raw lifecycle summary in overview', async () => {
-  const orchid = { id: 'proj-orchid', name: 'Orchid' };
-  const dueAt = new Date(2026, 5, 1, 14, 30, 0).getTime();
-
-  const wReminder = makeTaskCard({
-    id: 'w-reminder',
-    projectId: orchid.id,
-    role: 'worker',
-    title: 'CI watch worker',
-    status: 'idle',
-    updatedAt: 260,
-    nextReminder: { dueAt, text: '复查 PR 门禁结果' },
-  });
-  const wIdleSummary = makeTaskCard({
-    id: 'w-idle-summary',
-    projectId: orchid.id,
-    role: 'worker',
-    title: 'Release prep worker',
-    status: 'idle',
-    updatedAt: 250,
-    workSummary: {
-      kind: 'event',
-      event: {
-        key: 'ev-1',
-        seq: 1,
-        taskId: 'w-idle-summary',
-        threadId: 'thr-w-idle-summary',
-        turnId: null,
-        itemId: null,
-        kind: 'agent_message',
-        type: 'NARRATIVE',
-        label: 'Agent',
-        text: '等待上游依赖发布后继续',
-        createdAt: 250,
-      },
-    },
-  });
-  const wIdleBlank = makeTaskCard({
-    id: 'w-idle-blank',
-    projectId: orchid.id,
-    role: 'worker',
-    title: 'Standby worker',
-    status: 'idle',
-    updatedAt: 240,
-  });
-
-  const reminderBiz = makeBusiness(
-    'reminder-biz',
-    'Scheduled reminder task',
-    orchid,
-    [wReminder],
-    { kind: 'active', summary: 'Registered by coordinator', at: 260, authorTaskId: 'coord-proj-orchid' },
-  );
-  const idleSummaryBiz = makeBusiness(
-    'idle-summary-biz',
-    'Idle summary task',
-    orchid,
-    [wIdleSummary],
-    { kind: 'active', summary: 'Registered by coordinator', at: 250, authorTaskId: 'coord-proj-orchid' },
-  );
-  const idleBlankBiz = makeBusiness(
-    'idle-blank-biz',
-    'Idle standby task',
-    orchid,
-    [wIdleBlank],
-    { kind: 'active', summary: 'Registered by coordinator', at: 240, authorTaskId: 'coord-proj-orchid' },
-  );
-  const rollupReminderOnlyBiz = makeBusiness(
-    'rollup-reminder-biz',
-    'Rollup reminder task',
-    orchid,
-    [],
-    { kind: 'active', summary: 'Registered by coordinator', at: 230, authorTaskId: 'coord-proj-orchid' },
-  );
-  rollupReminderOnlyBiz.rollup = {
-    status: 'idle',
-    subLabel: '定时唤醒 09:45',
-    rank: 2,
-    counts: { attention: 0, failed: 0, running: 0, idle: 1, completed: 0 },
-    note: '',
-  };
-
-  const page = await browser({
-    extraTasks: [wReminder, wIdleSummary, wIdleBlank],
-    extraBusinessTasks: [reminderBiz, idleSummaryBiz, idleBlankBiz, rollupReminderOnlyBiz],
-  });
-
-  const idleRowText = (bizId: string) => {
-    const row = page.laneById('lane-idle')!.descendants().find(el => el.dataset.selectBusiness === bizId);
-    assert.ok(row, 'missing idle row for ' + bizId);
-    const sub = row.descendants().find(el => el.classList.contains('compact-row-sub'));
-    assert.ok(sub, 'missing summary span for ' + bizId);
-    return { row, summary: sub.textContent };
-  };
-
-  const reminderEntry = idleRowText('reminder-biz');
-  assert.equal(reminderEntry.summary, '定时唤醒 14:30 · 复查 PR 门禁结果');
-  assert.doesNotMatch(reminderEntry.summary, /Registered by coordinator/);
-
-  assert.equal(idleRowText('idle-summary-biz').summary, '等待上游依赖发布后继续');
-
-  const blankEntry = idleRowText('idle-blank-biz');
-  assert.equal(blankEntry.summary, '运行等待');
-  assert.doesNotMatch(blankEntry.summary, /Registered by coordinator/);
-
-  assert.equal(idleRowText('rollup-reminder-biz').summary, '定时唤醒 09:45');
-
-  reminderEntry.row.click();
-  assert.match(page.element('business-overview').innerText, /Registered by coordinator/);
-});
-
-test('dashboard renders remote node execution identity as backend@node and filters by node name or route', async () => {
+test('command palette searches across titles, IDs, and remote backend@node execution identities and inspector displays backend@node', async () => {
   const orchid = { id: 'proj-orchid', name: 'Orchid' };
   const wRemote = makeTaskCard({
     id: 'w-remote-neo',
@@ -622,18 +481,6 @@ test('dashboard renders remote node execution identity as backend@node and filte
     execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high' },
     updatedAt: 490,
   });
-  const wLocalOnly = makeTaskCard({
-    id: 'w-local-only',
-    projectId: 'proj-orchid',
-    role: 'worker',
-    title: 'Pure local task',
-    status: 'running',
-    executionStatus: 'running',
-    threadBackend: 'agy',
-    threadNode: 'local',
-    execution: { backend: 'agy', node: 'local', model: 'claude-opus-5-5', reasoningEffort: 'high' },
-    updatedAt: 480,
-  });
   const mixedBiz = makeBusiness(
     'mixed-node-biz',
     'Cross-node business task',
@@ -641,42 +488,27 @@ test('dashboard renders remote node execution identity as backend@node and filte
     [wRemote, wLocal],
     { kind: 'active', summary: 'Coordinating local and remote workers', at: 500, authorTaskId: 'coord-proj-orchid' },
   );
-  const localOnlyBiz = makeBusiness(
-    'local-only-biz',
-    'Local-only business task',
-    orchid,
-    [wLocalOnly],
-    { kind: 'active', summary: 'Running locally only', at: 480, authorTaskId: 'coord-proj-orchid' },
-  );
 
   const page = await browser({
-    extraTasks: [wRemote, wLocal, wLocalOnly],
-    extraBusinessTasks: [mixedBiz, localOnlyBiz],
+    extraTasks: [wRemote, wLocal],
+    extraBusinessTasks: [mixedBiz],
   });
 
-  const bizRow = page.laneById('lane-running')!.descendants().find(el => el.dataset.selectBusiness === 'mixed-node-biz');
-  assert.ok(bizRow);
-  bizRow.click();
-
-  const overviewText = page.element('business-overview').innerText;
-  assert.match(overviewText, /agy@neo · gemini-4-neon \(high\)/);
-  assert.match(overviewText, /(?:^|\n)agy · gemini-4-neon \(high\)/);
-
-  const remoteCard = page.element('business-overview').descendants().find(el => el.dataset.selectActor === 'w-remote-neo');
-  assert.ok(remoteCard);
-  remoteCard.click();
-  await Promise.resolve();
-  assert.equal(page.element('task-identity').textContent, 'agy@neo · gemini-4-neon (high)');
-  assert.match(page.element('meta-view').innerText, /agy@neo · gemini-4-neon \(high\)/);
-
-  const search = page.element('search');
   for (const query of ['neo', 'agy@neo']) {
-    search.value = query;
-    search.dispatch('input');
-    const runningBizIds = page.laneById('lane-running')!
-      .descendants()
-      .map(el => el.dataset.selectBusiness)
-      .filter((id): id is string => Boolean(id));
-    assert.deepEqual(runningBizIds, ['mixed-node-biz'], `query "${query}" should match only remote-node business task`);
+    page.openCmdk(query);
+    const items = page.element('cmdk-list').descendants().filter(el => el.classList.contains('cmdk-item'));
+    assert.equal(items.length, 1, `query "${query}" should match only remote-node business task`);
+    assert.match(items[0]!.textContent, /Cross-node business task/);
   }
+
+  const matched = page.element('cmdk-list').descendants().find(el => el.classList.contains('cmdk-item'));
+  assert.ok(matched);
+  matched.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  runInContext('openInspector()', page.context);
+  const inspectorText = page.element('ins-body').innerText;
+  assert.match(inspectorText, /agy@neo · gemini-4-neon \(high\)/);
+  assert.match(inspectorText, /agy · gemini-4-neon \(high\)/);
 });

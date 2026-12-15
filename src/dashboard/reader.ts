@@ -1,16 +1,22 @@
 import { LiveExecution, type ExecutionObservation } from './live-execution.js';
 import {
+  buildDeliveryAudit,
+  classifyInboxDelivery,
+  classifyOutboxDelivery,
   deriveActorOperational,
   deriveBusinessRollup,
   type ActorOperationalView,
   type BusinessRollupView,
+  type DeliveryAuditSummary,
+  type InboxDisposition,
   type InterruptCardSummary,
   type NextReminderSummary,
+  type OutboxDisposition,
 } from './view-model.js';
-import { presentTaskSource, type BusinessTask, type ProjectState, type Task, type TaskCompletionLedger } from '../domain.js';
+import { presentTaskSource, type BusinessTask, type PendingRequest, type ProjectState, type Task, type TaskCompletionLedger } from '../domain.js';
 import { normalizeExecutionNode } from '../execution.js';
 import type { VisibleExecution } from '../execution-events.js';
-import type { ControlPlaneStore, DiagnosticEntry, Inbox, Outbox } from '../storage/index.js';
+import type { ActorDeliveryAlertCounts, ControlPlaneStore, DiagnosticEntry, Inbox, Outbox } from '../storage/index.js';
 
 export const visibleTextLimit = 32_768;
 
@@ -54,6 +60,75 @@ export type DashboardWorkSummary =
   | { kind: 'waiting'; text: string; createdAt: null }
   | { kind: 'no-record' };
 
+export interface PendingRequestSummary {
+  id: string;
+  kind: PendingRequest['kind'];
+  prompt: string;
+  threadId: string;
+  turnId: string;
+  connectionEpoch: string;
+  isBlocking: boolean;
+}
+
+export type DashboardMessageKind = 'user_input' | 'agent_message' | 'source_event' | 'group_output';
+export type DashboardMessageChannel = 'dashboard' | 'feishu' | 'agent' | 'source';
+
+export interface DashboardMessageItem {
+  id: string;
+  seq: number;
+  direction: 'in' | 'out';
+  kind: DashboardMessageKind;
+  channel: DashboardMessageChannel;
+  disposition: InboxDisposition | OutboxDisposition;
+  fromActorId: string | null;
+  fromActorTitle: string | null;
+  toActorId: string | null;
+  toActorTitle: string | null;
+  status: string;
+  error: string | null;
+  createdAt: number;
+  text: string;
+}
+
+export type BusinessTimelineKind = 'lifecycle' | 'agent_message' | 'user_input' | 'execution' | 'gate';
+
+export interface BusinessTimelineEntry {
+  id: string;
+  kind: BusinessTimelineKind;
+  actorId: string;
+  actorTitle: string;
+  actorRole: 'coordinator' | 'worker' | null;
+  type: DashboardEventType;
+  eventKind: string;
+  label: string;
+  text: string;
+  turnId: string | null;
+  createdAt: number | null;
+  seq: number;
+  meta?: {
+    fromActorId?: string | null;
+    fromActorTitle?: string | null;
+    toActorId?: string | null;
+    toActorTitle?: string | null;
+    status?: string;
+    disposition?: string;
+    requestId?: string;
+    requestKind?: string;
+    connectionEpoch?: string;
+    threadId?: string | null;
+    channel?: DashboardMessageChannel;
+  };
+}
+
+export interface DashboardBusinessTaskDetail {
+  businessTask: BusinessTaskCard;
+  coordinator: ProjectTaskCard | null;
+  workers: ProjectTaskCard[];
+  cursor: string;
+  deliveryAudit: DeliveryAuditSummary;
+  timeline: BusinessTimelineEntry[];
+}
+
 export interface ProjectTaskCard {
   id: string;
   projectId: string | null;
@@ -78,6 +153,10 @@ export interface ProjectTaskCard {
   latestActivity: DashboardExecutionEvent | null;
   waitingReason: string | null;
   requests: { kind: string; prompt: string }[];
+  pendingRequests: PendingRequestSummary[];
+  uncertainBarrierCount: number;
+  failedInputCount: number;
+  filteredOutboxCount: number;
   recovery: Task['recovery'];
   createdAt: number;
   updatedAt: number;
@@ -165,12 +244,16 @@ export interface DashboardTaskDetail {
   projectId: string | null;
   inputs: Inbox[];
   outputs: Outbox[];
+  messages: DashboardMessageItem[];
+  deliveryAudit: DeliveryAuditSummary;
   cursor: string;
   history: ExecutionObservation['history'];
   events: DashboardExecutionEvent[];
   timeline: DashboardTimelineEntry[];
   diagnostics: DiagnosticEntry[];
 }
+
+const BUSINESS_TIMELINE_LIMIT = 400;
 
 function eventType(event: Pick<VisibleExecution, 'kind' | 'label' | 'text'>): DashboardEventType {
   if (event.kind === 'agent_delta' || event.kind === 'agent_start') return 'NARRATIVE';
@@ -181,7 +264,7 @@ function eventType(event: Pick<VisibleExecution, 'kind' | 'label' | 'text'>): Da
   return 'PHASE';
 }
 
-function dashboardEvent(event: VisibleExecution): DashboardExecutionEvent | null {
+export function dashboardEvent(event: VisibleExecution): DashboardExecutionEvent | null {
   if (event.kind === 'tool_output') return null;
   let text = event.text;
   if (event.kind === 'tool_start' || event.kind === 'tool_end') {
@@ -200,6 +283,9 @@ interface DashboardContext {
   states: Map<string, ProjectState>;
   ownership: Map<string, DashboardOwnership>;
   coordinatorChatIds: Map<string, string | null>;
+  deliveryAlerts: Map<string, ActorDeliveryAlertCounts>;
+  filteredOutboxCounts: Map<string, number>;
+  taskTitles: Map<string, string>;
 }
 
 export class ProjectDashboardReader {
@@ -223,7 +309,171 @@ export class ProjectDashboardReader {
       const coordinator = byId.get(state.coordinatorTaskId) ?? this.store.actors.findTask(state.coordinatorTaskId);
       coordinatorChatIds.set(projectId, coordinator?.chatId ?? null);
     }
-    return { tasks, states, ownership, coordinatorChatIds };
+    const deliveryAlerts = this.store.mailbox.actorDeliveryAlertCounts();
+    const filteredOutboxCounts = this.store.outbox.filteredNoGroupCountsByActor();
+    const taskTitles = new Map<string, string>();
+    for (const task of tasks) {
+      taskTitles.set(task.id, presentTaskSource(task.source, 200).title);
+    }
+    return { tasks, states, ownership, coordinatorChatIds, deliveryAlerts, filteredOutboxCounts, taskTitles };
+  }
+
+  private actorTitle(context: DashboardContext, actorId: string | null): string | null {
+    if (!actorId) return null;
+    const cached = context.taskTitles.get(actorId);
+    if (cached !== undefined) return cached;
+    const found = this.store.actors.findTask(actorId);
+    if (!found) return actorId;
+    const title = presentTaskSource(found.source, 200).title;
+    context.taskTitles.set(actorId, title);
+    return title;
+  }
+
+  private buildTaskMessages(
+    taskId: string,
+    inputs: readonly Inbox[],
+    sent: readonly Inbox[],
+    outputs: readonly Outbox[],
+    context: DashboardContext,
+  ): DashboardMessageItem[] {
+    const messages: DashboardMessageItem[] = [];
+    const seenMailboxIds = new Set<string>();
+    const selfTitle = this.actorTitle(context, taskId);
+
+    for (const input of inputs) {
+      seenMailboxIds.add(input.id);
+      const disposition = classifyInboxDelivery(input);
+      let kind: DashboardMessageKind;
+      let channel: DashboardMessageChannel;
+      let fromActorId: string | null = null;
+      let toActorId: string | null = taskId;
+
+      if (input.provenance.kind === 'user') {
+        kind = 'user_input';
+        channel = input.id.startsWith('dashboard:') ? 'dashboard' : 'feishu';
+      } else if (input.provenance.kind === 'agent_message') {
+        kind = 'agent_message';
+        channel = 'agent';
+        fromActorId = input.provenance.fromTaskId;
+        toActorId = input.provenance.toTaskId;
+      } else if (input.provenance.kind === 'agent') {
+        kind = 'source_event';
+        channel = 'source';
+        fromActorId = input.provenance.taskId;
+      } else {
+        kind = 'source_event';
+        channel = 'source';
+      }
+
+      messages.push({
+        id: input.id,
+        seq: input.seq,
+        direction: 'in',
+        kind,
+        channel,
+        disposition,
+        fromActorId,
+        fromActorTitle: this.actorTitle(context, fromActorId),
+        toActorId,
+        toActorTitle: toActorId === taskId ? selfTitle : this.actorTitle(context, toActorId),
+        status: input.status,
+        error: input.error ? boundedDashboardText(input.error) : null,
+        createdAt: input.message.createdAt,
+        text: boundedDashboardText(input.message.text),
+      });
+    }
+
+    for (const item of sent) {
+      if (seenMailboxIds.has(item.id)) continue;
+      seenMailboxIds.add(item.id);
+      const isAgentMessage = item.provenance.kind === 'agent_message';
+      messages.push({
+        id: item.id,
+        seq: item.seq,
+        direction: 'out',
+        kind: isAgentMessage ? 'agent_message' : 'source_event',
+        channel: isAgentMessage ? 'agent' : 'source',
+        disposition: classifyInboxDelivery(item),
+        fromActorId: taskId,
+        fromActorTitle: selfTitle,
+        toActorId: item.task_id,
+        toActorTitle: this.actorTitle(context, item.task_id),
+        status: item.status,
+        error: item.error ? boundedDashboardText(item.error) : null,
+        createdAt: item.message.createdAt,
+        text: boundedDashboardText(item.message.text),
+      });
+    }
+
+    for (const output of outputs) {
+      if (output.kind !== 'explicit_group' && output.kind !== 'system_notice' && output.kind !== 'approval_card') {
+        continue;
+      }
+      const disposition = classifyOutboxDelivery(output);
+      if (disposition === 'filtered_no_group') continue;
+      messages.push({
+        id: output.id,
+        seq: output.seq,
+        direction: 'out',
+        kind: 'group_output',
+        channel: 'feishu',
+        disposition,
+        fromActorId: taskId,
+        fromActorTitle: selfTitle,
+        toActorId: null,
+        toActorTitle: null,
+        status: output.status,
+        error: output.error ? boundedDashboardText(output.error) : null,
+        createdAt: output.created_at,
+        text: boundedDashboardText(output.text),
+      });
+    }
+
+    messages.sort((a, b) => a.createdAt - b.createdAt || a.seq - b.seq || a.id.localeCompare(b.id));
+    return messages;
+  }
+
+  private buildBusinessTaskCard(
+    business: BusinessTask,
+    project: Pick<ProjectDashboard, 'id' | 'name' | 'directory' | 'coordinatorTaskId'>,
+    byTask: Map<string, ProjectTaskCard>,
+  ): BusinessTaskCard {
+    const workers = business.workerTaskIds.map(id => {
+      const task = byTask.get(id);
+      if (!task || task.projectId !== project.id || task.role !== 'worker') {
+        throw new Error('Inconsistent business task Worker assignment');
+      }
+      return businessWorker(task);
+    });
+    const counts: BusinessTaskCard['counts'] = {
+      taskStatus: { pending: 0, running: 0, idle: 0, paused: 0, failed: 0 },
+      executionStatus: { unbound: 0, idle: 0, running: 0, completed: 0, interrupted: 0, failed: 0, unknown: 0 },
+      formalCompletion: { open: 0, delivered: 0, terminated: 0 },
+    };
+    for (const worker of workers) {
+      counts.taskStatus[worker.status]++;
+      counts.executionStatus[worker.executionStatus]++;
+      counts.formalCompletion[worker.formalCompletion]++;
+    }
+    const rollup = deriveBusinessRollup(business.lifecycle, workers.map(worker => worker.operational));
+    const updatedAt = Math.max(business.updatedAt, ...workers.map(worker => worker.updatedAt));
+    return {
+      id: business.id,
+      projectId: project.id,
+      title: business.title,
+      source: business.source,
+      lifecycle: business.lifecycle,
+      version: business.version,
+      owner: {
+        taskId: project.coordinatorTaskId,
+        title: byTask.get(project.coordinatorTaskId)?.title ?? project.coordinatorTaskId,
+      },
+      project: { id: project.id, name: project.name, directory: project.directory },
+      workers,
+      counts,
+      rollup,
+      updatedAt,
+    };
   }
 
   private card(task: Task, context: DashboardContext, issueId: string | null = null): ProjectTaskCard {
@@ -260,6 +510,19 @@ export class ProjectDashboardReader {
       : null;
     const reason = task.reason ? boundedDashboardText(task.reason) : null;
     const requests = task.requests.map(request => ({ kind: request.kind, prompt: boundedDashboardText(request.prompt) }));
+    const pendingRequests: PendingRequestSummary[] = task.requests.map(request => ({
+      id: request.id,
+      kind: request.kind,
+      prompt: boundedDashboardText(request.prompt),
+      threadId: request.threadId,
+      turnId: request.turnId,
+      connectionEpoch: request.connectionEpoch,
+      isBlocking: request.isBlocking,
+    }));
+    const alerts = context.deliveryAlerts.get(task.id);
+    const uncertainBarrierCount = alerts?.uncertainBarrierCount ?? 0;
+    const failedInputCount = alerts?.failedInputCount ?? 0;
+    const filteredOutboxCount = context.filteredOutboxCounts.get(task.id) ?? 0;
     const sourceUrl = issue?.url ?? source.url;
     const formalCompletion = completion.lifecycle.kind === 'completed' ? completion.lifecycle.outcome : 'open';
     const operational = deriveActorOperational({
@@ -275,6 +538,7 @@ export class ProjectDashboardReader {
       sourceUrl,
       interruptCards,
       nextReminder,
+      uncertainBarrierCount,
     });
     return {
       completion: completion.lifecycle,
@@ -286,7 +550,8 @@ export class ProjectDashboardReader {
       reason, lifecycle: completion.lifecycle, workSummary,
       threadId: task.threadId, threadBackend: task.threadBackend ?? null, threadNode: task.threadNode ?? null, turnId: task.turnId, chatId: task.chatId,
       latestActivity: visibleActivity, waitingReason,
-      requests,
+      requests, pendingRequests,
+      uncertainBarrierCount, failedInputCount, filteredOutboxCount,
       recovery: task.recovery, createdAt: task.createdAt, updatedAt: task.updatedAt,
       execution, interruptCards, nextReminder, operational,
     };
@@ -304,27 +569,9 @@ export class ProjectDashboardReader {
       tasks: projected.filter(task => task.projectId === state.id).sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)),
     }));
     const byTask = new Map(projected.map(task => [task.id, task]));
-    const businessTasks = projects.flatMap(project => this.store.projects.listBusinessTasks(project.id).map((business): BusinessTaskCard => {
-      const workers = business.workerTaskIds.map(id => {
-        const task = byTask.get(id);
-        if (!task || task.projectId !== project.id || task.role !== 'worker') throw new Error('Inconsistent business task Worker assignment');
-        return businessWorker(task);
-      });
-      const counts: BusinessTaskCard['counts'] = {
-        taskStatus: { pending: 0, running: 0, idle: 0, paused: 0, failed: 0 },
-        executionStatus: { unbound: 0, idle: 0, running: 0, completed: 0, interrupted: 0, failed: 0, unknown: 0 },
-        formalCompletion: { open: 0, delivered: 0, terminated: 0 },
-      };
-      for (const worker of workers) { counts.taskStatus[worker.status]++; counts.executionStatus[worker.executionStatus]++; counts.formalCompletion[worker.formalCompletion]++; }
-      const rollup = deriveBusinessRollup(business.lifecycle, workers.map(worker => worker.operational));
-      const updatedAt = Math.max(business.updatedAt, ...workers.map(worker => worker.updatedAt));
-      return {
-        id: business.id, projectId: project.id, title: business.title, source: business.source,
-        lifecycle: business.lifecycle, version: business.version,
-        owner: { taskId: project.coordinatorTaskId, title: byTask.get(project.coordinatorTaskId)?.title ?? project.coordinatorTaskId },
-        project: { id: project.id, name: project.name, directory: project.directory }, workers, counts, rollup, updatedAt,
-      };
-    }));
+    const businessTasks = projects.flatMap(project =>
+      this.store.projects.listBusinessTasks(project.id).map(business => this.buildBusinessTaskCard(business, project, byTask)),
+    );
     const assigned = new Set(businessTasks.flatMap(task => task.workers.map(worker => worker.id)));
     return { tasks: projected, projects, businessTasks, unassociatedWorkers: projected.filter(task => task.role === 'worker' && !assigned.has(task.id)) };
   }
@@ -373,13 +620,279 @@ export class ProjectDashboardReader {
       : observation.entries;
     const context = this.context(tasks);
     const ownership = context.ownership.get(taskId);
+    const inputs = this.store.mailbox.inputs(taskId);
+    const sent = this.store.mailbox.sentByActor(taskId);
+    const outputs = this.store.outbox.outputs(taskId);
     return {
       task: this.card(task, context, ownership?.issueId ?? null),
       threadId: task.threadId, projectId: ownership?.projectId ?? null,
-      inputs: this.store.mailbox.inputs(taskId), outputs: this.store.outbox.outputs(taskId), cursor: observation.cursor, history: observation.history,
+      inputs, outputs,
+      messages: this.buildTaskMessages(taskId, inputs, sent, outputs, context),
+      deliveryAudit: buildDeliveryAudit(inputs, outputs),
+      cursor: observation.cursor, history: observation.history,
       events: entries.flatMap(event => { const visible = dashboardEvent(event); return visible ? [visible] : []; }),
       timeline: this.timeline(taskId, entries),
       diagnostics: this.store.diagnostics().filter(row => row.scope === taskId || row.scope.endsWith(':' + taskId)),
+    };
+  }
+
+  async businessTaskDetail(businessTaskId: string, tasks = this.store.actors.tasks()): Promise<DashboardBusinessTaskDetail | null> {
+    const business = this.store.projects.findBusinessTask(businessTaskId);
+    if (!business) return null;
+    const cursor = this.execution.cursor;
+    const context = this.context(tasks);
+    const projectState = context.states.get(business.projectId) ?? this.store.projects.project(business.projectId);
+    if (!projectState) return null;
+
+    const rawById = new Map(tasks.map(task => [task.id, task]));
+    const relevantIds = new Set<string>([business.coordinatorTaskId, ...business.workerTaskIds]);
+    const cardsById = new Map<string, ProjectTaskCard>();
+    for (const id of relevantIds) {
+      const task = rawById.get(id);
+      if (!task) continue;
+      const ownership = context.ownership.get(id);
+      cardsById.set(id, this.card(task, context, ownership?.issueId ?? null));
+    }
+
+    const businessTask = this.buildBusinessTaskCard(business, projectState, cardsById);
+    const coordinator = cardsById.get(business.coordinatorTaskId) ?? null;
+    const workers = business.workerTaskIds
+      .map(id => cardsById.get(id))
+      .filter((card): card is ProjectTaskCard => card !== undefined);
+
+    const roleFor = (actorId: string): 'coordinator' | 'worker' | null =>
+      context.ownership.get(actorId)?.role ?? (actorId === business.coordinatorTaskId ? 'coordinator' : null);
+
+    const timeline: BusinessTimelineEntry[] = [];
+
+    for (const change of business.history) {
+      const authorTitle = this.actorTitle(context, change.authorTaskId) ?? change.authorTaskId;
+      let label: string;
+      let text: string;
+      if (change.kind === 'created') {
+        label = '创建业务任务';
+        text = business.title;
+      } else if (change.kind === 'assigned') {
+        const workerTitle = this.actorTitle(context, change.taskId) ?? change.taskId;
+        label = '指派 Worker';
+        text = `${workerTitle} (${change.taskId})`;
+      } else {
+        label = '状态变更';
+        const stateText = change.lifecycle.kind === 'historical'
+          ? (change.lifecycle.outcome === 'delivered' ? '已交付' : '已终止')
+          : '激活';
+        text = `${stateText} · ${change.lifecycle.summary}`;
+      }
+      timeline.push({
+        id: `biz:${business.id}:v${change.version}`,
+        kind: 'lifecycle',
+        actorId: change.authorTaskId,
+        actorTitle: authorTitle,
+        actorRole: roleFor(change.authorTaskId),
+        type: 'PHASE',
+        eventKind: change.kind,
+        label,
+        text: boundedDashboardText(text),
+        turnId: null,
+        createdAt: change.at,
+        seq: change.version,
+      });
+    }
+
+    const allWorkerInputs: Inbox[] = [];
+    const allWorkerOutputs: Outbox[] = [];
+    const seenAgentMessages = new Set<string>();
+    const seenUserInputs = new Set<string>();
+
+    const pushAgentMessage = (item: Inbox) => {
+      if (item.provenance.kind !== 'agent_message' || seenAgentMessages.has(item.id)) return;
+      seenAgentMessages.add(item.id);
+      const fromActorId = item.provenance.fromTaskId;
+      const toActorId = item.provenance.toTaskId;
+      const fromActorTitle = this.actorTitle(context, fromActorId) ?? fromActorId;
+      const toActorTitle = this.actorTitle(context, toActorId) ?? toActorId;
+      timeline.push({
+        id: `msg:${item.id}`,
+        kind: 'agent_message',
+        actorId: fromActorId,
+        actorTitle: fromActorTitle,
+        actorRole: roleFor(fromActorId),
+        type: 'INPUT',
+        eventKind: 'agent_message',
+        label: '协作消息',
+        text: boundedDashboardText(item.message.text),
+        turnId: null,
+        createdAt: item.message.createdAt,
+        seq: item.seq,
+        meta: {
+          fromActorId,
+          fromActorTitle,
+          toActorId,
+          toActorTitle,
+          status: item.status,
+          disposition: classifyInboxDelivery(item),
+          channel: 'agent',
+        },
+      });
+    };
+
+    const pushUserInput = (item: Inbox) => {
+      if (item.provenance.kind !== 'user' || seenUserInputs.has(item.id)) return;
+      seenUserInputs.add(item.id);
+      const channel: DashboardMessageChannel = item.id.startsWith('dashboard:') ? 'dashboard' : 'feishu';
+      const actorTitle = this.actorTitle(context, item.task_id) ?? item.task_id;
+      timeline.push({
+        id: `input:${item.id}`,
+        kind: 'user_input',
+        actorId: item.task_id,
+        actorTitle,
+        actorRole: roleFor(item.task_id),
+        type: 'INPUT',
+        eventKind: 'user',
+        label: channel === 'dashboard' ? '工作台输入' : '用户输入',
+        text: boundedDashboardText(item.message.text),
+        turnId: null,
+        createdAt: item.message.createdAt,
+        seq: item.seq,
+        meta: {
+          channel,
+          status: item.status,
+          disposition: classifyInboxDelivery(item),
+        },
+      });
+    };
+
+    const coordinatorInputs = this.store.mailbox.inputs(business.coordinatorTaskId);
+    const manualSourceMessageId = business.source.kind === 'manual' ? business.source.messageId : null;
+    const receivedGoalInputId = business.source.kind === 'received-goal' ? business.source.inputId : null;
+    for (const item of coordinatorInputs) {
+      if (item.provenance.kind !== 'user') continue;
+      if (
+        (manualSourceMessageId !== null && item.id === manualSourceMessageId)
+        || (receivedGoalInputId !== null && item.id === receivedGoalInputId)
+        || item.message.text.includes(business.id)
+      ) {
+        pushUserInput(item);
+      }
+    }
+
+    for (const workerId of business.workerTaskIds) {
+      const workerTask = rawById.get(workerId);
+      if (!workerTask) continue;
+      const workerTitle = this.actorTitle(context, workerId) ?? workerId;
+      const inputs = this.store.mailbox.inputs(workerId);
+      const sent = this.store.mailbox.sentByActor(workerId);
+      const outputs = this.store.outbox.outputs(workerId);
+      allWorkerInputs.push(...inputs);
+      allWorkerOutputs.push(...outputs);
+
+      for (const item of inputs) {
+        if (item.provenance.kind === 'agent_message') pushAgentMessage(item);
+        else if (item.provenance.kind === 'user') pushUserInput(item);
+        if (classifyInboxDelivery(item) === 'uncertain_barrier') {
+          timeline.push({
+            id: `gate:barrier:${workerId}:${item.id}`,
+            kind: 'gate',
+            actorId: workerId,
+            actorTitle: workerTitle,
+            actorRole: 'worker',
+            type: 'BLOCKER',
+            eventKind: 'uncertain_barrier',
+            label: '未确认投递屏障',
+            text: boundedDashboardText(item.error ? `${item.error} · ${item.message.text}` : item.message.text),
+            turnId: workerTask.turnId,
+            createdAt: item.message.createdAt,
+            seq: item.seq,
+            meta: {
+              status: item.status,
+              disposition: 'uncertain_barrier',
+            },
+          });
+        }
+      }
+
+      for (const item of sent) {
+        if (item.provenance.kind === 'agent_message') pushAgentMessage(item);
+      }
+
+      const isActiveWorker = workerTask.status === 'running' || workerTask.executionStatus === 'running';
+      let visibleEntries: VisibleExecution[];
+      if (isActiveWorker && workerTask.threadId) {
+        const obs = await this.execution.read(workerId, workerTask.threadId, {
+          backend: workerTask.threadBackend ?? undefined,
+          node: workerTask.threadNode ?? undefined,
+          store: this.store,
+          includeArchived: true,
+        });
+        visibleEntries = obs.entries;
+      } else {
+        const persisted = this.store.actors.readExecutionEvents(workerId)
+          .map(event => event.kind === 'agent_start' ? { ...event, kind: 'agent_delta' as const } : event);
+        const merged = new Map<string, VisibleExecution>(
+          persisted.map(event => [`${event.threadId}:${event.key}`, event]),
+        );
+        for (const live of this.execution.current(workerId)) {
+          merged.set(`${live.threadId}:${live.key}`, live);
+        }
+        visibleEntries = [...merged.values()];
+      }
+
+      for (const raw of visibleEntries) {
+        const event = dashboardEvent(raw);
+        if (!event) continue;
+        timeline.push({
+          id: `exec:${workerId}:${event.threadId}:${event.key}`,
+          kind: 'execution',
+          actorId: workerId,
+          actorTitle: workerTitle,
+          actorRole: 'worker',
+          type: event.type,
+          eventKind: event.kind,
+          label: event.label,
+          text: event.text,
+          turnId: event.turnId,
+          createdAt: event.createdAt,
+          seq: event.seq,
+          meta: { threadId: event.threadId },
+        });
+      }
+
+      workerTask.requests.forEach((request, index) => {
+        timeline.push({
+          id: `gate:req:${workerId}:${request.id}`,
+          kind: 'gate',
+          actorId: workerId,
+          actorTitle: workerTitle,
+          actorRole: 'worker',
+          type: request.kind === 'question' ? 'WAITING' : 'BLOCKER',
+          eventKind: request.kind,
+          label: request.kind === 'question' ? '等待回答' : '等待审批',
+          text: boundedDashboardText(request.prompt),
+          turnId: request.turnId || workerTask.turnId,
+          createdAt: workerTask.updatedAt,
+          seq: index + 1,
+          meta: {
+            requestId: request.id,
+            requestKind: request.kind,
+            connectionEpoch: request.connectionEpoch,
+            threadId: request.threadId,
+          },
+        });
+      });
+    }
+
+    timeline.sort((a, b) => (a.createdAt ?? Infinity) - (b.createdAt ?? Infinity) || a.seq - b.seq || a.id.localeCompare(b.id));
+    const boundedTimeline = timeline.length > BUSINESS_TIMELINE_LIMIT
+      ? timeline.slice(-BUSINESS_TIMELINE_LIMIT)
+      : timeline;
+
+    return {
+      businessTask,
+      coordinator,
+      workers,
+      cursor,
+      deliveryAudit: buildDeliveryAudit(allWorkerInputs, allWorkerOutputs),
+      timeline: boundedTimeline,
     };
   }
 }

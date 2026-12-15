@@ -5,6 +5,7 @@ import type { ExecutionPort, FeishuPort, GitHubPort, RemoteFilesPort, TurnIdenti
 import { ExecutionRouter } from '../adapters/execution-router.js';
 import { ControlPlaneStore } from '../storage/index.js';
 import type { ProjectAction, ProjectToolCall } from '../tools.js';
+import type { WorkbenchCommands } from '../dashboard/commands.js';
 import { LiveExecution } from '../dashboard/live-execution.js';
 import { FeishuIngress } from '../ingress/feishu-ingress.js';
 import { GitHubIngress } from '../ingress/github-ingress.js';
@@ -17,6 +18,7 @@ import { OutboxDispatcher } from './outbox-dispatcher.js';
 import { ProjectCommandService } from './project-commands.js';
 import { PromptAssembler } from './prompt-assembler.js';
 import { ActorReconciler, type ControlAction } from './reconciler.js';
+import { WorkbenchCommandService } from './workbench-commands.js';
 
 export interface ControlPlanePorts {
   github: GitHubPort;
@@ -34,6 +36,7 @@ export class ControlPlaneRuntime {
   readonly executionRouter: ExecutionRouter;
   readonly execution: LiveExecution;
   readonly projects: ProjectCommandService;
+  readonly workbench: WorkbenchCommands;
   readonly lanes = new KeyedLaneQueue();
   private readonly groups: GroupManager;
   private readonly prompts: PromptAssembler;
@@ -93,7 +96,7 @@ export class ControlPlaneRuntime {
       }),
     };
 
-    this.execution = new LiveExecution(this.executionRouter, 4096, this.store);
+    this.execution = new LiveExecution(this.executionRouter, 8192, this.store);
     this.groups = new GroupManager(
       this.store,
       ports.feishu,
@@ -118,6 +121,18 @@ export class ControlPlaneRuntime {
     this.reconciler = new ActorReconciler(
       config, this.store, ports.feishu, this.executionRouter, this.projects,
       this.groups, this.prompts, this.outbox, this.interrupts, this.mailbox, this.lanes, lifecycle, reportProblem,
+    );
+    this.workbench = new WorkbenchCommandService(
+      config,
+      this.store,
+      this.executionRouter,
+      this.interrupts,
+      this.reconciler,
+      this.lanes,
+      lifecycle,
+      wakeup,
+      (taskId, call) => this.projectCall(taskId, call),
+      reportProblem,
     );
     this.githubIngress = new GitHubIngress(config, this.store, ports.github, this.projects, reportProblem);
     this.feishuIngress = new FeishuIngress(

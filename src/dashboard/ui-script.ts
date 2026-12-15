@@ -3,75 +3,112 @@ export const dashboardScript = String.raw`
 
 const $ = id => document.getElementById(id);
 
+const THEME_STORAGE_KEY = 'agent-loop-workbench-theme';
+const MAX_STREAM_EVENTS = 500;
+const RETRY_BASE_MS = 1000;
+const RETRY_MAX_MS = 8000;
+
 const OP_STATUS = {
   attention: { key: 'attention', rank: 5, label: '需人工介入', shortLabel: '人工介入' },
   failed:    { key: 'failed',    rank: 4, label: '执行失败',   shortLabel: '执行失败' },
-  running:   { key: 'running',   rank: 3, label: '执行中',     shortLabel: '执行中' },
-  idle:      { key: 'idle',      rank: 2, label: '空闲待命',   shortLabel: '空闲待命' },
-  completed: { key: 'completed', rank: 1, label: '已交付/终止', shortLabel: '已归档' },
+  running:   { key: 'running',   rank: 3, label: '推进中',     shortLabel: '推进中' },
+  idle:      { key: 'idle',      rank: 2, label: '待命',       shortLabel: '待命' },
+  completed: { key: 'completed', rank: 1, label: '已归档',     shortLabel: '已归档' },
 };
 
-const RAW_TASK_LABELS = { pending: 'pending · 待启动', running: 'running · 执行中', idle: 'idle · 等待输入', paused: 'paused · 已暂停', failed: 'failed · 执行失败' };
-const RAW_EXEC_LABELS = { unbound: 'unbound · 未启动', idle: 'idle · 空闲', running: 'running · 执行中', completed: 'completed · 本轮结束', interrupted: 'interrupted · 已中断', failed: 'failed · 执行失败', unknown: 'unknown · 未知' };
-const RAW_COMP_LABELS = { open: 'open · 未正式结束', delivered: 'delivered · 已正式交付', terminated: 'terminated · 已明确终止' };
+const RAW_TASK_LABELS = {
+  pending: 'pending · 待启动',
+  running: 'running · 执行中',
+  idle: 'idle · 等待输入',
+  paused: 'paused · 已暂停',
+  failed: 'failed · 执行失败',
+};
+
+const RAW_EXEC_LABELS = {
+  unbound: 'unbound · 未启动',
+  idle: 'idle · 空闲',
+  running: 'running · 执行中',
+  completed: 'completed · 本轮结束',
+  interrupted: 'interrupted · 已中断',
+  failed: 'failed · 执行失败',
+  unknown: 'unknown · 未知',
+};
+
+const RAW_COMP_LABELS = {
+  open: 'open · 未正式结束',
+  delivered: 'delivered · 已正式交付',
+  terminated: 'terminated · 已明确终止',
+};
+
+const DISPOSITION_LABELS = {
+  delivered: '已投递',
+  sent: '已发送',
+  pending: '排队中',
+  sending: '发送中',
+  delivering: '投递中',
+  held: '待恢复',
+  uncertain_barrier: '未确认屏障',
+  uncertain: '未确认异常',
+  failed: '投递失败',
+  released_barrier: '已释放屏障',
+  filtered_no_group: '无群静默过滤',
+  retired_binding: '旧群/过期绑定',
+  dropped_other: '投递异常丢弃',
+};
 
 let snapshot = null;
 let snapshotStale = false;
 let snapshotReceivedAt = 0;
 let polling = false;
 
-let statusFilter = 'all';
+let theme = 'dark';
+let sidebarHidden = false;
 let projectFilter = '';
-let searchQuery = '';
-let includeArchived = false;
-let archiveDisclosureOpen = null;
+let archivedOpen = false;
+let expandAllTools = false;
 
-let selectedEntity = null;
-let drawerTab = 'live';
-let streamFilter = 'all';
-let drawerWidth = 580;
+let activeView = null;
+let hasInitializedView = false;
+let selectedScope = 'all';
 
-let selectedId = null;
+let activeRequestToken = 0;
 let stream = null;
-let lastSeq = '';
-let entries = [];
-let detail = null;
-let selectionGeneration = 0;
-let detailRetryAt = 0;
-let detailRetryDelay = 1000;
+let streamState = 'idle';
+let activeCursor = '';
+let actorDetail = null;
+let actorEvents = [];
+let businessDetail = null;
+let businessTimeline = [];
 let detailLoading = false;
 let needsDetail = false;
+let detailRetryAt = 0;
+let detailRetryDelay = RETRY_BASE_MS;
+let noticeMessage = '';
+let noticeRight = '';
 
 let followingBottom = true;
-let unreadLiveCount = 0;
+let unreadCount = 0;
 let programmaticScroll = false;
-const DETAIL_UNRENDERED = {};
-let entriesRevision = 0;
-let primaryRenderKey = null;
-let timelineRenderKey = null;
-let drawerHeaderKey = null;
-let drawerGuidanceKey = null;
-let drawerMemberKey = null;
-let drawerTabsKey = null;
-let streamFilterKey = null;
-let businessOverviewKey = null;
-let metaViewKey = null;
-let detailRenderRef = DETAIL_UNRENDERED;
+let interruptCurrentTurn = false;
+let composerSending = false;
+let inspectorOpen = false;
+let cmdkOpen = false;
+let cmdkQuery = '';
+let cmdkIndex = 0;
+
+let streamRevision = 0;
+let resolvedGatesRevision = 0;
+let sidebarRenderKey = null;
+let topbarRenderKey = null;
+let scopeRenderKey = null;
+let streamRenderKey = null;
+let activeSnapshotSig = null;
 let toastTimer = null;
 
-function resetDrawerRenderKeys() {
-  drawerHeaderKey = null;
-  drawerGuidanceKey = null;
-  drawerMemberKey = null;
-  drawerTabsKey = null;
-  streamFilterKey = null;
-  businessOverviewKey = null;
-  metaViewKey = null;
-  timelineRenderKey = null;
-  detailRenderRef = DETAIL_UNRENDERED;
-}
-
-const disclosureState = new Map();
+const openToolKeys = new Set();
+const closedToolKeys = new Set();
+const inFlightActions = new Set();
+const localResolvedGates = new Map();
 
 function setClass(el, name, enabled) {
   if (!el) return;
@@ -96,13 +133,6 @@ function pad2(n) {
   return n < 10 ? '0' + n : String(n);
 }
 
-function formatExactTime(value) {
-  if (value === null || value === undefined) return '时间未知';
-  const d = new Date(value);
-  if (Number.isNaN(d.getTime())) return '时间未知';
-  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
-}
-
 function formatClock(value) {
   if (value === null || value === undefined) return '--:--:--';
   const d = new Date(value);
@@ -115,6 +145,13 @@ function formatClockHM(value) {
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return '';
   return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+}
+
+function formatExactTime(value) {
+  if (value === null || value === undefined) return '时间未知';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '时间未知';
+  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + formatClock(value);
 }
 
 function formatDurationMs(ms) {
@@ -133,16 +170,25 @@ function relativeTime(value) {
   const baseNow = snapshot ? snapshot.now + Math.max(0, Date.now() - snapshotReceivedAt) : Date.now();
   const diffSec = Math.max(0, Math.floor((baseNow - value) / 1000));
   if (diffSec < 10) return '刚刚';
-  if (diffSec < 60) return diffSec + '秒前';
+  if (diffSec < 60) return diffSec + 's';
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return diffMin + '分钟前';
+  if (diffMin < 60) return diffMin + 'm';
   const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return diffHr + '小时前';
-  return Math.floor(diffHr / 24) + '天前';
+  if (diffHr < 24) return diffHr + 'h';
+  return Math.floor(diffHr / 24) + 'd';
 }
 
 function safeHttpUrl(url) {
   return typeof url === 'string' && /^https?:\/\//.test(url) ? url : null;
+}
+
+function makeIdempotencyKey(prefix) {
+  try {
+    if (typeof crypto !== 'undefined' && crypto && typeof crypto.randomUUID === 'function') {
+      return prefix + '-' + crypto.randomUUID();
+    }
+  } catch {}
+  return prefix + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
 }
 
 function showToast(message) {
@@ -150,20 +196,79 @@ function showToast(message) {
   if (!el) return;
   el.textContent = message;
   setClass(el, 'show', true);
-  if (toastTimer && typeof window.clearTimeout === 'function') window.clearTimeout(toastTimer);
-  if (typeof window.setTimeout === 'function') {
-    toastTimer = window.setTimeout(() => setClass(el, 'show', false), 2000);
+  if (toastTimer && typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+    window.clearTimeout(toastTimer);
+  }
+  if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+    toastTimer = window.setTimeout(() => setClass(el, 'show', false), 2600);
   }
 }
 
-function copyText(text, successMessage) {
-  const done = () => showToast(successMessage || '已复制到剪贴板');
-  const nav = typeof navigator !== 'undefined' ? navigator : null;
-  if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
-    nav.clipboard.writeText(String(text)).then(done).catch(() => showToast('复制失败'));
-  } else {
-    done();
+const BACKTICK = String.fromCharCode(96);
+
+function appendFormattedText(container, text) {
+  const raw = String(text ?? '');
+  if (raw.indexOf(BACKTICK) === -1) {
+    container.textContent = raw;
+    return;
   }
+  const parts = raw.split(BACKTICK);
+  const hasClosing = parts.length >= 3;
+  if (!hasClosing) {
+    container.textContent = raw;
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  const lastIndex = parts.length - 1;
+  const trailingOdd = parts.length % 2 === 0;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (i % 2 === 1 && !(trailingOdd && i === lastIndex)) {
+      if (part.length > 0) {
+        frag.append(node('code', '', part));
+      } else {
+        const emptyTicks = BACKTICK + BACKTICK;
+        if (typeof document.createTextNode === 'function') frag.append(document.createTextNode(emptyTicks));
+        else frag.append(node('span', '', emptyTicks));
+      }
+    } else {
+      const literal = trailingOdd && i === lastIndex ? BACKTICK + part : part;
+      if (literal.length > 0) {
+        if (typeof document.createTextNode === 'function') frag.append(document.createTextNode(literal));
+        else frag.append(node('span', '', literal));
+      }
+    }
+  }
+  container.replaceChildren(frag);
+}
+
+function applyTheme(next) {
+  theme = next === 'light' ? 'light' : 'dark';
+  const root = document.documentElement;
+  if (root && typeof root.setAttribute === 'function') {
+    root.setAttribute('data-theme', theme);
+  }
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.setItem === 'function') {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    }
+  } catch {}
+}
+
+function initTheme() {
+  let saved = null;
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.getItem === 'function') {
+      saved = localStorage.getItem(THEME_STORAGE_KEY);
+    }
+  } catch {}
+  applyTheme(saved === 'light' ? 'light' : 'dark');
+}
+
+function toggleTheme() {
+  applyTheme(theme === 'dark' ? 'light' : 'dark');
+  showToast(theme === 'dark' ? '已切换为深炭终端主题' : '已切换为极简浅色主题');
+  if (cmdkOpen) renderCmdk();
 }
 
 function allTasks() {
@@ -182,9 +287,13 @@ function taskMap() {
   return map;
 }
 
+function projectsList() {
+  return snapshot?.projects || [];
+}
+
 function projectById(id) {
-  if (!snapshot || !id) return null;
-  return (snapshot.projects || []).find(project => project.id === id) || null;
+  if (!id) return null;
+  return projectsList().find(project => project.id === id) || null;
 }
 
 function projectName(id) {
@@ -196,11 +305,43 @@ function businessTasksList() {
 }
 
 function businessById(id) {
+  if (!id) return null;
   return businessTasksList().find(item => item.id === id) || null;
 }
 
 function businessForWorker(workerId) {
   return businessTasksList().find(item => (item.workers || []).some(worker => worker.id === workerId)) || null;
+}
+
+function unassociatedWorkersList() {
+  if (!snapshot) return [];
+  if (Array.isArray(snapshot.unassociatedWorkers)) return snapshot.unassociatedWorkers;
+  const assigned = new Set(businessTasksList().flatMap(biz => (biz.workers || []).map(w => w.id)));
+  return allTasks().filter(task => task.role !== 'coordinator' && !assigned.has(task.id));
+}
+
+function isInteractive() {
+  return Boolean(snapshot && snapshot.interactive === true);
+}
+
+function executionRouteLabel(execution) {
+  if (!execution) return '';
+  return execution.node && execution.node !== 'local' ? execution.backend + '@' + execution.node : execution.backend;
+}
+
+function executionIdentityText(execution) {
+  if (!execution) return '';
+  const route = executionRouteLabel(execution);
+  const effort = execution.reasoningEffort ? ' (' + execution.reasoningEffort + ')' : '';
+  return route + ' · ' + execution.model + effort;
+}
+
+function businessShortCode(biz) {
+  if (!biz) return 'task';
+  const src = biz.source;
+  if (src?.kind === 'issue') return '#' + src.number;
+  if (src?.kind === 'coordinator-goal') return src.key + ' v' + src.version;
+  return biz.id;
 }
 
 function businessSourceLabel(source) {
@@ -213,13 +354,13 @@ function businessSourceLabel(source) {
 
 function businessSourceText(source) {
   if (!source) return '';
-  if (source.kind === 'issue') return source.title;
+  if (source.kind === 'issue') return source.title || '';
   return source.text || '';
 }
 
 function fallbackActorOperational(actor) {
   if (actor && actor.operational) return actor.operational;
-  const requests = actor?.requests || [];
+  const requests = actor?.pendingRequests || actor?.requests || [];
   if (requests.length > 0) {
     const req = requests[0];
     const sub = req.kind === 'approval' ? '等待审批' : req.kind === 'permissions' ? '权限确认' : req.kind === 'question' ? '等待回答' : '待处理请求';
@@ -239,6 +380,14 @@ function fallbackActorOperational(actor) {
       guidance: { kind: 'unsupported', headline: '需人工介入 · 等待人工处理', prompt: reason, destinations: [] },
     };
   }
+  if ((actor?.uncertainBarrierCount || 0) > 0) {
+    return {
+      status: 'attention',
+      subLabel: '投递屏障阻塞',
+      rank: 5,
+      guidance: { kind: 'uncertain_barrier', headline: '需人工介入 · 投递屏障阻塞', prompt: '存在未确认投递屏障', destinations: [] },
+    };
+  }
   if (actor?.status === 'failed' || actor?.executionStatus === 'failed') {
     const attempts = actor?.recovery?.attempts || 0;
     const sub = attempts > 0 ? '已重试 ' + attempts + ' 次' : '执行异常';
@@ -246,7 +395,7 @@ function fallbackActorOperational(actor) {
       status: 'failed',
       subLabel: sub,
       rank: 4,
-      guidance: { kind: 'failed', headline: '执行失败 · ' + sub, prompt: actor?.recovery?.lastError || reason || '执行异常，已停止自动恢复', destinations: [] },
+      guidance: { kind: 'failed', headline: '执行失败 · ' + sub, prompt: actor?.recovery?.lastError || reason || '执行异常', destinations: [] },
     };
   }
   if (actor?.status === 'running' || actor?.executionStatus === 'running') {
@@ -276,1857 +425,2513 @@ function businessRollup(biz) {
   return { status: top.status, subLabel: top.subLabel, rank: top.rank, counts, note: '' };
 }
 
-function executionRouteLabel(execution) {
-  return execution.node && execution.node !== 'local' ? execution.backend + '@' + execution.node : execution.backend;
+function actorUrgentCount(actor) {
+  if (!actor) return 0;
+  const pending = (actor.pendingRequests || []).filter(r => r.kind === 'approval' || r.kind === 'permissions').length;
+  const barrier = (actor.uncertainBarrierCount || 0) > 0 ? 1 : 0;
+  const failed = !barrier && (actor.status === 'failed' || (actor.status === 'paused' && pending === 0 && Boolean((actor.reason || '').trim()))) ? 1 : 0;
+  return pending + barrier + failed;
 }
 
-function executionIdentityText(execution) {
-  return executionRouteLabel(execution) + ' · ' + execution.model + ' (' + execution.reasoningEffort + ')';
-}
-
-function conciseActorSummary(actor) {
-  if (!actor) return '无可用记录';
-  const op = fallbackActorOperational(actor);
-  if (op.guidance && op.guidance.prompt) return op.guidance.prompt;
-  if (actor.summary && actor.summary.text) return actor.summary.text;
-  const work = actor.workSummary;
-  if (work?.kind === 'event' && work.event?.text) return work.event.text;
-  if (work?.kind === 'waiting' && work.text) return work.text;
-  if (actor.latestReport?.text) return actor.latestReport.text;
-  if (actor.waitingReason) return actor.waitingReason;
-  if (actor.nextReminder?.text) return '定时唤醒：' + actor.nextReminder.text;
-  if (actor.lifecycle?.kind === 'completed' && actor.lifecycle.summary) return actor.lifecycle.summary;
-  return '暂无可见输出记录';
-}
-
-function conciseBusinessSummary(biz, rollup, workers) {
-  const ordered = [...(workers || [])].sort((a, b) => fallbackActorOperational(b).rank - fallbackActorOperational(a).rank || (b.updatedAt || 0) - (a.updatedAt || 0));
-  const lead = ordered.find(w => {
-    const s = fallbackActorOperational(w).status;
-    return s === 'attention' || s === 'failed' || s === 'running';
-  });
-  if (lead) return conciseActorSummary(lead);
-  if (rollup.note) return rollup.note;
-  const reminderWorker = ordered.find(w => w.nextReminder);
-  if (reminderWorker) {
-    const reminder = reminderWorker.nextReminder;
-    const workerSub = fallbackActorOperational(reminderWorker).subLabel || '';
-    const timeText = formatClockHM(reminder.dueAt);
-    const prefix = timeText
-      ? '定时唤醒 ' + timeText
-      : (workerSub.startsWith('定时唤醒') ? workerSub : '定时唤醒');
-    const reminderText = (reminder.text || '').trim();
-    return reminderText ? prefix + ' · ' + reminderText : prefix;
+function businessUrgentCount(biz, byId) {
+  if (!biz || biz.lifecycle?.kind === 'historical') return 0;
+  let total = 0;
+  for (const row of biz.workers || []) {
+    total += actorUrgentCount(byId.get(row.id) || row);
   }
-  if (rollup.subLabel && rollup.subLabel.startsWith('定时唤醒')) {
-    return rollup.subLabel;
-  }
-  const leadIdle = ordered.find(w => fallbackActorOperational(w).status === 'idle');
-  if (leadIdle) {
-    const idleSummary = conciseActorSummary(leadIdle);
-    if (idleSummary && idleSummary !== '暂无可见输出记录' && idleSummary !== '无可用记录') {
-      return idleSummary;
+  return total;
+}
+
+function listUrgentTargets() {
+  const byId = taskMap();
+  const targets = [];
+  for (const biz of businessTasksList()) {
+    if (projectFilter && biz.projectId !== projectFilter) continue;
+    const count = businessUrgentCount(biz, byId);
+    if (count > 0) {
+      targets.push({ kind: 'business', id: biz.id, count, label: biz.title });
     }
   }
-  const lifecycleSummary = (biz.lifecycle?.summary || '').trim();
-  if (lifecycleSummary && lifecycleSummary !== 'Registered by coordinator') {
-    return lifecycleSummary;
+  for (const worker of unassociatedWorkersList()) {
+    if (projectFilter && worker.projectId !== projectFilter) continue;
+    const count = actorUrgentCount(worker);
+    if (count > 0) {
+      targets.push({ kind: 'task', id: worker.id, count, label: worker.title });
+    }
   }
-  return rollup.subLabel || '等待协调者推进';
+  for (const project of projectsList()) {
+    if (projectFilter && project.id !== projectFilter) continue;
+    const coord = byId.get(project.coordinatorTaskId);
+    const count = actorUrgentCount(coord);
+    if (count > 0) {
+      targets.push({ kind: 'coordinator', id: project.id, taskId: project.coordinatorTaskId, count, label: project.name + ' 协调者' });
+    }
+  }
+  return targets;
 }
 
-function createStatusBadge(status, subLabel, compact) {
-  const meta = OP_STATUS[status] || OP_STATUS.idle;
-  const badge = node('span', 'status-badge ' + meta.key);
-  if (meta.key === 'completed') {
-    badge.append(node('span', 'status-icon', subLabel === '已终止' ? '—' : '✓'));
-  } else {
-    badge.append(node('span', 'dot ' + meta.key + (meta.key === 'running' ? ' pulse' : '')));
-  }
-  const primary = meta.key === 'completed' && subLabel ? subLabel : (compact ? meta.shortLabel : meta.label);
-  badge.append(node('span', '', primary));
-  if (subLabel && meta.key !== 'completed' && !compact && subLabel !== meta.label && subLabel !== meta.shortLabel) {
-    badge.append(node('span', 'status-sub', '· ' + subLabel));
-  }
-  if (snapshotStale && meta.key === 'running') {
-    badge.append(node('span', 'stale-micro', '最后已知'));
-  }
-  return badge;
+function activeActorId() {
+  if (!activeView) return null;
+  if (activeView.kind === 'coordinator' || activeView.kind === 'task') return activeView.taskId;
+  return null;
 }
 
-function showError(message) {
-  const banner = $('page-error');
-  if (!banner) return;
-  banner.hidden = !message;
-  banner.textContent = message || '';
+function currentActorCard() {
+  const id = activeActorId();
+  if (!id) return null;
+  return taskMap().get(id) || actorDetail?.task || null;
+}
+
+function currentBusinessCard() {
+  if (!activeView || activeView.kind !== 'business') return null;
+  return businessById(activeView.businessTaskId) || businessDetail?.businessTask || null;
+}
+
+function inferEventType(ev) {
+  if (ev.type) return ev.type;
+  if (ev.kind === 'tool_start' || ev.kind === 'tool_end') return 'TOOL_CALL';
+  if (ev.kind === 'agent_message') return ev.label === '最终回答' ? 'OUTPUT' : 'NARRATIVE';
+  if (ev.kind === 'agent_delta' || ev.kind === 'agent_start') return 'NARRATIVE';
+  if (ev.kind === 'error') return (ev.label || '').includes('重试') ? 'RETRY' : 'BLOCKER';
+  if (ev.kind === 'turn_status' && /wait|pending|idle|等待|阻塞/i.test(ev.text || '')) return 'WAITING';
+  return 'PHASE';
+}
+
+function normalizeActorEvent(raw) {
+  const id = raw.id || ('event:' + (raw.key || (raw.seq + ':' + (raw.createdAt ?? ''))));
+  return {
+    id,
+    key: raw.key || id,
+    seq: typeof raw.seq === 'number' ? raw.seq : 0,
+    taskId: raw.taskId || activeActorId() || '',
+    threadId: raw.threadId ?? null,
+    turnId: raw.turnId ?? null,
+    itemId: raw.itemId ?? null,
+    kind: raw.kind || (raw.type === 'TOOL_CALL' ? 'tool_end' : 'agent_message'),
+    type: inferEventType(raw),
+    label: raw.label || (raw.kind === 'tool_start' ? '工具调用' : 'Agent'),
+    text: String(raw.text ?? ''),
+    createdAt: raw.createdAt ?? null,
+  };
+}
+
+function computeSnapshotTargetSignature() {
+  if (!snapshot || !activeView) return null;
+  const byId = taskMap();
+  if (activeView.kind === 'business') {
+    const biz = businessById(activeView.businessTaskId);
+    if (!biz) return null;
+    const coord = byId.get(biz.owner?.taskId);
+    const workerSigs = (biz.workers || []).map(row => {
+      const full = byId.get(row.id) || row;
+      const reqIds = (full.pendingRequests || []).map(r => r.id).join(',');
+      return [row.id, full.status, full.executionStatus, full.formalCompletion || full.lifecycle?.kind || '', reqIds, full.uncertainBarrierCount || 0, full.updatedAt || 0].join(':');
+    });
+    const coordReqs = (coord?.pendingRequests || []).map(r => r.id).join(',');
+    return JSON.stringify([biz.id, biz.version, biz.lifecycle?.kind, biz.lifecycle?.outcome || '', biz.updatedAt, coord?.status || '', coordReqs, coord?.uncertainBarrierCount || 0, workerSigs]);
+  }
+  const actor = byId.get(activeView.taskId);
+  if (!actor) return null;
+  const reqIds = (actor.pendingRequests || []).map(r => r.id).join(',');
+  return JSON.stringify([actor.id, actor.threadId || '', actor.status, actor.executionStatus, reqIds, actor.uncertainBarrierCount || 0, actor.updatedAt || 0]);
+}
+
+function renderNotice() {
+  const bar = $('notice-bar');
+  const textEl = $('notice-text');
+  const rightEl = $('notice-right');
+  if (!bar) return;
+
+  let msg = '';
+  let right = '';
+  if (snapshotStale) {
+    msg = noticeMessage || (snapshot ? '快照拉取失败 · 以下显示最后已知状态' : '无法连接控制平面 · 尚无可用记录');
+    right = activeCursor ? '游标 ' + activeCursor : '';
+  } else if (noticeMessage) {
+    msg = noticeMessage;
+    right = noticeRight || (activeCursor ? 'Last-Event-ID: ' + activeCursor : '');
+  }
+
+  bar.hidden = !msg;
+  if (textEl) textEl.textContent = msg;
+  if (rightEl) rightEl.textContent = right;
 }
 
 function renderConnection() {
   const dot = $('connection-dot');
   const text = $('connection-text');
-  const chip = $('runtime-chip');
+  const modeBadge = $('mode-badge');
   const live = stream && stream.readyState === EventSource.OPEN;
-  const ok = !snapshotStale && (!selectedId || live);
-  if (dot) dot.className = 'dot ' + (ok ? 'green pulse' : 'amber');
-  if (text) {
-    text.textContent = snapshotStale ? '数据不可用 · 最后已知状态'
-      : !selectedId ? '看板已连接'
-      : live ? '实时连接已建立'
-      : stream ? '连接中断，正在重连'
-      : '执行记录正在重新读取';
+  const hasStreamTarget = Boolean(activeView);
+  const ok = !snapshotStale && (!hasStreamTarget || live);
+
+  if (dot) {
+    dot.className = 'dot ' + (ok ? 'running pulse' : 'attention');
   }
-  if (chip) setClass(chip, 'stale', snapshotStale || !ok);
+  if (text) {
+    if (snapshotStale) {
+      text.textContent = '数据不可用 · 最后已知状态';
+    } else if (!hasStreamTarget) {
+      text.textContent = snapshot ? '已连接' : '连接中';
+    } else if (live) {
+      text.textContent = '实时连接已建立';
+    } else if (streamState === 'reconnecting' || stream) {
+      text.textContent = '正在重连';
+    } else {
+      text.textContent = '正在重新读取';
+    }
+  }
+  if (modeBadge) {
+    const interactive = isInteractive();
+    modeBadge.textContent = interactive ? '交互就绪' : '只读模式';
+    modeBadge.className = 'mode-badge ' + (interactive ? 'interactive' : 'readonly');
+  }
 }
 
 function renderRuntime() {
-  setClass($('app'), 'is-stale', snapshotStale);
   if (!snapshot) return;
   const runtime = snapshot.runtime;
   const now = snapshot.now + Math.max(0, Date.now() - snapshotReceivedAt);
   const age = runtime ? Math.max(0, now - runtime.lastSeenAt) : null;
   const alive = Boolean(runtime && runtime.status === 'running' && age < Math.max(15000, runtime.intervalMs * 3));
-
-  const runtimeDot = $('runtime-dot');
-  const runtimeStatus = $('runtime-status');
-  const runtimeDetail = $('runtime-detail');
-  const dataDir = $('data-dir');
-  const popBadge = $('pop-health-badge');
-  const popDl = $('runtime-meta-dl');
-
-  const statusText = (alive ? '服务心跳正常' : runtime?.status === 'running' ? '服务心跳已过期' : runtime ? '服务已停止' : '服务心跳未知')
-    + (snapshotStale ? ' · 最后已知记录' : '');
-
-  if (runtimeDot) runtimeDot.className = 'dot ' + (alive ? 'running pulse' : runtime ? 'attention' : 'idle');
-  if (runtimeStatus) runtimeStatus.textContent = statusText;
-  if (runtimeDetail) {
-    runtimeDetail.textContent = runtime
-      ? '全局 Runtime · PID ' + runtime.pid + ' · 最后心跳 ' + formatExactTime(runtime.lastSeenAt) + '（' + formatDurationMs(age) + '前）'
-      : '没有可用的全局 Runtime 心跳记录';
-  }
-  if (dataDir) dataDir.textContent = snapshot.dataDir || '';
-
-  if (popBadge) {
-    popBadge.className = 'status-badge ' + (snapshotStale ? 'attention' : alive ? 'running' : runtime ? 'failed' : 'idle');
-    popBadge.textContent = snapshotStale ? '数据陈旧' : alive ? '心跳正常' : runtime?.status === 'running' ? '心跳已过期' : runtime ? '已停止' : '未知';
-  }
-  if (popDl) {
-    const frag = document.createDocumentFragment();
-    const rows = [
-      ['Runtime 状态', runtime ? runtime.status : '未检测到'],
-      ['进程 PID', runtime ? String(runtime.pid) : '—'],
-      ['最后心跳', runtime ? formatExactTime(runtime.lastSeenAt) : '—'],
-      ['心跳延迟', age !== null ? formatDurationMs(age) : '—'],
-      ['心跳周期', runtime ? formatDurationMs(runtime.intervalMs) : '—'],
-      ['连接状态', $('connection-text')?.textContent || '—'],
-    ];
-    for (const [label, value] of rows) {
-      frag.append(node('dt', '', label), node('dd', '', value));
-    }
-    popDl.replaceChildren(frag);
+  const statusEl = $('runtime-status');
+  if (statusEl) {
+    const base = alive
+      ? '服务心跳正常'
+      : runtime?.status === 'running'
+        ? '服务心跳已过期'
+        : runtime
+          ? '服务已停止'
+          : '服务心跳未知';
+    statusEl.textContent = snapshotStale ? base + ' · 最后已知' : base;
   }
 }
 
 function syncProjectFilterOptions() {
   const select = $('project-filter');
-  if (!select || !snapshot) return;
-  const projects = snapshot.projects || [];
-  const current = projectFilter;
-  const existingValues = Array.from(select.childNodes || [])
-    .filter(opt => opt && typeof opt.value === 'string')
-    .map(opt => opt.value);
-  const nextValues = ['', ...projects.map(project => project.id)];
-  if (existingValues.length === nextValues.length && existingValues.every((value, idx) => value === nextValues[idx])) {
-    return;
-  }
-  const frag = document.createDocumentFragment();
-  const allOpt = node('option', '', projects.length ? '全部项目 (' + projects.length + ')' : '全部项目');
-  allOpt.value = '';
-  frag.append(allOpt);
-  for (const project of projects) {
-    const opt = node('option', '', project.name);
-    opt.value = project.id;
-    frag.append(opt);
-  }
-  select.replaceChildren(frag);
-  if (current && projects.some(project => project.id === current)) {
-    select.value = current;
-  } else {
-    projectFilter = '';
-    select.value = '';
-  }
-}
+  const brandProj = $('brand-proj');
+  if (!snapshot) return;
+  const projects = projectsList();
 
-function matchesSearch(parts) {
-  const query = searchQuery.trim().toLowerCase();
-  if (!query) return true;
-  return parts.filter(Boolean).join(' ').toLowerCase().includes(query);
-}
+  if (select) {
+    const existingValues = Array.from(select.childNodes || [])
+      .filter(opt => opt && typeof opt.value === 'string')
+      .map(opt => opt.value);
+    const nextValues = ['', ...projects.map(p => p.id)];
+    const same = existingValues.length === nextValues.length && existingValues.every((v, i) => v === nextValues[i]);
+    if (!same) {
+      const frag = document.createDocumentFragment();
+      const allOpt = node('option', '', projects.length > 1 ? '全部项目 (' + projects.length + ')' : '全部项目');
+      allOpt.value = '';
+      frag.append(allOpt);
+      for (const project of projects) {
+        const opt = node('option', '', project.name);
+        opt.value = project.id;
+        frag.append(opt);
+      }
+      select.replaceChildren(frag);
+    }
+    if (projectFilter && !projects.some(p => p.id === projectFilter)) {
+      projectFilter = '';
+    }
+    select.value = projectFilter;
+    select.hidden = projects.length <= 1;
+  }
 
-function computeLegacyWorkers(tasks, businessTasks) {
-  const assigned = new Set(businessTasks.flatMap(biz => (biz.workers || []).map(w => w.id)));
-  const explicit = snapshot?.unassociatedWorkers;
-  if (Array.isArray(explicit) && explicit.length > 0) return explicit;
-  return tasks.filter(task => task.role !== 'coordinator' && !assigned.has(task.id));
-}
-
-function computeKpiCounts() {
-  const counts = { all: 0, attention: 0, failed: 0, running: 0, idle: 0, completed: 0 };
-  const projOk = pid => !projectFilter || pid === projectFilter;
-  const business = businessTasksList();
-  for (const biz of business) {
-    if (!projOk(biz.projectId)) continue;
-    const rollup = businessRollup(biz);
-    if (biz.lifecycle.kind === 'historical') {
-      counts.completed++;
+  if (brandProj) {
+    if (projects.length === 1) {
+      brandProj.hidden = false;
+      brandProj.textContent = '/ ' + projects[0].name;
     } else {
-      counts.all++;
-      counts[rollup.status]++;
+      brandProj.hidden = true;
+      brandProj.textContent = '';
     }
-  }
-  const legacy = computeLegacyWorkers(allTasks(), business);
-  for (const worker of legacy) {
-    if (!projOk(worker.projectId)) continue;
-    const op = fallbackActorOperational(worker);
-    if (op.status === 'completed') {
-      counts.completed++;
-    } else {
-      counts.all++;
-      counts[op.status]++;
-    }
-  }
-  return counts;
-}
-
-function renderCoordinatorStrip() {
-  const container = $('coordinator-strip-list');
-  if (!container) return;
-  const projects = snapshot?.projects || [];
-  if (!projects.length) {
-    container.replaceChildren(node('span', 'coord-empty', '尚无已配置项目'));
-    return;
-  }
-  const tasksById = taskMap();
-  const frag = document.createDocumentFragment();
-  for (const project of projects) {
-    const coord = tasksById.get(project.coordinatorTaskId);
-    const op = fallbackActorOperational(coord);
-    const selected = selectedEntity?.kind === 'actor' && selectedEntity.id === project.coordinatorTaskId;
-    const pill = node('button', 'coord-pill state-' + op.status + (selected ? ' selected' : ''));
-    pill.type = 'button';
-    pill.dataset.selectActor = project.coordinatorTaskId;
-    pill.dataset.projectId = project.id;
-    pill.title = '点击在右侧抽屉检视 ' + project.name + ' 项目协调者';
-    pill.append(
-      node('span', 'dot ' + op.status + (op.status === 'running' ? ' pulse' : '')),
-      node('span', 'coord-name', project.name),
-      node('span', 'coord-state ' + op.status, (op.status === 'attention' ? '需介入·' + op.subLabel : OP_STATUS[op.status].shortLabel) + (snapshotStale && op.status === 'running' ? ' · 最后已知' : '')),
-      node('span', 'coord-note', conciseActorSummary(coord)),
-      node('span', 'coord-inspect-hint', '↗'),
-    );
-    pill.addEventListener('click', () => selectEntity('actor', project.coordinatorTaskId));
-    frag.append(pill);
-  }
-  container.replaceChildren(frag);
-}
-
-function renderKpiFilters() {
-  const container = $('kpi-filters');
-  if (!container) return;
-  const counts = computeKpiCounts();
-  const defs = [
-    { key: 'all', label: '活跃任务', count: counts.all, cls: '', dot: null },
-    { key: 'attention', label: '需人工介入', count: counts.attention, cls: 'sev-attention', dot: 'attention' },
-    { key: 'failed', label: '执行失败', count: counts.failed, cls: 'sev-failed', dot: 'failed' },
-    { key: 'running', label: '执行中', count: counts.running, cls: 'sev-running', dot: 'running' },
-    { key: 'idle', label: '空闲待命', count: counts.idle, cls: '', dot: 'idle' },
-    { key: 'completed', label: '已交付/终止', count: counts.completed, cls: '', dot: 'completed' },
-  ];
-  const frag = document.createDocumentFragment();
-  for (const def of defs) {
-    const active = statusFilter === def.key;
-    const btn = node('button', 'kpi-pill' + (def.cls ? ' ' + def.cls : '') + (active ? ' active' : ''));
-    btn.type = 'button';
-    btn.dataset.statusFilter = def.key;
-    if (def.dot) btn.append(node('span', 'dot ' + def.dot + (def.dot === 'running' ? ' pulse' : '')));
-    btn.append(node('span', '', def.label), node('span', 'num tnum', def.count));
-    btn.addEventListener('click', () => {
-      statusFilter = def.key;
-      renderOverview();
-    });
-    frag.append(btn);
-  }
-  container.replaceChildren(frag);
-
-  const archBtn = $('toggle-archived');
-  if (archBtn) {
-    const active = includeArchived || statusFilter === 'completed';
-    setClass(archBtn, 'active', active);
-    if (typeof archBtn.setAttribute === 'function') archBtn.setAttribute('aria-pressed', String(active));
   }
 }
 
-function computeFilteredProjection() {
-  const projOk = pid => !projectFilter || pid === projectFilter;
-  const tasks = allTasks();
-  const tasksById = new Map(tasks.map(t => [t.id, t]));
-  const business = businessTasksList();
-
-  const urgentItems = [];
-  const runningItems = [];
-  const idleItems = [];
-  const archivedItems = [];
-
-  for (const biz of business) {
-    if (!projOk(biz.projectId)) continue;
-    const rollup = businessRollup(biz);
-    const projName = biz.project?.name || projectName(biz.projectId);
-    const repo = biz.source?.kind === 'issue' ? biz.source.repository : null;
-    const bizTextHit = matchesSearch([biz.id, biz.title, projName, businessSourceLabel(biz.source), repo, biz.owner?.taskId, biz.owner?.title, rollup.subLabel]);
-    const workers = (biz.workers || []).map(row => tasksById.get(row.id) || row);
-
-    const matchedWorkers = workers.filter(worker => {
-      const op = fallbackActorOperational(worker);
-      const statusHit = statusFilter === 'all' || op.status === statusFilter;
-      const textHit = bizTextHit || matchesSearch([
-        worker.id,
-        worker.title,
-        projName,
-        worker.sourceLabel,
-        worker.repository,
-        worker.execution?.backend,
-        worker.execution?.node,
-        worker.execution ? executionRouteLabel(worker.execution) : null,
-        worker.execution?.model,
-        op.subLabel,
-      ]);
-      return statusHit && textHit;
-    });
-
-    const rollupStatusHit = statusFilter === 'all' || rollup.status === statusFilter;
-
-    if (biz.lifecycle.kind === 'historical') {
-      const includeArchivedBiz = (rollupStatusHit && bizTextHit) || matchedWorkers.length > 0;
-      if (includeArchivedBiz) {
-        archivedItems.push({ kind: 'business', biz, rollup, projectName: projName, workers: matchedWorkers.length ? matchedWorkers : workers });
-      }
-      continue;
-    }
-
-    const includeActiveBiz = (rollupStatusHit && bizTextHit) || matchedWorkers.length > 0;
-    if (!includeActiveBiz) continue;
-
-    if (statusFilter === 'completed') continue;
-
-    if (statusFilter === 'attention' || statusFilter === 'failed') {
-      for (const worker of matchedWorkers) {
-        urgentItems.push({ kind: 'actor', actor: worker, biz, projectName: projName, operational: fallbackActorOperational(worker) });
-      }
-      continue;
-    }
-
-    if (statusFilter === 'running') {
-      if (rollup.status === 'running' && (bizTextHit || matchedWorkers.length > 0)) {
-        runningItems.push({ kind: 'business', biz, rollup, projectName: projName, workers: matchedWorkers.length ? matchedWorkers : workers });
-      } else {
-        for (const worker of matchedWorkers) {
-          runningItems.push({ kind: 'actor', actor: worker, biz, projectName: projName, operational: fallbackActorOperational(worker) });
-        }
-      }
-      continue;
-    }
-
-    if (statusFilter === 'idle') {
-      if (rollup.status === 'idle' && (bizTextHit || matchedWorkers.length > 0 || workers.length === 0)) {
-        idleItems.push({ kind: 'business', biz, rollup, projectName: projName, workers: matchedWorkers });
-      } else {
-        for (const worker of matchedWorkers) {
-          idleItems.push({ kind: 'actor', actor: worker, biz, projectName: projName, operational: fallbackActorOperational(worker) });
-        }
-      }
-      continue;
-    }
-
-    if (rollup.status === 'attention' || rollup.status === 'failed') {
-      const visibleWorkers = searchQuery.trim() ? matchedWorkers : workers;
-      const flagged = visibleWorkers.filter(w => {
-        const s = fallbackActorOperational(w).status;
-        return s === 'attention' || s === 'failed';
-      });
-      for (const worker of flagged) {
-        urgentItems.push({ kind: 'actor', actor: worker, biz, projectName: projName, operational: fallbackActorOperational(worker) });
-      }
-      const runningSiblings = visibleWorkers.filter(w => fallbackActorOperational(w).status === 'running');
-      for (const worker of runningSiblings) {
-        runningItems.push({ kind: 'actor', actor: worker, biz, projectName: projName, operational: fallbackActorOperational(worker) });
-      }
-      if (!flagged.length && !runningSiblings.length) {
-        for (const worker of visibleWorkers) {
-          const op = fallbackActorOperational(worker);
-          const entry = { kind: 'actor', actor: worker, biz, projectName: projName, operational: op };
-          if (op.status === 'completed') archivedItems.push(entry);
-          else idleItems.push(entry);
-        }
-        if (!visibleWorkers.length && bizTextHit) {
-          idleItems.push({ kind: 'business', biz, rollup, projectName: projName, workers: [] });
-        }
-      }
-    } else if (rollup.status === 'running') {
-      runningItems.push({ kind: 'business', biz, rollup, projectName: projName, workers: searchQuery.trim() ? matchedWorkers : workers });
-    } else {
-      idleItems.push({ kind: 'business', biz, rollup, projectName: projName, workers: searchQuery.trim() ? matchedWorkers : workers });
-    }
-  }
-
-  const legacyWorkers = computeLegacyWorkers(tasks, business);
-  for (const worker of legacyWorkers) {
-    if (!projOk(worker.projectId)) continue;
-    const op = fallbackActorOperational(worker);
-    const statusHit = statusFilter === 'all' || op.status === statusFilter;
-    const projName = projectName(worker.projectId);
-    const textHit = matchesSearch([worker.id, worker.title, projName, worker.sourceLabel, worker.repository, worker.execution?.backend, worker.execution?.node, worker.execution ? executionRouteLabel(worker.execution) : null, worker.execution?.model, op.subLabel]);
-    if (!statusHit || !textHit) continue;
-
-    const entry = { kind: 'actor', actor: worker, biz: null, projectName: projName, operational: op };
-    if (op.status === 'attention' || op.status === 'failed') urgentItems.push(entry);
-    else if (op.status === 'running') runningItems.push(entry);
-    else if (op.status === 'completed') archivedItems.push(entry);
-    else idleItems.push(entry);
-  }
-
-  urgentItems.sort((a, b) => b.operational.rank - a.operational.rank || (b.actor.updatedAt || 0) - (a.actor.updatedAt || 0));
-  const itemTime = item => item.kind === 'business' ? (item.biz.updatedAt || 0) : (item.actor.updatedAt || 0);
-  runningItems.sort((a, b) => itemTime(b) - itemTime(a));
-  idleItems.sort((a, b) => itemTime(b) - itemTime(a));
-  archivedItems.sort((a, b) => itemTime(b) - itemTime(a));
-
-  return { urgentItems, runningItems, idleItems, archivedItems };
-}
-
-function buildUrgentItemRow(item) {
-  const { actor, biz, projectName: projName, operational: op } = item;
-  const selected = selectedEntity?.kind === 'actor' && selectedEntity.id === actor.id;
-  const btn = node('button', 'urgent-item sev-' + op.status + (selected ? ' selected' : ''));
+function buildSidebarNavRow(options) {
+  const btn = node('button', 'nav-row' + (options.coord ? ' coord-entry' : '') + (options.selected ? ' selected' : ''));
   btn.type = 'button';
-  btn.dataset.selectActor = actor.id;
-  btn.dataset.taskId = actor.id;
-  if (biz) btn.dataset.businessTaskId = biz.id;
+  if (options.dataKey && options.dataVal) btn.dataset[options.dataKey] = options.dataVal;
+  if (options.actorId) btn.dataset.selectActor = options.actorId;
+  if (options.businessId) btn.dataset.selectBusiness = options.businessId;
+  if (options.projectId) btn.dataset.projectId = options.projectId;
 
-  const top = node('div', 'urgent-top');
-  const topLeft = node('div', 'urgent-top-left');
-  topLeft.append(createStatusBadge(op.status, op.subLabel, false), node('span', 'project-chip', projName));
-  const timeEl = node('span', 'time-cell tnum', relativeTime(actor.updatedAt));
-  timeEl.title = formatExactTime(actor.updatedAt);
-  top.append(topLeft, timeEl);
+  const top = node('div', 'nav-row-top');
+  const dot = node('span', 'dot ' + options.dot + (options.dot === 'running' ? ' pulse' : ''));
+  const title = node('span', 'nav-title', options.title);
+  title.title = options.title;
+  top.append(dot, title);
 
-  const titleEl = node('div', 'urgent-title', actor.title);
-  titleEl.title = actor.title;
+  const meta = node('div', 'nav-meta');
+  meta.append(node('span', 'nav-meta-left', options.metaLeft || ''));
+  const right = node('span', options.metaRightClass || '', options.metaRight || '');
+  meta.append(right);
 
-  const parentEl = node('div', 'urgent-parent', biz ? ('所属任务：' + businessSourceLabel(biz.source) + ' · ' + biz.title) : ('未关联业务任务的旧记录 · ' + (actor.sourceLabel || '派单')));
-  if (biz) parentEl.title = biz.title;
-
-  const reasonEl = node('div', 'urgent-reason ' + op.status, conciseActorSummary(actor));
-  btn.append(top, titleEl, parentEl, reasonEl);
-
-  const dest = op.guidance?.destinations?.[0];
-  if (dest) {
-    const destText = '外部去向：' + dest.label + ' · ' + dest.target;
-    const destEl = node('div', 'urgent-dest', '↗ ' + destText);
-    destEl.title = destText;
-    btn.append(destEl);
-  }
-
-  btn.addEventListener('click', () => selectEntity('actor', actor.id));
+  btn.append(top, meta);
+  btn.addEventListener('click', options.onClick);
   return btn;
 }
 
-function buildCompactRow(item, laneStatus) {
-  if (item.kind === 'actor') {
-    const { actor, biz, projectName: projName, operational: op } = item;
-    const selected = selectedEntity?.kind === 'actor' && selectedEntity.id === actor.id;
-    const btn = node('button', 'compact-row' + (laneStatus === 'completed' ? ' archived-row' : '') + (selected ? ' selected' : ''));
-    btn.type = 'button';
-    btn.dataset.selectActor = actor.id;
-    btn.dataset.taskId = actor.id;
-    if (biz) btn.dataset.businessTaskId = biz.id;
-
-    const badgeWrap = node('div', 'compact-row-badge');
-    badgeWrap.append(createStatusBadge(op.status, op.subLabel, true));
-
-    const main = node('div', 'compact-row-main');
-    const titleEl = node('span', 'compact-row-title', actor.title);
-    titleEl.title = actor.title;
-    const subPrefix = biz ? ('[' + biz.title + '] ') : '';
-    const subText = subPrefix + conciseActorSummary(actor);
-    const subEl = node('span', 'compact-row-sub', subText);
-    subEl.title = subText;
-    main.append(titleEl, subEl);
-
-    const projWrap = node('div', 'compact-row-proj');
-    projWrap.append(node('span', 'project-chip', projName));
-
-    const timeEl = node('div', 'time-cell tnum', relativeTime(actor.updatedAt));
-    timeEl.title = formatExactTime(actor.updatedAt);
-
-    btn.append(badgeWrap, main, projWrap, timeEl);
-    btn.addEventListener('click', () => selectEntity('actor', actor.id));
-    return btn;
-  }
-
-  const { biz, rollup, projectName: projName, workers } = item;
-  const selected = selectedEntity?.kind === 'business' && selectedEntity.id === biz.id;
-  const btn = node('button', 'compact-row' + (laneStatus === 'completed' ? ' archived-row' : '') + (selected ? ' selected' : ''));
-  btn.type = 'button';
-  btn.dataset.selectBusiness = biz.id;
-  btn.dataset.businessTaskId = biz.id;
-
-  const badgeWrap = node('div', 'compact-row-badge');
-  const badgeSub = rollup.status === 'running' && rollup.counts.running > 0
-    ? rollup.counts.running + ' 并发'
-    : rollup.subLabel;
-  badgeWrap.append(createStatusBadge(rollup.status, badgeSub, true));
-
-  const main = node('div', 'compact-row-main');
-  const titleEl = node('span', 'compact-row-title', biz.title);
-  titleEl.title = biz.title;
-  const summary = conciseBusinessSummary(biz, rollup, workers);
-  const subEl = node('span', 'compact-row-sub', summary);
-  subEl.title = summary;
-  main.append(titleEl, subEl);
-
-  const projWrap = node('div', 'compact-row-proj');
-  projWrap.append(node('span', 'project-chip', projName));
-
-  const timeEl = node('div', 'time-cell tnum', relativeTime(biz.updatedAt));
-  timeEl.title = formatExactTime(biz.updatedAt);
-
-  btn.append(badgeWrap, main, projWrap, timeEl);
-  btn.addEventListener('click', () => selectEntity('business', biz.id));
-  return btn;
-}
-
-function buildLaneCard(options) {
-  const section = node('section', 'lane-card' + (options.urgent ? ' lane-urgent' : ''));
-  if (options.id) section.id = options.id;
-  const header = node('header', 'lane-header');
-  const titleWrap = node('div', 'lane-title');
-  titleWrap.append(
-    node('span', 'dot ' + options.dot + (options.pulse ? ' pulse' : '')),
-    node('span', '', options.title),
-    node('span', 'lane-count tnum', options.count),
-  );
-  header.append(titleWrap, node('span', 'lane-sub', options.subtitle));
-  section.append(header);
-
-  const body = node('div', 'lane-body');
-  if (options.rows.length) {
-    for (const row of options.rows) body.append(row);
-  } else {
-    body.append(node('div', 'empty-box', options.emptyText));
-  }
-  section.append(body);
-  return section;
-}
-
-function renderPrimaryPane() {
-  const pane = $('primary-pane');
-  if (!pane) return;
-  const { urgentItems, runningItems, idleItems, archivedItems } = computeFilteredProjection();
-
-  const grid = node('div', 'scheme-b-grid');
-  const leftCol = node('div', 'triage-col');
-  leftCol.append(buildLaneCard({
-    id: 'lane-urgent',
-    urgent: true,
-    dot: 'attention',
-    pulse: false,
-    title: '立即关注 · 人工介入 & 执行失败',
-    count: urgentItems.length,
-    subtitle: '按严重度置顶',
-    rows: urgentItems.map(buildUrgentItemRow),
-    emptyText: '当前无人工介入或执行失败告警',
-  }));
-
-  const rightCol = node('div', 'triage-col');
-  rightCol.append(buildLaneCard({
-    id: 'lane-running',
-    urgent: false,
-    dot: 'running',
-    pulse: true,
-    title: '正在推进 · 活跃执行中',
-    count: runningItems.length,
-    subtitle: '点击右侧原地看实时日志流',
-    rows: runningItems.map(item => buildCompactRow(item, 'running')),
-    emptyText: '当前无活跃执行中的工作单元',
-  }));
-
-  rightCol.append(buildLaneCard({
-    id: 'lane-idle',
-    urgent: false,
-    dot: 'idle',
-    pulse: false,
-    title: '空闲待命 · 等待输入 / 定时唤醒 / 待归档',
-    count: idleItems.length,
-    subtitle: '低打扰监控',
-    rows: idleItems.map(item => buildCompactRow(item, 'idle')),
-    emptyText: '当前无空闲待命项',
-  }));
-
-  if (archivedItems.length > 0 || statusFilter === 'completed' || includeArchived) {
-    const details = node('details', 'secondary-section');
-    details.id = 'lane-archived';
-    const shouldOpen = statusFilter === 'completed' || includeArchived
-      ? true
-      : (archiveDisclosureOpen !== null ? archiveDisclosureOpen : false);
-    details.open = shouldOpen;
-    details.addEventListener('toggle', () => {
-      if (statusFilter !== 'completed' && !includeArchived) {
-        archiveDisclosureOpen = details.open;
-      }
-    });
-    const summary = node('summary', '');
-    const left = node('span', 'sec-sum-left');
-    left.append(node('span', '', '已交付 / 已终止归档'), node('span', 'lane-count tnum', archivedItems.length));
-    summary.append(left, node('span', 'sec-note', '低饱和归档'));
-    details.append(summary);
-
-    const list = node('div', 'archived-list');
-    if (archivedItems.length) {
-      for (const item of archivedItems) list.append(buildCompactRow(item, 'completed'));
-    } else {
-      list.append(node('div', 'empty-box', '当前无已归档业务任务'));
-    }
-    details.append(list);
-    rightCol.append(details);
-  }
-
-  grid.append(leftCol, rightCol);
-  pane.replaceChildren(grid);
-}
-
-function renderOverview(force = false) {
+function renderSidebar(force) {
   syncProjectFilterOptions();
-  const key = JSON.stringify([
-    snapshot?.projects,
-    snapshot?.businessTasks,
-    snapshot?.tasks,
-    snapshot?.unassociatedWorkers,
-    selectedEntity,
-    statusFilter,
-    projectFilter,
-    searchQuery,
-    includeArchived,
-    snapshotStale,
-  ]);
-  if (!force && key === primaryRenderKey) return;
-  primaryRenderKey = key;
-  renderCoordinatorStrip();
-  renderKpiFilters();
-  renderPrimaryPane();
-}
+  const container = $('sidebar-list');
+  if (!container || !snapshot) return;
 
-function currentTask() {
-  if (!selectedId) return null;
-  return allTasks().find(task => task.id === selectedId) || detail?.task || null;
-}
+  const byId = taskMap();
+  const projects = projectsList().filter(p => !projectFilter || p.id === projectFilter);
+  const allBiz = businessTasksList().filter(b => !projectFilter || b.projectId === projectFilter);
+  const unassoc = unassociatedWorkersList().filter(w => !projectFilter || w.projectId === projectFilter);
 
-function resolveFocusWorker(biz) {
-  if (!biz || !biz.workers?.length) return null;
-  const tasksById = taskMap();
-  const workers = biz.workers.map(row => tasksById.get(row.id) || row);
-  workers.sort((a, b) => fallbackActorOperational(b).rank - fallbackActorOperational(a).rank || (b.updatedAt || 0) - (a.updatedAt || 0));
-  return workers[0] || null;
-}
+  const urgentBiz = [];
+  const runningBiz = [];
+  const idleBiz = [];
+  const archivedBiz = [];
 
-function renderGuidanceSlot(target) {
-  const slot = $('drawer-guidance-slot');
-  if (!slot) return;
-
-  const actor = target.kind === 'actor' ? target.actor : target.focusWorker;
-  const op = actor ? fallbackActorOperational(actor) : null;
-  const rawGuidance = op?.guidance || null;
-  const guidance = rawGuidance && (target.kind === 'actor' || (target.rollup && (target.rollup.status === 'attention' || target.rollup.status === 'failed')))
-    ? rawGuidance
-    : null;
-  const showHistoryUnavailable = Boolean(selectedId && detail?.history?.kind === 'unavailable');
-  const nextKey = JSON.stringify([
-    target.kind,
-    target.kind === 'actor' ? target.actor.id : target.biz.id,
-    guidance,
-    showHistoryUnavailable ? detail.history.kind : '',
-    showHistoryUnavailable ? (detail.history.reason || '') : '',
-  ]);
-  if (nextKey === drawerGuidanceKey) return;
-  drawerGuidanceKey = nextKey;
-
-  const frag = document.createDocumentFragment();
-
-  if (guidance) {
-    const isFailed = guidance.kind === 'failed';
-    const box = node('div', 'guidance-banner ' + (isFailed ? 'failed' : 'attention'));
-    const head = node('div', 'guidance-head');
-    head.append(node('span', '', (isFailed ? '✕ ' : '⚠ ') + guidance.headline));
-    const cardDest = (guidance.destinations || []).find(dest => dest.cardId);
-    if (cardDest) {
-      const cardMeta = '#' + cardDest.cardId + (cardDest.expiresAt ? ' · 截止 ' + formatExactTime(cardDest.expiresAt) : '');
-      head.append(node('span', 'guidance-meta', cardMeta));
-    }
-    box.append(head);
-
-    if (guidance.prompt) {
-      box.append(node('p', 'guidance-body', guidance.prompt));
-    }
-
-    if (guidance.destinations && guidance.destinations.length > 0) {
-      const destList = node('div', 'guidance-dest-list');
-      for (const dest of guidance.destinations) {
-        const destRow = node('div', 'guidance-dest-box');
-        const info = node('div', 'guidance-dest-info');
-        info.append(
-          node('span', 'guidance-dest-label', '外部去向 · ' + dest.label),
-          node('span', 'guidance-dest-target', dest.target),
-        );
-        const actions = node('div', 'guidance-actions');
-        const copyVal = dest.chatId || dest.target;
-        const copyBtn = node('button', 'dest-btn', '复制去向');
-        copyBtn.type = 'button';
-        copyBtn.addEventListener('click', () => copyText(copyVal, '已复制外部去向：' + copyVal));
-        actions.append(copyBtn);
-
-        const safeUrl = safeHttpUrl(dest.url);
-        if (safeUrl) {
-          const link = node('a', 'dest-btn', dest.kind === 'source-link' ? '查看来源 ↗' : '打开外部群 ↗');
-          link.href = safeUrl;
-          link.target = '_blank';
-          link.rel = 'noreferrer';
-          actions.append(link);
-        }
-        destRow.append(info, actions);
-        destList.append(destRow);
-      }
-      box.append(destList);
-    }
-
-    box.append(node('div', 'readonly-note', '🔒 只读边界：观测台不提供直接批准、驳回、派单或重试按钮，请前往上述外部去向完成处置。'));
-    frag.append(box);
-  }
-
-  if (selectedId && detail?.history?.kind === 'unavailable') {
-    const hist = node('div', 'guidance-banner stale-history');
-    const head = node('div', 'guidance-head');
-    head.append(node('span', '', 'ⓘ 执行历史局部降级'), node('span', 'guidance-meta', 'history: unavailable'));
-    hist.append(head, node('p', 'guidance-body guidance-body-compact', (detail.history.reason || '执行历史暂不可用') + '；业务消息与诊断仍可查阅。'));
-    frag.append(hist);
-  }
-
-  slot.replaceChildren(frag);
-}
-
-function renderMemberSlot(target) {
-  const slot = $('drawer-member-slot');
-  if (!slot) return;
-  if (target.kind === 'actor' && target.biz && (target.biz.workers || []).length > 1) {
-    const tasksById = taskMap();
-    const workers = target.biz.workers.map(row => tasksById.get(row.id) || row);
-    const nextKey = JSON.stringify([
-      'siblings',
-      target.actor.id,
-      target.biz.id,
-      workers.map(worker => [worker.id, fallbackActorOperational(worker).status, worker.title]),
-    ]);
-    if (nextKey === drawerMemberKey) return;
-    drawerMemberKey = nextKey;
-
-    const bar = node('div', 'member-switcher');
-    bar.append(node('span', 'member-switcher-label', '同任务并发:'));
-    const overviewBtn = node('button', 'member-chip', '业务概览');
-    overviewBtn.type = 'button';
-    overviewBtn.addEventListener('click', () => selectEntity('business', target.biz.id));
-    bar.append(overviewBtn);
-
-    for (const worker of workers) {
-      const op = fallbackActorOperational(worker);
-      const chip = node('button', 'member-chip' + (worker.id === target.actor.id ? ' active' : ''));
-      chip.type = 'button';
-      chip.append(
-        node('span', 'dot ' + op.status + (op.status === 'running' ? ' pulse' : '')),
-        node('span', '', worker.title.length > 16 ? worker.title.slice(0, 16) + '…' : worker.title),
-      );
-      chip.addEventListener('click', () => selectEntity('actor', worker.id));
-      bar.append(chip);
-    }
-    slot.replaceChildren(bar);
-    return;
-  }
-
-  if (target.kind === 'actor' && target.actor.role === 'coordinator' && target.actor.projectId) {
-    const activeBiz = businessTasksList().filter(b => b.projectId === target.actor.projectId && b.lifecycle.kind === 'active');
-    if (activeBiz.length > 0) {
-      const nextKey = JSON.stringify([
-        'coordinator-biz',
-        target.actor.id,
-        activeBiz.map(biz => [biz.id, businessRollup(biz).status, biz.title]),
-      ]);
-      if (nextKey === drawerMemberKey) return;
-      drawerMemberKey = nextKey;
-
-      const bar = node('div', 'member-switcher');
-      bar.append(node('span', 'member-switcher-label', '负责活跃任务 (' + activeBiz.length + '):'));
-      for (const biz of activeBiz) {
-        const rollup = businessRollup(biz);
-        const chip = node('button', 'member-chip');
-        chip.type = 'button';
-        chip.append(
-          node('span', 'dot ' + rollup.status),
-          node('span', '', biz.title.length > 18 ? biz.title.slice(0, 18) + '…' : biz.title),
-        );
-        chip.addEventListener('click', () => selectEntity('business', biz.id));
-        bar.append(chip);
-      }
-      slot.replaceChildren(bar);
-      return;
-    }
-  }
-
-  if (drawerMemberKey === 'empty') return;
-  drawerMemberKey = 'empty';
-  slot.replaceChildren();
-}
-
-function renderBusinessOverview(target) {
-  const container = $('business-overview');
-  if (!container) return;
-  const { biz, rollup } = target;
-  const workers = biz.workers || [];
-  const tasksById = taskMap();
-  const sorted = workers.map(row => tasksById.get(row.id) || row)
-    .sort((a, b) => fallbackActorOperational(b).rank - fallbackActorOperational(a).rank || (b.updatedAt || 0) - (a.updatedAt || 0));
-  const projectLabel = (biz.project?.name || projectName(biz.projectId)) + (biz.project?.directory ? ' · ' + biz.project.directory : '');
-  const nextKey = JSON.stringify([
-    biz.id,
-    biz.version,
-    biz.source,
-    biz.lifecycle,
-    biz.owner,
-    projectLabel,
-    rollup,
-    sorted.map(worker => {
-      const op = fallbackActorOperational(worker);
-      return [worker.id, worker.title, op.status, op.subLabel, conciseActorSummary(worker), worker.execution];
-    }),
-    snapshotStale,
-  ]);
-  if (nextKey === businessOverviewKey) return;
-  businessOverviewKey = nextKey;
-
-  const frag = document.createDocumentFragment();
-
-  const sourceCard = node('div', 'kv-card');
-  const sourceTitle = node('div', 'kv-card-title');
-  sourceTitle.append(node('span', '', '原始任务来源（完整保留）'), node('span', 'source-chip', businessSourceLabel(biz.source)));
-  sourceCard.append(sourceTitle);
-  const rawText = businessSourceText(biz.source);
-  if (rawText) sourceCard.append(node('div', 'kv-source-body', rawText));
-
-  if (biz.source?.kind === 'manual' && biz.source.attachments?.length) {
-    const attachWrap = node('div', 'attachment-list');
-    for (const att of biz.source.attachments) {
-      attachWrap.append(node('span', 'ref-pill', (att.kind === 'image' ? '图片' : '文件') + ' · ' + (att.name || att.key)));
-    }
-    sourceCard.append(attachWrap);
-  }
-  const sourceUrl = biz.source?.kind === 'issue' ? safeHttpUrl(biz.source.url) : null;
-  if (sourceUrl) {
-    const linkWrap = node('div', 'kv-note');
-    const link = node('a', 'source-ext-link', '查看原始外部链接 ↗');
-    link.href = sourceUrl;
-    link.target = '_blank';
-    link.rel = 'noreferrer';
-    linkWrap.append(link);
-    sourceCard.append(linkWrap);
-  }
-  frag.append(sourceCard);
-
-  const lifecycleCard = node('div', 'kv-card');
-  const lcTitle = node('div', 'kv-card-title');
-  lcTitle.append(node('span', '', '业务生命周期与聚合态势'), node('span', 'meta-code', 'version v' + biz.version));
-  lifecycleCard.append(lcTitle);
-
-  const dl = node('dl', 'meta-dl');
-  const rollupDd = node('dd', '');
-  rollupDd.append(createStatusBadge(rollup.status, rollup.subLabel, false));
-  const ownerDd = node('dd', '');
-  const ownerBtn = node('button', 'crumb-link', (biz.owner?.title || biz.owner?.taskId || '项目协调者') + ' ↗');
-  ownerBtn.type = 'button';
-  if (biz.owner?.taskId) ownerBtn.addEventListener('click', () => selectEntity('actor', biz.owner.taskId));
-  ownerDd.append(ownerBtn);
-
-  dl.append(
-    node('dt', '', '当前聚合态'), rollupDd,
-    node('dt', '', '业务周期'), node('dd', '', biz.lifecycle.kind === 'historical' ? ('historical (' + biz.lifecycle.outcome + ')') : 'active (活动业务任务)'),
-    node('dt', '', '阶段结论'), node('dd', 'prose-dd', biz.lifecycle.summary || '—'),
-    node('dt', '', '负责协调者'), ownerDd,
-    node('dt', '', '所属项目'), node('dd', '', projectLabel),
-  );
-  if (rollup.note && rollup.note !== biz.lifecycle.summary) {
-    dl.append(node('dt', '', '聚合提示'), node('dd', 'prose-dd', rollup.note));
-  }
-  lifecycleCard.append(dl);
-  frag.append(lifecycleCard);
-
-  const head = node('div', 'biz-section-head');
-  head.append(
-    node('span', '', '关联 Worker（' + workers.length + '）'),
-    node('span', 'biz-section-hint', '点击任意 Worker 立即进入实时日志流'),
-  );
-  frag.append(head);
-
-  if (!workers.length) {
-    frag.append(node('div', 'empty-box empty-box-dashed', '该业务任务尚未委派 Worker，等待项目协调者决策或人工授权。'));
-  } else {
-    for (const worker of sorted) {
-      const op = fallbackActorOperational(worker);
-      const card = node('button', 'biz-worker-card');
-      card.type = 'button';
-      card.dataset.selectActor = worker.id;
-      const top = node('div', 'biz-worker-head');
-      top.append(createStatusBadge(op.status, op.subLabel, false));
-      if (worker.execution) {
-        top.append(node('span', 'identity-chip', executionIdentityText(worker.execution)));
-      }
-      card.append(
-        top,
-        node('div', 'biz-worker-title', worker.title),
-        node('div', 'biz-worker-sub', conciseActorSummary(worker)),
-      );
-      card.addEventListener('click', () => selectEntity('actor', worker.id));
-      frag.append(card);
-    }
-  }
-
-  container.replaceChildren(frag);
-}
-
-function renderMetadataView(actor) {
-  const container = $('meta-view');
-  if (!container) return;
-  if (!actor) {
-    if (metaViewKey === 'empty') return;
-    metaViewKey = 'empty';
-    container.replaceChildren(node('div', 'empty-box', '等待选择代理'));
-    return;
-  }
-
-  const op = fallbackActorOperational(actor);
-  const comp = actor.lifecycle?.kind === 'completed' ? actor.lifecycle.outcome : (actor.formalCompletion || 'open');
-  const biz = businessForWorker(actor.id);
-  const nextKey = JSON.stringify([
-    actor.id,
-    actor.role,
-    actor.status,
-    actor.executionStatus,
-    comp,
-    op.status,
-    op.subLabel,
-    actor.execution,
-    actor.threadBackend,
-    actor.threadNode,
-    actor.projectId ? projectName(actor.projectId) : '',
-    biz ? [biz.id, biz.version] : null,
-    actor.threadId,
-    actor.turnId,
-    actor.currentTurn,
-    actor.chatId,
-    actor.repository,
-    actor.recovery,
-    actor.nextReminder,
-    actor.updatedAt,
-    actor.completionHistory,
-    actor.lifecycle?.kind === 'completed' ? actor.lifecycle.deliveryReferences : null,
-    snapshotStale,
-  ]);
-  if (nextKey === metaViewKey) return;
-  metaViewKey = nextKey;
-
-  const frag = document.createDocumentFragment();
-
-  const rawCard = node('div', 'kv-card');
-  const rawTitle = node('div', 'kv-card-title');
-  rawTitle.append(node('span', '', '底层原始运行态（渐进式披露）'), createStatusBadge(op.status, op.subLabel, false));
-  rawCard.append(rawTitle);
-
-  const grid = node('div', 'raw-state-grid');
-  for (const [label, value] of [
-    ['调度态 (status)', RAW_TASK_LABELS[actor.status] || actor.status || 'unknown'],
-    ['执行回合态 (executionStatus)', RAW_EXEC_LABELS[actor.executionStatus] || actor.executionStatus || 'unknown'],
-    ['正式结束态 (formalCompletion)', RAW_COMP_LABELS[comp] || comp],
-  ]) {
-    const box = node('div', 'raw-state-box');
-    box.append(node('span', '', label), node('strong', '', value));
-    grid.append(box);
-  }
-  rawCard.append(grid);
-  rawCard.append(node('div', 'kv-note', '主视图将以上三套底层状态统一投影为「' + (OP_STATUS[op.status]?.label || op.status) + '」，降低排障扫描负担。'));
-  frag.append(rawCard);
-
-  const techCard = node('div', 'kv-card');
-  const techTitle = node('div', 'kv-card-title');
-  techTitle.append(node('span', '', '执行身份与技术标识符'));
-  techCard.append(techTitle);
-
-  const dl = node('dl', 'meta-dl');
-  const addRow = (label, value, copyable = false, prose = false) => {
-    dl.append(node('dt', '', label));
-    const dd = node('dd', prose ? 'prose-dd' : '');
-    if (copyable && value && value !== '尚未关联') {
-      dd.append(node('span', '', value));
-      const copyBtn = node('button', 'copy-mini', '复制');
-      copyBtn.type = 'button';
-      copyBtn.addEventListener('click', () => copyText(value, '已复制 ' + label));
-      dd.append(copyBtn);
+  for (const biz of allBiz) {
+    const rollup = businessRollup(biz);
+    if (biz.lifecycle?.kind === 'historical') {
+      archivedBiz.push({ biz, rollup });
+    } else if (rollup.status === 'attention' || rollup.status === 'failed' || businessUrgentCount(biz, byId) > 0) {
+      urgentBiz.push({ biz, rollup });
+    } else if (rollup.status === 'running') {
+      runningBiz.push({ biz, rollup });
     } else {
-      dd.textContent = value || '尚未关联';
+      idleBiz.push({ biz, rollup });
     }
-    dl.append(dd);
+  }
+
+  urgentBiz.sort((a, b) => (b.rollup.rank - a.rollup.rank) || ((b.biz.updatedAt || 0) - (a.biz.updatedAt || 0)));
+  runningBiz.sort((a, b) => (b.biz.updatedAt || 0) - (a.biz.updatedAt || 0));
+  idleBiz.sort((a, b) => (b.biz.updatedAt || 0) - (a.biz.updatedAt || 0));
+  archivedBiz.sort((a, b) => (b.biz.updatedAt || 0) - (a.biz.updatedAt || 0));
+
+  const nextKey = JSON.stringify([
+    projectFilter,
+    archivedOpen,
+    snapshotStale,
+    activeView,
+    projects.map(p => {
+      const c = byId.get(p.coordinatorTaskId);
+      const op = fallbackActorOperational(c);
+      return [p.id, p.name, p.coordinatorTaskId, op.status, op.subLabel, actorUrgentCount(c)];
+    }),
+    [urgentBiz, runningBiz, idleBiz, archivedBiz].map(list => list.map(({ biz, rollup }) => [
+      biz.id, biz.title, biz.version, rollup.status, rollup.subLabel, (biz.workers || []).length, businessUrgentCount(biz, byId),
+    ])),
+    unassoc.map(w => {
+      const op = fallbackActorOperational(w);
+      return [w.id, w.title, op.status, op.subLabel, actorUrgentCount(w)];
+    }),
+  ]);
+
+  if (!force && nextKey === sidebarRenderKey) return;
+  sidebarRenderKey = nextKey;
+
+  const frag = document.createDocumentFragment();
+
+  if (projects.length > 0) {
+    for (const project of projects) {
+      const coord = byId.get(project.coordinatorTaskId);
+      const op = fallbackActorOperational(coord);
+      const urgent = actorUrgentCount(coord);
+      const selected = activeView?.kind === 'coordinator' && activeView.projectId === project.id;
+      const label = projects.length === 1 ? '项目协调者' : '项目协调者 · ' + project.name;
+      frag.append(buildSidebarNavRow({
+        coord: true,
+        selected,
+        dataKey: 'selectCoordinator',
+        dataVal: project.id,
+        actorId: project.coordinatorTaskId,
+        projectId: project.id,
+        dot: op.status,
+        title: label,
+        metaLeft: op.subLabel + (snapshotStale ? ' · 最后已知' : ''),
+        metaRight: urgent > 0 ? urgent + ' 待处理' : (coord?.chatId ? '飞书同步' : '本地会话'),
+        metaRightClass: urgent > 0 ? 'nav-flag-warn' : '',
+        onClick: () => { void selectCoordinator(project.id); },
+      }));
+    }
+    frag.append(node('div', 'sb-divider'));
+  }
+
+  const renderBizGroup = (groupId, titleText, items) => {
+    if (!items.length) return;
+    const section = node('div', 'sb-group');
+    section.id = groupId;
+    const head = node('div', 'sb-section');
+    head.append(node('span', '', titleText), node('span', 'mono tnum', items.length));
+    section.append(head);
+    for (const { biz, rollup } of items) {
+      const selected = activeView?.kind === 'business' && activeView.businessTaskId === biz.id;
+      const urgent = businessUrgentCount(biz, byId);
+      const runningWorkers = (biz.workers || []).filter(w => fallbackActorOperational(byId.get(w.id) || w).status === 'running').length;
+      let rightText = rollup.subLabel || relativeTime(biz.updatedAt);
+      let rightClass = '';
+      if (rollup.status === 'failed') {
+        rightText = '失败/阻塞';
+        rightClass = 'nav-flag-err';
+      } else if (urgent > 0) {
+        rightText = urgent + ' 待处理';
+        rightClass = 'nav-flag-warn';
+      } else if (rollup.status === 'running') {
+        rightText = (runningWorkers || 1) + ' 运行中';
+        rightClass = 'nav-flag-ok';
+      } else if (rollup.subLabel === '待验收归档') {
+        rightText = '待验收归档';
+        rightClass = 'nav-flag-info';
+      }
+      section.append(buildSidebarNavRow({
+        selected,
+        businessId: biz.id,
+        projectId: biz.projectId,
+        dot: rollup.status,
+        title: biz.title,
+        metaLeft: businessShortCode(biz) + ' · ' + (biz.workers || []).length + 'w',
+        metaRight: rightText,
+        metaRightClass: rightClass,
+        onClick: () => { void selectBusinessTask(biz.id); },
+      }));
+    }
+    frag.append(section);
   };
 
-  const execText = actor.execution
-    ? executionIdentityText(actor.execution)
-    : (actor.threadBackend ? actor.threadBackend + (actor.threadNode && actor.threadNode !== 'local' ? '@' + actor.threadNode : '') : '尚未关联');
-  const completionHistoryText = (actor.completionHistory || []).length
-    ? actor.completionHistory.map(item => formatExactTime(item.at) + ' · [' + item.outcome + '] ' + item.summary).join('\n')
-    : '尚无正式结束记录';
+  renderBizGroup('nav-group-urgent', '需人工介入', urgentBiz);
+  renderBizGroup('nav-group-running', '推进中', runningBiz);
+  renderBizGroup('nav-group-idle', '待命', idleBiz);
 
-  addRow('角色', actor.role === 'coordinator' ? '项目协调者 (coordinator)' : actor.role === 'worker' ? '执行者 (worker)' : '未关联角色');
-  addRow('执行身份', execText);
-  addRow('Actor ID', actor.id, true);
-  addRow('所属项目', actor.projectId ? projectName(actor.projectId) : '未关联项目');
-  addRow('归属业务任务', biz ? (biz.id + ' · v' + biz.version) : (actor.role === 'coordinator' ? '统筹项目全部业务任务' : '未关联业务任务'));
-  addRow('Thread ID', actor.threadId || '尚未关联', Boolean(actor.threadId));
-  addRow('Active Turn', actor.turnId || actor.currentTurn || '尚未关联');
-  addRow('关联飞书群', actor.chatId || '无专属群（按需开启）', Boolean(actor.chatId));
-  addRow('代码仓库', actor.repository || '尚未关联');
-  addRow('恢复重试次数', String(actor.recovery?.attempts ?? 0));
-  if (actor.nextReminder) {
-    addRow('下次定时唤醒', formatExactTime(actor.nextReminder.dueAt) + ' · ' + actor.nextReminder.text, false, true);
-  }
-  addRow('最后记录更新', formatExactTime(actor.updatedAt));
-  addRow('完成记录', completionHistoryText, false, true);
-  techCard.append(dl);
-  frag.append(techCard);
-
-  if (actor.lifecycle?.kind === 'completed' && actor.lifecycle.deliveryReferences?.length) {
-    const refCard = node('div', 'kv-card');
-    refCard.append(node('div', 'kv-card-title', '交付引用记录'));
-    const wrap = node('div', 'attachment-list');
-    for (const ref of actor.lifecycle.deliveryReferences) {
-      wrap.append(node('span', 'ref-pill', ref));
+  if (archivedBiz.length > 0) {
+    const archGroup = node('div', 'sb-group');
+    archGroup.id = 'nav-group-archived';
+    const toggleBtn = node('button', 'sb-section-toggle');
+    toggleBtn.type = 'button';
+    toggleBtn.id = 'toggle-archived';
+    if (typeof toggleBtn.setAttribute === 'function') {
+      toggleBtn.setAttribute('aria-expanded', String(archivedOpen));
     }
-    refCard.append(wrap);
-    frag.append(refCard);
-  }
-
-  container.replaceChildren(frag);
-}
-
-function renderHistory() {
-  const target = $('history');
-  if (!target) return;
-  if (!detail) {
-    target.replaceChildren(node('div', 'empty-box', '正在读取消息记录…'));
-    return;
-  }
-  const frag = document.createDocumentFragment();
-  for (const input of detail.inputs || []) {
-    const item = node('article', 'msg-item');
-    const head = node('div', 'msg-head');
-    head.append(
-      node('strong', '', '输入 · ' + (input.origin || 'user') + (input.status ? ' (' + input.status + ')' : '')),
-      node('time', 'mono tnum', formatExactTime(input.createdAt)),
+    toggleBtn.append(
+      node('span', '', (archivedOpen ? '▾ ' : '▸ ') + '已归档'),
+      node('span', 'mono tnum', archivedBiz.length),
     );
-    item.append(head, node('div', 'msg-body', input.text || ''));
-    if (input.attachments?.length) {
-      const attWrap = node('div', 'attachment-list');
-      for (const att of input.attachments) attWrap.append(node('span', 'ref-pill', att.kind + ' · ' + att.name));
-      item.append(attWrap);
-    }
-    frag.append(item);
-  }
-  for (const output of detail.outputs || []) {
-    const item = node('article', 'msg-item out');
-    const head = node('div', 'msg-head');
-    head.append(node('strong', '', '输出' + (output.status ? ' (' + output.status + ')' : '')));
-    item.append(head, node('div', 'msg-body', output.text || ''));
-    frag.append(item);
-  }
-  if (!frag.childNodes.length) {
-    frag.append(node('div', 'empty-box', '该代理暂无消息记录'));
-  }
-  target.replaceChildren(frag);
-}
-
-function renderDiagnostics() {
-  const target = $('diagnostics');
-  if (!target) return;
-  const rows = detail?.diagnostics || [];
-  if (!rows.length) {
-    target.replaceChildren(node('div', 'empty-box', '当前无系统对账或运行诊断异常'));
-    return;
-  }
-  const frag = document.createDocumentFragment();
-  for (const row of rows) {
-    const el = node('div', 'diag-item');
-    el.append(node('time', '', formatExactTime(row.created_at) + ' · ' + row.scope), node('span', '', row.message));
-    frag.append(el);
-  }
-  target.replaceChildren(frag);
-}
-
-function normalizeEntry(entry) {
-  const type = entry.type
-    || (entry.kind === 'agent_message' ? (entry.label === '最终回答' ? 'OUTPUT' : 'NARRATIVE')
-      : entry.kind === 'agent_delta' || entry.kind === 'agent_start' ? 'NARRATIVE'
-      : entry.kind === 'tool_start' || entry.kind === 'tool_end' ? 'TOOL_CALL'
-      : entry.kind === 'error' ? ((entry.label || '').includes('重试') ? 'RETRY' : 'BLOCKER')
-      : 'PHASE');
-  return { ...entry, type };
-}
-
-function entryMatchesStreamFilter(entry) {
-  if (streamFilter === 'all') return true;
-  if (streamFilter === 'narrative') return entry.type === 'INPUT' || entry.type === 'NARRATIVE' || entry.type === 'OUTPUT' || entry.type === 'EVIDENCE';
-  if (streamFilter === 'tools') return entry.type === 'TOOL_CALL';
-  if (streamFilter === 'alerts') return entry.type === 'WAITING' || entry.type === 'BLOCKER' || entry.type === 'RETRY' || entry.type === 'PHASE';
-  return true;
-}
-
-function updateJumpLatestButton() {
-  const btn = $('jump-latest-btn');
-  const countEl = $('jump-latest-count');
-  const pill = $('follow-pill');
-  const isLiveVisible = Boolean(selectedEntity && drawerTab === 'live' && selectedId);
-
-  if (btn) {
-    const nextHidden = !isLiveVisible || followingBottom;
-    if (btn.hidden !== nextHidden) btn.hidden = nextHidden;
-  }
-  if (countEl) {
-    const nextHidden = !isLiveVisible || followingBottom || unreadLiveCount <= 0;
-    if (countEl.hidden !== nextHidden) countEl.hidden = nextHidden;
-    if (unreadLiveCount > 0) {
-      const nextCount = unreadLiveCount + ' 条新输出';
-      if (countEl.textContent !== nextCount) countEl.textContent = nextCount;
-    }
-  }
-  if (pill) {
-    const nextClass = 'follow-indicator ' + (followingBottom ? 'following' : 'paused');
-    const nextText = followingBottom ? '● 粘底追踪中' : '❚❚ 已暂停跟底';
-    if (pill.className !== nextClass) pill.className = nextClass;
-    if (pill.textContent !== nextText) pill.textContent = nextText;
-  }
-}
-
-function scrollOutputToBottom(smooth) {
-  const target = $('output');
-  if (!target) return;
-  programmaticScroll = true;
-  if (typeof target.scrollTo === 'function') {
-    target.scrollTo({ top: target.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
-  } else {
-    target.scrollTop = target.scrollHeight;
-  }
-  followingBottom = true;
-  unreadLiveCount = 0;
-  updateJumpLatestButton();
-  if (typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(() => { programmaticScroll = false; });
-  } else {
-    programmaticScroll = false;
-  }
-}
-
-function renderTimeline(force = false) {
-  const target = $('output');
-  if (!target) return;
-
-  const visible = entries.filter(entryMatchesStreamFilter);
-  const countLabel = $('event-count');
-  const nextCountText = visible.length + ' 条事件';
-  if (countLabel && countLabel.textContent !== nextCountText) {
-    countLabel.textContent = nextCountText;
-  }
-
-  const last = visible[visible.length - 1];
-  const nextKey = [selectedId || '', streamFilter, entriesRevision, visible.length, last?.id || '', last?.text?.length || 0, last?.seq ?? ''].join('|');
-  if (!force && nextKey === timelineRenderKey) {
-    updateJumpLatestButton();
-    return;
-  }
-  timelineRenderKey = nextKey;
-
-  if (!visible.length) {
-    target.replaceChildren(node('div', 'empty-box', entries.length ? '当前过滤条件下没有匹配的事件' : '尚无可见执行事件，等待底层代理输出…'));
-    updateJumpLatestButton();
-    return;
-  }
-
-  const prevScrollTop = target.scrollTop || 0;
-
-  const turns = [];
-  for (const entry of visible) {
-    const key = entry.phase || (entry.turnId ? 'TURN ' + entry.turnId.slice(0, 8) : '执行记录');
-    let group = turns[turns.length - 1];
-    if (!group || group.key !== key) {
-      group = { key, startedAt: entry.createdAt, blocks: [] };
-      turns.push(group);
-    }
-    if (entry.type === 'TOOL_CALL') {
-      const lastBlock = group.blocks[group.blocks.length - 1];
-      if (lastBlock && lastBlock.kind === 'tool_group') {
-        lastBlock.items.push(entry);
-      } else {
-        group.blocks.push({ kind: 'tool_group', groupKey: key + '::tools::' + entry.id, items: [entry] });
+    toggleBtn.addEventListener('click', () => {
+      archivedOpen = !archivedOpen;
+      renderSidebar(true);
+    });
+    archGroup.append(toggleBtn);
+    if (archivedOpen) {
+      for (const { biz, rollup } of archivedBiz) {
+        const selected = activeView?.kind === 'business' && activeView.businessTaskId === biz.id;
+        archGroup.append(buildSidebarNavRow({
+          selected,
+          businessId: biz.id,
+          projectId: biz.projectId,
+          dot: 'completed',
+          title: biz.title,
+          metaLeft: businessShortCode(biz) + ' · ' + (biz.workers || []).length + 'w',
+          metaRight: rollup.subLabel || '已归档',
+          onClick: () => { void selectBusinessTask(biz.id); },
+        }));
       }
-    } else {
-      group.blocks.push({ kind: 'entry', entry });
     }
+    frag.append(archGroup);
   }
 
-  const activeGroupKeys = new Set();
-  const frag = document.createDocumentFragment();
-
-  for (const turn of turns) {
-    const section = node('section', 'turn-block');
-    const head = node('div', 'turn-header');
-    head.append(
-      node('span', 'turn-pill', turn.key),
-      node('span', 'turn-line'),
-      node('span', 'turn-time tnum', formatClock(turn.startedAt)),
-    );
+  if (unassoc.length > 0) {
+    frag.append(node('div', 'sb-divider'));
+    const section = node('div', 'sb-group');
+    section.id = 'nav-group-unassociated';
+    const head = node('div', 'sb-section');
+    head.append(node('span', '', '独立执行者'), node('span', 'mono tnum', unassoc.length));
     section.append(head);
-
-    for (const block of turn.blocks) {
-      if (block.kind === 'tool_group') {
-        activeGroupKeys.add(block.groupKey);
-        const details = node('details', 'tool-group');
-        details.dataset.groupKey = block.groupKey;
-        const defaultOpen = streamFilter === 'tools';
-        details.open = disclosureState.has(block.groupKey) ? disclosureState.get(block.groupKey) : defaultOpen;
-        details.addEventListener('toggle', () => {
-          disclosureState.set(block.groupKey, details.open);
-        });
-
-        const labelCounts = new Map();
-        for (const item of block.items) {
-          const toolLabel = item.label || '工具调用';
-          labelCounts.set(toolLabel, (labelCounts.get(toolLabel) || 0) + 1);
-        }
-        const summaryNames = [...labelCounts.entries()].map(([name, count]) => count > 1 ? name + ' ×' + count : name).join(', ');
-
-        const sum = node('summary', '');
-        const left = node('span', 'tool-sum-left');
-        left.append(
-          node('span', 'tool-caret', '▸'),
-          node('span', 'tool-sum-label', '已折叠 ' + block.items.length + ' 次工具调用'),
-          node('span', 'tool-sum-names', '· ' + summaryNames),
-        );
-        sum.append(left, node('span', 'tool-meta-tag', '仅元数据'));
-        details.append(sum);
-
-        const list = node('div', 'tool-list');
-        for (const item of block.items) {
-          const row = node('div', 'tool-row');
-          row.append(
-            node('span', 'tool-badge', item.label || 'TOOL'),
-            node('span', 'tool-desc', item.text || ''),
-            node('span', 'tool-time tnum', formatClock(item.createdAt)),
-          );
-          list.append(row);
-        }
-        details.append(list);
-        section.append(details);
-        continue;
-      }
-
-      const ev = block.entry;
-      if (ev.type === 'INPUT') {
-        const card = node('article', 'log-input');
-        card.dataset.type = ev.type;
-        const meta = node('div', 'log-meta-head');
-        meta.append(node('span', 'log-kind-tag', '↳ ' + (ev.label || '任务输入')), node('time', 'mono tnum', formatClock(ev.createdAt)));
-        card.append(meta, node('div', 'log-text', ev.text || ''));
-        section.append(card);
-      } else if (ev.type === 'NARRATIVE') {
-        const card = node('article', 'log-narrative');
-        card.dataset.type = ev.type;
-        const meta = node('div', 'log-meta-head');
-        meta.append(node('span', 'log-kind-tag', '✦ ' + (ev.label || 'AI 可见叙述')), node('time', 'mono tnum', formatClock(ev.createdAt)));
-        card.append(meta, node('div', 'narrative-body', ev.text || ''));
-        section.append(card);
-      } else if (ev.type === 'OUTPUT' || ev.type === 'EVIDENCE') {
-        const card = node('article', 'log-output');
-        card.dataset.type = ev.type;
-        const meta = node('div', 'log-meta-head');
-        meta.append(node('span', 'log-kind-tag', '✓ ' + (ev.label || (ev.type === 'EVIDENCE' ? '验证证据' : '最终产出'))), node('time', 'mono tnum', formatClock(ev.createdAt)));
-        card.append(meta, node('div', 'narrative-body', ev.text || ''));
-        section.append(card);
-      } else if (ev.type === 'WAITING' || ev.type === 'BLOCKER' || ev.type === 'RETRY') {
-        const isWaiting = ev.type === 'WAITING';
-        const card = node('article', 'log-alert ' + (isWaiting ? 'waiting' : 'blocker'));
-        card.dataset.type = ev.type;
-        const meta = node('div', 'log-meta-head');
-        meta.append(node('span', 'log-kind-tag', (isWaiting ? '⏳ ' : '⚠ ') + (ev.label || ev.type)), node('time', 'mono tnum', formatClock(ev.createdAt)));
-        card.append(meta, node('div', 'log-text', ev.text || ''));
-        section.append(card);
-      } else {
-        const card = node('article', 'log-phase');
-        card.dataset.type = ev.type;
-        const meta = node('div', 'log-meta-head');
-        meta.append(node('span', 'log-kind-tag', ev.label || ev.type), node('time', 'mono tnum', formatClock(ev.createdAt)));
-        card.append(meta);
-        if (ev.text) card.append(node('div', 'log-text', ev.text));
-        section.append(card);
-      }
+    const sortedUnassoc = [...unassoc].sort((a, b) => fallbackActorOperational(b).rank - fallbackActorOperational(a).rank || (b.updatedAt || 0) - (a.updatedAt || 0));
+    for (const worker of sortedUnassoc) {
+      const op = fallbackActorOperational(worker);
+      const selected = activeView?.kind === 'task' && activeView.taskId === worker.id;
+      const route = worker.execution ? executionRouteLabel(worker.execution) : (worker.sourceLabel || 'worker');
+      section.append(buildSidebarNavRow({
+        selected,
+        actorId: worker.id,
+        projectId: worker.projectId || '',
+        dot: op.status,
+        title: worker.title || worker.id,
+        metaLeft: route,
+        metaRight: op.subLabel,
+        metaRightClass: op.status === 'failed' ? 'nav-flag-err' : op.status === 'attention' ? 'nav-flag-warn' : op.status === 'running' ? 'nav-flag-ok' : '',
+        onClick: () => { void selectTask(worker.id); },
+      }));
     }
     frag.append(section);
   }
 
-  for (const existingKey of [...disclosureState.keys()]) {
-    if (!activeGroupKeys.has(existingKey)) disclosureState.delete(existingKey);
+  if (projects.length === 0 && allBiz.length === 0 && unassoc.length === 0) {
+    frag.append(node('div', 'sb-empty', '尚无已初始化项目或运行任务'));
   }
 
-  target.replaceChildren(frag);
-  if (followingBottom) {
-    scrollOutputToBottom(false);
-  } else {
-    target.scrollTop = prevScrollTop;
-    updateJumpLatestButton();
-  }
-}
-
-function renderStreamFilterBar() {
-  const container = $('stream-filters');
-  if (!container) return;
-  const showLive = Boolean(selectedEntity && drawerTab === 'live');
-  const nextKey = JSON.stringify([streamFilter, showLive]);
-  if (nextKey === streamFilterKey) return;
-  streamFilterKey = nextKey;
-
-  const defs = [
-    { key: 'all', label: '全部' },
-    { key: 'narrative', label: '仅叙述与产出' },
-    { key: 'tools', label: '展开工具' },
-    { key: 'alerts', label: '异常/等待' },
-  ];
-  const frag = document.createDocumentFragment();
-  for (const def of defs) {
-    const btn = node('button', 'sf-btn' + (streamFilter === def.key ? ' active' : ''), def.label);
-    btn.type = 'button';
-    btn.dataset.streamFilter = def.key;
-    btn.addEventListener('click', () => {
-      streamFilter = def.key;
-      renderStreamFilterBar();
-      renderTimeline(true);
-    });
-    frag.append(btn);
-  }
   container.replaceChildren(frag);
 }
 
-function renderDrawerTabs(target) {
-  const container = $('drawer-tabs');
-  if (!container) return;
-
-  let msgCount = 0;
-  let diagCount = 0;
-  let nextKey;
-  if (target.kind === 'business') {
-    drawerTab = drawerTab === 'live' && target.focusWorker ? 'live' : 'overview';
-    const focusOp = target.focusWorker ? fallbackActorOperational(target.focusWorker) : null;
-    nextKey = JSON.stringify([
-      'business',
-      target.biz.id,
-      drawerTab,
-      (target.biz.workers || []).length,
-      target.focusWorker?.id || '',
-      focusOp?.status || '',
-    ]);
-  } else {
-    drawerTab = ['live', 'history', 'diagnostics', 'meta'].includes(drawerTab) ? drawerTab : 'live';
-    msgCount = (detail?.inputs?.length || 0) + (detail?.outputs?.length || 0);
-    diagCount = detail?.diagnostics?.length || 0;
-    nextKey = JSON.stringify(['actor', target.actor.id, drawerTab, msgCount, diagCount]);
-  }
-
-  if (nextKey === drawerTabsKey) {
-    updateJumpLatestButton();
-    return;
-  }
-  drawerTabsKey = nextKey;
-
-  const tabList = node('div', 'tab-list');
-
-  if (target.kind === 'business') {
-    const valid = drawerTab;
-    const overviewTab = node('button', 'd-tab' + (valid === 'overview' ? ' active' : ''));
-    overviewTab.type = 'button';
-    overviewTab.dataset.drawerTab = 'overview';
-    overviewTab.append(node('span', '', '任务概览与成员'), node('span', 'tab-badge tnum', (target.biz.workers || []).length));
-    overviewTab.addEventListener('click', () => switchDrawerTab('overview', target));
-    tabList.append(overviewTab);
-
-    if (target.focusWorker) {
-      const liveTab = node('button', 'd-tab' + (valid === 'live' ? ' active' : ''));
-      liveTab.type = 'button';
-      liveTab.dataset.drawerTab = 'live';
-      const op = fallbackActorOperational(target.focusWorker);
-      liveTab.append(node('span', '', '优先追踪日志'), node('span', 'dot ' + op.status));
-      liveTab.addEventListener('click', () => switchDrawerTab('live', target));
-      tabList.append(liveTab);
-    }
-  } else {
-    const valid = drawerTab;
-    const defs = [
-      { key: 'live', label: '实时日志流', badge: 0, err: false },
-      { key: 'history', label: '消息记录', badge: msgCount, err: false },
-      { key: 'diagnostics', label: '诊断异常', badge: diagCount, err: diagCount > 0 },
-      { key: 'meta', label: '底层运行态', badge: 0, err: false },
-    ];
-    for (const def of defs) {
-      const btn = node('button', 'd-tab' + (valid === def.key ? ' active' : ''));
-      btn.type = 'button';
-      btn.dataset.drawerTab = def.key;
-      btn.append(node('span', '', def.label));
-      if (def.badge > 0) btn.append(node('span', 'tab-badge tnum' + (def.err ? ' err' : ''), def.badge));
-      btn.addEventListener('click', () => switchDrawerTab(def.key, target));
-      tabList.append(btn);
-    }
-  }
-
-  container.replaceChildren(tabList);
-
-  const showLive = drawerTab === 'live';
-  const showOverview = target.kind === 'business' && drawerTab === 'overview';
-  const showHistory = target.kind === 'actor' && drawerTab === 'history';
-  const showDiag = target.kind === 'actor' && drawerTab === 'diagnostics';
-  const showMeta = target.kind === 'actor' && drawerTab === 'meta';
-
-  if ($('drawer-stream-toolbar')) $('drawer-stream-toolbar').hidden = !showLive;
-  if ($('business-overview')) $('business-overview').hidden = !showOverview;
-  if ($('output')) $('output').hidden = !showLive;
-  if ($('history')) $('history').hidden = !showHistory;
-  if ($('diagnostics')) $('diagnostics').hidden = !showDiag;
-  if ($('meta-view')) $('meta-view').hidden = !showMeta;
-  updateJumpLatestButton();
-}
-
-function switchDrawerTab(nextTab, target) {
-  const current = resolveDrawerTarget() || target;
-  drawerTab = nextTab;
-  if (current.kind === 'business') {
-    if (nextTab === 'live' && current.focusWorker) {
-      if (selectedId !== current.focusWorker.id) {
-        void connectActor(current.focusWorker.id, false);
-        return;
-      }
-    } else if (nextTab === 'overview' && selectedId) {
-      disconnectActor();
-    }
-  }
-  if (nextTab === 'live') {
-    followingBottom = true;
-    unreadLiveCount = 0;
-  }
-  renderDrawer();
-}
-
-function resolveDrawerTarget() {
-  if (!selectedEntity) return null;
-  if (selectedEntity.kind === 'business') {
-    const biz = businessById(selectedEntity.id);
-    if (!biz) return null;
-    const rollup = businessRollup(biz);
-    const focusWorker = resolveFocusWorker(biz);
-    return { kind: 'business', biz, rollup, focusWorker };
-  }
-  const actor = currentTask();
-  if (!actor) return null;
-  const biz = businessForWorker(actor.id);
-  return { kind: 'actor', actor, biz, operational: fallbackActorOperational(actor) };
-}
-
-function renderDrawer() {
-  const workspace = $('workspace');
-  const drawer = $('inspector-drawer');
-  const backdrop = $('drawer-backdrop');
-  const target = resolveDrawerTarget();
-
-  if (!target) {
-    resetDrawerRenderKeys();
-    setClass(workspace, 'drawer-open', false);
-    if (drawer) {
-      drawer.hidden = true;
-      setClass(drawer, 'closed', true);
-    }
-    setClass(backdrop, 'open', false);
-    if ($('jump-latest-btn')) $('jump-latest-btn').hidden = true;
-    return;
-  }
-
-  setClass(workspace, 'drawer-open', true);
-  if (drawer) {
-    if (drawer.hidden) drawer.hidden = false;
-    setClass(drawer, 'closed', false);
-    const widthPx = drawerWidth + 'px';
-    if (drawer.style && drawer.style.width !== widthPx) drawer.style.width = widthPx;
-  }
-  setClass(backdrop, 'open', true);
-
-  const crumbs = $('drawer-crumbs');
-  const titleEl = $('task-title');
+function renderTopbar(force) {
+  const codeEl = $('tb-code');
+  const titleEl = $('tb-title');
   const badgeEl = $('task-badge');
-  const idEl = $('task-id');
-  const identityEl = $('task-identity');
-  const updatedEl = $('updated-at');
-  const sourceLink = $('source-link');
+  const urgentBtn = $('tb-urgent-btn');
+  const toolsBtn = $('tb-tools-btn');
 
-  if (target.kind === 'actor') {
-    const { actor, biz, operational: op } = target;
-    const projLabel = projectName(actor.projectId);
-    const url = safeHttpUrl(actor.sourceUrl || (biz?.source?.kind === 'issue' ? biz.source.url : null));
-    const nextHeaderKey = JSON.stringify([
-      'actor',
-      actor.id,
-      actor.title || actor.id,
-      actor.role || '',
-      projLabel,
-      biz?.id || '',
-      biz?.title || '',
-      op.status,
-      op.subLabel,
-      actor.execution,
-      url || '',
-      snapshotStale,
-    ]);
-    if (nextHeaderKey !== drawerHeaderKey) {
-      drawerHeaderKey = nextHeaderKey;
-      if (crumbs) {
-        const frag = document.createDocumentFragment();
-        frag.append(node('span', 'project-chip', projLabel));
-        frag.append(node('span', '', '/'));
-        if (biz) {
-          const backBtn = node('button', 'crumb-link', biz.title);
-          backBtn.type = 'button';
-          backBtn.title = biz.title;
-          backBtn.addEventListener('click', () => selectEntity('business', biz.id));
-          frag.append(backBtn, node('span', '', '/'));
-        }
-        frag.append(node('span', '', actor.role === 'coordinator' ? '项目协调者' : biz ? 'Worker' : '未关联旧记录'));
-        crumbs.replaceChildren(frag);
-      }
-      if (titleEl) titleEl.textContent = actor.title || actor.id;
-      if (badgeEl) {
-        badgeEl.className = 'status-badge ' + op.status;
-        const freshBadge = createStatusBadge(op.status, op.subLabel, false);
-        badgeEl.replaceChildren(...Array.from(freshBadge.childNodes));
-      }
-      if (idEl) { idEl.hidden = false; idEl.textContent = actor.id; }
-      if (identityEl) {
-        if (actor.execution) {
-          identityEl.hidden = false;
-          identityEl.textContent = executionIdentityText(actor.execution);
-        } else {
-          identityEl.hidden = true;
-        }
-      }
-      if (sourceLink) {
-        sourceLink.hidden = !url;
-        if (url) sourceLink.href = url;
-        else if (typeof sourceLink.removeAttribute === 'function') sourceLink.removeAttribute('href');
-      }
+  let codeText = 'workbench';
+  let titleText = 'Agent Loop';
+  let badgeText = '';
+  let badgeStatus = '';
+
+  if (activeView?.kind === 'coordinator') {
+    const project = projectById(activeView.projectId);
+    const actor = currentActorCard();
+    const op = fallbackActorOperational(actor);
+    codeText = 'coordinator';
+    titleText = project ? ('项目协调者 · ' + project.name) : '项目协调者';
+    badgeText = op.subLabel + (snapshotStale ? ' · 最后已知' : '');
+    badgeStatus = op.status;
+  } else if (activeView?.kind === 'business') {
+    const biz = currentBusinessCard();
+    if (biz) {
+      const rollup = businessRollup(biz);
+      codeText = businessShortCode(biz);
+      titleText = biz.title;
+      badgeText = rollup.subLabel + (snapshotStale ? ' · 最后已知' : '');
+      badgeStatus = rollup.status;
     }
-    const nextUpdated = '更新于 ' + relativeTime(actor.updatedAt);
-    if (updatedEl && updatedEl.textContent !== nextUpdated) updatedEl.textContent = nextUpdated;
-  } else {
-    const { biz, rollup } = target;
-    const projLabel = biz.project?.name || projectName(biz.projectId);
-    const url = biz.source?.kind === 'issue' ? safeHttpUrl(biz.source.url) : null;
-    const nextHeaderKey = JSON.stringify([
-      'business',
-      biz.id,
-      biz.title,
-      biz.version,
-      projLabel,
-      rollup.status,
-      rollup.subLabel,
-      url || '',
-      snapshotStale,
-    ]);
-    if (nextHeaderKey !== drawerHeaderKey) {
-      drawerHeaderKey = nextHeaderKey;
-      if (crumbs) {
-        const frag = document.createDocumentFragment();
-        frag.append(
-          node('span', 'project-chip', projLabel),
-          node('span', '', '/'),
-          node('span', '', '业务任务'),
-          node('span', 'meta-code', 'v' + biz.version),
-        );
-        crumbs.replaceChildren(frag);
-      }
-      if (titleEl) titleEl.textContent = biz.title;
-      if (badgeEl) {
-        badgeEl.className = 'status-badge ' + rollup.status;
-        const freshBadge = createStatusBadge(rollup.status, rollup.subLabel, false);
-        badgeEl.replaceChildren(...Array.from(freshBadge.childNodes));
-      }
-      if (idEl) { idEl.hidden = false; idEl.textContent = biz.id; }
-      if (identityEl) { identityEl.hidden = true; }
-      if (sourceLink) {
-        sourceLink.hidden = !url;
-        if (url) sourceLink.href = url;
-        else if (typeof sourceLink.removeAttribute === 'function') sourceLink.removeAttribute('href');
-      }
+  } else if (activeView?.kind === 'task') {
+    const actor = currentActorCard();
+    if (actor) {
+      const op = fallbackActorOperational(actor);
+      codeText = actor.id;
+      titleText = actor.title || actor.id;
+      badgeText = op.subLabel + (snapshotStale ? ' · 最后已知' : '');
+      badgeStatus = op.status;
     }
-    const nextUpdated = '更新于 ' + relativeTime(biz.updatedAt);
-    if (updatedEl && updatedEl.textContent !== nextUpdated) updatedEl.textContent = nextUpdated;
   }
 
-  renderGuidanceSlot(target);
-  renderMemberSlot(target);
-  renderDrawerTabs(target);
-  renderStreamFilterBar();
+  const urgentTargets = listUrgentTargets();
+  const urgentTotal = urgentTargets.reduce((sum, item) => sum + item.count, 0);
 
-  if (target.kind === 'business') {
-    if (drawerTab === 'overview') renderBusinessOverview(target);
-    else renderTimeline(false);
-  } else {
-    renderTimeline(false);
-    if (detailRenderRef !== detail) {
-      detailRenderRef = detail;
-      renderHistory();
-      renderDiagnostics();
+  const nextKey = JSON.stringify([codeText, titleText, badgeText, badgeStatus, urgentTotal, expandAllTools]);
+  if (!force && nextKey === topbarRenderKey) return;
+  topbarRenderKey = nextKey;
+
+  if (codeEl) codeEl.textContent = codeText;
+  if (titleEl) titleEl.textContent = titleText;
+  if (badgeEl) {
+    badgeEl.hidden = !badgeText;
+    badgeEl.textContent = badgeText;
+    badgeEl.className = 'tb-badge' + (badgeStatus ? ' ' + badgeStatus : '');
+  }
+  if (urgentBtn) {
+    urgentBtn.hidden = urgentTotal === 0;
+    if (urgentTotal > 0) {
+      const dot = node('span', 'dot attention');
+      const lbl = node('span', '', '待处理 ' + urgentTotal);
+      urgentBtn.replaceChildren(dot, lbl);
     }
-    renderMetadataView(target.actor);
+  }
+  if (toolsBtn) {
+    toolsBtn.textContent = expandAllTools ? '收起工具' : '展开工具';
   }
 }
 
-function disconnectActor() {
-  ++selectionGeneration;
+function updateFollowUI() {
+  const pill = $('follow-pill');
+  const jumpBtn = $('jump-btn');
+  const jumpCount = $('jump-count');
+  if (pill) {
+    pill.textContent = followingBottom ? '● 粘底追踪中' : '○ 已暂停跟底';
+    pill.className = 'follow-pill ' + (followingBottom ? 'following' : 'paused');
+  }
+  if (jumpBtn) {
+    jumpBtn.hidden = followingBottom || !activeView;
+  }
+  if (jumpCount) {
+    jumpCount.hidden = unreadCount <= 0;
+    jumpCount.textContent = unreadCount > 0 ? '+' + unreadCount : '';
+  }
+}
+
+function renderScopeBar(force) {
+  const bar = $('scope-bar');
+  const tabsEl = $('scope-tabs');
+  const identityEl = $('scope-identity');
+  const countEl = $('event-count');
+  if (!bar) return;
+
+  if (!activeView) {
+    bar.hidden = true;
+    scopeRenderKey = null;
+    if (countEl) countEl.textContent = '0 条事件';
+    updateFollowUI();
+    return;
+  }
+
+  bar.hidden = false;
+  if (activeView.kind === 'business') {
+    const biz = currentBusinessCard();
+    const workers = businessDetail?.workers || (biz?.workers || []).map(w => taskMap().get(w.id) || w);
+    const coord = businessDetail?.coordinator || (biz?.owner?.taskId ? taskMap().get(biz.owner.taskId) : null);
+
+    let identityText = '';
+    if (selectedScope !== 'all' && selectedScope !== 'coordinator') {
+      const w = workers.find(item => item.id === selectedScope);
+      if (w?.execution) identityText = executionIdentityText(w.execution);
+    } else if (coord?.execution) {
+      identityText = executionIdentityText(coord.execution);
+    } else if (biz) {
+      identityText = 'v' + biz.version + ' · ' + workers.length + ' workers';
+    }
+
+    const filteredCount = filteredBusinessEntries().length;
+    if (identityEl) identityEl.textContent = identityText;
+    if (countEl) countEl.textContent = filteredCount + ' 条事件';
+
+    const nextKey = JSON.stringify([
+      'biz',
+      biz?.id,
+      selectedScope,
+      workers.map(w => [w.id, w.title, fallbackActorOperational(w).status]),
+    ]);
+    if (force || nextKey !== scopeRenderKey) {
+      scopeRenderKey = nextKey;
+      if (tabsEl) {
+        const frag = document.createDocumentFragment();
+        const addTab = (scopeKey, label, dotStatus) => {
+          const btn = node('button', 'scope-tab' + (selectedScope === scopeKey ? ' active' : ''));
+          btn.type = 'button';
+          btn.dataset.scope = scopeKey;
+          if (dotStatus) btn.append(node('span', 'dot ' + dotStatus + (dotStatus === 'running' ? ' pulse' : '')));
+          btn.append(node('span', '', label));
+          btn.addEventListener('click', () => {
+            if (selectedScope === scopeKey) return;
+            selectedScope = scopeKey;
+            renderScopeBar(true);
+            renderStream(true);
+            if (inspectorOpen) renderInspector();
+          });
+          frag.append(btn);
+        };
+        addTab('all', '全部动态', null);
+        addTab('coordinator', '协调者', coord ? fallbackActorOperational(coord).status : null);
+        for (const w of workers) {
+          addTab(w.id, w.title || w.id, fallbackActorOperational(w).status);
+        }
+        tabsEl.replaceChildren(frag);
+      }
+    }
+  } else {
+    const actor = currentActorCard();
+    const identityText = actor?.execution
+      ? executionIdentityText(actor.execution)
+      : (actor?.threadBackend ? (actor.threadNode && actor.threadNode !== 'local' ? actor.threadBackend + '@' + actor.threadNode : actor.threadBackend) : '');
+    if (identityEl) identityEl.textContent = identityText;
+    if (countEl) countEl.textContent = actorEvents.length + ' 条事件';
+
+    const nextKey = JSON.stringify(['actor', activeView.kind, actor?.id || '']);
+    if (force || nextKey !== scopeRenderKey) {
+      scopeRenderKey = nextKey;
+      if (tabsEl) {
+        const label = activeView.kind === 'coordinator' ? '协调者实时流' : '执行者实时流';
+        tabsEl.replaceChildren(node('span', 'scope-tab active', label));
+      }
+    }
+  }
+
+  updateFollowUI();
+}
+
+function toolFirstLine(text) {
+  const line = String(text ?? '').split(/\r?\n/, 1)[0] || '';
+  return line.length > 140 ? line.slice(0, 140) + '…' : line;
+}
+
+function buildToolItem(item) {
+  const toolKey = item.id || ('tool:' + (item.taskId || '') + ':' + (item.key || item.seq));
+  const isOpen = openToolKeys.has(toolKey)
+    ? true
+    : closedToolKeys.has(toolKey)
+      ? false
+      : expandAllTools;
+
+  const details = node('details', 'tool-item');
+  details.dataset.toolKey = toolKey;
+  details.open = isOpen;
+  details.addEventListener('toggle', () => {
+    if (details.open) {
+      openToolKeys.add(toolKey);
+      closedToolKeys.delete(toolKey);
+    } else {
+      openToolKeys.delete(toolKey);
+      closedToolKeys.add(toolKey);
+    }
+  });
+
+  const isRunning = item.eventKind === 'tool_start' || item.kind === 'tool_start';
+  const isErr = /fail|error|失败|异常|拒绝/i.test((item.label || '') + ' ' + (item.text || ''));
+  const glyphChar = isRunning ? '◌' : isErr ? '✕' : '✓';
+  const glyphCls = isRunning ? 'run' : isErr ? 'err' : 'ok';
+
+  const summary = node('summary', '');
+  const left = node('span', 'tool-left');
+  left.append(
+    node('span', 'tool-glyph ' + glyphCls, glyphChar),
+    node('span', 'tool-verb', item.label || '工具调用'),
+  );
+  const argText = toolFirstLine(item.text);
+  const argEl = node('span', 'tool-arg', argText);
+  if (argText) argEl.title = argText;
+  left.append(argEl);
+
+  summary.append(left, node('span', 'tool-dur tnum', formatClock(item.createdAt)));
+  details.append(summary);
+
+  const metaLines = [
+    'label: ' + (item.label || '—'),
+    'kind: ' + (item.eventKind || item.kind || 'tool'),
+    'turnId: ' + (item.turnId || '—'),
+    'time: ' + formatExactTime(item.createdAt),
+  ];
+  if (item.text) metaLines.push('', item.text);
+  details.append(node('pre', 'tool-output', metaLines.join('\n')));
+
+  return details;
+}
+
+function buildPromptBlock(item) {
+  const sec = node('section', 'prompt-block');
+  const head = node('div', 'prompt-head');
+  const who = node('span', '');
+  who.append(node('span', 'prompt-caret', '›'), node('span', '', '你'));
+  const chanLabel = item.channel === 'dashboard' ? '工作台' : item.channel === 'feishu' ? '飞书' : '输入';
+  head.append(who, node('span', 'tnum', chanLabel + ' · ' + formatClock(item.createdAt)));
+
+  const body = node('div', 'prompt-text', item.text);
+  sec.append(head, body);
+
+  const disp = item.disposition || item.status;
+  if (disp) {
+    const label = DISPOSITION_LABELS[disp] || disp;
+    const isQueued = disp === 'pending' || disp === 'held' || disp === 'delivering';
+    const isErr = disp === 'failed' || disp === 'uncertain_barrier';
+    const del = node('div', 'prompt-delivery' + (isQueued ? ' queued' : isErr ? ' err' : ''), label + (item.error ? ' · ' + item.error : ''));
+    sec.append(del);
+  }
+  return sec;
+}
+
+function buildCollabBlock(item) {
+  const sec = node('section', 'collab-block');
+  const head = node('div', 'collab-head');
+  const from = item.fromActorTitle || item.fromActorId || 'Agent';
+  const to = item.toActorTitle || item.toActorId || '协调者';
+  head.append(
+    node('span', 'collab-route', '⇄ ' + from + ' → ' + to),
+    node('span', 'tnum', (DISPOSITION_LABELS[item.disposition || item.status] || '') + (item.createdAt ? ' · ' + formatClock(item.createdAt) : '')),
+  );
+  const body = node('div', 'collab-text');
+  appendFormattedText(body, item.text);
+  sec.append(head, body);
+  return sec;
+}
+
+function buildPhaseLine(label, text, createdAt, severity) {
+  const row = node('div', 'phase-line' + (severity ? ' ' + severity : ''));
+  row.append(
+    node('span', 'phase-main', (label ? '[' + label + '] ' : '') + (text || '')),
+    node('span', 'phase-time tnum', formatClock(createdAt)),
+  );
+  return row;
+}
+
+function buildTurnBlock(group) {
+  const sec = node('section', 'turn-block');
+  const meta = node('div', 'turn-meta');
+  const actorWrap = node('span', 'turn-actor');
+  actorWrap.append(
+    node('span', 'dot ' + (group.isLive ? 'running pulse' : 'completed')),
+    node('strong', '', group.actorTitle || 'Agent'),
+  );
+  if (group.model) actorWrap.append(node('span', 'turn-model', group.model));
+  meta.append(actorWrap, node('span', 'tnum', formatClock(group.createdAt)));
+  sec.append(meta);
+
+  let toolStack = null;
+  const flushTools = () => {
+    if (toolStack) {
+      sec.append(toolStack);
+      toolStack = null;
+    }
+  };
+
+  for (let i = 0; i < group.items.length; i++) {
+    const item = group.items[i];
+    if (item.type === 'TOOL_CALL') {
+      if (!toolStack) toolStack = node('div', 'tool-stack');
+      toolStack.append(buildToolItem(item));
+      continue;
+    }
+    flushTools();
+    if (item.type === 'PHASE' || item.type === 'RETRY' || item.type === 'WAITING' || item.type === 'BLOCKER') {
+      const sev = item.type === 'BLOCKER' ? 'err' : (item.type === 'RETRY' || item.type === 'WAITING') ? 'warn' : '';
+      sec.append(buildPhaseLine(item.label, item.text, item.createdAt, sev));
+      continue;
+    }
+    const para = node('div', 'narrative');
+    appendFormattedText(para, item.text);
+    const isDelta = item.eventKind === 'agent_delta' || item.kind === 'agent_delta' || item.eventKind === 'agent_start' || item.kind === 'agent_start';
+    if (isDelta && group.isLive && i === group.items.length - 1) {
+      para.append(node('span', 'cursor-blink'));
+    }
+    sec.append(para);
+  }
+  flushTools();
+  return sec;
+}
+
+function buildResolvedReceiptCard(gateKey, receipt) {
+  const sec = node('section', 'gate-block resolved');
+  sec.dataset.gateKey = gateKey;
+  const head = node('div', 'gate-head');
+  head.append(
+    node('span', 'gate-label', '✓ ' + receipt.label),
+    node('span', 'gate-fence tnum', receipt.meta || ''),
+  );
+  sec.append(head, node('div', 'gate-receipt', receipt.text));
+  return sec;
+}
+
+function appendReadonlyLinks(container, actor) {
+  const destinations = actor?.operational?.guidance?.destinations || [];
+  let added = false;
+  for (const dest of destinations) {
+    const href = safeHttpUrl(dest.url);
+    if (!href) continue;
+    const link = node('a', '', dest.label + ' ↗');
+    link.href = href;
+    link.target = '_blank';
+    link.rel = 'noreferrer';
+    container.append(link);
+    added = true;
+  }
+  const srcUrl = safeHttpUrl(actor?.sourceUrl);
+  if (!added && srcUrl) {
+    const link = node('a', '', '查看来源 ↗');
+    link.href = srcUrl;
+    link.target = '_blank';
+    link.rel = 'noreferrer';
+    container.append(link);
+  }
+}
+
+function buildApprovalGate(actor, req) {
+  const gateKey = 'approval:' + actor.id + ':' + req.id;
+  const resolved = localResolvedGates.get(gateKey);
+  if (resolved) return buildResolvedReceiptCard(gateKey, resolved);
+
+  const sec = node('section', 'gate-block kind-approval');
+  sec.dataset.gateKey = gateKey;
+  sec.dataset.taskId = actor.id;
+  sec.dataset.requestId = req.id;
+
+  const titleLabel = (req.kind === 'permissions' ? '原生权限确认' : '原生执行审批') + ' · ' + (actor.title || actor.id);
+  const head = node('div', 'gate-head');
+  head.append(
+    node('span', 'gate-label', '▲ ' + titleLabel),
+    node('span', 'gate-fence tnum', 'req:' + req.id + (req.turnId ? ' · turn:' + req.turnId : '')),
+  );
+  sec.append(head, node('div', 'gate-prompt', req.prompt || '等待人工审批'));
+
+  const interactive = isInteractive();
+  const busy = inFlightActions.has(gateKey);
+  const foot = node('div', 'gate-foot');
+  const actions = node('div', 'gate-actions');
+
+  const approveBtn = node('button', 'btn-cta', '批准执行');
+  approveBtn.type = 'button';
+  approveBtn.dataset.gateAction = 'approve';
+  approveBtn.dataset.taskId = actor.id;
+  approveBtn.dataset.requestId = req.id;
+  approveBtn.disabled = !interactive || busy;
+  approveBtn.addEventListener('click', () => { void submitApproval(actor, req, 'approve', gateKey, titleLabel); });
+
+  const rejectBtn = node('button', 'btn-ghost danger', '拒绝');
+  rejectBtn.type = 'button';
+  rejectBtn.dataset.gateAction = 'reject';
+  rejectBtn.dataset.taskId = actor.id;
+  rejectBtn.dataset.requestId = req.id;
+  rejectBtn.disabled = !interactive || busy;
+  rejectBtn.addEventListener('click', () => { void submitApproval(actor, req, 'reject', gateKey, titleLabel); });
+
+  actions.append(approveBtn, rejectBtn);
+  const hint = node('span', 'gate-hint');
+  if (interactive) {
+    hint.textContent = busy ? '正在提交审批…' : '幂等提交 · 同步关闭飞书侧卡片';
+  } else {
+    hint.append(node('span', '', '只读模式 · 写操作已禁用'));
+    appendReadonlyLinks(hint, actor);
+  }
+  foot.append(actions, hint);
+  sec.append(foot);
+  return sec;
+}
+
+function buildControlGate(actor) {
+  const hasBarrier = (actor.uncertainBarrierCount || 0) > 0;
+  const isFailed = actor.status === 'failed';
+  const isPaused = actor.status === 'paused';
+  if (!hasBarrier && !isFailed && !isPaused) return null;
+
+  const action = hasBarrier ? 'release_uncertain' : 'resume';
+  const gateKey = 'control:' + actor.id + ':' + action + ':' + (actor.updatedAt || 0);
+  const resolved = localResolvedGates.get(gateKey);
+  if (resolved) return buildResolvedReceiptCard(gateKey, resolved);
+
+  const sec = node('section', 'gate-block kind-barrier');
+  sec.dataset.gateKey = gateKey;
+  sec.dataset.taskId = actor.id;
+
+  const titleLabel = hasBarrier
+    ? ('未确认投递屏障 · ' + (actor.title || actor.id))
+    : isFailed
+      ? ('执行失败待恢复 · ' + (actor.title || actor.id))
+      : ('执行已暂停 · ' + (actor.title || actor.id));
+  const head = node('div', 'gate-head');
+  head.append(
+    node('span', 'gate-label', '▲ ' + titleLabel),
+    node('span', 'gate-fence tnum', hasBarrier ? (actor.uncertainBarrierCount + ' 条未确认屏障') : ('status:' + actor.status)),
+  );
+
+  const promptText = hasBarrier
+    ? ('存在 ' + actor.uncertainBarrierCount + ' 条未确认投递屏障，为防重复副作用已暂停后续输入投递。确认远端状态后可释放屏障继续执行。')
+    : (actor.reason || actor.recovery?.lastError || '当前执行者已停止推进，可手动恢复运行。');
+
+  const interactive = isInteractive();
+  const busy = inFlightActions.has(gateKey);
+
+  const noteInput = node('input', 'gate-note');
+  noteInput.type = 'text';
+  noteInput.placeholder = hasBarrier ? '可选审计备注（如：已确认远端无重复副作用）' : '可选恢复备注…';
+  noteInput.disabled = !interactive || busy;
+
+  const foot = node('div', 'gate-foot');
+  const actions = node('div', 'gate-actions');
+  const ctaLabel = hasBarrier ? '释放投递屏障并继续' : '恢复运行';
+  const ctaBtn = node('button', 'btn-cta', ctaLabel);
+  ctaBtn.type = 'button';
+  ctaBtn.dataset.gateAction = action;
+  ctaBtn.dataset.taskId = actor.id;
+  ctaBtn.disabled = !interactive || busy;
+  ctaBtn.addEventListener('click', () => {
+    void submitActorControl(actor.id, action, (noteInput.value || '').trim(), gateKey, titleLabel);
+  });
+
+  const inspectBtn = node('button', 'btn-ghost', '查看底层审计');
+  inspectBtn.type = 'button';
+  inspectBtn.addEventListener('click', openInspector);
+
+  actions.append(ctaBtn, inspectBtn);
+  const hint = node('span', 'gate-hint');
+  if (interactive) {
+    hint.textContent = busy ? '正在提交控制指令…' : '幂等提交 · 写入控制平面审计';
+  } else {
+    hint.append(node('span', '', '只读模式 · 写操作已禁用'));
+    appendReadonlyLinks(hint, actor);
+  }
+  foot.append(actions, hint);
+  sec.append(head, node('div', 'gate-prompt', promptText), noteInput, foot);
+  return sec;
+}
+
+function buildBusinessLifecycleGate(biz) {
+  if (!biz) return null;
+  const rollup = businessRollup(biz);
+  const isHistorical = biz.lifecycle?.kind === 'historical';
+  const readyForAcceptance = biz.lifecycle?.kind === 'active' && rollup.subLabel === '待验收归档';
+  if (!isHistorical && !readyForAcceptance) return null;
+
+  const gateKey = 'biz-lifecycle:' + biz.id + ':v' + biz.version;
+  const resolved = localResolvedGates.get(gateKey);
+  if (resolved) return buildResolvedReceiptCard(gateKey, resolved);
+
+  const sec = node('section', 'gate-block kind-business');
+  sec.dataset.gateKey = gateKey;
+  sec.dataset.businessTaskId = biz.id;
+
+  const interactive = isInteractive();
+  const busy = inFlightActions.has(gateKey);
+  const head = node('div', 'gate-head');
+  const titleLabel = isHistorical
+    ? ('已归档（' + (biz.lifecycle.outcome === 'delivered' ? '已交付' : '已终止') + '）')
+    : '结单验收归档';
+  head.append(
+    node('span', 'gate-label', '▲ ' + titleLabel),
+    node('span', 'gate-fence tnum', 'v' + biz.version + ' · ' + biz.id),
+  );
+
+  const promptText = isHistorical
+    ? ('归档摘要：' + (biz.lifecycle.summary || '无') + '。如需继续推进，可重新激活此业务任务。')
+    : '全部关联执行者已完成正式交付，可确认交付归档或终止此业务任务。';
+
+  const summaryInput = node('input', 'gate-note');
+  summaryInput.type = 'text';
+  summaryInput.value = isHistorical ? ('重新激活：' + biz.title) : ('全部执行者已完工，确认交付：' + biz.title);
+  summaryInput.placeholder = isHistorical ? '重新激活说明…' : '交付或终止摘要…';
+  summaryInput.disabled = !interactive || busy;
+
+  const foot = node('div', 'gate-foot');
+  const actions = node('div', 'gate-actions');
+  if (isHistorical) {
+    const reopenBtn = node('button', 'btn-cta', '重新激活');
+    reopenBtn.type = 'button';
+    reopenBtn.dataset.gateAction = 'reopen';
+    reopenBtn.disabled = !interactive || busy;
+    reopenBtn.addEventListener('click', () => {
+      const summary = (summaryInput.value || '').trim() || ('重新激活：' + biz.title);
+      void submitBusinessLifecycle(biz, { kind: 'active', summary }, gateKey, '重新激活业务任务');
+    });
+    actions.append(reopenBtn);
+  } else {
+    const deliverBtn = node('button', 'btn-cta', '确认交付归档');
+    deliverBtn.type = 'button';
+    deliverBtn.dataset.gateAction = 'deliver';
+    deliverBtn.disabled = !interactive || busy;
+    deliverBtn.addEventListener('click', () => {
+      const summary = (summaryInput.value || '').trim() || ('确认交付：' + biz.title);
+      void submitBusinessLifecycle(biz, { kind: 'historical', outcome: 'delivered', summary }, gateKey, '确认交付归档');
+    });
+    const termBtn = node('button', 'btn-ghost danger', '终止任务');
+    termBtn.type = 'button';
+    termBtn.dataset.gateAction = 'terminate';
+    termBtn.disabled = !interactive || busy;
+    termBtn.addEventListener('click', () => {
+      const summary = (summaryInput.value || '').trim() || ('终止任务：' + biz.title);
+      void submitBusinessLifecycle(biz, { kind: 'historical', outcome: 'terminated', summary }, gateKey, '终止业务任务');
+    });
+    actions.append(deliverBtn, termBtn);
+  }
+
+  const hint = node('span', 'gate-hint', interactive ? (busy ? '正在提交状态变更…' : '乐观锁 v' + biz.version + ' 校验') : '只读模式 · 写操作已禁用');
+  foot.append(actions, hint);
+  sec.append(head, node('div', 'gate-prompt', promptText), summaryInput, foot);
+  return sec;
+}
+
+async function postJson(url, body, idempotencyPrefix) {
+  const key = makeIdempotencyKey(idempotencyPrefix);
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Idempotency-Key': key,
+    },
+    body: JSON.stringify(body),
+  });
+  let data = null;
+  try { data = await response.json(); } catch { data = null; }
+  return { ok: response.ok, status: response.status, data, idempotencyKey: key };
+}
+
+async function submitApproval(actor, req, decision, gateKey, titleLabel) {
+  if (!isInteractive() || inFlightActions.has(gateKey)) return;
+  inFlightActions.add(gateKey);
+  renderStream(true);
+  try {
+    const res = await postJson('/api/tasks/' + encodeURIComponent(actor.id) + '/approvals', {
+      requestId: req.id,
+      threadId: req.threadId || actor.threadId || '',
+      turnId: req.turnId || actor.turnId || '',
+      epoch: req.connectionEpoch || '',
+      decision,
+    }, 'approval');
+
+    if (res.ok) {
+      localResolvedGates.set(gateKey, {
+        label: titleLabel,
+        text: decision === 'approve' ? '已批准执行，飞书侧卡片已同步收敛' : '已拒绝执行，飞书侧卡片已同步关闭',
+        meta: (decision === 'approve' ? '已批准' : '已拒绝') + ' · ' + formatClock(Date.now()),
+      });
+      ++resolvedGatesRevision;
+      showToast(decision === 'approve' ? '已批准执行' : '已拒绝执行');
+      await refreshActiveAfterWrite();
+    } else if (res.status === 409) {
+      localResolvedGates.set(gateKey, {
+        label: titleLabel,
+        text: '该审批已由飞书或其他端处理，已同步最新状态',
+        meta: '409 已收敛 · ' + formatClock(Date.now()),
+      });
+      ++resolvedGatesRevision;
+      showToast('该审批已由飞书或其他端处理，已同步最新状态');
+      await refreshActiveAfterWrite();
+    } else {
+      showToast((res.data && res.data.error) || ('审批提交失败 · HTTP ' + res.status));
+    }
+  } catch (error) {
+    showToast('审批提交失败：' + (error?.message || String(error)));
+  } finally {
+    inFlightActions.delete(gateKey);
+    renderStream(true);
+  }
+}
+
+async function submitActorControl(taskId, action, reason, gateKey, titleLabel) {
+  if (!isInteractive() || inFlightActions.has(gateKey)) return;
+  inFlightActions.add(gateKey);
+  renderStream(true);
+  if (inspectorOpen) renderInspector();
+  try {
+    const payload = reason ? { action, reason } : { action };
+    const res = await postJson('/api/tasks/' + encodeURIComponent(taskId) + '/control', payload, 'ctrl');
+    if (res.ok) {
+      const msg = action === 'release_uncertain'
+        ? '已释放未确认投递屏障并恢复投递'
+        : action === 'pause'
+          ? '已暂停执行者'
+          : '已恢复执行者运行';
+      localResolvedGates.set(gateKey, {
+        label: titleLabel,
+        text: msg + (reason ? ' · ' + reason : ''),
+        meta: '200 · ' + formatClock(Date.now()),
+      });
+      ++resolvedGatesRevision;
+      showToast(msg);
+      await refreshActiveAfterWrite();
+    } else {
+      showToast((res.data && res.data.error) || ('控制操作失败 · HTTP ' + res.status));
+    }
+  } catch (error) {
+    showToast('控制操作失败：' + (error?.message || String(error)));
+  } finally {
+    inFlightActions.delete(gateKey);
+    renderStream(true);
+    if (inspectorOpen) renderInspector();
+  }
+}
+
+async function submitBusinessLifecycle(biz, lifecycle, gateKey, titleLabel) {
+  if (!isInteractive() || inFlightActions.has(gateKey)) return;
+  inFlightActions.add(gateKey);
+  renderStream(true);
+  if (inspectorOpen) renderInspector();
+  try {
+    const mirrorChk = $('mirror-chk');
+    const mirrorToFeishu = mirrorChk ? Boolean(mirrorChk.checked) : true;
+    const res = await postJson('/api/business-tasks/' + encodeURIComponent(biz.id) + '/lifecycle', {
+      expectedVersion: biz.version,
+      lifecycle,
+      mirrorToFeishu,
+    }, 'biz');
+    if (res.ok) {
+      const doneMsg = lifecycle.kind === 'active'
+        ? '已重新激活业务任务'
+        : lifecycle.outcome === 'delivered'
+          ? '已确认交付归档'
+          : '已终止业务任务';
+      localResolvedGates.set(gateKey, {
+        label: titleLabel,
+        text: doneMsg + ' · ' + lifecycle.summary,
+        meta: '200 · ' + formatClock(Date.now()),
+      });
+      ++resolvedGatesRevision;
+      showToast(doneMsg);
+      await refreshActiveAfterWrite();
+    } else if (res.status === 409) {
+      showToast('业务任务版本已变更，正在同步最新状态');
+      await refreshActiveAfterWrite();
+    } else {
+      showToast((res.data && res.data.error) || ('状态变更失败 · HTTP ' + res.status));
+    }
+  } catch (error) {
+    showToast('状态变更失败：' + (error?.message || String(error)));
+  } finally {
+    inFlightActions.delete(gateKey);
+    renderStream(true);
+    if (inspectorOpen) renderInspector();
+  }
+}
+
+async function refreshActiveAfterWrite() {
+  await refresh();
+  if (!activeView) return;
+  if (activeView.kind === 'business') {
+    await refreshBusinessDetailInBackground(activeView.businessTaskId, activeRequestToken);
+  } else {
+    await refreshActorDetailInBackground(activeView.taskId, activeRequestToken);
+  }
+}
+
+function filteredBusinessEntries() {
+  if (!activeView || activeView.kind !== 'business') return [];
+  const biz = currentBusinessCard();
+  const coordId = businessDetail?.coordinator?.id || biz?.owner?.taskId || null;
+  return businessTimeline.filter(entry => {
+    if (entry.kind === 'gate') return false;
+    if (selectedScope === 'all') return true;
+    if (selectedScope === 'coordinator') {
+      return entry.actorRole === 'coordinator'
+        || entry.actorId === coordId
+        || entry.kind === 'lifecycle'
+        || entry.kind === 'user_input'
+        || (entry.kind === 'agent_message' && (entry.meta?.fromActorId === coordId || entry.meta?.toActorId === coordId));
+    }
+    return entry.actorId === selectedScope
+      || entry.meta?.fromActorId === selectedScope
+      || entry.meta?.toActorId === selectedScope;
+  });
+}
+
+function buildActorStreamItems(actor) {
+  const items = [];
+  const messages = actorDetail?.messages;
+  const hasMessages = Array.isArray(messages) && messages.length > 0;
+
+  if (hasMessages) {
+    for (const msg of messages) {
+      if (msg.kind === 'user_input') {
+        items.push({
+          sortAt: msg.createdAt ?? Infinity,
+          sortSeq: msg.seq ?? 0,
+          renderKind: 'prompt',
+          data: msg,
+        });
+      } else if (msg.kind === 'agent_message') {
+        items.push({
+          sortAt: msg.createdAt ?? Infinity,
+          sortSeq: msg.seq ?? 0,
+          renderKind: 'collab',
+          data: msg,
+        });
+      } else if (msg.kind === 'source_event') {
+        const preview = String(msg.text || '').replace(/\s+/g, ' ').trim();
+        items.push({
+          sortAt: msg.createdAt ?? Infinity,
+          sortSeq: msg.seq ?? 0,
+          renderKind: 'phase',
+          data: {
+            label: msg.fromActorTitle ? ('事件 · ' + msg.fromActorTitle) : '系统事件',
+            text: preview.length > 160 ? preview.slice(0, 160) + '…' : preview,
+            createdAt: msg.createdAt ?? null,
+            severity: msg.disposition === 'failed' || msg.disposition === 'uncertain_barrier' ? 'err' : 'normal',
+          },
+        });
+      }
+    }
+  } else if (actorDetail) {
+    const inputs = actorDetail.inputs || [];
+    const hasInputInEvents = actorEvents.some(ev => ev.type === 'INPUT');
+    if (!hasInputInEvents) {
+      inputs.forEach((inp, idx) => {
+        items.push({
+          sortAt: inp.createdAt ?? 0,
+          sortSeq: -(inputs.length - idx),
+          renderKind: 'prompt',
+          data: {
+            channel: 'feishu',
+            createdAt: inp.createdAt ?? null,
+            text: inp.text || '',
+            status: inp.status || '',
+            error: inp.error || null,
+          },
+        });
+      });
+    }
+    const outputs = actorDetail.outputs || [];
+    if (outputs.length > 0 && actorEvents.length === 0) {
+      outputs.forEach((out, idx) => {
+        items.push({
+          sortAt: Infinity,
+          sortSeq: idx + 1,
+          renderKind: 'execution',
+          data: normalizeActorEvent({
+            id: 'out:' + (out.id || idx),
+            seq: idx + 1,
+            taskId: actor?.id || '',
+            kind: 'agent_message',
+            type: 'OUTPUT',
+            label: '业务输出',
+            text: out.text || '',
+            createdAt: null,
+          }),
+        });
+      });
+    }
+  }
+
+  for (const ev of actorEvents) {
+    if (hasMessages && ev.type === 'INPUT') continue;
+    items.push({
+      sortAt: ev.createdAt ?? Infinity,
+      sortSeq: ev.seq ?? 0,
+      renderKind: 'execution',
+      data: ev,
+    });
+  }
+
+  items.sort((a, b) => (a.sortAt - b.sortAt) || (a.sortSeq - b.sortSeq));
+  return items;
+}
+
+function renderStream(force) {
+  const outputEl = $('output');
+  if (!outputEl) return;
+
+  if (!activeView) {
+    const emptyKey = JSON.stringify(['empty', Boolean(snapshot)]);
+    if (!force && streamRenderKey === emptyKey) return;
+    streamRenderKey = emptyKey;
+    outputEl.replaceChildren(node('div', 'empty-stage', snapshot ? '从左侧选择一个项目协调者、业务任务或执行者，或按 ⌘K 快速跳转。' : '正在连接控制平面…'));
+    return;
+  }
+
+  const interactive = isInteractive();
+  const byId = taskMap();
+
+  if (activeView.kind === 'business') {
+    const biz = currentBusinessCard();
+    const workers = businessDetail?.workers || (biz?.workers || []).map(w => byId.get(w.id) || w);
+    const coord = businessDetail?.coordinator || (biz?.owner?.taskId ? byId.get(biz.owner.taskId) : null);
+    const visible = filteredBusinessEntries();
+
+    const gateActors = [];
+    if (selectedScope === 'all') {
+      if (coord) gateActors.push(coord);
+      for (const w of workers) gateActors.push(byId.get(w.id) || w);
+    } else if (selectedScope === 'coordinator') {
+      if (coord) gateActors.push(coord);
+    } else {
+      const target = workers.find(w => w.id === selectedScope);
+      if (target) gateActors.push(byId.get(target.id) || target);
+    }
+
+    const gateSig = gateActors.map(a => [a.id, a.status, a.uncertainBarrierCount || 0, (a.pendingRequests || []).map(r => r.id).join(',')]);
+    const nextKey = JSON.stringify([
+      'biz',
+      biz?.id,
+      biz?.version,
+      biz?.lifecycle?.kind,
+      selectedScope,
+      streamRevision,
+      expandAllTools,
+      interactive,
+      resolvedGatesRevision,
+      [...inFlightActions],
+      gateSig,
+    ]);
+    if (!force && nextKey === streamRenderKey) return;
+    streamRenderKey = nextKey;
+
+    const frag = document.createDocumentFragment();
+    if (biz) {
+      const srcBlock = node('div', 'source-block');
+      const meta = node('div', 'source-meta');
+      meta.append(
+        node('span', '', businessSourceLabel(biz.source)),
+        node('span', '', '·'),
+        node('span', '', 'v' + biz.version),
+        node('span', '', '·'),
+        node('span', '', businessRollup(biz).subLabel || '进行中'),
+      );
+      const srcUrl = biz.source?.kind === 'issue' ? safeHttpUrl(biz.source.url) : null;
+      if (srcUrl) {
+        const link = node('a', '', '来源 ↗');
+        link.href = srcUrl;
+        link.target = '_blank';
+        link.rel = 'noreferrer';
+        meta.append(node('span', '', '·'), link);
+      }
+      srcBlock.append(meta);
+      const bodyText = businessSourceText(biz.source);
+      if (bodyText && bodyText !== biz.title) {
+        srcBlock.append(node('div', 'source-body', bodyText));
+      }
+      frag.append(srcBlock);
+    }
+
+    let currentTurn = null;
+    const flushTurn = () => {
+      if (currentTurn) {
+        frag.append(buildTurnBlock(currentTurn));
+        currentTurn = null;
+      }
+    };
+
+    const actorModelMap = new Map();
+    if (coord?.execution) actorModelMap.set(coord.id, executionIdentityText(coord.execution));
+    for (const w of workers) {
+      const full = byId.get(w.id) || w;
+      if (full.execution) actorModelMap.set(full.id, executionIdentityText(full.execution));
+    }
+
+    for (const entry of visible) {
+      if (entry.kind === 'execution') {
+        const sameTurn = currentTurn
+          && currentTurn.actorId === entry.actorId
+          && (currentTurn.turnId || '') === (entry.turnId || '');
+        if (!sameTurn) {
+          flushTurn();
+          const card = byId.get(entry.actorId);
+          currentTurn = {
+            actorId: entry.actorId,
+            actorTitle: entry.actorTitle || entry.actorId,
+            model: actorModelMap.get(entry.actorId) || '',
+            turnId: entry.turnId || null,
+            createdAt: entry.createdAt,
+            isLive: Boolean(card && (card.status === 'running' || card.executionStatus === 'running')),
+            items: [],
+          };
+        }
+        currentTurn.items.push(entry);
+        continue;
+      }
+      flushTurn();
+      if (entry.kind === 'lifecycle') {
+        frag.append(buildPhaseLine(entry.label, entry.text, entry.createdAt, ''));
+      } else if (entry.kind === 'user_input') {
+        frag.append(buildPromptBlock({
+          channel: entry.meta?.channel || 'feishu',
+          createdAt: entry.createdAt,
+          text: entry.text,
+          status: entry.meta?.status,
+          disposition: entry.meta?.disposition,
+        }));
+      } else if (entry.kind === 'agent_message') {
+        frag.append(buildCollabBlock({
+          fromActorId: entry.meta?.fromActorId || entry.actorId,
+          fromActorTitle: entry.meta?.fromActorTitle || entry.actorTitle,
+          toActorId: entry.meta?.toActorId,
+          toActorTitle: entry.meta?.toActorTitle,
+          status: entry.meta?.status,
+          disposition: entry.meta?.disposition,
+          createdAt: entry.createdAt,
+          text: entry.text,
+        }));
+      }
+    }
+    flushTurn();
+
+    let renderedGateCount = 0;
+    const seenGateKeys = new Set();
+    for (const actor of gateActors) {
+      const pending = (actor.pendingRequests || []).filter(r => r.kind === 'approval' || r.kind === 'permissions');
+      for (const req of pending) {
+        const key = 'approval:' + actor.id + ':' + req.id;
+        seenGateKeys.add(key);
+        frag.append(buildApprovalGate(actor, req));
+        renderedGateCount++;
+      }
+      const ctrl = buildControlGate(actor);
+      if (ctrl) {
+        if (ctrl.dataset.gateKey) seenGateKeys.add(ctrl.dataset.gateKey);
+        frag.append(ctrl);
+        renderedGateCount++;
+      }
+    }
+
+    const bizGate = buildBusinessLifecycleGate(biz);
+    if (bizGate) {
+      if (bizGate.dataset.gateKey) seenGateKeys.add(bizGate.dataset.gateKey);
+      frag.append(bizGate);
+      renderedGateCount++;
+    }
+
+    for (const [key, receipt] of localResolvedGates.entries()) {
+      if (seenGateKeys.has(key)) continue;
+      if (key.startsWith('biz-lifecycle:' + (biz?.id || '') + ':') || gateActors.some(a => key.includes(':' + a.id + ':'))) {
+        frag.append(buildResolvedReceiptCard(key, receipt));
+        renderedGateCount++;
+      }
+    }
+
+    if (visible.length === 0 && renderedGateCount === 0) {
+      frag.append(node('div', 'empty-stage', detailLoading ? '正在加载任务执行流…' : '当前筛选下暂无可见事件。'));
+    }
+
+    outputEl.replaceChildren(frag);
+    renderScopeBar(false);
+    if (followingBottom) scrollStreamToBottom(false);
+    return;
+  }
+
+  const actor = currentActorCard();
+  const pending = (actor?.pendingRequests || []).filter(r => r.kind === 'approval' || r.kind === 'permissions');
+  const nextKey = JSON.stringify([
+    activeView.kind,
+    activeView.taskId,
+    streamRevision,
+    expandAllTools,
+    interactive,
+    resolvedGatesRevision,
+    [...inFlightActions],
+    actor?.status || '',
+    actor?.uncertainBarrierCount || 0,
+    pending.map(r => r.id),
+    activeView.kind === 'coordinator'
+      ? businessTasksList().filter(b => b.projectId === activeView.projectId && b.lifecycle?.kind === 'active').map(b => [b.id, businessRollup(b).status, businessUrgentCount(b, byId)])
+      : null,
+  ]);
+  if (!force && nextKey === streamRenderKey) return;
+  streamRenderKey = nextKey;
+
+  const frag = document.createDocumentFragment();
+
+  if (activeView.kind === 'coordinator') {
+    const activeBiz = businessTasksList().filter(b => b.projectId === activeView.projectId && b.lifecycle?.kind === 'active');
+    if (activeBiz.length > 0) {
+      const idx = node('div', 'coord-index');
+      for (const biz of activeBiz) {
+        const rollup = businessRollup(biz);
+        const urgent = businessUrgentCount(biz, byId);
+        const pill = node('button', 'coord-index-pill');
+        pill.type = 'button';
+        pill.dataset.selectBusiness = biz.id;
+        pill.append(
+          node('span', 'dot ' + rollup.status + (rollup.status === 'running' ? ' pulse' : '')),
+          node('span', 'mono', businessShortCode(biz)),
+          node('span', '', biz.title.length > 24 ? biz.title.slice(0, 24) + '…' : biz.title),
+        );
+        if (urgent > 0) pill.append(node('span', 'coord-pill-flag', urgent + ' 待处理'));
+        pill.addEventListener('click', () => { void selectBusinessTask(biz.id); });
+        idx.append(pill);
+      }
+      frag.append(idx);
+    }
+  }
+
+  const merged = buildActorStreamItems(actor);
+  let currentTurn = null;
+  const flushTurn = () => {
+    if (currentTurn) {
+      frag.append(buildTurnBlock(currentTurn));
+      currentTurn = null;
+    }
+  };
+  const actorModel = actor?.execution ? executionIdentityText(actor.execution) : '';
+  const actorLive = Boolean(actor && (actor.status === 'running' || actor.executionStatus === 'running'));
+
+  for (const item of merged) {
+    if (item.renderKind === 'execution') {
+      const ev = item.data;
+      const sameTurn = currentTurn && (currentTurn.turnId || '') === (ev.turnId || '');
+      if (!sameTurn) {
+        flushTurn();
+        currentTurn = {
+          actorId: actor?.id || ev.taskId,
+          actorTitle: actor?.title || (activeView.kind === 'coordinator' ? '项目协调者' : (actor?.id || 'Agent')),
+          model: actorModel,
+          turnId: ev.turnId || null,
+          createdAt: ev.createdAt,
+          isLive: actorLive,
+          items: [],
+        };
+      }
+      currentTurn.items.push(ev);
+      continue;
+    }
+    flushTurn();
+    if (item.renderKind === 'prompt') frag.append(buildPromptBlock(item.data));
+    else if (item.renderKind === 'collab') frag.append(buildCollabBlock(item.data));
+    else if (item.renderKind === 'phase') frag.append(buildPhaseLine(item.data.label, item.data.text, item.data.createdAt, item.data.severity));
+  }
+  flushTurn();
+
+  const seenGateKeys = new Set();
+  let gateCount = 0;
+  if (actor) {
+    for (const req of pending) {
+      const key = 'approval:' + actor.id + ':' + req.id;
+      seenGateKeys.add(key);
+      frag.append(buildApprovalGate(actor, req));
+      gateCount++;
+    }
+    const ctrl = buildControlGate(actor);
+    if (ctrl) {
+      if (ctrl.dataset.gateKey) seenGateKeys.add(ctrl.dataset.gateKey);
+      frag.append(ctrl);
+      gateCount++;
+    }
+    for (const [key, receipt] of localResolvedGates.entries()) {
+      if (!seenGateKeys.has(key) && key.includes(':' + actor.id + ':')) {
+        frag.append(buildResolvedReceiptCard(key, receipt));
+        gateCount++;
+      }
+    }
+  }
+
+  if (merged.length === 0 && gateCount === 0) {
+    frag.append(node('div', 'empty-stage', detailLoading ? '正在加载执行记录…' : '暂无可见输出记录。'));
+  }
+
+  outputEl.replaceChildren(frag);
+  renderScopeBar(false);
+  if (followingBottom) scrollStreamToBottom(false);
+}
+
+function resolveComposerTarget() {
+  if (!snapshot) return { projectId: null, businessTaskId: null, label: '等待连接工作台…' };
+  if (activeView?.kind === 'business') {
+    const biz = currentBusinessCard();
+    if (biz) {
+      return {
+        projectId: biz.projectId,
+        businessTaskId: biz.id,
+        label: '附带当前业务任务上下文 -> 项目协调者 (' + businessShortCode(biz) + ')',
+      };
+    }
+  }
+  if (activeView?.kind === 'coordinator') {
+    const proj = projectById(activeView.projectId);
+    if (proj) {
+      return {
+        projectId: proj.id,
+        businessTaskId: null,
+        label: '直连项目协调者（全局 · ' + proj.name + '）',
+      };
+    }
+  }
+  if (activeView?.kind === 'task') {
+    const actor = currentActorCard();
+    const biz = actor ? businessForWorker(actor.id) : null;
+    const pid = actor?.projectId || projectFilter || projectsList()[0]?.id || null;
+    if (pid) {
+      return {
+        projectId: pid,
+        businessTaskId: biz?.id || null,
+        label: biz
+          ? ('附带业务任务上下文 -> 项目协调者 (' + businessShortCode(biz) + ')')
+          : ('直连项目协调者（全局 · ' + projectName(pid) + '）'),
+      };
+    }
+  }
+  const fallbackProj = (projectFilter ? projectById(projectFilter) : null) || projectsList()[0] || null;
+  if (fallbackProj) {
+    return {
+      projectId: fallbackProj.id,
+      businessTaskId: null,
+      label: '直连项目协调者（全局 · ' + fallbackProj.name + '）',
+    };
+  }
+  return { projectId: null, businessTaskId: null, label: '尚未初始化项目' };
+}
+
+function renderComposer() {
+  const input = $('composer-input');
+  const sendBtn = $('composer-send');
+  const hint = $('composer-scope-hint');
+  const interruptBtn = $('interrupt-toggle');
+  const mirrorChk = $('mirror-chk');
+
+  const target = resolveComposerTarget();
+  const canSend = isInteractive() && Boolean(target.projectId) && !composerSending;
+
+  if (hint) hint.textContent = target.label;
+  if (input) {
+    input.disabled = !isInteractive() || !target.projectId || composerSending;
+    input.placeholder = !isInteractive()
+      ? '只读模式 · 无法从工作台发送指令'
+      : !target.projectId
+        ? '尚未初始化项目'
+        : target.businessTaskId
+          ? '针对当前业务任务向协调者补充说明或调整方向…（Enter 发送）'
+          : '向项目协调者发指令、提新需求或查进度…（Enter 发送，⌘K 命令面板）';
+  }
+  if (sendBtn) {
+    sendBtn.disabled = !canSend;
+    sendBtn.textContent = composerSending ? '发送中…' : '发送';
+  }
+  if (mirrorChk) {
+    mirrorChk.disabled = !isInteractive() || !target.projectId;
+  }
+  if (interruptBtn) {
+    interruptBtn.disabled = !isInteractive() || !target.projectId;
+    interruptBtn.textContent = interruptCurrentTurn ? '忙碌: 打断当前回合' : '忙碌: 排队';
+    setClass(interruptBtn, 'active', interruptCurrentTurn);
+    if (typeof interruptBtn.setAttribute === 'function') {
+      interruptBtn.setAttribute('aria-pressed', String(interruptCurrentTurn));
+    }
+  }
+}
+
+async function submitComposer() {
+  const input = $('composer-input');
+  const target = resolveComposerTarget();
+  if (!isInteractive() || !target.projectId || composerSending || !input) return;
+  const text = (input.value || '').trim();
+  if (!text) return;
+
+  const mirrorChk = $('mirror-chk');
+  const mirrorToFeishu = mirrorChk ? Boolean(mirrorChk.checked) : true;
+  const payload = {
+    text,
+    mirrorToFeishu,
+    interruptCurrentTurn,
+  };
+  if (target.businessTaskId) payload.businessTaskId = target.businessTaskId;
+
+  composerSending = true;
+  renderComposer();
+  try {
+    const res = await postJson('/api/projects/' + encodeURIComponent(target.projectId) + '/messages', payload, 'msg');
+    if (res.ok) {
+      input.value = '';
+      if (input.style) input.style.height = 'auto';
+      const interrupted = Boolean(res.data?.interrupted);
+      const mirrored = Boolean(res.data?.mirrored);
+      const toastMsg = interrupted
+        ? (mirrored ? '已打断当前回合并同步至飞书群' : '已打断当前回合并发送')
+        : (mirrored ? '已发送给协调者并同步至飞书群' : '已发送给协调者');
+      showToast(toastMsg);
+      await refreshActiveAfterWrite();
+      scrollStreamToBottom(false);
+    } else {
+      showToast((res.data && res.data.error) || ('发送失败 · HTTP ' + res.status));
+    }
+  } catch (error) {
+    showToast('发送失败：' + (error?.message || String(error)));
+  } finally {
+    composerSending = false;
+    renderComposer();
+  }
+}
+
+function openInspector() {
+  inspectorOpen = true;
+  renderInspector();
+}
+
+function closeInspector() {
+  inspectorOpen = false;
+  renderInspector();
+}
+
+function buildMetaDl(pairs) {
+  const dl = node('dl', 'ins-dl');
+  for (const [label, value, href] of pairs) {
+    dl.append(node('dt', '', label));
+    const dd = node('dd', '');
+    const safe = href ? safeHttpUrl(href) : null;
+    if (safe) {
+      const a = node('a', '', value || safe);
+      a.href = safe;
+      a.target = '_blank';
+      a.rel = 'noreferrer';
+      dd.append(a);
+    } else {
+      dd.textContent = value ?? '—';
+    }
+    dl.append(dd);
+  }
+  return dl;
+}
+
+function renderInspector() {
+  const mask = $('ins-mask');
+  const panel = $('inspector');
+  const titleEl = $('ins-title');
+  const body = $('ins-body');
+  if (mask) mask.hidden = !inspectorOpen;
+  if (panel) panel.hidden = !inspectorOpen;
+  if (!inspectorOpen || !body) return;
+
+  const frag = document.createDocumentFragment();
+  const byId = taskMap();
+  const isBiz = activeView?.kind === 'business';
+  const biz = isBiz ? currentBusinessCard() : null;
+  let focusActor = null;
+  if (isBiz) {
+    if (selectedScope === 'coordinator') {
+      focusActor = businessDetail?.coordinator || (biz?.owner?.taskId ? byId.get(biz.owner.taskId) : null);
+    } else if (selectedScope !== 'all') {
+      focusActor = (businessDetail?.workers || []).find(w => w.id === selectedScope) || byId.get(selectedScope) || null;
+    }
+  } else {
+    focusActor = currentActorCard();
+  }
+
+  if (titleEl) {
+    titleEl.textContent = focusActor
+      ? ('透视 · ' + (focusActor.title || focusActor.id))
+      : biz
+        ? ('透视 · ' + businessShortCode(biz))
+        : '底层透视与投递审计';
+  }
+
+  const stateSec = node('section', 'ins-section');
+  stateSec.append(node('div', 'ins-sec-title', '底层三态与执行身份'));
+  if (biz && !focusActor) {
+    const srcUrl = biz.source?.kind === 'issue' ? safeHttpUrl(biz.source.url) : null;
+    stateSec.append(buildMetaDl([
+      ['业务任务', biz.id],
+      ['生命周期', biz.lifecycle.kind + (biz.lifecycle.kind === 'historical' ? (' · ' + biz.lifecycle.outcome) : '') + ' (v' + biz.version + ')'],
+      ['聚合状态', businessRollup(biz).status + ' · ' + (businessRollup(biz).subLabel || '—')],
+      ['关联成员', (biz.workers || []).length + ' workers'],
+      ...(srcUrl ? [['外部来源', srcUrl, srcUrl]] : []),
+    ]));
+    for (const w of businessDetail?.workers || biz.workers || []) {
+      const full = byId.get(w.id) || w;
+      const comp = full.formalCompletion || (full.lifecycle?.kind === 'completed' ? full.lifecycle.outcome : 'open');
+      stateSec.append(buildMetaDl([
+        ['Worker', (full.title || full.id) + ' (' + full.id + ')'],
+        ['执行身份', full.execution ? executionIdentityText(full.execution) : '—'],
+        ['底层三态', (full.status || '—') + ' / ' + (full.executionStatus || '—') + ' / ' + comp],
+        ['Thread', full.threadId || '—'],
+      ]));
+    }
+  } else if (focusActor) {
+    const comp = focusActor.formalCompletion || (focusActor.lifecycle?.kind === 'completed' ? focusActor.lifecycle.outcome : 'open');
+    const srcUrl = safeHttpUrl(focusActor.sourceUrl);
+    stateSec.append(buildMetaDl([
+      ['Actor ID', focusActor.id],
+      ['任务状态', RAW_TASK_LABELS[focusActor.status] || focusActor.status || '—'],
+      ['执行状态', RAW_EXEC_LABELS[focusActor.executionStatus] || focusActor.executionStatus || '—'],
+      ['正式完工', RAW_COMP_LABELS[comp] || comp],
+      ['执行身份', focusActor.execution ? executionIdentityText(focusActor.execution) : '—'],
+      ['Thread ID', focusActor.threadId || '—'],
+      ['Turn ID', focusActor.turnId || '—'],
+      ['飞书群 ID', focusActor.chatId || '无专属群'],
+      ...(srcUrl ? [['外部来源', srcUrl, srcUrl]] : []),
+    ]));
+  } else {
+    stateSec.append(node('p', 'ins-note', '未选中具体任务或执行者'));
+  }
+  frag.append(stateSec);
+
+  const audit = isBiz ? businessDetail?.deliveryAudit : actorDetail?.deliveryAudit;
+  const auditSec = node('section', 'ins-section');
+  auditSec.append(node('div', 'ins-sec-title', '通道投递审计'));
+  const filteredNoGroup = audit?.filteredNoGroupCount ?? (focusActor?.filteredOutboxCount ?? 0);
+  const retiredBinding = audit?.retiredBindingCount ?? 0;
+  const uncertainBarrier = audit?.uncertainBarrierCount ?? (focusActor?.uncertainBarrierCount ?? 0);
+  const failedCount = audit?.failedCount ?? (focusActor?.failedInputCount ?? 0);
+
+  const grid = node('div', 'audit-grid');
+  const addCell = (num, label, isErr) => {
+    const cell = node('div', 'audit-cell');
+    cell.append(node('div', 'audit-num tnum' + (isErr ? ' err' : ''), String(num)), node('div', 'audit-lbl', label));
+    grid.append(cell);
+  };
+  addCell(filteredNoGroup, '按规则静默过滤', false);
+  addCell(retiredBinding, '旧群/过期绑定', false);
+  addCell(uncertainBarrier, '未确认投递屏障', uncertainBarrier > 0);
+  addCell(failedCount, '真实投递异常', failedCount > 0);
+  auditSec.append(grid, node('p', 'ins-note', '无群历史消息按规则静默，非丢消息。'));
+
+  const auditItems = (audit?.items || []).slice(0, 20);
+  if (auditItems.length > 0) {
+    const list = node('div', 'audit-list');
+    for (const item of auditItems) {
+      const row = node('div', 'audit-item');
+      const head = node('div', 'audit-item-head');
+      head.append(
+        node('span', '', (item.direction === 'in' ? '入站' : '出站') + ' · ' + (DISPOSITION_LABELS[item.disposition] || item.disposition)),
+        node('span', 'tnum', formatClock(item.createdAt)),
+      );
+      const bodyText = (item.reason ? item.reason + ' · ' : '') + (item.textPreview || '');
+      row.append(head, node('div', 'audit-item-body', bodyText));
+      list.append(row);
+    }
+    auditSec.append(list);
+  }
+  frag.append(auditSec);
+
+  if (isInteractive() && (focusActor || biz)) {
+    const ctrlSec = node('section', 'ins-section');
+    ctrlSec.append(node('div', 'ins-sec-title', '控制操作'));
+    const actions = node('div', 'ins-actions');
+    if (focusActor) {
+      const pauseBtn = node('button', 'btn-ghost', '暂停执行');
+      pauseBtn.type = 'button';
+      pauseBtn.disabled = focusActor.status === 'paused';
+      pauseBtn.addEventListener('click', () => {
+        void submitActorControl(focusActor.id, 'pause', '', 'control:' + focusActor.id + ':pause', '暂停执行 · ' + (focusActor.title || focusActor.id));
+      });
+      const resumeBtn = node('button', 'btn-ghost', '恢复执行');
+      resumeBtn.type = 'button';
+      resumeBtn.disabled = focusActor.status === 'running';
+      resumeBtn.addEventListener('click', () => {
+        void submitActorControl(focusActor.id, 'resume', '', 'control:' + focusActor.id + ':resume', '恢复执行 · ' + (focusActor.title || focusActor.id));
+      });
+      const releaseBtn = node('button', 'btn-ghost', '释放屏障');
+      releaseBtn.type = 'button';
+      releaseBtn.disabled = (focusActor.uncertainBarrierCount || 0) === 0;
+      releaseBtn.addEventListener('click', () => {
+        void submitActorControl(focusActor.id, 'release_uncertain', '', 'control:' + focusActor.id + ':release_uncertain', '释放屏障 · ' + (focusActor.title || focusActor.id));
+      });
+      actions.append(pauseBtn, resumeBtn, releaseBtn);
+    }
+    if (biz) {
+      if (biz.lifecycle.kind === 'active') {
+        const delivBtn = node('button', 'btn-cta', '标记已交付');
+        delivBtn.type = 'button';
+        delivBtn.addEventListener('click', () => {
+          void submitBusinessLifecycle(biz, { kind: 'historical', outcome: 'delivered', summary: '工作台标记已交付：' + biz.title }, 'biz-lifecycle:' + biz.id + ':v' + biz.version, '标记已交付');
+        });
+        const termBtn = node('button', 'btn-ghost danger', '终止任务');
+        termBtn.type = 'button';
+        termBtn.addEventListener('click', () => {
+          void submitBusinessLifecycle(biz, { kind: 'historical', outcome: 'terminated', summary: '工作台终止任务：' + biz.title }, 'biz-lifecycle:' + biz.id + ':v' + biz.version, '终止任务');
+        });
+        actions.append(delivBtn, termBtn);
+      } else {
+        const reopenBtn = node('button', 'btn-cta', '重新激活');
+        reopenBtn.type = 'button';
+        reopenBtn.addEventListener('click', () => {
+          void submitBusinessLifecycle(biz, { kind: 'active', summary: '工作台重新激活：' + biz.title }, 'biz-lifecycle:' + biz.id + ':v' + biz.version, '重新激活');
+        });
+        actions.append(reopenBtn);
+      }
+    }
+    ctrlSec.append(actions);
+    frag.append(ctrlSec);
+  }
+
+  const diagSec = node('section', 'ins-section');
+  const diags = !isBiz && actorDetail?.diagnostics?.length ? actorDetail.diagnostics : (snapshot?.diagnostics || []);
+  diagSec.append(node('div', 'ins-sec-title', '诊断与运行心跳 (' + diags.length + ')'));
+  const rt = snapshot?.runtime;
+  const now = snapshot ? snapshot.now + Math.max(0, Date.now() - snapshotReceivedAt) : Date.now();
+  const age = rt ? Math.max(0, now - rt.lastSeenAt) : null;
+  diagSec.append(buildMetaDl([
+    ['Runtime', rt ? (rt.status + ' · PID ' + rt.pid) : '未检测到'],
+    ['心跳延迟', age !== null ? formatDurationMs(age) : '—'],
+    ['数据目录', snapshot?.dataDir || '—'],
+  ]));
+  if (diags.length > 0) {
+    for (const d of diags.slice(-15).reverse()) {
+      diagSec.append(node('div', 'diag-item', formatClock(d.createdAt) + ' [' + (d.scope || 'runtime') + ']\n' + (d.message || '')));
+    }
+  } else {
+    diagSec.append(node('p', 'ins-note', '无诊断异常'));
+  }
+  frag.append(diagSec);
+
+  body.replaceChildren(frag);
+}
+
+function getCommands() {
+  const byId = taskMap();
+  const cmds = [];
+  for (const project of projectsList()) {
+    cmds.push({
+      group: '导航',
+      title: '切换到：项目协调者 · ' + project.name,
+      sub: 'coordinator',
+      keywords: project.id + ' ' + project.name + ' ' + project.coordinatorTaskId,
+      run: () => { void selectCoordinator(project.id); },
+    });
+  }
+  const urgentTargets = listUrgentTargets();
+  if (urgentTargets.length > 0) {
+    cmds.push({
+      group: '导航',
+      title: '跳到下一个待处理项 (' + urgentTargets.reduce((s, x) => s + x.count, 0) + ')',
+      sub: 'urgent',
+      keywords: 'gate approval barrier 审批 屏障 待处理',
+      run: jumpNextUrgentGate,
+    });
+  }
+  for (const biz of businessTasksList()) {
+    const rollup = businessRollup(biz);
+    const workerKeys = (biz.workers || []).map(w => {
+      const full = byId.get(w.id) || w;
+      const ex = full.execution;
+      return [full.id, full.title, ex?.backend, ex?.node, ex ? executionRouteLabel(ex) : '', ex?.model].filter(Boolean).join(' ');
+    }).join(' ');
+    cmds.push({
+      group: '业务任务',
+      title: businessShortCode(biz) + ' · ' + biz.title,
+      sub: rollup.subLabel || rollup.status,
+      keywords: [biz.id, biz.project?.name || projectName(biz.projectId), businessSourceLabel(biz.source), workerKeys].join(' '),
+      run: () => { void selectBusinessTask(biz.id); },
+    });
+  }
+  for (const worker of unassociatedWorkersList()) {
+    const op = fallbackActorOperational(worker);
+    const ex = worker.execution;
+    cmds.push({
+      group: '独立执行者',
+      title: worker.title || worker.id,
+      sub: ex ? executionRouteLabel(ex) : op.subLabel,
+      keywords: [worker.id, projectName(worker.projectId), ex?.backend, ex?.node, ex ? executionRouteLabel(ex) : '', ex?.model].filter(Boolean).join(' '),
+      run: () => { void selectTask(worker.id); },
+    });
+  }
+  cmds.push(
+    {
+      group: '视图与操作',
+      title: theme === 'dark' ? '切换为极简浅色主题 (Light)' : '切换为深炭终端主题 (Dark)',
+      sub: 'theme',
+      keywords: 'dark light 主题',
+      run: toggleTheme,
+    },
+    {
+      group: '视图与操作',
+      title: expandAllTools ? '收起全部工具详情' : '展开全部工具详情',
+      sub: 'tools',
+      keywords: 'expand collapse 工具',
+      run: toggleExpandAllTools,
+    },
+    {
+      group: '视图与操作',
+      title: archivedOpen ? '隐藏已归档业务任务' : '显示已归档业务任务',
+      sub: 'archived',
+      keywords: '归档 历史',
+      run: () => { archivedOpen = !archivedOpen; renderSidebar(true); },
+    },
+    {
+      group: '视图与操作',
+      title: sidebarHidden ? '展开左侧导航栏' : '收起左侧导航栏',
+      sub: '[',
+      keywords: 'sidebar 侧栏',
+      run: toggleSidebar,
+    },
+    {
+      group: '视图与操作',
+      title: inspectorOpen ? '关闭底层技术透视抽屉' : '打开底层技术透视抽屉',
+      sub: 'inspector',
+      keywords: 'audit 审计 透视 诊断',
+      run: () => { if (inspectorOpen) closeInspector(); else openInspector(); },
+    },
+  );
+
+  const q = cmdkQuery.trim().toLowerCase();
+  if (!q) return cmds;
+  return cmds.filter(c => (c.title + ' ' + c.sub + ' ' + c.group + ' ' + (c.keywords || '')).toLowerCase().includes(q));
+}
+
+function renderCmdk() {
+  const mask = $('cmdk-mask');
+  const modal = $('cmdk-modal');
+  const listEl = $('cmdk-list');
+  if (mask) mask.hidden = !cmdkOpen;
+  if (modal) modal.hidden = !cmdkOpen;
+  if (!cmdkOpen || !listEl) return;
+
+  const list = getCommands();
+  if (cmdkIndex >= list.length) cmdkIndex = 0;
+
+  const frag = document.createDocumentFragment();
+  if (!list.length) {
+    frag.append(node('div', 'cmdk-empty', '无匹配命令或任务'));
+  } else {
+    let lastGroup = '';
+    list.forEach((cmd, idx) => {
+      if (cmd.group !== lastGroup) {
+        lastGroup = cmd.group;
+        frag.append(node('div', 'cmdk-group', cmd.group));
+      }
+      const btn = node('button', 'cmdk-item' + (idx === cmdkIndex ? ' active' : ''));
+      btn.type = 'button';
+      btn.dataset.cmdIdx = String(idx);
+      const left = node('span', 'cmdk-item-left');
+      left.append(node('span', 'cmdk-item-title', cmd.title));
+      btn.append(left, node('span', 'cmdk-item-sub', cmd.sub));
+      btn.addEventListener('click', () => {
+        closeCmdk();
+        cmd.run();
+      });
+      frag.append(btn);
+    });
+  }
+  listEl.replaceChildren(frag);
+}
+
+function openCmdk() {
+  cmdkOpen = true;
+  cmdkQuery = '';
+  cmdkIndex = 0;
+  const input = $('cmdk-input');
+  if (input) input.value = '';
+  renderCmdk();
+  if (input && typeof input.focus === 'function') input.focus();
+}
+
+function closeCmdk() {
+  cmdkOpen = false;
+  renderCmdk();
+}
+
+function toggleSidebar() {
+  sidebarHidden = !sidebarHidden;
+  const shell = $('shell');
+  setClass(shell, 'sidebar-hidden', sidebarHidden);
+  setClass(shell, 'sidebar-open-mobile', !sidebarHidden);
+}
+
+function toggleExpandAllTools() {
+  expandAllTools = !expandAllTools;
+  openToolKeys.clear();
+  closedToolKeys.clear();
+  renderTopbar(true);
+  renderStream(true);
+}
+
+function jumpNextUrgentGate() {
+  const targets = listUrgentTargets();
+  if (!targets.length) {
+    showToast('当前无待处理项');
+    return;
+  }
+  const first = targets[0];
+  if (first.kind === 'business') {
+    void selectBusinessTask(first.id);
+  } else if (first.kind === 'coordinator') {
+    void selectCoordinator(first.id);
+  } else {
+    void selectTask(first.id);
+  }
+}
+
+function scrollStreamToBottom(smooth) {
+  const scroller = $('stream-scroll');
+  if (!scroller) return;
+  programmaticScroll = true;
+  const top = scroller.scrollHeight || 0;
+  if (smooth && typeof scroller.scrollTo === 'function') {
+    scroller.scrollTo({ top, behavior: 'smooth' });
+  } else {
+    scroller.scrollTop = top;
+  }
+  followingBottom = true;
+  unreadCount = 0;
+  updateFollowUI();
+  programmaticScroll = false;
+}
+
+function closeActiveStream() {
   if (stream) {
     stream.close();
     stream = null;
   }
-  selectedId = null;
-  detail = null;
-  entries = [];
-  ++entriesRevision;
-  lastSeq = '';
-  detailLoading = false;
-  needsDetail = false;
-  detailRetryDelay = 1000;
-  followingBottom = true;
-  unreadLiveCount = 0;
-  resetDrawerRenderKeys();
-  disclosureState.clear();
-  if ($('stream-status')) $('stream-status').textContent = '只读态势检视';
-  if (!snapshotStale) showError('');
-  renderConnection();
+  streamState = 'idle';
 }
 
-function closeDrawer() {
-  disconnectActor();
-  selectedEntity = null;
-  renderOverview(true);
-  renderDrawer();
-}
-
-function selectEntity(kind, id) {
-  if (kind === 'actor') {
-    void selectTask(id, false);
-    return;
-  }
-  const changed = !selectedEntity || selectedEntity.kind !== 'business' || selectedEntity.id !== id;
-  disconnectActor();
-  selectedEntity = { kind: 'business', id };
-  if (changed) {
-    drawerTab = 'overview';
-    streamFilter = 'all';
-    followingBottom = true;
-    unreadLiveCount = 0;
-  }
-  renderOverview(true);
-  renderDrawer();
-}
-
-function retryDetail() {
+function scheduleDetailRetry() {
   needsDetail = true;
   detailRetryAt = Date.now() + detailRetryDelay;
-  detailRetryDelay = Math.min(detailRetryDelay * 2, 30000);
+  detailRetryDelay = Math.min(detailRetryDelay * 2, RETRY_MAX_MS);
 }
 
-function mergeEvent(event) {
-  if (event.taskId !== selectedId || event.threadId !== detail?.threadId) return;
-  const id = 'event:' + event.key;
-  const index = entries.findIndex(entry => entry.id === id);
-  const next = normalizeEntry({ ...event, id });
-  if (index < 0) {
-    entries.push(next);
-    if (!followingBottom && drawerTab === 'live') unreadLiveCount++;
+function resetViewStateForSwitch() {
+  closeActiveStream();
+  actorDetail = null;
+  actorEvents = [];
+  businessDetail = null;
+  businessTimeline = [];
+  activeCursor = '';
+  detailLoading = false;
+  needsDetail = false;
+  detailRetryDelay = RETRY_BASE_MS;
+  noticeMessage = '';
+  noticeRight = '';
+  followingBottom = true;
+  unreadCount = 0;
+  openToolKeys.clear();
+  closedToolKeys.clear();
+  localResolvedGates.clear();
+  ++streamRevision;
+  streamRenderKey = null;
+  scopeRenderKey = null;
+  topbarRenderKey = null;
+}
+
+function mergeActorLiveEvent(rawEvent) {
+  if (!rawEvent || rawEvent.kind === 'tool_output') return;
+  const expectedTaskId = activeActorId();
+  if (!expectedTaskId || rawEvent.taskId !== expectedTaskId) return;
+  if ((rawEvent.threadId || null) !== (actorDetail?.threadId || null)) return;
+
+  const next = normalizeActorEvent({ ...rawEvent, id: 'event:' + rawEvent.key });
+  const idx = actorEvents.findIndex(item => item.id === next.id);
+  if (idx < 0) {
+    actorEvents.push(next);
+    if (!followingBottom) unreadCount++;
   } else {
-    entries[index] = next;
+    actorEvents[idx] = next;
   }
-  entries = entries.slice(-500);
-  ++entriesRevision;
-  renderTimeline(true);
-  if ($('last-event')) $('last-event').textContent = '最后事件 ' + formatClock(event.createdAt);
+  if (actorEvents.length > MAX_STREAM_EVENTS) {
+    actorEvents = actorEvents.slice(-MAX_STREAM_EVENTS);
+  }
+  ++streamRevision;
+  renderStream(true);
+  updateFollowUI();
 }
 
-async function loadDetail(id, generation) {
-  const response = await fetch('/api/tasks/' + encodeURIComponent(id));
-  if (generation !== selectionGeneration || selectedId !== id) return false;
+function mergeBusinessLiveEvent(rawEvent) {
+  if (!rawEvent || rawEvent.kind === 'tool_output') return;
+  if (!activeView || activeView.kind !== 'business') return;
+  const biz = currentBusinessCard();
+  if (!biz) return;
+  const byId = taskMap();
+  const coordId = businessDetail?.coordinator?.id || biz.owner?.taskId || null;
+  const isCoord = rawEvent.taskId === coordId;
+  const workerCard = (businessDetail?.workers || []).find(w => w.id === rawEvent.taskId) || byId.get(rawEvent.taskId);
+  const actorTitle = isCoord
+    ? (businessDetail?.coordinator?.title || biz.owner?.title || '项目协调者')
+    : (workerCard?.title || rawEvent.taskId);
+  const entryId = 'exec:' + rawEvent.taskId + ':' + rawEvent.threadId + ':' + rawEvent.key;
+  const nextEntry = {
+    id: entryId,
+    kind: 'execution',
+    actorId: rawEvent.taskId,
+    actorTitle,
+    actorRole: isCoord ? 'coordinator' : 'worker',
+    type: inferEventType(rawEvent),
+    eventKind: rawEvent.kind || 'agent_message',
+    label: rawEvent.label || 'Agent',
+    text: String(rawEvent.text ?? ''),
+    turnId: rawEvent.turnId ?? null,
+    createdAt: rawEvent.createdAt ?? null,
+    seq: typeof rawEvent.seq === 'number' ? rawEvent.seq : 0,
+    meta: { threadId: rawEvent.threadId ?? null },
+  };
+
+  const idx = businessTimeline.findIndex(item => item.id === entryId);
+  if (idx < 0) {
+    businessTimeline.push(nextEntry);
+    const matchesScope = selectedScope === 'all'
+      || (selectedScope === 'coordinator' && isCoord)
+      || selectedScope === rawEvent.taskId;
+    if (!followingBottom && matchesScope) unreadCount++;
+  } else {
+    businessTimeline[idx] = nextEntry;
+  }
+  if (businessTimeline.length > MAX_STREAM_EVENTS) {
+    businessTimeline = businessTimeline.slice(-MAX_STREAM_EVENTS);
+  }
+  ++streamRevision;
+  renderStream(true);
+  updateFollowUI();
+}
+
+async function fetchActorDetail(taskId, token, backgroundOnly) {
+  const response = await fetch('/api/tasks/' + encodeURIComponent(taskId));
+  if (token !== activeRequestToken || activeActorId() !== taskId) return false;
   if (response.status === 404) {
-    closeDrawer();
+    activeView = null;
+    resetViewStateForSwitch();
+    renderAll(true);
     return false;
   }
-  if (!response.ok) throw new Error('读取 Worker 详情失败');
+  if (!response.ok) throw new Error('读取执行详情失败 · HTTP ' + response.status);
   const nextDetail = await response.json();
-  if (generation !== selectionGeneration || selectedId !== id) return false;
-  if (detail?.threadId !== nextDetail.threadId) entries = [];
-  detail = nextDetail;
-  const timeline = (detail.timeline || detail.events || []).map(normalizeEntry);
-  entries = (detail.history?.kind === 'unavailable'
-    ? [...new Map([...entries, ...timeline].map(entry => [entry.id, entry])).values()]
-    : timeline).slice(-500);
-  ++entriesRevision;
-  timelineRenderKey = null;
-  lastSeq = detail.cursor || '';
-  if (detail.history?.kind === 'unavailable') {
-    retryDetail();
+  if (token !== activeRequestToken || activeActorId() !== taskId) return false;
+
+  const prevThreadId = actorDetail ? actorDetail.threadId : undefined;
+  const threadChanged = prevThreadId !== undefined && prevThreadId !== nextDetail.threadId;
+  if (threadChanged) {
+    actorEvents = [];
+    openToolKeys.clear();
+    closedToolKeys.clear();
+  }
+
+  actorDetail = nextDetail;
+  const incoming = (nextDetail.timeline || nextDetail.events || []).map(normalizeActorEvent);
+  if (nextDetail.history?.kind === 'unavailable') {
+    if (threadChanged) {
+      actorEvents = incoming.slice(-MAX_STREAM_EVENTS);
+    } else {
+      const mergedMap = new Map();
+      for (const item of actorEvents) mergedMap.set(item.id, item);
+      for (const item of incoming) mergedMap.set(item.id, item);
+      actorEvents = [...mergedMap.values()].slice(-MAX_STREAM_EVENTS);
+    }
+    if (!backgroundOnly) scheduleDetailRetry();
+    noticeMessage = (nextDetail.history.reason || '执行历史暂不可用') + ' · 保留可见记录并自动重试';
+    noticeRight = nextDetail.cursor ? '游标 ' + nextDetail.cursor : '';
   } else {
-    needsDetail = false;
-    detailRetryDelay = 1000;
+    actorEvents = incoming.slice(-MAX_STREAM_EVENTS);
+    if (!backgroundOnly) {
+      needsDetail = false;
+      detailRetryDelay = RETRY_BASE_MS;
+    }
+    if (streamState !== 'reconnecting') {
+      noticeMessage = '';
+      noticeRight = '';
+    }
   }
-  if (!snapshotStale) {
-    showError(detail.history?.kind === 'unavailable' ? (detail.history.reason || '执行历史暂不可用') + '；业务记录仍可查看' : '');
-  }
-  renderDrawer();
+  activeCursor = nextDetail.cursor || activeCursor;
+  activeSnapshotSig = computeSnapshotTargetSignature();
+  ++streamRevision;
+  renderNotice();
+  renderTopbar(true);
+  renderScopeBar(true);
+  renderStream(true);
+  if (inspectorOpen) renderInspector();
   return true;
 }
 
-async function connectActor(id, recovering = false) {
-  const generation = ++selectionGeneration;
-  if (stream) {
-    stream.close();
-    stream = null;
-  }
-  selectedId = id;
+async function refreshActorDetailInBackground(taskId, token) {
+  if (detailLoading || activeActorId() !== taskId) return;
+  try {
+    await fetchActorDetail(taskId, token, true);
+  } catch {}
+}
+
+async function connectActor(taskId, recovering) {
+  const token = ++activeRequestToken;
+  closeActiveStream();
   detailLoading = true;
 
   if (!recovering) {
-    detail = null;
-    entries = [];
-    ++entriesRevision;
-    lastSeq = '';
-    resetDrawerRenderKeys();
-    disclosureState.clear();
-    needsDetail = false;
-    detailRetryDelay = 1000;
-    followingBottom = true;
-    unreadLiveCount = 0;
-  } else if (detail && detail.threadId !== currentTask()?.threadId) {
-    detail = {
-      ...detail,
-      threadId: currentTask()?.threadId ?? null,
-      history: { kind: 'unavailable', reason: 'Thread 已变更，正在重新读取执行历史' },
+    resetViewStateForSwitch();
+  } else if (actorDetail && (currentActorCard()?.threadId ?? null) !== actorDetail.threadId) {
+    actorDetail = {
+      ...actorDetail,
+      threadId: currentActorCard()?.threadId ?? null,
+      history: { kind: 'unavailable', reason: 'Thread 已切换，正在重新读取执行历史' },
       timeline: [],
       events: [],
     };
-    entries = [];
-    ++entriesRevision;
-    lastSeq = '';
-    timelineRenderKey = null;
-    disclosureState.clear();
-    if ($('stream-status')) $('stream-status').textContent = 'RECONNECTING · 重新读取执行记录';
-    showError('Thread 已变更，正在重新读取执行历史；业务记录仍可查看');
+    actorEvents = [];
+    activeCursor = '';
+    openToolKeys.clear();
+    closedToolKeys.clear();
+    ++streamRevision;
+    noticeMessage = 'Thread 已切换，正在重新读取执行历史';
+    noticeRight = '';
   }
 
-  renderOverview(true);
-  renderDrawer();
+  renderSidebar(true);
+  renderTopbar(true);
+  renderScopeBar(true);
+  renderNotice();
+  renderStream(true);
+  renderComposer();
   renderConnection();
-  if ($('last-event')) $('last-event').textContent = '仅展示可见叙述与工具摘要 · 不含隐藏推理';
 
   try {
-    const ok = await loadDetail(id, generation);
-    if (!ok || generation !== selectionGeneration || selectedId !== id) return;
+    const ok = await fetchActorDetail(taskId, token, false);
+    if (!ok || token !== activeRequestToken || activeActorId() !== taskId) return;
   } catch (error) {
-    if (generation !== selectionGeneration || selectedId !== id) return;
-    showError(error.message);
-    retryDetail();
+    if (token !== activeRequestToken || activeActorId() !== taskId) return;
+    noticeMessage = (error?.message || '读取执行详情失败') + ' · 自动重试中';
+    scheduleDetailRetry();
+    renderNotice();
     renderConnection();
     return;
   } finally {
-    if (generation === selectionGeneration) detailLoading = false;
+    if (token === activeRequestToken) detailLoading = false;
   }
 
-  if (generation !== selectionGeneration || selectedId !== id) return;
+  if (token !== activeRequestToken || activeActorId() !== taskId) return;
   const nextStream = new EventSource(
-    '/api/events?taskId=' + encodeURIComponent(id)
-    + '&after=' + encodeURIComponent(lastSeq)
-    + '&threadId=' + encodeURIComponent(detail.threadId || ''),
+    '/api/events?taskId=' + encodeURIComponent(taskId)
+    + '&after=' + encodeURIComponent(activeCursor)
+    + '&threadId=' + encodeURIComponent(actorDetail?.threadId || ''),
   );
   stream = nextStream;
+  streamState = 'connecting';
   renderConnection();
 
   nextStream.onopen = () => {
-    if (generation !== selectionGeneration || selectedId !== id || stream !== nextStream) return;
+    if (token !== activeRequestToken || stream !== nextStream) return;
+    streamState = 'live';
+    if (actorDetail?.history?.kind !== 'unavailable') {
+      noticeMessage = '';
+      noticeRight = '';
+    }
+    renderNotice();
     renderConnection();
-    if ($('stream-status')) $('stream-status').textContent = 'LIVE · 接收执行事件';
   };
   nextStream.onerror = () => {
-    if (generation !== selectionGeneration || selectedId !== id || stream !== nextStream) return;
+    if (token !== activeRequestToken || stream !== nextStream) return;
+    streamState = 'reconnecting';
+    noticeMessage = '实时流连接中断，正在静默重连…';
+    noticeRight = activeCursor ? 'Last-Event-ID: ' + activeCursor : '';
+    renderNotice();
     renderConnection();
-    if ($('stream-status')) $('stream-status').textContent = 'RECONNECTING · 自动续接';
   };
   nextStream.addEventListener('reset', () => {
-    if (generation !== selectionGeneration || selectedId !== id || stream !== nextStream) return;
-    ++selectionGeneration;
+    if (token !== activeRequestToken || stream !== nextStream) return;
+    ++activeRequestToken;
     nextStream.close();
     stream = null;
-    detail = {
-      ...detail,
-      history: { kind: 'unavailable', reason: '执行记录已重置，正在重新读取执行历史' },
-      timeline: [],
-      events: [],
-    };
-    entries = [];
-    ++entriesRevision;
-    unreadLiveCount = 0;
-    timelineRenderKey = null;
-    disclosureState.clear();
-    renderDrawer();
+    streamState = 'reconnecting';
+    noticeMessage = '正在重新同步执行流…（已保留当前可见内容）';
+    noticeRight = activeCursor ? 'Last-Event-ID: ' + activeCursor : '';
+    if (!needsDetail) scheduleDetailRetry();
+    renderNotice();
     renderConnection();
-    if ($('stream-status')) $('stream-status').textContent = 'RECONNECTING · 重新读取执行记录';
-    showError(detail.history.reason + '；业务记录仍可查看');
-    if (!needsDetail) retryDetail();
   });
   nextStream.addEventListener('execution', message => {
-    if (generation !== selectionGeneration || selectedId !== id || stream !== nextStream) return;
+    if (token !== activeRequestToken || stream !== nextStream) return;
+    if (message && message.lastEventId) activeCursor = String(message.lastEventId);
     try {
-      mergeEvent(JSON.parse(message.data));
-    } catch (error) {
-      showError('事件读取失败：' + error.message);
-    }
+      mergeActorLiveEvent(JSON.parse(message.data));
+    } catch {}
   });
 }
 
-async function selectTask(id, recovering = false) {
-  const changed = !selectedEntity || selectedEntity.kind !== 'actor' || selectedEntity.id !== id;
-  selectedEntity = { kind: 'actor', id };
-  if (changed && !recovering) {
-    drawerTab = 'live';
-    streamFilter = 'all';
+async function fetchBusinessDetail(businessTaskId, token, backgroundOnly) {
+  const response = await fetch('/api/business-tasks/' + encodeURIComponent(businessTaskId));
+  if (token !== activeRequestToken || activeView?.kind !== 'business' || activeView.businessTaskId !== businessTaskId) return false;
+  if (response.status === 404) {
+    activeView = null;
+    resetViewStateForSwitch();
+    renderAll(true);
+    return false;
   }
-  await connectActor(id, recovering);
+  if (!response.ok) throw new Error('读取业务任务详情失败 · HTTP ' + response.status);
+  const nextDetail = await response.json();
+  if (token !== activeRequestToken || activeView?.kind !== 'business' || activeView.businessTaskId !== businessTaskId) return false;
+
+  businessDetail = nextDetail;
+  const incoming = Array.isArray(nextDetail.timeline) ? nextDetail.timeline : [];
+  if (backgroundOnly && businessTimeline.length > 0) {
+    const merged = new Map();
+    for (const item of incoming) merged.set(item.id, item);
+    for (const item of businessTimeline) {
+      if (!merged.has(item.id) && item.kind === 'execution') merged.set(item.id, item);
+    }
+    businessTimeline = [...merged.values()]
+      .sort((a, b) => ((a.createdAt ?? Infinity) - (b.createdAt ?? Infinity)) || ((a.seq || 0) - (b.seq || 0)))
+      .slice(-MAX_STREAM_EVENTS);
+  } else {
+    businessTimeline = incoming.slice(-MAX_STREAM_EVENTS);
+  }
+  activeCursor = nextDetail.cursor || activeCursor;
+  if (!backgroundOnly) {
+    needsDetail = false;
+    detailRetryDelay = RETRY_BASE_MS;
+    if (streamState !== 'reconnecting') {
+      noticeMessage = '';
+      noticeRight = '';
+    }
+  }
+  activeSnapshotSig = computeSnapshotTargetSignature();
+  ++streamRevision;
+  renderNotice();
+  renderTopbar(true);
+  renderScopeBar(true);
+  renderStream(true);
+  renderComposer();
+  if (inspectorOpen) renderInspector();
+  return true;
+}
+
+async function refreshBusinessDetailInBackground(businessTaskId, token) {
+  if (detailLoading || activeView?.kind !== 'business' || activeView.businessTaskId !== businessTaskId) return;
+  try {
+    await fetchBusinessDetail(businessTaskId, token, true);
+  } catch {}
+}
+
+async function connectBusiness(businessTaskId, recovering) {
+  const token = ++activeRequestToken;
+  closeActiveStream();
+  detailLoading = true;
+  if (!recovering) {
+    resetViewStateForSwitch();
+    selectedScope = 'all';
+  }
+
+  renderSidebar(true);
+  renderTopbar(true);
+  renderScopeBar(true);
+  renderNotice();
+  renderStream(true);
+  renderComposer();
+  renderConnection();
+
+  try {
+    const ok = await fetchBusinessDetail(businessTaskId, token, false);
+    if (!ok || token !== activeRequestToken || activeView?.kind !== 'business' || activeView.businessTaskId !== businessTaskId) return;
+  } catch (error) {
+    if (token !== activeRequestToken) return;
+    noticeMessage = (error?.message || '读取业务任务详情失败') + ' · 自动重试中';
+    scheduleDetailRetry();
+    renderNotice();
+    renderConnection();
+    return;
+  } finally {
+    if (token === activeRequestToken) detailLoading = false;
+  }
+
+  if (token !== activeRequestToken || activeView?.kind !== 'business' || activeView.businessTaskId !== businessTaskId) return;
+  const nextStream = new EventSource(
+    '/api/events?businessTaskId=' + encodeURIComponent(businessTaskId)
+    + '&after=' + encodeURIComponent(activeCursor),
+  );
+  stream = nextStream;
+  streamState = 'connecting';
+  renderConnection();
+
+  nextStream.onopen = () => {
+    if (token !== activeRequestToken || stream !== nextStream) return;
+    streamState = 'live';
+    noticeMessage = '';
+    noticeRight = '';
+    renderNotice();
+    renderConnection();
+  };
+  nextStream.onerror = () => {
+    if (token !== activeRequestToken || stream !== nextStream) return;
+    streamState = 'reconnecting';
+    noticeMessage = '实时流连接中断，正在静默重连…';
+    noticeRight = activeCursor ? 'Last-Event-ID: ' + activeCursor : '';
+    renderNotice();
+    renderConnection();
+  };
+  nextStream.addEventListener('reset', () => {
+    if (token !== activeRequestToken || stream !== nextStream) return;
+    ++activeRequestToken;
+    nextStream.close();
+    stream = null;
+    streamState = 'reconnecting';
+    noticeMessage = '正在重新同步执行流…（已保留当前可见内容）';
+    noticeRight = activeCursor ? 'Last-Event-ID: ' + activeCursor : '';
+    if (!needsDetail) scheduleDetailRetry();
+    renderNotice();
+    renderConnection();
+  });
+  nextStream.addEventListener('execution', message => {
+    if (token !== activeRequestToken || stream !== nextStream) return;
+    if (message && message.lastEventId) activeCursor = String(message.lastEventId);
+    try {
+      mergeBusinessLiveEvent(JSON.parse(message.data));
+    } catch {}
+  });
+}
+
+async function selectCoordinator(projectId) {
+  const project = projectById(projectId) || projectsList()[0];
+  if (!project) return;
+  hasInitializedView = true;
+  activeView = { kind: 'coordinator', projectId: project.id, taskId: project.coordinatorTaskId };
+  await connectActor(project.coordinatorTaskId, false);
+}
+
+async function selectBusinessTask(businessTaskId) {
+  hasInitializedView = true;
+  activeView = { kind: 'business', businessTaskId };
+  selectedScope = 'all';
+  await connectBusiness(businessTaskId, false);
+}
+
+async function selectTask(taskId, recovering = false) {
+  hasInitializedView = true;
+  const project = projectsList().find(p => p.coordinatorTaskId === taskId);
+  if (project) {
+    activeView = { kind: 'coordinator', projectId: project.id, taskId };
+  } else {
+    activeView = { kind: 'task', taskId };
+  }
+  await connectActor(taskId, Boolean(recovering));
+}
+
+function renderAll(force) {
+  renderRuntime();
+  renderSidebar(force);
+  renderTopbar(force);
+  renderScopeBar(force);
+  renderNotice();
+  renderStream(force);
+  renderComposer();
+  renderConnection();
+  if (inspectorOpen) renderInspector();
+  if (cmdkOpen) renderCmdk();
 }
 
 async function refresh() {
@@ -2134,188 +2939,245 @@ async function refresh() {
   polling = true;
   try {
     const response = await fetch('/api/snapshot');
-    if (!response.ok) throw new Error('读取看板失败 · HTTP ' + response.status);
+    if (!response.ok) throw new Error('读取工作台失败 · HTTP ' + response.status);
     snapshot = await response.json();
     snapshotStale = false;
     snapshotReceivedAt = Date.now();
-    showError(detail?.history?.kind === 'unavailable' ? (detail.history.reason || '执行历史暂不可用') + '；业务记录仍可查看' : '');
-    renderRuntime();
-    renderOverview();
-
-    if (selectedEntity?.kind === 'business' && !businessById(selectedEntity.id)) {
-      closeDrawer();
+    if (noticeMessage.includes('最后已知状态') || noticeMessage.includes('读取工作台失败')) {
+      noticeMessage = '';
+      noticeRight = '';
     }
-    if (selectedId && !allTasks().some(task => task.id === selectedId)) {
-      if (selectedEntity?.kind === 'actor') {
-        closeDrawer();
-      } else {
-        disconnectActor();
-        renderDrawer();
+
+    if (!hasInitializedView && !activeView && projectsList().length > 0) {
+      hasInitializedView = true;
+      const initialProject = (projectFilter ? projectById(projectFilter) : null) || projectsList()[0];
+      if (initialProject) {
+        activeView = { kind: 'coordinator', projectId: initialProject.id, taskId: initialProject.coordinatorTaskId };
+        renderAll(true);
+        await connectActor(initialProject.coordinatorTaskId, false);
+        return;
       }
     }
 
-    if (selectedId && detail && allTasks().find(task => task.id === selectedId)?.threadId !== detail.threadId) {
-      await connectActor(selectedId, true);
-    } else if (selectedId && !detailLoading && needsDetail && Date.now() >= detailRetryAt) {
-      await connectActor(selectedId, true);
-    } else if (selectedEntity) {
-      renderDrawer();
+    renderRuntime();
+    renderSidebar(false);
+    renderTopbar(false);
+    renderComposer();
+
+    if (activeView?.kind === 'business') {
+      if (!businessById(activeView.businessTaskId)) {
+        activeView = null;
+        resetViewStateForSwitch();
+        renderAll(true);
+      } else if (!detailLoading && needsDetail && Date.now() >= detailRetryAt) {
+        await connectBusiness(activeView.businessTaskId, true);
+      } else {
+        const nextSig = computeSnapshotTargetSignature();
+        if (nextSig && nextSig !== activeSnapshotSig) {
+          activeSnapshotSig = nextSig;
+          void refreshBusinessDetailInBackground(activeView.businessTaskId, activeRequestToken);
+        } else {
+          renderStream(false);
+        }
+      }
+    } else if (activeView) {
+      const taskId = activeView.taskId;
+      const latestTask = taskMap().get(taskId);
+      if (!latestTask) {
+        activeView = null;
+        resetViewStateForSwitch();
+        renderAll(true);
+      } else if (actorDetail && (latestTask.threadId ?? null) !== (actorDetail.threadId ?? null)) {
+        await connectActor(taskId, true);
+      } else if (!detailLoading && needsDetail && Date.now() >= detailRetryAt) {
+        await connectActor(taskId, true);
+      } else {
+        const nextSig = computeSnapshotTargetSignature();
+        if (nextSig && nextSig !== activeSnapshotSig) {
+          activeSnapshotSig = nextSig;
+          void refreshActorDetailInBackground(taskId, activeRequestToken);
+        } else {
+          renderStream(false);
+        }
+      }
+    } else {
+      renderStream(false);
     }
+
+    renderNotice();
     renderConnection();
+    if (inspectorOpen) renderInspector();
   } catch (error) {
     snapshotStale = true;
-    renderConnection();
-    showError(error.message + (snapshot ? '；以下显示最后已知状态' : '；尚无可用记录'));
+    noticeMessage = (error?.message || '快照不可用') + (snapshot ? ' · 以下显示最后已知状态' : ' · 尚无可用记录');
     renderRuntime();
-    renderOverview();
-    if (selectedEntity) renderDrawer();
+    renderSidebar(false);
+    renderTopbar(true);
+    renderNotice();
+    renderConnection();
   } finally {
     polling = false;
   }
 }
 
 function bindEvents() {
-  const searchEl = $('search');
-  if (searchEl) {
-    searchEl.addEventListener('input', () => {
-      searchQuery = searchEl.value || '';
-      renderOverview();
+  const themeBtn = $('theme-btn');
+  if (themeBtn) themeBtn.addEventListener('click', toggleTheme);
+
+  const openCmdkBtn = $('open-cmdk-btn');
+  if (openCmdkBtn) openCmdkBtn.addEventListener('click', openCmdk);
+
+  const tbCmdkBtn = $('tb-cmdk-btn');
+  if (tbCmdkBtn) tbCmdkBtn.addEventListener('click', openCmdk);
+
+  const toggleSbBtn = $('toggle-sb-btn');
+  if (toggleSbBtn) toggleSbBtn.addEventListener('click', toggleSidebar);
+
+  const urgentBtn = $('tb-urgent-btn');
+  if (urgentBtn) urgentBtn.addEventListener('click', jumpNextUrgentGate);
+
+  const toolsBtn = $('tb-tools-btn');
+  if (toolsBtn) toolsBtn.addEventListener('click', toggleExpandAllTools);
+
+  const inspectBtn = $('tb-inspect-btn');
+  if (inspectBtn) inspectBtn.addEventListener('click', openInspector);
+
+  const insClose = $('ins-close');
+  if (insClose) insClose.addEventListener('click', closeInspector);
+
+  const insMask = $('ins-mask');
+  if (insMask) insMask.addEventListener('click', closeInspector);
+
+  const cmdkMask = $('cmdk-mask');
+  if (cmdkMask) cmdkMask.addEventListener('click', closeCmdk);
+
+  const projSelect = $('project-filter');
+  if (projSelect) {
+    projSelect.addEventListener('change', () => {
+      projectFilter = projSelect.value || '';
+      renderSidebar(true);
+      renderTopbar(true);
+      renderComposer();
+      if (projectFilter && activeView?.kind === 'coordinator' && activeView.projectId !== projectFilter) {
+        void selectCoordinator(projectFilter);
+      }
     });
   }
 
-  const projectEl = $('project-filter');
-  if (projectEl) {
-    projectEl.addEventListener('change', () => {
-      projectFilter = projectEl.value || '';
-      renderOverview();
+  const cmdkInput = $('cmdk-input');
+  if (cmdkInput) {
+    cmdkInput.addEventListener('input', () => {
+      cmdkQuery = cmdkInput.value || '';
+      cmdkIndex = 0;
+      renderCmdk();
+    });
+    cmdkInput.addEventListener('keydown', event => {
+      const list = getCommands();
+      if (event.key === 'ArrowDown') {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        cmdkIndex = list.length ? (cmdkIndex + 1) % list.length : 0;
+        renderCmdk();
+      } else if (event.key === 'ArrowUp') {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        cmdkIndex = list.length ? (cmdkIndex - 1 + list.length) % list.length : 0;
+        renderCmdk();
+      } else if (event.key === 'Enter' && list[cmdkIndex]) {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        const chosen = list[cmdkIndex];
+        closeCmdk();
+        chosen.run();
+      } else if (event.key === 'Escape') {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        closeCmdk();
+      }
     });
   }
 
-  const archiveBtn = $('toggle-archived');
-  if (archiveBtn) {
-    archiveBtn.addEventListener('click', () => {
-      includeArchived = !includeArchived;
-      if (!includeArchived && statusFilter === 'completed') statusFilter = 'all';
-      renderOverview();
+  const interruptBtn = $('interrupt-toggle');
+  if (interruptBtn) {
+    interruptBtn.addEventListener('click', () => {
+      interruptCurrentTurn = !interruptCurrentTurn;
+      renderComposer();
     });
   }
 
-  const runtimeChip = $('runtime-chip');
-  const runtimePopover = $('runtime-popover');
-  if (runtimeChip && runtimePopover) {
-    runtimeChip.addEventListener('click', event => {
-      if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
-      const willOpen = runtimePopover.hidden;
-      runtimePopover.hidden = !willOpen;
-      if (typeof runtimeChip.setAttribute === 'function') runtimeChip.setAttribute('aria-expanded', String(willOpen));
-      if (willOpen) renderRuntime();
+  const sendBtn = $('composer-send');
+  if (sendBtn) sendBtn.addEventListener('click', () => { void submitComposer(); });
+
+  const composerInput = $('composer-input');
+  if (composerInput) {
+    composerInput.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        void submitComposer();
+      }
+    });
+    composerInput.addEventListener('input', () => {
+      if (composerInput.style) {
+        composerInput.style.height = 'auto';
+        const nextH = Math.min(composerInput.scrollHeight || 24, 120);
+        composerInput.style.height = nextH + 'px';
+      }
     });
   }
 
-  const closeBtn = $('drawer-close');
-  if (closeBtn) closeBtn.addEventListener('click', closeDrawer);
-
-  const backdrop = $('drawer-backdrop');
-  if (backdrop) backdrop.addEventListener('click', closeDrawer);
-
-  const copyBtn = $('copy');
-  if (copyBtn) {
-    copyBtn.addEventListener('click', () => {
-      const target = drawerTab === 'history' ? $('history')
-        : drawerTab === 'diagnostics' ? $('diagnostics')
-        : drawerTab === 'meta' ? $('meta-view')
-        : drawerTab === 'overview' ? $('business-overview')
-        : $('output');
-      const text = target ? (target.innerText || target.textContent || '') : '';
-      copyText(text, '已复制当前可见记录');
-    });
-  }
-
-  const outputEl = $('output');
-  if (outputEl) {
-    outputEl.addEventListener('scroll', () => {
-      if (programmaticScroll || drawerTab !== 'live') return;
-      const distanceFromBottom = (outputEl.scrollHeight || 0) - (outputEl.scrollTop || 0) - (outputEl.clientHeight || 0);
-      if (distanceFromBottom > 36) {
+  const scroller = $('stream-scroll');
+  if (scroller) {
+    scroller.addEventListener('scroll', () => {
+      if (programmaticScroll) return;
+      const dist = (scroller.scrollHeight || 0) - (scroller.scrollTop || 0) - (scroller.clientHeight || 0);
+      if (dist > 48) {
         if (followingBottom) {
           followingBottom = false;
-          updateJumpLatestButton();
+          updateFollowUI();
         }
-      } else if (!followingBottom || unreadLiveCount > 0) {
+      } else if (!followingBottom || unreadCount > 0) {
         followingBottom = true;
-        unreadLiveCount = 0;
-        updateJumpLatestButton();
+        unreadCount = 0;
+        updateFollowUI();
       }
     });
   }
 
-  const jumpBtn = $('jump-latest-btn');
-  if (jumpBtn) {
-    jumpBtn.addEventListener('click', () => scrollOutputToBottom(true));
-  }
-
-  const resizer = $('drawer-resizer');
-  if (resizer) {
-    resizer.addEventListener('mousedown', event => {
-      if (event && typeof event.preventDefault === 'function') event.preventDefault();
-      setClass(resizer, 'dragging', true);
-      const onMove = moveEvent => {
-        const vw = typeof window.innerWidth === 'number' ? window.innerWidth : 1440;
-        const next = Math.min(Math.max(400, vw - moveEvent.clientX), Math.min(860, Math.floor(vw * 0.78)));
-        drawerWidth = Math.round(next);
-        const drawer = $('inspector-drawer');
-        if (drawer && drawer.style) drawer.style.width = drawerWidth + 'px';
-      };
-      const onUp = () => {
-        setClass(resizer, 'dragging', false);
-        if (typeof window.removeEventListener === 'function') {
-          window.removeEventListener('mousemove', onMove);
-          window.removeEventListener('mouseup', onUp);
-        }
-      };
-      window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
-    });
-  }
+  const jumpBtn = $('jump-btn');
+  if (jumpBtn) jumpBtn.addEventListener('click', () => scrollStreamToBottom(true));
 
   if (typeof document.addEventListener === 'function') {
-    document.addEventListener('click', event => {
-      if (!runtimePopover || runtimePopover.hidden) return;
-      const target = event?.target;
-      const insidePopover = typeof runtimePopover.contains === 'function' && runtimePopover.contains(target);
-      const insideChip = runtimeChip && typeof runtimeChip.contains === 'function' && runtimeChip.contains(target);
-      if (!insidePopover && !insideChip) {
-        runtimePopover.hidden = true;
-        if (runtimeChip && typeof runtimeChip.setAttribute === 'function') runtimeChip.setAttribute('aria-expanded', 'false');
-      }
-    });
-
     document.addEventListener('keydown', event => {
-      const tag = document.activeElement?.tagName;
-      const editing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
-      if (event.key === 'Escape') {
-        if (runtimePopover && !runtimePopover.hidden) {
-          runtimePopover.hidden = true;
-          if (runtimeChip && typeof runtimeChip.setAttribute === 'function') runtimeChip.setAttribute('aria-expanded', 'false');
-        } else if (selectedEntity) {
-          closeDrawer();
-        }
+      const key = String(event.key || '');
+      if ((event.metaKey || event.ctrlKey) && key.toLowerCase() === 'k') {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        if (cmdkOpen) closeCmdk();
+        else openCmdk();
         return;
       }
-      if (!editing && event.key === '/' && searchEl && typeof searchEl.focus === 'function') {
-        if (typeof event.preventDefault === 'function') event.preventDefault();
-        searchEl.focus();
+      if (key === 'Escape') {
+        if (cmdkOpen) closeCmdk();
+        else if (inspectorOpen) closeInspector();
+        return;
+      }
+      const tag = document.activeElement?.tagName;
+      const editing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+      if (!editing && key === '[') {
+        toggleSidebar();
       }
     });
   }
 
-  window.addEventListener('beforeunload', () => { if (stream) stream.close(); });
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('beforeunload', () => { closeActiveStream(); });
+  }
 }
 
+initTheme();
+renderCmdk();
+renderInspector();
 bindEvents();
 refresh();
-window.setInterval(() => {
-  renderRuntime();
-  refresh();
-}, 1000);
+if (typeof window !== 'undefined' && typeof window.setInterval === 'function') {
+  window.setInterval(() => {
+    renderRuntime();
+    refresh();
+  }, 1000);
+}
 `;
