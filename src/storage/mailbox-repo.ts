@@ -86,6 +86,16 @@ const reminderRowSchema = z.object({
 
 const countRow = z.object({ count: z.number() });
 const sequenceRow = z.object({ seq: z.number() });
+const actorDeliveryAlertRow = z.object({
+  actor_id: z.string(),
+  uncertain_count: z.number(),
+  failed_count: z.number(),
+});
+
+export interface ActorDeliveryAlertCounts {
+  uncertainBarrierCount: number;
+  failedInputCount: number;
+}
 
 export interface DownloadedAttachmentRecord {
   path: string;
@@ -244,6 +254,47 @@ export class MailboxRepository {
     }
     const rows = this.db.prepare(`SELECT * FROM actor_mailbox WHERE ${clauses.join(' AND ')} ORDER BY seq ASC`).all(...params);
     return this.hydrateRows(rows);
+  }
+
+  sentByActor(actorId: string): Inbox[] {
+    if (!this.db.isAvailable()) return [];
+    const rows = this.db.prepare('SELECT * FROM actor_mailbox WHERE from_actor_id = ? ORDER BY seq ASC').all(actorId);
+    return this.hydrateRows(rows);
+  }
+
+  uncertainBarrierCount(actorId: string): number {
+    if (!this.db.isAvailable()) return 0;
+    return countRow.parse(
+      this.db.prepare("SELECT COUNT(*) AS count FROM actor_mailbox WHERE actor_id = ? AND status IN ('delivering', 'uncertain')").get(actorId),
+    ).count;
+  }
+
+  failedInputCount(actorId: string): number {
+    if (!this.db.isAvailable()) return 0;
+    return countRow.parse(
+      this.db.prepare("SELECT COUNT(*) AS count FROM actor_mailbox WHERE actor_id = ? AND status = 'failed'").get(actorId),
+    ).count;
+  }
+
+  actorDeliveryAlertCounts(): Map<string, ActorDeliveryAlertCounts> {
+    const counts = new Map<string, ActorDeliveryAlertCounts>();
+    if (!this.db.isAvailable()) return counts;
+    const rows = this.db.prepare(`
+      SELECT actor_id,
+             SUM(CASE WHEN status IN ('delivering', 'uncertain') THEN 1 ELSE 0 END) AS uncertain_count,
+             SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count
+      FROM actor_mailbox
+      WHERE status IN ('delivering', 'uncertain', 'failed')
+      GROUP BY actor_id
+    `).all();
+    for (const raw of rows) {
+      const row = actorDeliveryAlertRow.parse(raw);
+      counts.set(row.actor_id, {
+        uncertainBarrierCount: row.uncertain_count,
+        failedInputCount: row.failed_count,
+      });
+    }
+    return counts;
   }
 
   hasInputs(actorId: string, filter: InboxFilter): boolean {

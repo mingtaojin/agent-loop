@@ -5,7 +5,7 @@ import { hostname, networkInterfaces } from 'node:os';
 import { ControlPlaneStore, type DiagnosticEntry } from '../storage/index.js';
 import { errorMessage } from '../domain.js';
 import { LiveExecution } from './live-execution.js';
-import { boundedDashboardText, ProjectDashboardReader } from './reader.js';
+import { boundedDashboardText, dashboardEvent, ProjectDashboardReader } from './reader.js';
 import { dashboardHtml, dashboardCss, dashboardScript } from './page.js';
 
 export async function startDashboard(options: { execution?: LiveExecution; dataDir: string; port: number; host?: '127.0.0.1' | '0.0.0.0' }) {
@@ -79,6 +79,15 @@ export async function startDashboard(options: { execution?: LiveExecution; dataD
         if (!project) { json(response, 404, { error: '项目不存在' }); return; }
         json(response, 200, project); return;
       }
+      const businessTaskMatch = /^\/api\/business-tasks\/([^/]+)$/.exec(url.pathname);
+      if (businessTaskMatch?.[1]) {
+        const businessTaskId = decodeURIComponent(businessTaskMatch[1]);
+        const db = readStore();
+        if (!db) { json(response, 404, { error: '业务任务不存在' }); return; }
+        const detail = await readerFor(db).businessTaskDetail(businessTaskId);
+        if (!detail) { json(response, 404, { error: '业务任务不存在' }); return; }
+        json(response, 200, detail); return;
+      }
       const taskMatch = /^\/api\/tasks\/([^/]+)$/.exec(url.pathname);
       if (taskMatch?.[1]) {
         const taskId = decodeURIComponent(taskMatch[1]);
@@ -88,17 +97,76 @@ export async function startDashboard(options: { execution?: LiveExecution; dataD
         const detail = await readerFor(db).taskDetail(taskId, tasks);
         if (!detail) { json(response, 404, { error: '任务不存在' }); return; }
         json(response, 200, {
-          inputs: db.mailbox.inputs(taskId).map(input => ({ id: input.id, text: boundedDashboardText(input.message.text), createdAt: input.message.createdAt, origin: input.origin, status: input.status, error: input.error ? boundedDashboardText(input.error) : null, attachments: input.message.attachments.map(attachment => ({ name: attachment.name, kind: attachment.kind })) })),
-          outputs: db.outbox.outputs(taskId).map(output => ({ id: output.id, task_id: output.task_id, text: boundedDashboardText(output.text), status: output.status, error: output.error ? boundedDashboardText(output.error) : null })), projectId: detail?.projectId ?? null, task: detail?.task ?? null,
-          threadId: detail?.threadId ?? null, cursor: detail?.cursor ?? execution.cursor, history: detail?.history, timeline: detail?.timeline ?? [], diagnostics: detail?.diagnostics ?? [],
+          inputs: detail.inputs.map(input => ({ id: input.id, text: boundedDashboardText(input.message.text), createdAt: input.message.createdAt, origin: input.origin, status: input.status, error: input.error ? boundedDashboardText(input.error) : null, attachments: input.message.attachments.map(attachment => ({ name: attachment.name, kind: attachment.kind })) })),
+          outputs: detail.outputs.map(output => ({ id: output.id, task_id: output.task_id, text: boundedDashboardText(output.text), status: output.status, error: output.error ? boundedDashboardText(output.error) : null })),
+          messages: detail.messages,
+          deliveryAudit: detail.deliveryAudit,
+          projectId: detail.projectId, task: detail.task,
+          threadId: detail.threadId, cursor: detail.cursor, history: detail.history, timeline: detail.timeline, diagnostics: detail.diagnostics,
         }); return;
       }
       if (url.pathname !== '/api/events') { json(response, 404, { error: '未找到' }); return; }
       const taskId = url.searchParams.get('taskId');
+      const businessTaskId = url.searchParams.get('businessTaskId');
       const after = request.headers['last-event-id'] ?? url.searchParams.get('after') ?? execution.cursor;
-      if (!taskId || typeof after !== 'string' || !/^[^:]+:\d+$/.test(after)) { json(response, 400, { error: '无效的任务或事件游标' }); return; }
+      if ((Boolean(taskId) === Boolean(businessTaskId)) || typeof after !== 'string' || !/^[^:]+:\d+$/.test(after)) {
+        json(response, 400, { error: '无效的任务或事件游标' }); return;
+      }
       const db = readStore();
-      if (!db?.actors.findTask(taskId)) { json(response, 404, { error: '任务不存在' }); return; }
+      if (businessTaskId) {
+        if (!db?.projects.findBusinessTask(businessTaskId)) { json(response, 404, { error: '业务任务不存在' }); return; }
+        response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', connection: 'keep-alive', 'x-accel-buffering': 'no' });
+        response.write('retry: 1000\n\n');
+        clients.add(response);
+        let cursor = after;
+        let blocked = false;
+        let lastKeepAlive = Date.now();
+        let closed = false;
+        const finish = () => {
+          if (closed) return;
+          closed = true;
+          clearInterval(timer); unsubscribe(); clients.delete(response);
+        };
+        const end = (event: string) => {
+          finish();
+          if (response.destroyed || response.writableEnded) return;
+          response.end(event);
+        };
+        response.on('drain', () => { blocked = false; });
+        const send = () => {
+          if (closed || response.destroyed || response.writableEnded) { finish(); return; }
+          if (blocked) { if (execution.since(cursor) === null || response.writableLength > 262144) end('event: reset\ndata: {}\n\n'); return; }
+          try {
+            const changes = execution.since(cursor);
+            const business = db.projects.findBusinessTask(businessTaskId);
+            if (changes === null || !business) {
+              end('event: reset\ndata: {}\n\n'); return;
+            }
+            const memberIds = new Set<string>([business.coordinatorTaskId, ...business.workerTaskIds]);
+            for (const change of changes) {
+              cursor = change.cursor;
+              if (!memberIds.has(change.event.taskId)) continue;
+              const normalized = dashboardEvent(change.event);
+              if (!normalized) continue;
+              if (!response.write('id: ' + cursor + '\nevent: execution\ndata: ' + JSON.stringify(normalized) + '\n\n')) { blocked = true; break; }
+            }
+            if (Date.now() - lastKeepAlive > 10_000 && !blocked) {
+              lastKeepAlive = Date.now();
+              blocked = !response.write(': heartbeat\n\n');
+            }
+          } catch (error) {
+            end('event: stream-error\ndata: ' + JSON.stringify({ error: errorMessage(error) }) + '\n\n');
+          }
+        };
+        const unsubscribe = execution.subscribe(() => send());
+        const timer = setInterval(send, 1_000);
+        response.on('close', finish);
+        response.on('finish', finish);
+        response.on('error', () => { finish(); response.destroy(); });
+        send();
+        return;
+      }
+      if (!taskId || !db?.actors.findTask(taskId)) { json(response, 404, { error: '任务不存在' }); return; }
       response.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', connection: 'keep-alive', 'x-accel-buffering': 'no' });
       response.write('retry: 1000\n\n');
       clients.add(response);

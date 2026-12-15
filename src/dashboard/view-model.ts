@@ -1,4 +1,5 @@
 import type { BusinessTask, Task } from '../domain.js';
+import { NO_GROUP_SUPPRESSION_ERROR, type Inbox, type MailboxStatus, type Outbox, type OutboxStatus } from '../storage/index.js';
 
 export type OperationalStatus = 'attention' | 'failed' | 'running' | 'idle' | 'completed';
 export type OperationalLane = 'urgent' | 'active' | 'idle' | 'archived';
@@ -29,8 +30,173 @@ export interface ActionDestination {
   expiresAt: number | null;
 }
 
+export type OutboxDisposition =
+  | 'sent'
+  | 'pending'
+  | 'sending'
+  | 'filtered_no_group'
+  | 'retired_binding'
+  | 'uncertain'
+  | 'dropped_other';
+
+export type InboxDisposition =
+  | 'delivered'
+  | 'pending'
+  | 'delivering'
+  | 'held'
+  | 'uncertain_barrier'
+  | 'failed'
+  | 'released_barrier';
+
+export interface DeliveryAuditItem {
+  id: string;
+  direction: 'in' | 'out';
+  disposition: InboxDisposition | OutboxDisposition;
+  kind: string;
+  status: string;
+  reason: string | null;
+  textPreview: string;
+  createdAt: number;
+}
+
+export interface DeliveryAuditSummary {
+  filteredNoGroupCount: number;
+  retiredBindingCount: number;
+  uncertainBarrierCount: number;
+  failedCount: number;
+  releasedBarrierCount: number;
+  items: DeliveryAuditItem[];
+}
+
+const RETIRED_BINDING_ERRORS: ReadonlySet<string> = new Set([
+  '任务群已失效',
+  '任务群绑定已改变',
+  'Explicit group destination binding changed',
+  '审批群绑定已改变',
+  '审批卡片已过期',
+  '原生请求已结束',
+  '原生审批请求已失效',
+  '新任务群不补发历史',
+]);
+
+const INBOX_STATUS_DISPOSITION: Readonly<Record<MailboxStatus, InboxDisposition>> = {
+  delivered: 'delivered',
+  pending: 'pending',
+  held: 'held',
+  delivering: 'uncertain_barrier',
+  uncertain: 'uncertain_barrier',
+  failed: 'failed',
+  dropped: 'released_barrier',
+};
+
+const OUTBOX_NON_DROPPED_DISPOSITION: Readonly<Record<Exclude<OutboxStatus, 'dropped'>, OutboxDisposition>> = {
+  sent: 'sent',
+  pending: 'pending',
+  sending: 'sending',
+  uncertain: 'uncertain',
+};
+
+const AUDIT_ITEM_LIMIT = 100;
+const AUDIT_PREVIEW_LIMIT = 200;
+
+function auditPreview(text: string): string {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  return normalized.length <= AUDIT_PREVIEW_LIMIT ? normalized : normalized.slice(0, AUDIT_PREVIEW_LIMIT) + '…';
+}
+
+export function classifyOutboxDelivery(
+  output: Pick<Outbox, 'kind' | 'status' | 'error' | 'target_chat_id'>,
+): OutboxDisposition {
+  if (output.status !== 'dropped') {
+    return OUTBOX_NON_DROPPED_DISPOSITION[output.status];
+  }
+  if (output.error === NO_GROUP_SUPPRESSION_ERROR || (output.target_chat_id === null && output.kind !== 'approval_card')) {
+    return 'filtered_no_group';
+  }
+  if (output.error !== null && RETIRED_BINDING_ERRORS.has(output.error)) {
+    return 'retired_binding';
+  }
+  return 'dropped_other';
+}
+
+export function classifyInboxDelivery(input: Pick<Inbox, 'status'>): InboxDisposition {
+  return INBOX_STATUS_DISPOSITION[input.status];
+}
+
+export function buildDeliveryAudit(
+  inputs: readonly Inbox[],
+  outputs: readonly Outbox[],
+): DeliveryAuditSummary {
+  let filteredNoGroupCount = 0;
+  let retiredBindingCount = 0;
+  let uncertainBarrierCount = 0;
+  let failedCount = 0;
+  let releasedBarrierCount = 0;
+  const items: DeliveryAuditItem[] = [];
+
+  for (const input of inputs) {
+    const disposition = classifyInboxDelivery(input);
+    if (disposition === 'uncertain_barrier') {
+      uncertainBarrierCount++;
+    } else if (disposition === 'failed') {
+      failedCount++;
+    } else if (disposition === 'released_barrier') {
+      releasedBarrierCount++;
+    } else {
+      continue;
+    }
+    items.push({
+      id: input.id,
+      direction: 'in',
+      disposition,
+      kind: input.provenance.kind,
+      status: input.status,
+      reason: input.error,
+      textPreview: auditPreview(input.message.text),
+      createdAt: input.message.createdAt,
+    });
+  }
+
+  for (const output of outputs) {
+    const disposition = classifyOutboxDelivery(output);
+    if (disposition === 'filtered_no_group') {
+      filteredNoGroupCount++;
+    } else if (disposition === 'retired_binding') {
+      retiredBindingCount++;
+    } else if (disposition === 'uncertain' || disposition === 'dropped_other') {
+      failedCount++;
+    } else {
+      continue;
+    }
+    items.push({
+      id: output.id,
+      direction: 'out',
+      disposition,
+      kind: output.kind,
+      status: output.status,
+      reason: output.error,
+      textPreview: auditPreview(output.text),
+      createdAt: output.created_at,
+    });
+  }
+
+  items.sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+  if (items.length > AUDIT_ITEM_LIMIT) {
+    items.length = AUDIT_ITEM_LIMIT;
+  }
+
+  return {
+    filteredNoGroupCount,
+    retiredBindingCount,
+    uncertainBarrierCount,
+    failedCount,
+    releasedBarrierCount,
+    items,
+  };
+}
+
 export interface ActionGuidance {
-  kind: 'approval' | 'permissions' | 'question' | 'unsupported' | 'failed';
+  kind: 'approval' | 'permissions' | 'question' | 'unsupported' | 'failed' | 'uncertain_barrier';
   headline: string;
   prompt: string;
   destinations: ActionDestination[];
@@ -78,12 +244,13 @@ export interface ActorOperationalInput {
   sourceUrl?: string | null;
   interruptCards?: readonly InterruptCardSummary[];
   nextReminder?: NextReminderSummary | null;
+  uncertainBarrierCount?: number;
 }
 
 const FEISHU_CHAT_ID_PATTERN = /^oc_[A-Za-z0-9_-]+$/;
 const HTTP_URL_PATTERN = /^https?:\/\//;
 
-const REQUEST_KIND_TABLE: Readonly<Record<string, { kind: Exclude<ActionGuidance['kind'], 'failed'>; subLabel: string }>> = {
+const REQUEST_KIND_TABLE: Readonly<Record<string, { kind: Exclude<ActionGuidance['kind'], 'failed' | 'uncertain_barrier'>; subLabel: string }>> = {
   approval: { kind: 'approval', subLabel: '等待审批' },
   permissions: { kind: 'permissions', subLabel: '权限确认' },
   question: { kind: 'question', subLabel: '等待回答' },
@@ -183,6 +350,21 @@ export function deriveActorOperational(input: ActorOperationalInput): ActorOpera
         headline: '需人工介入 · 等待人工处理',
         prompt: trimmedReason,
         destinations: buildDestinations(input, true),
+      },
+    };
+  }
+
+  const uncertainBarrierCount = input.uncertainBarrierCount ?? 0;
+  if (uncertainBarrierCount > 0) {
+    return {
+      status: 'attention',
+      subLabel: '投递屏障阻塞',
+      rank: OPERATIONAL_STATUS_META.attention.rank,
+      guidance: {
+        kind: 'uncertain_barrier',
+        headline: '需人工介入 · 投递屏障阻塞',
+        prompt: `存在 ${uncertainBarrierCount} 条未确认投递屏障，已暂停后续输入投递，请确认执行状态后释放屏障。`,
+        destinations: buildDestinations(input, false),
       },
     };
   }

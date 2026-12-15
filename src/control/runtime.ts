@@ -93,7 +93,7 @@ export class ControlPlaneRuntime {
       }),
     };
 
-    this.execution = new LiveExecution(this.executionRouter, 4096, this.store);
+    this.execution = new LiveExecution(this.executionRouter, 8192, this.store);
     this.groups = new GroupManager(
       this.store,
       ports.feishu,

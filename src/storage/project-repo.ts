@@ -683,6 +683,12 @@ export class ProjectRepository {
     return this.hydrateBusinessTask(businessTaskRowSchema.parse(raw));
   }
 
+  findBusinessTask(businessTaskId: string): BusinessTask | null {
+    if (!this.db.isAvailable()) return null;
+    const raw = this.db.prepare('SELECT * FROM business_tasks WHERE id = ?').get(businessTaskId);
+    return raw ? this.hydrateBusinessTask(businessTaskRowSchema.parse(raw)) : null;
+  }
+
   createBusinessTask(projectId: string, coordinatorTaskId: string, source: BusinessSource): BusinessTask {
     const identity = JSON.stringify(businessSourceIdentity(source));
     const existingRaw = this.db.prepare('SELECT * FROM business_tasks WHERE project_id = ? AND source_identity = ?')
