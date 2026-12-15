@@ -341,7 +341,49 @@ function businessShortCode(biz) {
   const src = biz.source;
   if (src?.kind === 'issue') return '#' + src.number;
   if (src?.kind === 'coordinator-goal') return src.key + ' v' + src.version;
-  return biz.id;
+  const raw = String(biz.id || '');
+  if (raw.startsWith('business:') && raw.length > 20) return 'biz:' + raw.slice(9, 17);
+  return raw.length > 20 ? raw.slice(0, 16) + '…' : raw;
+}
+
+function shortActorId(actorId) {
+  const raw = String(actorId || '').trim();
+  if (!raw) return 'unknown';
+  return raw.length > 10 ? raw.slice(0, 8) : raw;
+}
+
+function isCleanShortActorTitle(title) {
+  const s = String(title || '').trim();
+  if (!s || s.length > 24) return false;
+  if (/Coordinate project\b|poteto-mode|https?:\/\/|##\s|AGENTS\.md|SKILL\.md/i.test(s)) return false;
+  return true;
+}
+
+function actorDisplayName(actorId, rawTitle, contextWorkers) {
+  const id = actorId || '';
+  const byId = taskMap();
+  const card = id ? byId.get(id) : null;
+  const isCoord = card?.role === 'coordinator'
+    || projectsList().some(p => p.coordinatorTaskId === id)
+    || /^Coordinate project\b/i.test(String(rawTitle || '').trim());
+  if (isCoord) return '项目协调者';
+
+  const title = String(rawTitle || card?.title || '').trim();
+  if (isCleanShortActorTitle(title)) return title;
+
+  let workers = Array.isArray(contextWorkers) ? contextWorkers : null;
+  if (!workers && activeView?.kind === 'business') {
+    const biz = currentBusinessCard();
+    workers = businessDetail?.workers || biz?.workers || null;
+  }
+  if (!workers && id) {
+    const biz = businessForWorker(id);
+    if (biz) workers = biz.workers || null;
+  }
+  const idx = workers && id ? workers.findIndex(w => w.id === id) : -1;
+  if (idx >= 0) return 'Worker #' + (idx + 1) + ' · ' + shortActorId(id);
+  if (id) return 'Worker · ' + shortActorId(id);
+  return '执行者';
 }
 
 function businessSourceLabel(source) {
@@ -665,7 +707,8 @@ function buildSidebarNavRow(options) {
 
   const meta = node('div', 'nav-meta');
   meta.append(node('span', 'nav-meta-left', options.metaLeft || ''));
-  const right = node('span', options.metaRightClass || '', options.metaRight || '');
+  const rightCls = options.metaRightClass ? ('nav-meta-right ' + options.metaRightClass) : 'nav-meta-right';
+  const right = node('span', rightCls, options.metaRight || '');
   meta.append(right);
 
   btn.append(top, meta);
@@ -1017,7 +1060,7 @@ function renderScopeBar(force) {
         addTab('all', '全部动态', null);
         addTab('coordinator', '协调者', coord ? fallbackActorOperational(coord).status : null);
         for (const w of workers) {
-          addTab(w.id, w.title || w.id, fallbackActorOperational(w).status);
+          addTab(w.id, actorDisplayName(w.id, w.title, workers), fallbackActorOperational(w).status);
         }
         tabsEl.replaceChildren(frag);
       }
@@ -1125,10 +1168,14 @@ function buildPromptBlock(item) {
 function buildCollabBlock(item) {
   const sec = node('section', 'collab-block');
   const head = node('div', 'collab-head');
-  const from = item.fromActorTitle || item.fromActorId || 'Agent';
-  const to = item.toActorTitle || item.toActorId || '协调者';
+  const from = actorDisplayName(item.fromActorId, item.fromActorTitle);
+  const to = item.toActorId || item.toActorTitle
+    ? actorDisplayName(item.toActorId, item.toActorTitle)
+    : '项目协调者';
+  const routeEl = node('span', 'collab-route', '⇄ ' + from + ' → ' + to);
+  routeEl.title = (item.fromActorTitle || from) + ' → ' + (item.toActorTitle || to);
   head.append(
-    node('span', 'collab-route', '⇄ ' + from + ' → ' + to),
+    routeEl,
     node('span', 'tnum', (DISPOSITION_LABELS[item.disposition || item.status] || '') + (item.createdAt ? ' · ' + formatClock(item.createdAt) : '')),
   );
   const body = node('div', 'collab-text');
@@ -1295,7 +1342,7 @@ function buildApprovalGate(actor, req) {
   sec.dataset.taskId = actor.id;
   sec.dataset.requestId = req.id;
 
-  const titleLabel = (req.kind === 'permissions' ? '原生权限确认' : '原生执行审批') + ' · ' + (actor.title || actor.id);
+  const titleLabel = (req.kind === 'permissions' ? '原生权限确认' : '原生执行审批') + ' · ' + actorDisplayName(actor.id, actor.title);
   const head = node('div', 'gate-head');
   head.append(
     node('span', 'gate-label', '▲ ' + titleLabel),
@@ -1352,11 +1399,12 @@ function buildControlGate(actor) {
   sec.dataset.gateKey = gateKey;
   sec.dataset.taskId = actor.id;
 
+  const actorLabel = actorDisplayName(actor.id, actor.title);
   const titleLabel = hasBarrier
-    ? ('未确认投递屏障 · ' + (actor.title || actor.id))
+    ? ('未确认投递屏障 · ' + actorLabel)
     : isFailed
-      ? ('执行失败待恢复 · ' + (actor.title || actor.id))
-      : ('执行已暂停 · ' + (actor.title || actor.id));
+      ? ('执行失败待恢复 · ' + actorLabel)
+      : ('执行已暂停 · ' + actorLabel);
   const head = node('div', 'gate-head');
   head.append(
     node('span', 'gate-label', '▲ ' + titleLabel),
@@ -1669,7 +1717,7 @@ function buildActorStreamItems(actor) {
           sortSeq: msg.seq ?? 0,
           renderKind: 'phase',
           data: {
-            label: msg.fromActorTitle ? ('事件 · ' + msg.fromActorTitle) : '系统事件',
+            label: msg.fromActorId || msg.fromActorTitle ? ('事件 · ' + actorDisplayName(msg.fromActorId, msg.fromActorTitle)) : '系统事件',
             text: preview.length > 160 ? preview.slice(0, 160) + '…' : preview,
             createdAt: msg.createdAt ?? null,
             severity: msg.disposition === 'failed' || msg.disposition === 'uncertain_barrier' ? 'err' : 'normal',
@@ -1833,7 +1881,7 @@ function renderStream(force) {
           const card = byId.get(entry.actorId);
           currentTurn = {
             actorId: entry.actorId,
-            actorTitle: entry.actorTitle || entry.actorId,
+            actorTitle: actorDisplayName(entry.actorId, entry.actorTitle, workers),
             model: actorModelMap.get(entry.actorId) || '',
             turnId: entry.turnId || null,
             createdAt: entry.createdAt,
@@ -1846,7 +1894,12 @@ function renderStream(force) {
       }
       flushTurn();
       if (entry.kind === 'lifecycle') {
-        frag.append(buildPhaseLine(entry.label, entry.text, entry.createdAt, ''));
+        let phaseText = entry.text;
+        if (entry.eventKind === 'assigned') {
+          const idMatch = /\(([^()]+)\)\s*$/.exec(String(entry.text || ''));
+          if (idMatch?.[1]) phaseText = actorDisplayName(idMatch[1], '', workers);
+        }
+        frag.append(buildPhaseLine(entry.label, phaseText, entry.createdAt, ''));
       } else if (entry.kind === 'user_input') {
         frag.append(buildPromptBlock({
           channel: entry.meta?.channel || 'feishu',
@@ -1977,7 +2030,7 @@ function renderStream(force) {
         flushTurn();
         currentTurn = {
           actorId: actor?.id || ev.taskId,
-          actorTitle: actor?.title || (activeView.kind === 'coordinator' ? '项目协调者' : (actor?.id || 'Agent')),
+          actorTitle: actorDisplayName(actor?.id || ev.taskId, actor?.title),
           model: actorModel,
           turnId: ev.turnId || null,
           createdAt: ev.createdAt,

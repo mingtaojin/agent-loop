@@ -253,15 +253,20 @@ a:hover { text-decoration: underline; }
   color: var(--fg-muted);
 }
 .nav-meta-left {
+  flex: 1;
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.nav-flag-warn { color: var(--sig-warn); font-weight: 500; flex-shrink: 0; }
-.nav-flag-err { color: var(--sig-err); font-weight: 500; flex-shrink: 0; }
-.nav-flag-ok { color: var(--sig-ok); flex-shrink: 0; }
-.nav-flag-info { color: var(--sig-info); flex-shrink: 0; }
+.nav-meta-right {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.nav-flag-warn { color: var(--sig-warn); font-weight: 500; flex-shrink: 0; white-space: nowrap; }
+.nav-flag-err { color: var(--sig-err); font-weight: 500; flex-shrink: 0; white-space: nowrap; }
+.nav-flag-ok { color: var(--sig-ok); flex-shrink: 0; white-space: nowrap; }
+.nav-flag-info { color: var(--sig-info); flex-shrink: 0; white-space: nowrap; }
 
 .sb-divider {
   height: 1px;
@@ -800,7 +805,15 @@ a:hover { text-decoration: underline; }
   font-size: 11.5px;
   color: var(--fg-muted);
 }
-.collab-route { color: var(--sig-info); font-weight: 500; }
+.collab-route {
+  color: var(--sig-info);
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.collab-head .tnum { flex-shrink: 0; white-space: nowrap; }
 .collab-text {
   font-size: 13.5px;
   color: var(--fg-primary);

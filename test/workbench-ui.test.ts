@@ -590,3 +590,138 @@ test('on-demand inspector drawer separates no-group filtered messages from uncer
   assert.match(text, /真实投递异常/);
   assert.match(text, /无群历史消息按规则静默，非丢消息/);
 });
+
+test('long coordinator and worker dispatch prompts render as compact actor labels in collab headers, turn headers, and scope tabs', async () => {
+  const elements = new Map<string, DomEl>();
+  const getEl = (id: string) => {
+    let el = elements.get(id);
+    if (!el) {
+      el = new DomEl(id === 'mirror-chk' ? 'input' : 'div');
+      el.id = id;
+      if (id === 'mirror-chk') el.checked = true;
+      elements.set(id, el);
+    }
+    return el;
+  };
+  const docRoot = new DomEl('html');
+  const streams: FakeEventSource[] = [];
+  const longCoordPrompt = 'Coordinate project OpenTest 项目协调者. Read project status and follow your coordinator instructions. 首次启动先在项目群用中文介绍职责。';
+  const longWorkerPrompt = '请使用 pstack poteto-mode（先完整阅读工程技能 poteto-mode 的 SKILL.md 与目标仓库 OpenTest/AGENTS.md）端到端调查、修复并离线验证 crysound/OpenTest#1006。 ## 1. 任务目标与授权背景';
+
+  const coord = {
+    id: 'coord-long',
+    projectId: 'proj-1',
+    role: 'coordinator',
+    title: longCoordPrompt,
+    status: 'idle',
+    executionStatus: 'idle',
+    threadId: 'thr-c',
+    turnId: null,
+    chatId: 'oc_c',
+    updatedAt: 1000,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    operational: deriveActorOperational({
+      role: 'coordinator', status: 'idle', executionStatus: 'idle', formalCompletion: 'open',
+      reason: null, requests: [], recovery: { attempts: 0, lastError: null }, chatId: 'oc_c',
+    }),
+  };
+  const worker = {
+    id: '5a6fccc6-bdf2-4261-a890-becbf51202cc',
+    projectId: 'proj-1',
+    role: 'worker',
+    title: longWorkerPrompt,
+    status: 'idle',
+    executionStatus: 'completed',
+    threadId: 'thr-w',
+    turnId: 'turn-w',
+    chatId: null,
+    updatedAt: 1100,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    operational: deriveActorOperational({
+      role: 'worker', status: 'idle', executionStatus: 'completed', formalCompletion: 'delivered',
+      reason: null, requests: [], recovery: { attempts: 0, lastError: null }, chatId: null,
+    }),
+  };
+  const biz = {
+    id: 'business:c9573966bd8bb47d69d88e11223344556677889900aabbccddeeff',
+    projectId: 'proj-1',
+    title: '[Bug] 英文客户端接口报错',
+    version: 3,
+    source: { kind: 'manual', messageId: 'm1', chatId: 'oc_c', senderId: 'owner', text: '修复', createdAt: 900 },
+    lifecycle: { kind: 'active', summary: '修复', at: 900, authorTaskId: coord.id },
+    owner: { taskId: coord.id, title: longCoordPrompt },
+    project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
+    workers: [worker],
+    rollup: deriveBusinessRollup({ kind: 'active', summary: '修复', at: 900, authorTaskId: coord.id }, [worker.operational]),
+    updatedAt: 1100,
+  };
+
+  const context = createContext({
+    document: {
+      documentElement: docRoot,
+      getElementById: getEl,
+      createElement: (tag: string) => new DomEl(tag),
+      createDocumentFragment: () => new DomEl('fragment'),
+      querySelectorAll: () => new MockNodeList<DomEl>(),
+      addEventListener() {},
+      activeElement: null,
+    },
+    window: { addEventListener() {}, removeEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {}, innerWidth: 1440 },
+    EventSource: class extends FakeEventSource { constructor(url: string) { super(url, streams); } },
+    fetch: async (url: string) => {
+      if (url === '/api/snapshot') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            interactive: true, now: 2000, dataDir: '/data', runtime: null,
+            projects: [{ id: 'proj-1', name: 'OpenTest', directory: '/opentest', coordinatorTaskId: coord.id, members: [], tasks: [coord, worker] }],
+            tasks: [coord, worker], businessTasks: [biz], unassociatedWorkers: [], diagnostics: [],
+          }),
+        };
+      }
+      if (url.startsWith('/api/business-tasks/')) {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            businessTask: biz, coordinator: coord, workers: [worker], cursor: 'ep:1',
+            deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+            timeline: [
+              { id: 'msg:1', kind: 'agent_message', actorId: coord.id, actorTitle: longCoordPrompt, actorRole: 'coordinator', type: 'INPUT', eventKind: 'agent_message', label: '协作消息', text: '现正式授予合流独占锁。', turnId: null, createdAt: 950, seq: 1, meta: { fromActorId: coord.id, fromActorTitle: longCoordPrompt, toActorId: worker.id, toActorTitle: longWorkerPrompt, status: 'delivered', disposition: 'delivered' } },
+              { id: 'exec:1', kind: 'execution', actorId: worker.id, actorTitle: longWorkerPrompt, actorRole: 'worker', type: 'NARRATIVE', eventKind: 'agent_message', label: 'Agent', text: '已执行 rebase 并推送。', turnId: 'turn-w', createdAt: 960, seq: 2 },
+            ],
+          }),
+        };
+      }
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          task: coord, threadId: 'thr-c', cursor: 'ep:1', history: { kind: 'available' },
+          timeline: [], inputs: [], outputs: [], messages: [], diagnostics: [],
+          deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+        }),
+      };
+    },
+  });
+
+  runInContext(dashboardScript, context);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await runInContext(`selectBusinessTask(${JSON.stringify(biz.id)})`, context);
+
+  const routeEl = getEl('output').descendants().find(el => el.classList.contains('collab-route'));
+  assert.equal(routeEl?.textContent, '⇄ 项目协调者 → Worker #1 · 5a6fccc6');
+  const turnActor = getEl('output').descendants().find(el => el.classList.contains('turn-actor'));
+  assert.match(turnActor?.textContent ?? '', /Worker #1 · 5a6fccc6/);
+  assert.doesNotMatch(turnActor?.textContent ?? '', /poteto-mode/);
+  const workerTab = getEl('scope-tabs').descendants().find(el => el.dataset.scope === worker.id);
+  assert.equal(workerTab?.textContent, 'Worker #1 · 5a6fccc6');
+
+  const sidebarMeta = getEl('sidebar-list').innerText;
+  assert.match(sidebarMeta, /biz:c9573966/);
+  assert.doesNotMatch(sidebarMeta, /business:c9573966bd8bb47d69d88/);
+
+  getEl('tb-inspect-btn').click();
+  assert.match(getEl('ins-body').innerText, /poteto-mode/);
+});
