@@ -1,14 +1,109 @@
-import { createServer, type ServerResponse } from 'node:http';
+import { randomUUID } from 'node:crypto';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { hostname, networkInterfaces } from 'node:os';
+import { z } from 'zod';
 import { ControlPlaneStore, type DiagnosticEntry } from '../storage/index.js';
-import { errorMessage } from '../domain.js';
+import { businessLifecycleChangeSchema, errorMessage, idSchema } from '../domain.js';
+import { WorkbenchCommandError, type WorkbenchCommands } from './commands.js';
 import { LiveExecution } from './live-execution.js';
 import { boundedDashboardText, dashboardEvent, ProjectDashboardReader } from './reader.js';
 import { dashboardHtml, dashboardCss, dashboardScript } from './page.js';
 
-export async function startDashboard(options: { execution?: LiveExecution; dataDir: string; port: number; host?: '127.0.0.1' | '0.0.0.0' }) {
+const MAX_POST_BODY_BYTES = 262_144;
+
+class HttpBodyError extends Error {
+  constructor(
+    readonly statusCode: 400 | 413,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'HttpBodyError';
+  }
+}
+
+const idempotencyKeySchema = z.string().trim().min(1, '幂等键不能为空').max(256, '幂等键过长')
+  .refine(value => !/[\u0000-\u001f\u007f]/u.test(value), '幂等键包含非法控制字符');
+
+const approvalBodySchema = z.strictObject({
+  requestId: idSchema,
+  threadId: idSchema,
+  turnId: idSchema,
+  epoch: idSchema,
+  decision: z.enum(['approve', 'reject']),
+  idempotencyKey: idempotencyKeySchema.optional(),
+});
+
+const controlBodySchema = z.strictObject({
+  action: z.enum(['release_uncertain', 'resume', 'pause']),
+  reason: z.string().max(1_024).optional(),
+  idempotencyKey: idempotencyKeySchema.optional(),
+});
+
+const businessLifecycleBodySchema = z.strictObject({
+  expectedVersion: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  lifecycle: businessLifecycleChangeSchema,
+  requestId: idempotencyKeySchema.optional(),
+  mirrorToFeishu: z.boolean().default(true),
+});
+
+const sendMessageBodySchema = z.strictObject({
+  text: z.string().max(131_072).refine(value => value.trim().length > 0, '消息内容不能为空'),
+  businessTaskId: idSchema.optional(),
+  idempotencyKey: idempotencyKeySchema.optional(),
+  mirrorToFeishu: z.boolean().default(true),
+  interruptCurrentTurn: z.boolean().default(false),
+});
+
+function decodeRouteParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new WorkbenchCommandError(400, '无效的路径参数');
+  }
+}
+
+function resolveIdempotencyKey(request: IncomingMessage, bodyKey: string | undefined): string {
+  const rawHeader = request.headers['idempotency-key'];
+  const headerValue = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+  const parsedHeader = headerValue !== undefined ? idempotencyKeySchema.parse(headerValue) : undefined;
+  const parsedBody = bodyKey !== undefined ? idempotencyKeySchema.parse(bodyKey) : undefined;
+  if (parsedHeader !== undefined && parsedBody !== undefined && parsedHeader !== parsedBody) {
+    throw new WorkbenchCommandError(400, 'Idempotency-Key 请求头与请求体不一致');
+  }
+  return parsedHeader ?? parsedBody ?? randomUUID();
+}
+
+async function readJsonObjectBody(request: IncomingMessage, maxBytes = MAX_POST_BODY_BYTES): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of request) {
+    const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk as Buffer;
+    total += buffer.length;
+    if (total > maxBytes) {
+      request.resume();
+      throw new HttpBodyError(413, '请求体超出 256 KiB 限制');
+    }
+    chunks.push(buffer);
+  }
+  const raw = Buffer.concat(chunks).toString('utf8');
+  if (raw.trim().length === 0) {
+    throw new HttpBodyError(400, '请求体不能为空');
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new HttpBodyError(400, '请求体不是有效的 JSON');
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw new HttpBodyError(400, '请求体必须是 JSON 对象');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+export async function startDashboard(options: { execution?: LiveExecution; commands?: WorkbenchCommands; dataDir: string; port: number; host?: '127.0.0.1' | '0.0.0.0' }) {
   const execution = options.execution ?? new LiveExecution();
   const listenHost = options.host ?? '0.0.0.0';
   const networkAddresses = () => Object.values(networkInterfaces()).flatMap(addresses => (addresses ?? []).filter(address => address.family === 'IPv4' && !address.internal).map(address => address.address));
@@ -42,7 +137,7 @@ export async function startDashboard(options: { execution?: LiveExecution; dataD
     const model = readModel();
     const heartbeat = db?.heartbeat() ?? null;
     return {
-      dataDir: options.dataDir, now, runtime: heartbeat,
+      dataDir: options.dataDir, now, runtime: heartbeat, interactive: Boolean(options.commands),
       tasks: model.tasks, projects: model.projects, businessTasks: model.businessTasks, unassociatedWorkers: model.unassociatedWorkers, diagnostics: model.diagnostics,
     };
   };
@@ -58,8 +153,96 @@ export async function startDashboard(options: { execution?: LiveExecution; dataD
     if (!allowedHosts.includes(host) || (request.headers.origin && request.headers.origin !== 'http://' + host)) {
       json(response, 403, { error: '仅允许监听地址上的同源访问' }); return;
     }
-    if (request.method !== 'GET') { response.setHeader('allow', 'GET'); json(response, 405, { error: '调试面板只读' }); return; }
+    const rawSecFetchSite = request.headers['sec-fetch-site'];
+    if (rawSecFetchSite !== undefined) {
+      const secFetchSite = Array.isArray(rawSecFetchSite) ? rawSecFetchSite[0] : rawSecFetchSite;
+      if (secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+        json(response, 403, { error: '拒绝跨站请求' }); return;
+      }
+    }
+    if (!options.commands) {
+      if (request.method !== 'GET') { response.setHeader('allow', 'GET'); json(response, 405, { error: '调试面板只读' }); return; }
+    } else if (request.method !== 'GET' && request.method !== 'POST') {
+      response.setHeader('allow', 'GET, POST'); json(response, 405, { error: '不支持的请求方法' }); return;
+    }
     const url = new URL(request.url ?? '/', 'http://' + host);
+    if (request.method === 'POST' && options.commands) {
+      const rawContentType = request.headers['content-type'];
+      const contentType = Array.isArray(rawContentType) ? rawContentType[0] ?? '' : rawContentType ?? '';
+      if (!/^application\/json(?:\s*;|$)/i.test(contentType.trim())) {
+        json(response, 415, { error: '请求体必须为 application/json' }); return;
+      }
+      try {
+        const approvalMatch = /^\/api\/tasks\/([^/]+)\/approvals$/.exec(url.pathname);
+        if (approvalMatch?.[1]) {
+          const taskId = decodeRouteParam(approvalMatch[1]);
+          const body = approvalBodySchema.parse(await readJsonObjectBody(request));
+          const idempotencyKey = resolveIdempotencyKey(request, body.idempotencyKey);
+          const result = await options.commands.respondApproval({
+            taskId,
+            requestId: body.requestId,
+            threadId: body.threadId,
+            turnId: body.turnId,
+            epoch: body.epoch,
+            decision: body.decision,
+            idempotencyKey,
+          });
+          readModelCache = null;
+          json(response, 200, result); return;
+        }
+        const controlMatch = /^\/api\/tasks\/([^/]+)\/control$/.exec(url.pathname);
+        if (controlMatch?.[1]) {
+          const taskId = decodeRouteParam(controlMatch[1]);
+          const body = controlBodySchema.parse(await readJsonObjectBody(request));
+          const idempotencyKey = resolveIdempotencyKey(request, body.idempotencyKey);
+          const result = await options.commands.controlActor({
+            taskId,
+            action: body.action,
+            ...(body.reason !== undefined ? { reason: body.reason } : {}),
+            idempotencyKey,
+          });
+          readModelCache = null;
+          json(response, 200, result); return;
+        }
+        const lifecycleMatch = /^\/api\/business-tasks\/([^/]+)\/lifecycle$/.exec(url.pathname);
+        if (lifecycleMatch?.[1]) {
+          const businessTaskId = decodeRouteParam(lifecycleMatch[1]);
+          const body = businessLifecycleBodySchema.parse(await readJsonObjectBody(request));
+          const requestId = resolveIdempotencyKey(request, body.requestId);
+          const result = await options.commands.setBusinessTaskLifecycle({
+            businessTaskId,
+            expectedVersion: body.expectedVersion,
+            lifecycle: body.lifecycle,
+            requestId,
+            mirrorToFeishu: body.mirrorToFeishu,
+          });
+          readModelCache = null;
+          json(response, 200, result); return;
+        }
+        const messageMatch = /^\/api\/projects\/([^/]+)\/messages$/.exec(url.pathname);
+        if (messageMatch?.[1]) {
+          const projectId = decodeRouteParam(messageMatch[1]);
+          const body = sendMessageBodySchema.parse(await readJsonObjectBody(request));
+          const idempotencyKey = resolveIdempotencyKey(request, body.idempotencyKey);
+          const result = await options.commands.sendCoordinatorMessage({
+            projectId,
+            ...(body.businessTaskId !== undefined ? { businessTaskId: body.businessTaskId } : {}),
+            text: body.text,
+            idempotencyKey,
+            mirrorToFeishu: body.mirrorToFeishu,
+            interruptCurrentTurn: body.interruptCurrentTurn,
+          });
+          readModelCache = null;
+          json(response, 200, result); return;
+        }
+        json(response, 404, { error: '未找到' }); return;
+      } catch (error) {
+        if (error instanceof HttpBodyError) { json(response, error.statusCode, { error: error.message }); return; }
+        if (error instanceof WorkbenchCommandError) { json(response, error.statusCode, { error: error.message }); return; }
+        if (error instanceof z.ZodError) { json(response, 400, { error: error.issues[0]?.message ?? '请求参数无效' }); return; }
+        json(response, 500, { error: errorMessage(error) }); return;
+      }
+    }
     const assets = new Map([
       ['/', { type: 'text/html; charset=utf-8', body: dashboardHtml }],
       ['/app.css', { type: 'text/css; charset=utf-8', body: dashboardCss }],

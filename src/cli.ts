@@ -45,7 +45,7 @@ const usage = `Agent Loop
 doctor validates local configuration without starting execution.
 collect persists matching GitHub issues into project coordinators.
 status reads saved project, actor and diagnostic information.
-run starts the resident service and read-only debug dashboard.
+run starts the resident service and interactive workbench dashboard.
 pause marks an actor paused while the service is stopped and holds pending inputs.
 resume restores a paused or failed actor while the service is stopped and releases held inputs.
 retry-attachment requeues a failed attachment input while the service is stopped.
@@ -361,7 +361,13 @@ async function main(): Promise<void> {
   const stop = () => { void close(); };
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
   try {
-    dashboardStart = startDashboard({ execution: loop.execution, dataDir: config.dataDir, host: config.dashboard.host, port: config.dashboard.port });
+    dashboardStart = startDashboard({
+      execution: loop.execution,
+      commands: loop.workbench,
+      dataDir: config.dataDir,
+      host: config.dashboard.host,
+      port: config.dashboard.port,
+    });
     const dashboard = await dashboardStart;
     if (closing) { await closing; return; }
     executionWatcher.start();
