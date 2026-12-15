@@ -1146,6 +1146,66 @@ function buildPhaseLine(label, text, createdAt, severity) {
   return row;
 }
 
+function buildToolGroup(items) {
+  const first = items[0];
+  const last = items[items.length - 1];
+  const firstKey = first.id || ('tool:' + (first.taskId || '') + ':' + (first.key || first.seq));
+  const groupKey = 'group:' + firstKey;
+  const isOpen = openToolKeys.has(groupKey)
+    ? true
+    : closedToolKeys.has(groupKey)
+      ? false
+      : expandAllTools;
+
+  const hasRunning = items.some(it => it.eventKind === 'tool_start' || it.kind === 'tool_start');
+  const hasErr = items.some(it => /fail|error|失败|异常|拒绝/i.test((it.label || '') + ' ' + (it.text || '')));
+  const glyphChar = hasRunning ? '◌' : hasErr ? '✕' : '✓';
+  const glyphCls = hasRunning ? 'run' : hasErr ? 'err' : 'ok';
+
+  const groupLabelText = opened => hasRunning
+    ? ('执行中 · ' + items.length + ' 次工具调用')
+    : opened
+      ? (items.length + ' 次工具调用')
+      : ('已折叠 ' + items.length + ' 次工具调用');
+
+  const details = node('details', 'tool-group');
+  details.dataset.toolGroupKey = groupKey;
+  details.open = isOpen;
+
+  const summary = node('summary', 'tool-group-sum');
+  const left = node('span', 'tool-group-left');
+  const labelEl = node('span', 'tool-sum-label', groupLabelText(isOpen));
+  left.append(
+    node('span', 'tool-group-caret', '▸'),
+    node('span', 'tool-glyph ' + glyphCls, glyphChar),
+    labelEl,
+  );
+  const previewText = toolFirstLine(last.text) || last.label || '';
+  if (previewText) {
+    const previewEl = node('span', 'tool-group-preview', previewText);
+    previewEl.title = previewText;
+    left.append(previewEl);
+  }
+  summary.append(left, node('span', 'tool-dur tnum', formatClock(last.createdAt)));
+  details.append(summary);
+
+  details.addEventListener('toggle', () => {
+    labelEl.textContent = groupLabelText(details.open);
+    if (details.open) {
+      openToolKeys.add(groupKey);
+      closedToolKeys.delete(groupKey);
+    } else {
+      openToolKeys.delete(groupKey);
+      closedToolKeys.add(groupKey);
+    }
+  });
+
+  const stack = node('div', 'tool-stack');
+  for (const item of items) stack.append(buildToolItem(item));
+  details.append(stack);
+  return details;
+}
+
 function buildTurnBlock(group) {
   const sec = node('section', 'turn-block');
   const meta = node('div', 'turn-meta');
@@ -1158,19 +1218,18 @@ function buildTurnBlock(group) {
   meta.append(actorWrap, node('span', 'tnum', formatClock(group.createdAt)));
   sec.append(meta);
 
-  let toolStack = null;
+  let pendingTools = [];
   const flushTools = () => {
-    if (toolStack) {
-      sec.append(toolStack);
-      toolStack = null;
+    if (pendingTools.length > 0) {
+      sec.append(buildToolGroup(pendingTools));
+      pendingTools = [];
     }
   };
 
   for (let i = 0; i < group.items.length; i++) {
     const item = group.items[i];
     if (item.type === 'TOOL_CALL') {
-      if (!toolStack) toolStack = node('div', 'tool-stack');
-      toolStack.append(buildToolItem(item));
+      pendingTools.push(item);
       continue;
     }
     flushTools();

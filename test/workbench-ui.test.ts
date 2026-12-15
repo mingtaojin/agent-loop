@@ -417,10 +417,17 @@ test('command palette supports ⌘K shortcut, filtering, arrow navigation, Enter
   assert.equal(wb.getEl('cmdk-modal').hidden, true);
   assert.equal(wb.getEl('tb-code').textContent, '#842');
 
+  const toolGroupBefore = wb.getEl('output').descendants().find(el => el.classList.contains('tool-group'));
+  assert.ok(toolGroupBefore);
+  assert.equal(toolGroupBefore.open, false);
+
   wb.dispatchDocKey({ ctrlKey: true, key: 'k', preventDefault() {} });
   wb.getEl('cmdk-input').value = '展开全部工具';
   wb.getEl('cmdk-input').dispatch('input');
   wb.getEl('cmdk-input').dispatch('keydown', { key: 'Enter', preventDefault() {} });
+  const toolGroupAfter = wb.getEl('output').descendants().find(el => el.classList.contains('tool-group'));
+  assert.ok(toolGroupAfter);
+  assert.equal(toolGroupAfter.open, true);
   const toolEl = wb.getEl('output').descendants().find(el => el.classList.contains('tool-item'));
   assert.ok(toolEl);
   assert.equal(toolEl.open, true);
