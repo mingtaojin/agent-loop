@@ -67,10 +67,10 @@ test('dashboard serves a read-only local page before the runtime database exists
   assert.doesNotThrow(() => new Script(dashboardScript));
 });
 
-test('Scheme B UI ships read-only production markup, guards stale switches, preserves collapsed tool groups, and manages live-tail auto-follow', async () => {
+test('Interactive workbench UI enforces CSP/DOM safety, guards stale switches, preserves collapsed tool items, manages sticky follow, and disables writes in read-only mode', async () => {
   assert.doesNotMatch(dashboardScript, /innerHTML|outerHTML|insertAdjacentHTML/);
   assert.doesNotMatch(dashboardHtml, /\bstyle\s*=/);
-  assert.doesNotMatch(dashboardHtml + dashboardScript, /btn-scheme|btn-live-sim|btn-stale-sim|btn-push-sample-log/);
+  assert.doesNotMatch(dashboardHtml + dashboardScript, /btn-scheme|btn-live-sim|btn-stale-sim|btn-push-sample-log|auth:ok/);
 
   class DomElement {
     private _children: DomElement[] = [];
@@ -78,12 +78,15 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
     className = '';
     value = '';
     hidden = false;
+    disabled = false;
+    checked = true;
     open = false;
     type = '';
     href = '';
     target = '';
     rel = '';
     title = '';
+    placeholder = '';
     scrollTop = 0;
     scrollHeight = 600;
     clientHeight = 200;
@@ -166,6 +169,7 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
     if (!el) { el = new DomElement('div'); elements.set(id, el); }
     return el;
   };
+  const docRoot = new DomElement('html');
 
   const attentionOp = deriveActorOperational({
     role: 'worker',
@@ -190,14 +194,44 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
     chatId: 'oc_task_b',
   });
 
-  const taskA = { id: 'worker-a', projectId: 'proj', role: 'worker', title: 'Worker A', status: 'paused', executionStatus: 'interrupted', threadId: 'thr-a', updatedAt: 100, operational: attentionOp, execution: { backend: 'codex', model: 'gpt-5.4', reasoningEffort: 'high' } };
-  const taskB = { id: 'worker-b', projectId: 'proj', role: 'worker', title: 'Worker B', status: 'running', executionStatus: 'running', threadId: 'thr-b', updatedAt: 200, operational: runningOp, execution: { backend: 'agy', model: 'gemini-4-neon', reasoningEffort: 'high' } };
+  const taskA = {
+    id: 'worker-a',
+    projectId: 'proj',
+    role: 'worker',
+    title: 'Worker A',
+    status: 'paused',
+    executionStatus: 'interrupted',
+    threadId: 'thr-a',
+    turnId: 'turn-a',
+    sourceUrl: 'https://github.com/org/repo/issues/42',
+    updatedAt: 100,
+    pendingRequests: [{ id: 'req-1', kind: 'approval', prompt: 'Approve DDL staging migration', threadId: 'thr-a', turnId: 'turn-a', connectionEpoch: 'ep-1', isBlocking: true }],
+    uncertainBarrierCount: 0,
+    operational: attentionOp,
+    execution: { backend: 'codex', node: 'local', model: 'gpt-5.4', reasoningEffort: 'high' },
+  };
+  const taskB = {
+    id: 'worker-b',
+    projectId: 'proj',
+    role: 'worker',
+    title: 'Worker B',
+    status: 'running',
+    executionStatus: 'running',
+    threadId: 'thr-b',
+    turnId: 'turn-b1',
+    updatedAt: 200,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    operational: runningOp,
+    execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high' },
+  };
 
   let releaseA!: () => void;
   const gateA = new Promise<void>(resolve => { releaseA = resolve; });
 
   const context = createContext({
     document: {
+      documentElement: docRoot,
       getElementById: getEl,
       createElement: (tag: string) => new DomElement(tag),
       createDocumentFragment: () => new DomElement('fragment'),
@@ -209,11 +243,24 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
     EventSource: FakeStream,
     fetch: async (url: string) => {
       if (url === '/api/snapshot') {
-        return { ok: true, status: 200, json: async () => ({ tasks: [taskA, taskB], projects: [{ id: 'proj', name: 'App', directory: '/app', coordinatorTaskId: 'coord', members: [], tasks: [taskA, taskB] }], businessTasks: [], unassociatedWorkers: [taskA, taskB], now: 500, runtime: null, dataDir: '/data' }) };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            interactive: false,
+            tasks: [taskA, taskB],
+            projects: [],
+            businessTasks: [],
+            unassociatedWorkers: [taskA, taskB],
+            now: 500,
+            runtime: null,
+            dataDir: '/data',
+          }),
+        };
       }
       if (url === '/api/tasks/worker-a') {
         await gateA;
-        return { ok: true, status: 200, json: async () => ({ task: taskA, threadId: 'thr-a', cursor: 'ep:1', history: { kind: 'available' }, timeline: [{ id: 'ev-a', seq: 1, taskId: 'worker-a', threadId: 'thr-a', turnId: 'turn-a', type: 'NARRATIVE', label: 'Agent', text: 'Stale response from A', createdAt: 100 }], inputs: [], outputs: [], diagnostics: [] }) };
+        return { ok: true, status: 200, json: async () => ({ task: taskA, threadId: 'thr-a', cursor: 'ep:1', history: { kind: 'available' }, timeline: [{ id: 'ev-a', seq: 1, taskId: 'worker-a', threadId: 'thr-a', turnId: 'turn-a', type: 'NARRATIVE', label: 'Agent', text: 'Stale response from A', createdAt: 100 }], inputs: [], outputs: [], messages: [], diagnostics: [] }) };
       }
       return {
         ok: true,
@@ -224,12 +271,13 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
           cursor: 'ep:2',
           history: { kind: 'available' },
           timeline: [
-            { id: 'ev-b1', seq: 1, taskId: 'worker-b', threadId: 'thr-b', turnId: 'turn-b1', type: 'TOOL_CALL', label: '命令 · completed', text: '$ npm test', createdAt: 201 },
-            { id: 'ev-b2', seq: 2, taskId: 'worker-b', threadId: 'thr-b', turnId: 'turn-b1', type: 'TOOL_CALL', label: '命令 · completed', text: '$ npm run check', createdAt: 202 },
-            { id: 'ev-b3', seq: 3, taskId: 'worker-b', threadId: 'thr-b', turnId: 'turn-b1', type: 'NARRATIVE', label: 'AI 叙述', text: 'Checks passed for B', createdAt: 203 },
+            { id: 'ev-b1', seq: 1, taskId: 'worker-b', threadId: 'thr-b', turnId: 'turn-b1', type: 'TOOL_CALL', kind: 'tool_end', label: '命令 · completed', text: '$ npm test', createdAt: 201 },
+            { id: 'ev-b2', seq: 2, taskId: 'worker-b', threadId: 'thr-b', turnId: 'turn-b1', type: 'TOOL_CALL', kind: 'tool_end', label: '命令 · completed', text: '$ npm run check', createdAt: 202 },
+            { id: 'ev-b3', seq: 3, taskId: 'worker-b', threadId: 'thr-b', turnId: 'turn-b1', type: 'NARRATIVE', kind: 'agent_message', label: 'AI 叙述', text: 'Checks passed for B', createdAt: 203 },
           ],
           inputs: [],
           outputs: [],
+          messages: [],
           diagnostics: [],
         }),
       };
@@ -244,61 +292,62 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
   releaseA();
   await firstSelect;
 
-  assert.equal(getEl('task-id').textContent, 'worker-b');
+  assert.equal(getEl('tb-code').textContent, 'worker-b');
   assert.match(getEl('output').innerText, /Checks passed for B/);
   assert.doesNotMatch(getEl('output').innerText, /Stale response from A/);
 
-  assert.match(dashboardCss, /\.tool-sum-label\s*\{[^}]*white-space:\s*nowrap;[^}]*flex-shrink:\s*0;/s);
-  const toolGroupsBefore = getEl('output').descendants().filter(el => el.classList.contains('tool-group'));
-  assert.equal(toolGroupsBefore.length, 1);
-  assert.equal(toolGroupsBefore[0]!.open, false);
-  const toolSumLabel = toolGroupsBefore[0]!.descendants().find(el => el.classList.contains('tool-sum-label'));
-  assert.ok(toolSumLabel);
-  assert.equal(toolSumLabel.textContent, '已折叠 2 次工具调用');
-  toolGroupsBefore[0]!.open = true;
-  toolGroupsBefore[0]!.dispatch('toggle');
+  assert.match(dashboardCss, /\.tool-verb\s*\{[^}]*white-space:\s*nowrap;[^}]*flex-shrink:\s*0;/s);
+  const toolItemsBefore = getEl('output').descendants().filter(el => el.classList.contains('tool-item'));
+  assert.equal(toolItemsBefore.length, 2);
+  assert.equal(toolItemsBefore[0]!.open, false);
+  assert.equal(toolItemsBefore[1]!.open, false);
+  toolItemsBefore[0]!.open = true;
+  toolItemsBefore[0]!.dispatch('toggle');
 
   const activeStream = streams.at(-1)!;
   activeStream.open();
 
-  const outputEl = getEl('output');
-  outputEl.scrollHeight = 800;
-  outputEl.clientHeight = 200;
-  outputEl.scrollTop = 100;
-  outputEl.dispatch('scroll');
-  assert.equal(getEl('jump-latest-btn').hidden, false);
+  const scroller = getEl('stream-scroll');
+  scroller.scrollHeight = 800;
+  scroller.clientHeight = 200;
+  scroller.scrollTop = 100;
+  scroller.dispatch('scroll');
+  assert.equal(getEl('jump-btn').hidden, false);
   assert.match(getEl('follow-pill').textContent, /已暂停跟底/);
 
   activeStream.emit('execution', { taskId: 'worker-b', threadId: 'thr-b', key: 'live-1', turnId: 'turn-b1', kind: 'agent_message', label: 'Agent', text: 'Streaming line 1', createdAt: 204 });
-  activeStream.emit('execution', { taskId: 'worker-b', threadId: 'thr-b', key: 'live-2', turnId: 'turn-b1', kind: 'agent_message', text: 'Streaming line 2', createdAt: 205 });
+  activeStream.emit('execution', { taskId: 'worker-b', threadId: 'thr-b', key: 'live-2', turnId: 'turn-b1', kind: 'agent_message', label: 'Agent', text: 'Streaming line 2', createdAt: 205 });
 
-  assert.equal(getEl('jump-latest-count').hidden, false);
-  assert.equal(getEl('jump-latest-count').textContent, '2 条新输出');
-  const toolGroupsAfter = getEl('output').descendants().filter(el => el.classList.contains('tool-group'));
-  assert.equal(toolGroupsAfter.length, 1);
-  assert.equal(toolGroupsAfter[0]!.open, true);
+  assert.equal(getEl('jump-count').hidden, false);
+  assert.equal(getEl('jump-count').textContent, '+2');
+  const toolItemsAfter = getEl('output').descendants().filter(el => el.classList.contains('tool-item'));
+  assert.equal(toolItemsAfter.length, 2);
+  assert.equal(toolItemsAfter[0]!.open, true);
+  assert.equal(toolItemsAfter[1]!.open, false);
 
   activeStream.emit('execution', { taskId: 'worker-b', threadId: 'thr-b', key: 'live-1', turnId: 'turn-b1', kind: 'agent_message', label: 'Agent', text: 'Streaming line 1 revised', createdAt: 204 });
   assert.match(getEl('output').innerText, /Streaming line 1 revised/);
 
+  const outputEl = getEl('output');
   const outputChildrenBeforePoll = Array.from(outputEl.childNodes);
   await runInContext('refresh()', context);
   assert.deepEqual(Array.from(outputEl.childNodes), outputChildrenBeforePoll);
 
-  getEl('jump-latest-btn').dispatch('click');
-  assert.equal(getEl('jump-latest-btn').hidden, true);
-  assert.equal(getEl('jump-latest-count').hidden, true);
+  getEl('jump-btn').dispatch('click');
+  assert.equal(getEl('jump-btn').hidden, true);
+  assert.equal(getEl('jump-count').hidden, true);
   assert.match(getEl('follow-pill').textContent, /粘底追踪中/);
-  assert.equal(outputEl.scrollTop, outputEl.scrollHeight);
+  assert.equal(scroller.scrollTop, scroller.scrollHeight);
 
   await runInContext('selectTask("worker-a")', context);
-  const guidanceSlot = getEl('drawer-guidance-slot');
-  assert.match(guidanceSlot.innerText, /Approve DDL staging migration/);
-  assert.match(guidanceSlot.innerText, /IC-8821/);
-  assert.match(guidanceSlot.innerText, /只读边界/);
-  const buttons = guidanceSlot.descendants().filter(el => el.tagName === 'button').map(el => el.textContent);
-  assert.ok(buttons.every(label => !/批准|驳回|派发|重试/.test(label)));
-  const links = guidanceSlot.descendants().filter(el => el.tagName === 'a').map(el => el.href);
+  const gateCard = getEl('output').descendants().find(el => el.classList.contains('gate-block'));
+  assert.ok(gateCard);
+  assert.match(gateCard.innerText, /Approve DDL staging migration/);
+  assert.match(gateCard.innerText, /只读模式/);
+  const gateButtons = gateCard.descendants().filter(el => el.tagName === 'button');
+  assert.ok(gateButtons.length >= 2);
+  assert.ok(gateButtons.every(btn => btn.disabled === true));
+  const links = gateCard.descendants().filter(el => el.tagName === 'a').map(el => el.href);
   assert.ok(links.includes('https://applink.feishu.cn/client/chat/open?openChatId=oc_task_a'));
   assert.ok(links.includes('https://github.com/org/repo/issues/42'));
 });

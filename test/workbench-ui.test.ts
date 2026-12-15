@@ -1,0 +1,589 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createContext, runInContext } from 'node:vm';
+import { dashboardScript } from '../src/dashboard/page.js';
+import { deriveActorOperational, deriveBusinessRollup } from '../src/dashboard/view-model.js';
+import { MockNodeList } from './helpers/dom-node-list.js';
+
+class DomEl {
+  private _children: DomEl[] = [];
+  private _text = '';
+  id = '';
+  className = '';
+  value = '';
+  hidden = false;
+  disabled = false;
+  checked = true;
+  open = false;
+  type = '';
+  title = '';
+  href = '';
+  target = '';
+  rel = '';
+  placeholder = '';
+  scrollTop = 0;
+  scrollHeight = 500;
+  clientHeight = 200;
+  style: Record<string, string> = {};
+  dataset: Record<string, string> = {};
+  attributes = new Map<string, string>();
+  listeners = new Map<string, ((event?: unknown) => void)[]>();
+  classList = {
+    add: (name: string) => { const s = new Set(this.className.split(/\s+/).filter(Boolean)); s.add(name); this.className = [...s].join(' '); },
+    remove: (name: string) => { const s = new Set(this.className.split(/\s+/).filter(Boolean)); s.delete(name); this.className = [...s].join(' '); },
+    toggle: (name: string, force?: boolean) => {
+      const s = new Set(this.className.split(/\s+/).filter(Boolean));
+      const next = force !== undefined ? force : !s.has(name);
+      if (next) s.add(name); else s.delete(name);
+      this.className = [...s].join(' ');
+    },
+    contains: (name: string) => this.className.split(/\s+/).filter(Boolean).includes(name),
+  };
+  constructor(readonly tagName = '') {}
+  private flatten(children: DomEl[]): DomEl[] {
+    const out: DomEl[] = [];
+    for (const c of children) {
+      if (c.tagName === 'fragment') { out.push(...c._children); c._children = []; }
+      else out.push(c);
+    }
+    return out;
+  }
+  get childNodes(): MockNodeList<DomEl> { return new MockNodeList(this._children); }
+  get textContent(): string { return this._children.length ? this._children.map(c => c.textContent).join('') : this._text; }
+  set textContent(v: string) { this._text = String(v ?? ''); this._children = []; }
+  get innerText(): string { return this._children.length ? this._children.map(c => c.innerText).join('\n') : this._text; }
+  append(...children: DomEl[]) { this._children.push(...this.flatten(children)); }
+  replaceChildren(...children: DomEl[]) { this._text = ''; this._children = this.flatten(children); }
+  setAttribute(k: string, v: string) { this.attributes.set(k, v); }
+  getAttribute(k: string) { return this.attributes.get(k) ?? null; }
+  removeAttribute(k: string) { this.attributes.delete(k); }
+  addEventListener(name: string, fn: (event?: unknown) => void) {
+    const list = this.listeners.get(name) ?? [];
+    list.push(fn);
+    this.listeners.set(name, list);
+  }
+  focus() {}
+  scrollTo(opts: { top: number }) { this.scrollTop = opts.top; }
+  click() { for (const fn of this.listeners.get('click') ?? []) fn({}); }
+  dispatch(name: string, event: unknown = {}) { for (const fn of this.listeners.get(name) ?? []) fn(event); }
+  descendants(): DomEl[] { return this._children.flatMap(c => [c, ...c.descendants()]); }
+}
+
+class FakeEventSource {
+  static readonly OPEN = 1;
+  static readonly CLOSED = 2;
+  readyState = 0;
+  closed = false;
+  onopen = () => {};
+  onerror = () => {};
+  listeners = new Map<string, (msg: { data: string }) => void>();
+  constructor(readonly url: string, registry: FakeEventSource[]) { registry.push(this); }
+  close() { this.closed = true; this.readyState = FakeEventSource.CLOSED; }
+  open() { this.readyState = FakeEventSource.OPEN; this.onopen(); }
+  addEventListener(name: string, fn: (msg: { data: string }) => void) { this.listeners.set(name, fn); }
+  emit(name: string, payload: unknown) { this.listeners.get(name)?.({ data: JSON.stringify(payload) }); }
+}
+
+interface RecordedPost {
+  url: string;
+  headers: Record<string, string>;
+  body: Record<string, unknown>;
+}
+
+async function createWorkbenchHarness(options?: {
+  interactive?: boolean;
+  approvalStatus?: number;
+  readyForArchive?: boolean;
+  withBarrier?: boolean;
+}) {
+  const interactive = options?.interactive ?? true;
+  const elements = new Map<string, DomEl>();
+  const getEl = (id: string) => {
+    let el = elements.get(id);
+    if (!el) {
+      el = new DomEl(id === 'mirror-chk' ? 'input' : 'div');
+      el.id = id;
+      if (id === 'mirror-chk') el.checked = true;
+      elements.set(id, el);
+    }
+    return el;
+  };
+  const docRoot = new DomEl('html');
+  const docListeners = new Map<string, ((event: unknown) => void)[]>();
+  const storage = new Map<string, string>();
+  const streams: FakeEventSource[] = [];
+  const posts: RecordedPost[] = [];
+
+  const coord = {
+    id: 'coord-1',
+    projectId: 'proj-1',
+    role: 'coordinator',
+    title: '项目协调者',
+    status: 'running',
+    executionStatus: 'running',
+    threadId: 'thr-coord',
+    turnId: 'turn-c1',
+    chatId: 'oc_coord',
+    updatedAt: 1000,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    filteredOutboxCount: 0,
+    failedInputCount: 0,
+    execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    operational: deriveActorOperational({
+      role: 'coordinator',
+      status: 'running',
+      executionStatus: 'running',
+      formalCompletion: 'open',
+      reason: null,
+      requests: [],
+      recovery: { attempts: 0, lastError: null },
+      chatId: 'oc_coord',
+    }),
+  };
+
+  const w1 = {
+    id: 'worker-1',
+    projectId: 'proj-1',
+    role: 'worker',
+    title: '后端修复',
+    status: options?.readyForArchive ? 'idle' : (options?.withBarrier ? 'failed' : 'paused'),
+    executionStatus: options?.readyForArchive ? 'completed' : 'interrupted',
+    lifecycle: options?.readyForArchive
+      ? { kind: 'completed', outcome: 'delivered', summary: 'done', deliveryReferences: [], at: 900, operationId: 'op1', inboxSequence: 1, pendingInputIds: [] }
+      : { kind: 'open' },
+    formalCompletion: options?.readyForArchive ? 'delivered' : 'open',
+    threadId: 'thr-w1',
+    turnId: 'turn-w1',
+    chatId: null,
+    updatedAt: 1100,
+    pendingRequests: options?.readyForArchive || options?.withBarrier ? [] : [{
+      id: 'req-perm-77',
+      kind: 'permissions',
+      prompt: 'Allow restarting QA USB device',
+      threadId: 'thr-w1',
+      turnId: 'turn-w1',
+      connectionEpoch: 'epoch-9',
+      isBlocking: true,
+    }],
+    uncertainBarrierCount: options?.withBarrier ? 2 : 0,
+    filteredOutboxCount: 34,
+    failedInputCount: 0,
+    execution: { backend: 'agy', node: 'win-qa', model: 'gemini-4-neon', reasoningEffort: 'medium' },
+    operational: deriveActorOperational({
+      role: 'worker',
+      status: options?.readyForArchive ? 'idle' : (options?.withBarrier ? 'failed' : 'paused'),
+      executionStatus: options?.readyForArchive ? 'completed' : 'interrupted',
+      formalCompletion: options?.readyForArchive ? 'delivered' : 'open',
+      reason: null,
+      requests: options?.readyForArchive || options?.withBarrier ? [] : [{ kind: 'permissions', prompt: 'Allow restarting QA USB device' }],
+      recovery: { attempts: 0, lastError: null },
+      chatId: null,
+      uncertainBarrierCount: options?.withBarrier ? 2 : 0,
+    }),
+  };
+
+  const w2 = {
+    id: 'worker-2',
+    projectId: 'proj-1',
+    role: 'worker',
+    title: '回归单测',
+    status: options?.readyForArchive ? 'idle' : 'running',
+    executionStatus: options?.readyForArchive ? 'completed' : 'running',
+    lifecycle: options?.readyForArchive
+      ? { kind: 'completed', outcome: 'delivered', summary: 'done', deliveryReferences: [], at: 910, operationId: 'op2', inboxSequence: 2, pendingInputIds: [] }
+      : { kind: 'open' },
+    formalCompletion: options?.readyForArchive ? 'delivered' : 'open',
+    threadId: 'thr-w2',
+    turnId: 'turn-w2',
+    chatId: null,
+    updatedAt: 1050,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    filteredOutboxCount: 12,
+    failedInputCount: 0,
+    execution: { backend: 'codex', node: 'local', model: 'gpt-5.4', reasoningEffort: 'high' },
+    operational: deriveActorOperational({
+      role: 'worker',
+      status: options?.readyForArchive ? 'idle' : 'running',
+      executionStatus: options?.readyForArchive ? 'completed' : 'running',
+      formalCompletion: options?.readyForArchive ? 'delivered' : 'open',
+      reason: null,
+      requests: [],
+      recovery: { attempts: 0, lastError: null },
+      chatId: null,
+    }),
+  };
+
+  const bizLifecycle: { kind: 'active' | 'historical'; outcome?: 'delivered' | 'terminated'; summary: string; at: number; authorTaskId: string } = {
+    kind: 'active',
+    summary: 'Fix RT60 disconnect',
+    at: 900,
+    authorTaskId: 'coord-1',
+  };
+
+  const buildBiz = () => ({
+    id: 'biz-rt60',
+    projectId: 'proj-1',
+    title: '[RT60] USB 断连未能收口恢复',
+    version: 4,
+    source: { kind: 'issue', repository: 'org/opentest', number: 842, title: 'RT60 disconnect', url: 'https://github.com/org/opentest/issues/842' },
+    lifecycle: bizLifecycle,
+    owner: { taskId: 'coord-1', title: '项目协调者' },
+    project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
+    workers: [w1, w2],
+    rollup: deriveBusinessRollup(bizLifecycle as never, [w1.operational, w2.operational]),
+    updatedAt: 1100,
+  });
+
+  const timeline = [
+    { id: 'biz:biz-rt60:v1', kind: 'lifecycle', actorId: 'coord-1', actorTitle: '项目协调者', actorRole: 'coordinator', type: 'PHASE', eventKind: 'created', label: '创建业务任务', text: 'RT60 断连问题', turnId: null, createdAt: 900, seq: 1 },
+    { id: 'input:u-1', kind: 'user_input', actorId: 'coord-1', actorTitle: '项目协调者', actorRole: 'coordinator', type: 'INPUT', eventKind: 'user', label: '工作台输入', text: '优先排查 0.2s 断连', turnId: null, createdAt: 920, seq: 2, meta: { channel: 'dashboard', status: 'delivered', disposition: 'delivered' } },
+    { id: 'exec:worker-1:thr-w1:t1', kind: 'execution', actorId: 'worker-1', actorTitle: '后端修复', actorRole: 'worker', type: 'TOOL_CALL', eventKind: 'tool_end', label: '命令 · completed', text: 'mvn test -Dtest=Rt60Test', turnId: 'turn-w1', createdAt: 950, seq: 3 },
+    { id: 'exec:worker-1:thr-w1:n1', kind: 'execution', actorId: 'worker-1', actorTitle: '后端修复', actorRole: 'worker', type: 'NARRATIVE', eventKind: 'agent_message', label: 'Agent', text: '后端已锁定 `WaitingTrigger` 泄漏路径。', turnId: 'turn-w1', createdAt: 960, seq: 4 },
+    { id: 'exec:worker-2:thr-w2:n2', kind: 'execution', actorId: 'worker-2', actorTitle: '回归单测', actorRole: 'worker', type: 'NARRATIVE', eventKind: 'agent_message', label: 'Agent', text: '单测夹具已补齐 180ms 断连场景。', turnId: 'turn-w2', createdAt: 970, seq: 5 },
+  ];
+
+  const deliveryAudit = {
+    filteredNoGroupCount: 46,
+    retiredBindingCount: 3,
+    uncertainBarrierCount: options?.withBarrier ? 2 : 0,
+    failedCount: 1,
+    releasedBarrierCount: 0,
+    items: [
+      { id: 'out-1', direction: 'out', disposition: 'filtered_no_group', kind: 'explicit_group', status: 'dropped', reason: '无任务群', textPreview: 'Worker 常规进展同步', createdAt: 955 },
+      { id: 'in-9', direction: 'in', disposition: 'failed', kind: 'user', status: 'failed', reason: 'socket reset', textPreview: '补充指令', createdAt: 958 },
+    ],
+  };
+
+  const context = createContext({
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => { storage.set(k, v); },
+    },
+    document: {
+      documentElement: docRoot,
+      getElementById: getEl,
+      createElement: (tag: string) => new DomEl(tag),
+      createDocumentFragment: () => new DomEl('fragment'),
+      querySelectorAll: () => new MockNodeList<DomEl>(),
+      addEventListener: (name: string, fn: (event: unknown) => void) => {
+        const list = docListeners.get(name) ?? [];
+        list.push(fn);
+        docListeners.set(name, list);
+      },
+      activeElement: null,
+    },
+    window: { addEventListener() {}, removeEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {}, innerWidth: 1440 },
+    EventSource: class extends FakeEventSource {
+      constructor(url: string) { super(url, streams); }
+    },
+    fetch: async (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
+      if (init?.method === 'POST') {
+        const body = JSON.parse(init.body ?? '{}') as Record<string, unknown>;
+        posts.push({ url, headers: init.headers ?? {}, body });
+        if (url.endsWith('/approvals')) {
+          const status = options?.approvalStatus ?? 200;
+          if (status === 200) {
+            w1.pendingRequests = [];
+            return { ok: true, status: 200, json: async () => ({ accepted: true, duplicate: false, taskId: 'worker-1', requestId: body.requestId, decision: body.decision, status: 'running' }) };
+          }
+          w1.pendingRequests = [];
+          return { ok: false, status, json: async () => ({ error: '审批请求已失效或被其他端处理' }) };
+        }
+        if (url.endsWith('/control')) {
+          w1.uncertainBarrierCount = 0;
+          w1.status = 'running';
+          return { ok: true, status: 200, json: async () => ({ ok: true, taskId: 'worker-1', action: body.action, status: 'running', executionStatus: 'running', releasedCount: 2 }) };
+        }
+        if (url.endsWith('/lifecycle')) {
+          const lc = body.lifecycle as { kind: 'active' | 'historical'; outcome?: 'delivered' | 'terminated'; summary: string };
+          bizLifecycle.kind = lc.kind;
+          bizLifecycle.outcome = lc.outcome;
+          bizLifecycle.summary = lc.summary;
+          return { ok: true, status: 200, json: async () => ({ ok: true, businessTask: buildBiz(), mirrored: Boolean(body.mirrorToFeishu) }) };
+        }
+        if (url.endsWith('/messages')) {
+          return { ok: true, status: 200, json: async () => ({ accepted: true, duplicate: false, projectId: 'proj-1', coordinatorTaskId: 'coord-1', businessTaskId: body.businessTaskId ?? null, inputId: 'dashboard:1', status: 'pending', interrupted: Boolean(body.interruptCurrentTurn), mirrored: Boolean(body.mirrorToFeishu) }) };
+        }
+      }
+      if (url === '/api/snapshot') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            interactive,
+            now: 2000,
+            dataDir: '/data/opentest',
+            runtime: { pid: 4242, status: 'running', lastSeenAt: 1900, intervalMs: 1000 },
+            projects: [{ id: 'proj-1', name: 'OpenTest', directory: '/opentest', coordinatorTaskId: 'coord-1', members: [], tasks: [coord, w1, w2] }],
+            tasks: [coord, w1, w2],
+            businessTasks: [buildBiz()],
+            unassociatedWorkers: [],
+            diagnostics: [],
+          }),
+        };
+      }
+      if (url === '/api/business-tasks/biz-rt60') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            businessTask: buildBiz(),
+            coordinator: coord,
+            workers: [w1, w2],
+            cursor: 'ep:10',
+            deliveryAudit,
+            timeline,
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          task: coord,
+          threadId: 'thr-coord',
+          cursor: 'ep:10',
+          history: { kind: 'available' },
+          timeline: [{ id: 'ev-c1', seq: 1, taskId: 'coord-1', threadId: 'thr-coord', turnId: 'turn-c1', type: 'NARRATIVE', kind: 'agent_message', label: 'Agent', text: '协调者已就绪。', createdAt: 910 }],
+          inputs: [],
+          outputs: [],
+          messages: [],
+          deliveryAudit,
+          diagnostics: [],
+        }),
+      };
+    },
+  });
+
+  runInContext(dashboardScript, context);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  return {
+    context,
+    docRoot,
+    storage,
+    streams,
+    posts,
+    getEl,
+    dispatchDocKey(event: Record<string, unknown>) {
+      for (const fn of docListeners.get('keydown') ?? []) fn(event);
+    },
+  };
+}
+
+test('workbench defaults to dark theme and toggles cleanly to light theme with localStorage persistence', async () => {
+  const wb = await createWorkbenchHarness();
+  assert.equal(wb.docRoot.getAttribute('data-theme'), 'dark');
+  assert.equal(wb.getEl('mode-badge').textContent, '交互就绪');
+
+  wb.getEl('theme-btn').click();
+  assert.equal(wb.docRoot.getAttribute('data-theme'), 'light');
+  assert.equal(wb.storage.get('agent-loop-workbench-theme'), 'light');
+
+  wb.getEl('theme-btn').click();
+  assert.equal(wb.docRoot.getAttribute('data-theme'), 'dark');
+  assert.equal(wb.storage.get('agent-loop-workbench-theme'), 'dark');
+});
+
+test('command palette supports ⌘K shortcut, filtering, arrow navigation, Enter execution, and tool toggle', async () => {
+  const wb = await createWorkbenchHarness();
+  assert.equal(wb.getEl('cmdk-modal').hidden, true);
+
+  wb.dispatchDocKey({ metaKey: true, key: 'k', preventDefault() {} });
+  assert.equal(wb.getEl('cmdk-modal').hidden, false);
+
+  // Verify ArrowDown/ArrowUp and Escape before filtering
+  wb.getEl('cmdk-input').dispatch('keydown', { key: 'ArrowDown', preventDefault() {} });
+  const activeAfterDown = wb.getEl('cmdk-list').descendants().find(el => el.classList.contains('active'));
+  assert.equal(activeAfterDown?.dataset.cmdIdx, '1');
+  wb.getEl('cmdk-input').dispatch('keydown', { key: 'ArrowUp', preventDefault() {} });
+  const activeAfterUp = wb.getEl('cmdk-list').descendants().find(el => el.classList.contains('active'));
+  assert.equal(activeAfterUp?.dataset.cmdIdx, '0');
+  wb.dispatchDocKey({ key: 'Escape', preventDefault() {} });
+  assert.equal(wb.getEl('cmdk-modal').hidden, true);
+
+  wb.dispatchDocKey({ metaKey: true, key: 'k', preventDefault() {} });
+  wb.getEl('cmdk-input').value = 'RT60';
+  wb.getEl('cmdk-input').dispatch('input');
+  const items = wb.getEl('cmdk-list').descendants().filter(el => el.classList.contains('cmdk-item'));
+  assert.equal(items.length, 1);
+  assert.match(items[0]!.textContent, /RT60/);
+
+  wb.getEl('cmdk-input').dispatch('keydown', { key: 'Enter', preventDefault() {} });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(wb.getEl('cmdk-modal').hidden, true);
+  assert.equal(wb.getEl('tb-code').textContent, '#842');
+
+  // Toggle expand all tools via ⌘K
+  wb.dispatchDocKey({ ctrlKey: true, key: 'k', preventDefault() {} });
+  wb.getEl('cmdk-input').value = '展开全部工具';
+  wb.getEl('cmdk-input').dispatch('input');
+  wb.getEl('cmdk-input').dispatch('keydown', { key: 'Enter', preventDefault() {} });
+  const toolEl = wb.getEl('output').descendants().find(el => el.classList.contains('tool-item'));
+  assert.ok(toolEl);
+  assert.equal(toolEl.open, true);
+});
+
+test('business task view filters by member scope tabs and merges multiplexed SSE execution events without clearing', async () => {
+  const wb = await createWorkbenchHarness();
+  await runInContext('selectBusinessTask("biz-rt60")', wb.context);
+
+  const bizStream = wb.streams.at(-1)!;
+  assert.match(bizStream.url, /\/api\/events\?businessTaskId=biz-rt60/);
+  bizStream.open();
+
+  assert.match(wb.getEl('output').innerText, /WaitingTrigger/);
+  assert.match(wb.getEl('output').innerText, /单测夹具已补齐/);
+
+  const w2Tab = wb.getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'worker-2');
+  assert.ok(w2Tab);
+  w2Tab.click();
+  assert.match(wb.getEl('output').innerText, /单测夹具已补齐/);
+  assert.doesNotMatch(wb.getEl('output').innerText, /WaitingTrigger/);
+
+  bizStream.emit('execution', {
+    taskId: 'worker-2',
+    threadId: 'thr-w2',
+    key: 'live-w2-1',
+    turnId: 'turn-w2',
+    kind: 'agent_message',
+    label: 'Agent',
+    text: '实时新增的回归单测输出',
+    createdAt: 1200,
+    seq: 99,
+  });
+  assert.match(wb.getEl('output').innerText, /单测夹具已补齐/);
+  assert.match(wb.getEl('output').innerText, /实时新增的回归单测输出/);
+});
+
+test('inline approval gate posts to /api/tasks/:id/approvals with Idempotency-Key and converges on 200 and 409', async () => {
+  const wb = await createWorkbenchHarness({ interactive: true, approvalStatus: 200 });
+  await runInContext('selectBusinessTask("biz-rt60")', wb.context);
+
+  const approveBtn = wb.getEl('output').descendants().find(el => el.dataset.gateAction === 'approve');
+  assert.ok(approveBtn);
+  assert.equal(approveBtn.disabled, false);
+  approveBtn.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  assert.equal(wb.posts.length, 1);
+  assert.equal(wb.posts[0]!.url, '/api/tasks/worker-1/approvals');
+  assert.equal(wb.posts[0]!.headers['Content-Type'], 'application/json');
+  assert.ok(wb.posts[0]!.headers['Idempotency-Key']);
+  assert.deepEqual(wb.posts[0]!.body, {
+    requestId: 'req-perm-77',
+    threadId: 'thr-w1',
+    turnId: 'turn-w1',
+    epoch: 'epoch-9',
+    decision: 'approve',
+  });
+  assert.match(wb.getEl('output').innerText, /已批准执行/);
+
+  // 409 conflict converges cleanly
+  const wbConflict = await createWorkbenchHarness({ interactive: true, approvalStatus: 409 });
+  await runInContext('selectBusinessTask("biz-rt60")', wbConflict.context);
+  const approveConflict = wbConflict.getEl('output').descendants().find(el => el.dataset.gateAction === 'approve');
+  assert.ok(approveConflict);
+  approveConflict.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  assert.match(wbConflict.getEl('toast').textContent, /飞书或其他端处理/);
+  assert.match(wbConflict.getEl('output').innerText, /已同步最新状态/);
+
+  // Read-only mode disables approval buttons
+  const wbReadonly = await createWorkbenchHarness({ interactive: false });
+  await runInContext('selectBusinessTask("biz-rt60")', wbReadonly.context);
+  const roApprove = wbReadonly.getEl('output').descendants().find(el => el.dataset.gateAction === 'approve');
+  assert.ok(roApprove);
+  assert.equal(roApprove.disabled, true);
+  assert.equal(wbReadonly.getEl('mode-badge').textContent, '只读模式');
+});
+
+test('inline uncertain barrier gate posts release_uncertain to /api/tasks/:id/control', async () => {
+  const wb = await createWorkbenchHarness({ interactive: true, withBarrier: true });
+  await runInContext('selectBusinessTask("biz-rt60")', wb.context);
+
+  const noteInput = wb.getEl('output').descendants().find(el => el.classList.contains('gate-note'));
+  assert.ok(noteInput);
+  noteInput.value = '已核对无重复执行';
+
+  const releaseBtn = wb.getEl('output').descendants().find(el => el.dataset.gateAction === 'release_uncertain');
+  assert.ok(releaseBtn);
+  releaseBtn.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  assert.equal(wb.posts.length, 1);
+  assert.equal(wb.posts[0]!.url, '/api/tasks/worker-1/control');
+  assert.ok(wb.posts[0]!.headers['Idempotency-Key']);
+  assert.deepEqual(wb.posts[0]!.body, { action: 'release_uncertain', reason: '已核对无重复执行' });
+});
+
+test('business task acceptance gate posts delivered lifecycle with expectedVersion and mirrorToFeishu', async () => {
+  const wb = await createWorkbenchHarness({ interactive: true, readyForArchive: true });
+  await runInContext('selectBusinessTask("biz-rt60")', wb.context);
+
+  const deliverBtn = wb.getEl('output').descendants().find(el => el.dataset.gateAction === 'deliver');
+  assert.ok(deliverBtn);
+  deliverBtn.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  assert.equal(wb.posts.length, 1);
+  assert.equal(wb.posts[0]!.url, '/api/business-tasks/biz-rt60/lifecycle');
+  assert.ok(wb.posts[0]!.headers['Idempotency-Key']);
+  assert.equal(wb.posts[0]!.body.expectedVersion, 4);
+  assert.equal(wb.posts[0]!.body.mirrorToFeishu, true);
+  assert.equal((wb.posts[0]!.body.lifecycle as { outcome: string }).outcome, 'delivered');
+});
+
+test('bottom CLI composer sends coordinator messages with interrupt toggle and businessTaskId context', async () => {
+  const wb = await createWorkbenchHarness({ interactive: true });
+  await runInContext('selectBusinessTask("biz-rt60")', wb.context);
+
+  assert.equal(wb.getEl('interrupt-toggle').textContent, '忙碌: 排队');
+  assert.equal(wb.getEl('interrupt-toggle').getAttribute('aria-pressed'), 'false');
+
+  wb.getEl('interrupt-toggle').click();
+  assert.equal(wb.getEl('interrupt-toggle').textContent, '忙碌: 打断当前回合');
+  assert.equal(wb.getEl('interrupt-toggle').getAttribute('aria-pressed'), 'true');
+  assert.equal(wb.getEl('interrupt-toggle').classList.contains('active'), true);
+
+  wb.getEl('composer-input').value = '请优先验证 180ms 断连恢复';
+  wb.getEl('composer-send').click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  assert.equal(wb.posts.length, 1);
+  assert.equal(wb.posts[0]!.url, '/api/projects/proj-1/messages');
+  assert.ok(wb.posts[0]!.headers['Idempotency-Key']);
+  assert.deepEqual(wb.posts[0]!.body, {
+    text: '请优先验证 180ms 断连恢复',
+    businessTaskId: 'biz-rt60',
+    mirrorToFeishu: true,
+    interruptCurrentTurn: true,
+  });
+  assert.equal(wb.getEl('composer-input').value, '');
+});
+
+test('on-demand inspector drawer separates no-group filtered messages from uncertain barriers and real failures', async () => {
+  const wb = await createWorkbenchHarness({ interactive: true, withBarrier: true });
+  await runInContext('selectBusinessTask("biz-rt60")', wb.context);
+
+  wb.getEl('tb-inspect-btn').click();
+  assert.equal(wb.getEl('inspector').hidden, false);
+
+  const text = wb.getEl('ins-body').innerText;
+  assert.match(text, /按规则静默过滤/);
+  assert.match(text, /46/);
+  assert.match(text, /旧群\/过期绑定/);
+  assert.match(text, /未确认投递屏障/);
+  assert.match(text, /真实投递异常/);
+  assert.match(text, /无群历史消息按规则静默，非丢消息/);
+});
