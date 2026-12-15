@@ -296,7 +296,16 @@ test('Interactive workbench UI enforces CSP/DOM safety, guards stale switches, p
   assert.match(getEl('output').innerText, /Checks passed for B/);
   assert.doesNotMatch(getEl('output').innerText, /Stale response from A/);
 
+  assert.match(dashboardCss, /\.tool-sum-label\s*\{[^}]*white-space:\s*nowrap;[^}]*flex-shrink:\s*0;/s);
   assert.match(dashboardCss, /\.tool-verb\s*\{[^}]*white-space:\s*nowrap;[^}]*flex-shrink:\s*0;/s);
+  const toolGroupsBefore = getEl('output').descendants().filter(el => el.classList.contains('tool-group'));
+  assert.equal(toolGroupsBefore.length, 1);
+  assert.equal(toolGroupsBefore[0]!.open, false);
+  const toolSumLabel = toolGroupsBefore[0]!.descendants().find(el => el.classList.contains('tool-sum-label'));
+  assert.equal(toolSumLabel?.textContent, '已折叠 2 次工具调用');
+  toolGroupsBefore[0]!.open = true;
+  toolGroupsBefore[0]!.dispatch('toggle');
+  assert.equal(toolSumLabel?.textContent, '2 次工具调用');
   const toolItemsBefore = getEl('output').descendants().filter(el => el.classList.contains('tool-item'));
   assert.equal(toolItemsBefore.length, 2);
   assert.equal(toolItemsBefore[0]!.open, false);
@@ -320,6 +329,9 @@ test('Interactive workbench UI enforces CSP/DOM safety, guards stale switches, p
 
   assert.equal(getEl('jump-count').hidden, false);
   assert.equal(getEl('jump-count').textContent, '+2');
+  const toolGroupsAfter = getEl('output').descendants().filter(el => el.classList.contains('tool-group'));
+  assert.equal(toolGroupsAfter.length, 1);
+  assert.equal(toolGroupsAfter[0]!.open, true);
   const toolItemsAfter = getEl('output').descendants().filter(el => el.classList.contains('tool-item'));
   assert.equal(toolItemsAfter.length, 2);
   assert.equal(toolItemsAfter[0]!.open, true);
