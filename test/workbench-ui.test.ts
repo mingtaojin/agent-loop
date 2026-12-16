@@ -429,18 +429,32 @@ async function createWorkbenchHarness(options?: {
   };
 }
 
-test('workbench defaults to dark theme and toggles cleanly to light theme with localStorage persistence', async () => {
+test('workbench defaults to warm dark theme and cycles cleanly across warm dark, soft graphite, and light themes with localStorage persistence', async () => {
   const wb = await createWorkbenchHarness();
   assert.equal(wb.docRoot.getAttribute('data-theme'), 'dark');
   assert.equal(wb.getEl('mode-badge').textContent, '交互就绪');
 
   wb.getEl('theme-btn').click();
+  assert.equal(wb.docRoot.getAttribute('data-theme'), 'graphite');
+  assert.equal(wb.storage.get('agent-loop-workbench-theme'), 'graphite');
+  assert.match(wb.getEl('toast').textContent, /柔雾石墨/);
+
+  wb.getEl('theme-btn').click();
   assert.equal(wb.docRoot.getAttribute('data-theme'), 'light');
   assert.equal(wb.storage.get('agent-loop-workbench-theme'), 'light');
+  assert.match(wb.getEl('toast').textContent, /极简浅色/);
 
   wb.getEl('theme-btn').click();
   assert.equal(wb.docRoot.getAttribute('data-theme'), 'dark');
   assert.equal(wb.storage.get('agent-loop-workbench-theme'), 'dark');
+  assert.match(wb.getEl('toast').textContent, /暖炭阅读/);
+
+  wb.dispatchDocKey({ metaKey: true, key: 'k', preventDefault() {} });
+  wb.getEl('cmdk-input').value = '柔雾石墨';
+  wb.getEl('cmdk-input').dispatch('input');
+  wb.getEl('cmdk-input').dispatch('keydown', { key: 'Enter', preventDefault() {} });
+  assert.equal(wb.docRoot.getAttribute('data-theme'), 'graphite');
+  assert.equal(wb.storage.get('agent-loop-workbench-theme'), 'graphite');
 });
 
 test('command palette supports ⌘K shortcut, filtering, arrow navigation, Enter execution, and tool toggle', async () => {

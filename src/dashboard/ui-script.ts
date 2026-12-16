@@ -264,11 +264,22 @@ function appendFormattedText(container, text) {
   container.replaceChildren(frag);
 }
 
+const THEME_ORDER = ['dark', 'graphite', 'light'];
+const THEME_LABELS = {
+  dark: '暖炭阅读',
+  graphite: '柔雾石墨',
+  light: '极简浅色',
+};
+
 function applyTheme(next) {
-  theme = next === 'light' ? 'light' : 'dark';
+  theme = THEME_ORDER.includes(next) ? next : 'dark';
   const root = document.documentElement;
   if (root && typeof root.setAttribute === 'function') {
     root.setAttribute('data-theme', theme);
+  }
+  const btn = $('theme-btn');
+  if (btn) {
+    btn.title = '当前主题：' + THEME_LABELS[theme] + '（点击切换）';
   }
   try {
     if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.setItem === 'function') {
@@ -284,13 +295,18 @@ function initTheme() {
       saved = localStorage.getItem(THEME_STORAGE_KEY);
     }
   } catch {}
-  applyTheme(saved === 'light' ? 'light' : 'dark');
+  applyTheme(THEME_ORDER.includes(saved) ? saved : 'dark');
+}
+
+function setTheme(next) {
+  applyTheme(next);
+  showToast('已切换为' + THEME_LABELS[theme] + '主题');
+  if (cmdkOpen) renderCmdk();
 }
 
 function toggleTheme() {
-  applyTheme(theme === 'dark' ? 'light' : 'dark');
-  showToast(theme === 'dark' ? '已切换为深炭终端主题' : '已切换为极简浅色主题');
-  if (cmdkOpen) renderCmdk();
+  const nextIndex = (THEME_ORDER.indexOf(theme) + 1) % THEME_ORDER.length;
+  setTheme(THEME_ORDER[nextIndex]);
 }
 
 function allTasks() {
@@ -3019,14 +3035,21 @@ function getCommands() {
       run: () => { void selectTask(worker.id); },
     });
   }
-  cmds.push(
-    {
+  for (const option of [
+    { key: 'dark', title: '切换为暖炭阅读主题 (Warm Dark)', keywords: 'dark warm 暖炭 深色 暗黑 主题' },
+    { key: 'graphite', title: '切换为柔雾石墨主题 (Graphite)', keywords: 'dark graphite 柔雾 石墨 深色 暗黑 主题' },
+    { key: 'light', title: '切换为极简浅色主题 (Light)', keywords: 'light 浅色 主题' },
+  ]) {
+    if (option.key === theme) continue;
+    cmds.push({
       group: '视图与操作',
-      title: theme === 'dark' ? '切换为极简浅色主题 (Light)' : '切换为深炭终端主题 (Dark)',
+      title: option.title,
       sub: 'theme',
-      keywords: 'dark light 主题',
-      run: toggleTheme,
-    },
+      keywords: option.keywords,
+      run: () => { setTheme(option.key); },
+    });
+  }
+  cmds.push(
     {
       group: '视图与操作',
       title: expandAllTools ? '收起全部工具详情' : '展开全部工具详情',
