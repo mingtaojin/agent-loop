@@ -23,7 +23,7 @@ export const dashboardHtml = String.raw`<!doctype html>
         </select>
       </div>
       <div class="sb-top-actions">
-        <button type="button" class="icon-btn" id="theme-btn" title="切换深色 / 浅色主题" aria-label="切换主题">◐</button>
+        <button type="button" class="icon-btn" id="theme-btn" title="切换主题（暖炭 / 柔雾石墨 / 浅色）" aria-label="切换主题">◐</button>
         <button type="button" class="icon-btn mono" id="open-cmdk-btn" title="打开命令面板 (⌘K)">⌘K</button>
       </div>
     </header>
