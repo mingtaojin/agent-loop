@@ -2,7 +2,7 @@ import { ControlPlaneDatabase, diagnosticRetentionLimit, REQUIRED_TABLES, SCHEMA
 import { ActorRepository, executionEventRetentionLimit, type ArchivedThreadRecord, type BackfillFailureState, type BackfillState, type CreateCoordinatorInput, type CreateWorkerInput, type DurableOperation, type SavedMigrationRecord } from './actor-repo.js';
 import { MailboxRepository, type ActorDeliveryAlertCounts, type DownloadedAttachmentRecord, type Inbox, type InboxFilter, type MailboxOrigin, type MailboxStatus, type UncertainBarrierReleaseResult } from './mailbox-repo.js';
 import { NO_GROUP_SUPPRESSION_ERROR, OutboxRepository, type ApprovalActionRow, type GroupDelivery, type Outbox, type OutboxKind, type OutboxStatus, type WorkerDelivery } from './outbox-repo.js';
-import { ProjectRepository, type ActionReceipt, type ActiveTrackedIssue } from './project-repo.js';
+import { ProjectRepository, type ActionReceipt, type ActiveTrackedIssue, type CreateDecisionInput, type ResolveDecisionInput } from './project-repo.js';
 
 export {
   ActorRepository,
@@ -23,6 +23,7 @@ export {
   type BackfillFailureState,
   type BackfillState,
   type CreateCoordinatorInput,
+  type CreateDecisionInput,
   type CreateWorkerInput,
   type DiagnosticEntry,
   type DownloadedAttachmentRecord,
@@ -35,6 +36,7 @@ export {
   type Outbox,
   type OutboxKind,
   type OutboxStatus,
+  type ResolveDecisionInput,
   type RuntimeHeartbeat,
   type SavedMigrationRecord,
   type UncertainBarrierReleaseResult,

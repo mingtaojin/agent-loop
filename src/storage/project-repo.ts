@@ -6,19 +6,28 @@ import {
   businessLifecycleChangeSchema,
   businessSourceIdentity,
   businessSourceSchema,
+  businessTaskIdSchema,
   businessTaskSchema,
   businessTaskTitle,
+  decisionIdSchema,
+  decisionResolutionSchema,
+  decisionStatusSchema,
   idSchema,
   ledgerCommentSchema,
   ledgerSourceSchema,
   projectConfigSchema,
+  projectDecisionSchema,
   projectStateSchema,
   recordRequestSchema,
   sameBusinessSource,
   sourceSchema,
   type BusinessSource,
   type BusinessTask,
+  type DecisionOption,
+  type DecisionResolution,
+  type DecisionStatus,
   type ProjectConfig,
+  type ProjectDecision,
   type ProjectRouting,
   type ProjectState,
   type Source,
@@ -151,7 +160,42 @@ const businessEventRowSchema = z.object({
   at: z.number(),
 });
 
+const decisionRowSchema = z.object({
+  id: z.string(),
+  project_id: z.string(),
+  coordinator_actor_id: z.string(),
+  business_task_id: z.string().nullable(),
+  request_id: z.string(),
+  title: z.string(),
+  summary: z.string(),
+  options_json: z.string(),
+  status: decisionStatusSchema,
+  resolution_json: z.string().nullable(),
+  response_idempotency_key: z.string().nullable(),
+  created_at: z.number(),
+  updated_at: z.number(),
+});
+
 const recordInputSchema = recordRequestSchema.extend({ authorTaskId: idSchema });
+
+export interface CreateDecisionInput {
+  projectId: string;
+  coordinatorTaskId: string;
+  businessTaskId?: string | null;
+  requestId: string;
+  title: string;
+  summary: string;
+  options: readonly DecisionOption[];
+  now?: number;
+}
+
+export interface ResolveDecisionInput {
+  projectId: string;
+  decisionId: string;
+  resolution: DecisionResolution;
+  responseIdempotencyKey?: string | null;
+  now?: number;
+}
 
 export interface ActionReceipt {
   fingerprint: string;
@@ -193,6 +237,35 @@ function hydrateComment(row: z.infer<typeof commentRowSchema>): SourceComment {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function hydrateDecision(row: z.infer<typeof decisionRowSchema>): ProjectDecision {
+  return projectDecisionSchema.parse({
+    id: row.id,
+    projectId: row.project_id,
+    coordinatorTaskId: row.coordinator_actor_id,
+    businessTaskId: row.business_task_id,
+    requestId: row.request_id,
+    title: row.title,
+    summary: row.summary,
+    options: JSON.parse(row.options_json),
+    status: row.status,
+    resolution: row.resolution_json !== null ? JSON.parse(row.resolution_json) : null,
+    responseIdempotencyKey: row.response_idempotency_key,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  });
+}
+
+function sameResolutionPayload(existing: DecisionResolution | null, incoming: DecisionResolution): boolean {
+  if (!existing || existing.kind !== incoming.kind || existing.channel !== incoming.channel) return false;
+  if (existing.kind === 'resolved' && incoming.kind === 'resolved') {
+    return existing.selectedOptionId === incoming.selectedOptionId && existing.note === incoming.note;
+  }
+  if (existing.kind === 'dismissed' && incoming.kind === 'dismissed') {
+    return existing.reason === incoming.reason;
+  }
+  return false;
 }
 
 export class ProjectRepository {
@@ -767,5 +840,141 @@ export class ProjectRepository {
       `).run(task.id, nextVersion, change.kind, outcome, change.summary, authorTaskId, at);
     });
     return this.getBusinessTask(projectId, task.id);
+  }
+
+  createDecision(input: CreateDecisionInput): ProjectDecision {
+    const projectId = idSchema.parse(input.projectId);
+    const coordinatorTaskId = idSchema.parse(input.coordinatorTaskId);
+    const requestId = idSchema.parse(input.requestId);
+    const title = projectDecisionSchema.shape.title.parse(input.title);
+    const summary = projectDecisionSchema.shape.summary.parse(input.summary);
+    const options = projectDecisionSchema.shape.options.parse(input.options);
+    const businessTaskId = input.businessTaskId !== undefined && input.businessTaskId !== null
+      ? businessTaskIdSchema.parse(input.businessTaskId)
+      : null;
+    if (businessTaskId !== null) {
+      this.getBusinessTask(projectId, businessTaskId);
+    }
+    const existingRaw = this.db.prepare(
+      'SELECT * FROM project_decisions WHERE project_id = ? AND request_id = ?',
+    ).get(projectId, requestId);
+    if (existingRaw) {
+      const existing = hydrateDecision(decisionRowSchema.parse(existingRaw));
+      if (
+        existing.title === title
+        && existing.summary === summary
+        && existing.businessTaskId === businessTaskId
+        && isDeepStrictEqual(existing.options, options)
+      ) {
+        return existing;
+      }
+      throw new Error('Decision request ID already has different content');
+    }
+    const id = decisionIdSchema.parse(`decision:${digest([projectId, requestId]).slice(0, 24)}`);
+    const now = input.now ?? Date.now();
+    this.db.prepare(`
+      INSERT INTO project_decisions (
+        id, project_id, coordinator_actor_id, business_task_id, request_id,
+        title, summary, options_json, status, resolution_json, response_idempotency_key,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, NULL, ?, ?)
+    `).run(id, projectId, coordinatorTaskId, businessTaskId, requestId, title, summary, JSON.stringify(options), now, now);
+    return this.getDecision(projectId, id);
+  }
+
+  findDecision(decisionId: string): ProjectDecision | null {
+    if (!this.db.isAvailable()) return null;
+    const raw = this.db.prepare('SELECT * FROM project_decisions WHERE id = ?').get(decisionId);
+    return raw ? hydrateDecision(decisionRowSchema.parse(raw)) : null;
+  }
+
+  getDecision(projectId: string, decisionId: string): ProjectDecision {
+    const raw = this.db.prepare('SELECT * FROM project_decisions WHERE project_id = ? AND id = ?').get(projectId, decisionId);
+    if (!raw) throw new Error('Decision is not owned by this project');
+    return hydrateDecision(decisionRowSchema.parse(raw));
+  }
+
+  listDecisions(projectId: string, filter?: { statuses?: readonly DecisionStatus[]; businessTaskId?: string }): ProjectDecision[] {
+    if (!this.db.isAvailable()) return [];
+    const conditions = ['project_id = ?'];
+    const params: (string | number)[] = [projectId];
+    if (filter?.statuses !== undefined) {
+      if (filter.statuses.length === 0) return [];
+      conditions.push(`status IN (${filter.statuses.map(() => '?').join(', ')})`);
+      params.push(...filter.statuses);
+    }
+    if (filter?.businessTaskId !== undefined) {
+      conditions.push('business_task_id = ?');
+      params.push(filter.businessTaskId);
+    }
+    return this.db.prepare(`SELECT * FROM project_decisions WHERE ${conditions.join(' AND ')} ORDER BY created_at ASC, id ASC`)
+      .all(...params)
+      .map(raw => hydrateDecision(decisionRowSchema.parse(raw)));
+  }
+
+  openDecisionsByActor(): Map<string, ProjectDecision[]> {
+    const grouped = new Map<string, ProjectDecision[]>();
+    if (!this.db.isAvailable()) return grouped;
+    const rows = this.db.prepare("SELECT * FROM project_decisions WHERE status = 'open' ORDER BY created_at ASC, id ASC").all();
+    for (const raw of rows) {
+      const decision = hydrateDecision(decisionRowSchema.parse(raw));
+      const list = grouped.get(decision.coordinatorTaskId);
+      if (list) list.push(decision);
+      else grouped.set(decision.coordinatorTaskId, [decision]);
+    }
+    return grouped;
+  }
+
+  openDecisionsByBusinessTask(): Map<string, ProjectDecision[]> {
+    const grouped = new Map<string, ProjectDecision[]>();
+    if (!this.db.isAvailable()) return grouped;
+    const rows = this.db.prepare(
+      "SELECT * FROM project_decisions WHERE status = 'open' AND business_task_id IS NOT NULL ORDER BY created_at ASC, id ASC",
+    ).all();
+    for (const raw of rows) {
+      const decision = hydrateDecision(decisionRowSchema.parse(raw));
+      const businessTaskId = decision.businessTaskId!;
+      const list = grouped.get(businessTaskId);
+      if (list) list.push(decision);
+      else grouped.set(businessTaskId, [decision]);
+    }
+    return grouped;
+  }
+
+  resolveDecision(input: ResolveDecisionInput): { decision: ProjectDecision; duplicate: boolean } {
+    const parsedResolution = decisionResolutionSchema.parse(input.resolution);
+    const responseKey = input.responseIdempotencyKey !== undefined && input.responseIdempotencyKey !== null
+      ? idSchema.parse(input.responseIdempotencyKey)
+      : null;
+    return this.db.transaction(() => {
+      const existing = this.getDecision(input.projectId, input.decisionId);
+      if (existing.status === 'open') {
+        let normalized = parsedResolution;
+        if (parsedResolution.kind === 'resolved' && parsedResolution.selectedOptionId !== undefined) {
+          const option = existing.options.find(item => item.id === parsedResolution.selectedOptionId);
+          if (!option) throw new Error('Selected decision option does not exist');
+          if (parsedResolution.selectedOptionLabel === undefined) {
+            normalized = decisionResolutionSchema.parse({
+              ...parsedResolution,
+              selectedOptionLabel: option.label,
+            });
+          }
+        }
+        const now = input.now ?? Date.now();
+        this.db.prepare(`
+          UPDATE project_decisions
+          SET status = ?, resolution_json = ?, response_idempotency_key = ?, updated_at = ?
+          WHERE project_id = ? AND id = ?
+        `).run(normalized.kind, JSON.stringify(normalized), responseKey, now, input.projectId, existing.id);
+        return { decision: this.getDecision(input.projectId, existing.id), duplicate: false };
+      }
+      if (responseKey !== null && existing.responseIdempotencyKey === responseKey) {
+        if (sameResolutionPayload(existing.resolution, parsedResolution)) {
+          return { decision: existing, duplicate: true };
+        }
+        throw new Error('Decision response idempotency conflict');
+      }
+      throw new Error('Decision is already closed');
+    });
   }
 }

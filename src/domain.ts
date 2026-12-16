@@ -263,6 +263,80 @@ export const businessTaskSchema = z.strictObject({
 });
 export type BusinessTask = z.infer<typeof businessTaskSchema>;
 
+export const decisionIdSchema = z.string().min(1).max(512).brand<'DecisionId'>();
+export type DecisionId = z.infer<typeof decisionIdSchema>;
+
+export const decisionOptionSchema = z.strictObject({
+  id: idSchema,
+  label: z.string().trim().min(1).max(160),
+  description: z.string().trim().min(1).max(1_000).optional(),
+  recommended: z.boolean().optional(),
+});
+export type DecisionOption = z.infer<typeof decisionOptionSchema>;
+
+export const decisionStatusSchema = z.enum(['open', 'resolved', 'dismissed']);
+export type DecisionStatus = z.infer<typeof decisionStatusSchema>;
+
+export const decisionResolutionSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('resolved'),
+    channel: z.enum(['dashboard', 'coordinator', 'feishu']),
+    selectedOptionId: idSchema.optional(),
+    selectedOptionLabel: z.string().trim().min(1).max(160).optional(),
+    note: z.string().trim().min(1).max(16_384).optional(),
+    actor: idSchema,
+    at: epochMillisecondsSchema,
+  }).refine(v => v.selectedOptionId !== undefined || v.note !== undefined, 'Resolved decision requires selectedOptionId or note'),
+  z.strictObject({
+    kind: z.literal('dismissed'),
+    channel: z.enum(['dashboard', 'coordinator']),
+    reason: z.string().trim().min(1).max(4_096),
+    actor: idSchema,
+    at: epochMillisecondsSchema,
+  }),
+]);
+export type DecisionResolution = z.infer<typeof decisionResolutionSchema>;
+
+export const projectDecisionSchema = z.strictObject({
+  id: decisionIdSchema,
+  projectId: idSchema,
+  coordinatorTaskId: idSchema,
+  businessTaskId: businessTaskIdSchema.nullable(),
+  requestId: idSchema,
+  title: z.string().trim().min(1).max(240),
+  summary: textSchema,
+  options: z.array(decisionOptionSchema).min(1).max(6).refine(
+    opts => new Set(opts.map(o => o.id)).size === opts.length,
+    'Duplicate decision option id',
+  ),
+  status: decisionStatusSchema,
+  resolution: decisionResolutionSchema.nullable(),
+  responseIdempotencyKey: idSchema.nullable(),
+  createdAt: epochMillisecondsSchema,
+  updatedAt: epochMillisecondsSchema,
+}).superRefine((value, ctx) => {
+  const validState = (value.status === 'open' && value.resolution === null)
+    || (value.status === 'resolved' && value.resolution?.kind === 'resolved')
+    || (value.status === 'dismissed' && value.resolution?.kind === 'dismissed');
+  if (!validState) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'Decision status and resolution kind must match',
+    });
+  }
+  const resolution = value.resolution;
+  if (resolution?.kind === 'resolved' && resolution.selectedOptionId !== undefined) {
+    const selectedOptionId = resolution.selectedOptionId;
+    if (!value.options.some(option => option.id === selectedOptionId)) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Selected decision option does not exist',
+      });
+    }
+  }
+});
+export type ProjectDecision = z.infer<typeof projectDecisionSchema>;
+
 export function businessTaskTitle(source: BusinessSource): string {
   const body = (source.kind === 'issue' ? source.title : source.text).trim();
   if (source.kind === 'manual' && !body) {

@@ -188,6 +188,9 @@ export class ControlPlaneRuntime {
     } else if (call.tool === 'send_group_message') {
       void this.lanes.run(taskId, () => this.outbox.flush(this.store.actors.task(taskId)))
         .catch(error => this.problem(taskId, error));
+    } else if (call.tool === 'project_action' && call.arguments.action === 'request_decision') {
+      void this.lanes.run(taskId, () => this.outbox.flush(this.store.actors.task(taskId)))
+        .catch(error => this.problem(taskId, error));
     } else if (call.tool === 'project_action' && call.arguments.action === 'complete_task') {
       const targetId = call.arguments.taskId;
       void this.lanes.run(targetId, () => this.reconciler.advance(targetId))

@@ -5,9 +5,9 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { z } from 'zod';
 import { SchemaVersionMismatchError } from '../domain.js';
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
-export const REQUIRED_TABLES = [
+const V5_REQUIRED_TABLES = [
   'runtime_state',
   'diagnostic_rollups',
   'projects',
@@ -35,6 +35,12 @@ export const REQUIRED_TABLES = [
   'execution_events',
 ] as const;
 
+export const REQUIRED_TABLES = [
+  ...V5_REQUIRED_TABLES,
+  'project_decisions',
+] as const;
+
+const V5_REQUIRED_TABLE_SET = new Set<string>(V5_REQUIRED_TABLES);
 const REQUIRED_TABLE_SET = new Set<string>(REQUIRED_TABLES);
 
 const V5_REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
@@ -42,6 +48,25 @@ const V5_REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   actor_thread_history: ['node'],
   execution_migrations: ['from_node', 'to_node', 'previous_thread_node'],
   execution_events: ['thread_node'],
+};
+
+const V6_REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
+  ...V5_REQUIRED_COLUMNS,
+  project_decisions: [
+    'id',
+    'project_id',
+    'coordinator_actor_id',
+    'business_task_id',
+    'request_id',
+    'title',
+    'summary',
+    'options_json',
+    'status',
+    'resolution_json',
+    'response_idempotency_key',
+    'created_at',
+    'updated_at',
+  ],
 };
 
 function actorsTableDdl(tableName: string): string {
@@ -675,6 +700,39 @@ ${executionEventsTableDdl('execution_events')}
 ${EXECUTION_EVENTS_INDEXES_DDL}
 `;
 
+const PROJECT_DECISIONS_DDL = `
+CREATE TABLE project_decisions (
+  id                        TEXT    PRIMARY KEY,
+  project_id                TEXT    NOT NULL REFERENCES projects(id),
+  coordinator_actor_id      TEXT    NOT NULL REFERENCES actors(id),
+  business_task_id          TEXT    REFERENCES business_tasks(id),
+  request_id                TEXT    NOT NULL,
+  title                     TEXT    NOT NULL CHECK (length(trim(title)) > 0),
+  summary                   TEXT    NOT NULL CHECK (length(trim(summary)) > 0),
+  options_json              TEXT    NOT NULL,
+  status                    TEXT    NOT NULL CHECK (status IN ('open', 'resolved', 'dismissed')),
+  resolution_json           TEXT,
+  response_idempotency_key  TEXT,
+  created_at                INTEGER NOT NULL,
+  updated_at                INTEGER NOT NULL,
+  UNIQUE (project_id, request_id),
+  CHECK ((status = 'open' AND resolution_json IS NULL) OR (status != 'open' AND resolution_json IS NOT NULL))
+) STRICT;
+
+CREATE INDEX idx_project_decisions_project_status
+  ON project_decisions (project_id, status, updated_at);
+
+CREATE INDEX idx_project_decisions_coordinator_status
+  ON project_decisions (coordinator_actor_id, status, updated_at);
+
+CREATE INDEX idx_project_decisions_business
+  ON project_decisions (business_task_id)
+  WHERE business_task_id IS NOT NULL;
+`;
+
+const V6_SCHEMA_DDL = `${V5_SCHEMA_DDL}
+${PROJECT_DECISIONS_DDL}`;
+
 function migrateV4ToV5(db: DatabaseSync): void {
   db.exec('PRAGMA foreign_keys = OFF;');
   try {
@@ -766,7 +824,7 @@ function migrateV4ToV5(db: DatabaseSync): void {
       if (fkViolations.length > 0) {
         throw new Error(`v4 to v5 migration violated foreign key integrity (${fkViolations.length} issues)`);
       }
-      db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      db.exec('PRAGMA user_version = 5');
       db.exec('COMMIT');
     } catch (error) {
       try { db.exec('ROLLBACK'); } catch {}
@@ -774,6 +832,22 @@ function migrateV4ToV5(db: DatabaseSync): void {
     }
   } finally {
     try { db.exec('PRAGMA foreign_keys = ON;'); } catch {}
+  }
+}
+
+function migrateV5ToV6(db: DatabaseSync): void {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec(PROJECT_DECISIONS_DDL);
+    const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
+    if (fkViolations.length > 0) {
+      throw new Error(`v5 to v6 migration violated foreign key integrity (${fkViolations.length} issues)`);
+    }
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    db.exec('COMMIT');
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw error;
   }
 }
 
@@ -845,7 +919,7 @@ export class ControlPlaneDatabase {
       }
       db.exec('BEGIN IMMEDIATE');
       try {
-        db.exec(V5_SCHEMA_DDL);
+        db.exec(V6_SCHEMA_DDL);
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
         db.exec('COMMIT');
       } catch (error) {
@@ -856,8 +930,22 @@ export class ControlPlaneDatabase {
     }
 
     if (version === SCHEMA_VERSION) {
-      this.assertRequiredTables(tables, version);
-      this.assertRequiredColumns(db, version);
+      this.assertRequiredTables(tables, version, REQUIRED_TABLES, REQUIRED_TABLE_SET);
+      this.assertRequiredColumns(db, version, V6_REQUIRED_COLUMNS);
+      return;
+    }
+
+    if (version === 5) {
+      if (this.readOnly) {
+        throw new SchemaVersionMismatchError(
+          `Database at ${this.dataDir} uses schema v5; start Agent Loop read-write once to upgrade it to v${SCHEMA_VERSION}.`,
+          version,
+          SCHEMA_VERSION,
+        );
+      }
+      this.assertRequiredTables(tables, version, V5_REQUIRED_TABLES, V5_REQUIRED_TABLE_SET);
+      this.assertRequiredColumns(db, version, V5_REQUIRED_COLUMNS);
+      migrateV5ToV6(db);
       return;
     }
 
@@ -869,21 +957,27 @@ export class ControlPlaneDatabase {
           SCHEMA_VERSION,
         );
       }
-      this.assertRequiredTables(tables, version);
+      this.assertRequiredTables(tables, version, V5_REQUIRED_TABLES, V5_REQUIRED_TABLE_SET);
       migrateV4ToV5(db);
+      migrateV5ToV6(db);
       return;
     }
 
     throw new SchemaVersionMismatchError(
-      `Unsupported database schema in ${this.dataDir} (found user_version=${version}, expected ${SCHEMA_VERSION}). Only v4 databases upgrade automatically. Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+      `Unsupported database schema in ${this.dataDir} (found user_version=${version}, expected ${SCHEMA_VERSION}). Only v4 and v5 databases upgrade automatically. Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
       version,
       SCHEMA_VERSION,
     );
   }
 
-  private assertRequiredTables(tables: readonly string[], version: number): void {
-    const missing = REQUIRED_TABLES.filter(name => !tables.includes(name));
-    const extra = tables.filter(name => !REQUIRED_TABLE_SET.has(name));
+  private assertRequiredTables(
+    tables: readonly string[],
+    version: number,
+    expectedTables: readonly string[],
+    expectedTableSet: ReadonlySet<string>,
+  ): void {
+    const missing = expectedTables.filter(name => !tables.includes(name));
+    const extra = tables.filter(name => !expectedTableSet.has(name));
     if (missing.length === 0 && extra.length === 0) return;
     throw new SchemaVersionMismatchError(
       `Corrupted or incompatible v${version} database schema in ${this.dataDir} (missing: ${missing.join(', ') || 'none'}; unexpected: ${extra.join(', ') || 'none'}). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
@@ -892,9 +986,13 @@ export class ControlPlaneDatabase {
     );
   }
 
-  private assertRequiredColumns(db: DatabaseSync, version: number): void {
+  private assertRequiredColumns(
+    db: DatabaseSync,
+    version: number,
+    expectedColumns: Readonly<Record<string, readonly string[]>>,
+  ): void {
     const missing: string[] = [];
-    for (const [table, requiredColumns] of Object.entries(V5_REQUIRED_COLUMNS)) {
+    for (const [table, requiredColumns] of Object.entries(expectedColumns)) {
       const present = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(row => columnNameRow.parse(row).name));
       for (const column of requiredColumns) {
         if (!present.has(column)) missing.push(`${table}.${column}`);

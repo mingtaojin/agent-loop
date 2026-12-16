@@ -24,23 +24,23 @@ function pendingRequest(overrides: Partial<PendingRequest> = {}): PendingRequest
   };
 }
 
-test('fresh v5 database creates exact 25 STRICT tables with user_version=5 and node columns', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v5-schema-'));
+test('fresh v6 database creates exact 26 STRICT tables with user_version=6, node columns and project_decisions', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v6-schema-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const store = new ControlPlaneStore(dir);
   t.after(() => store.close());
 
   const versionRow = store.db.prepare('PRAGMA user_version').get() as { user_version: number };
-  assert.equal(versionRow.user_version, 5);
-  assert.equal(SCHEMA_VERSION, 5);
+  assert.equal(versionRow.user_version, 6);
+  assert.equal(SCHEMA_VERSION, 6);
 
   const tables = (store.db.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string; sql: string }>);
   assert.deepEqual(
     tables.map(row => row.name),
     [...REQUIRED_TABLES].sort(),
   );
-  assert.equal(tables.length, 25);
+  assert.equal(tables.length, 26);
   for (const row of tables) {
     assert.match(row.sql, /\)\s*STRICT\s*$/i, `table ${row.name} must be STRICT`);
   }
@@ -50,10 +50,13 @@ test('fresh v5 database creates exact 25 STRICT tables with user_version=5 and n
   assert.ok(columns('actor_thread_history').includes('node'));
   for (const column of ['from_node', 'to_node', 'previous_thread_node']) assert.ok(columns('execution_migrations').includes(column));
   assert.ok(columns('execution_events').includes('thread_node'));
+  for (const column of ['id', 'project_id', 'coordinator_actor_id', 'business_task_id', 'request_id', 'title', 'summary', 'options_json', 'status', 'resolution_json', 'response_idempotency_key', 'created_at', 'updated_at']) {
+    assert.ok(columns('project_decisions').includes(column), `project_decisions missing ${column}`);
+  }
 });
 
 test('incompatible schema versions, stray meta table, or missing tables fail fast and release owner lock', async t => {
-  const cases: Array<{ name: string; seed: 'none' | 'v4' | 'v5'; setup: (db: DatabaseSync) => void; expectedFound: number; readOnly?: boolean }> = [
+  const cases: Array<{ name: string; seed: 'none' | 'v4' | 'v5' | 'v6'; setup: (db: DatabaseSync) => void; expectedFound: number; readOnly?: boolean }> = [
     {
       name: 'old user_version=3 database',
       seed: 'none',
@@ -63,8 +66,11 @@ test('incompatible schema versions, stray meta table, or missing tables fail fas
       },
       expectedFound: 3,
     },
+    { name: 'v6 database with stray meta table', seed: 'v6', setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 6 },
+    { name: 'v6 database missing required table', seed: 'v6', setup: db => db.exec('DROP TABLE project_decisions'), expectedFound: 6 },
     { name: 'v5 database with stray meta table', seed: 'v5', setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 5 },
     { name: 'v5 database missing required table', seed: 'v5', setup: db => db.exec('DROP TABLE execution_events'), expectedFound: 5 },
+    { name: 'read-only open of an unmigrated v5 database', seed: 'v5', setup: () => undefined, expectedFound: 5, readOnly: true },
     { name: 'v4 database with stray meta table', seed: 'v4', setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 4 },
     { name: 'v4 database missing required table', seed: 'v4', setup: db => db.exec('DROP TABLE execution_events'), expectedFound: 4 },
     { name: 'read-only open of an unmigrated v4 database', seed: 'v4', setup: () => undefined, expectedFound: 4, readOnly: true },
@@ -74,7 +80,13 @@ test('incompatible schema versions, stray meta table, or missing tables fail fas
     const dir = await mkdtemp(join(tmpdir(), 'agent-loop-schema-mismatch-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
 
-    if (scenario.seed === 'v5') new ControlPlaneStore(dir).close();
+    if (scenario.seed === 'v6') new ControlPlaneStore(dir).close();
+    if (scenario.seed === 'v5') {
+      new ControlPlaneStore(dir).close();
+      const downgrade = new DatabaseSync(join(dir, 'tasks.sqlite'));
+      downgrade.exec('DROP TABLE project_decisions; PRAGMA user_version = 5;');
+      downgrade.close();
+    }
     if (scenario.seed === 'v4') await createV4Database(dir);
     const raw = new DatabaseSync(join(dir, 'tasks.sqlite'));
     scenario.setup(raw);
@@ -246,6 +258,58 @@ test('v4 relational constraints enforce actor roles, pairing, outbox invariants,
   assert.notEqual(cardGen0.cardId, cardGen1.cardId);
   assert.equal(store.outbox.interruptCard(cardGen0.cardId)?.groupGeneration, 0);
   assert.equal(store.outbox.interruptCard(cardGen1.cardId)?.groupGeneration, 1);
+
+  assert.throws(
+    () => store.db.prepare(`
+      INSERT INTO project_decisions (
+        id, project_id, coordinator_actor_id, business_task_id, request_id,
+        title, summary, options_json, status, resolution_json, response_idempotency_key, created_at, updated_at
+      ) VALUES ('dec-blank-title', 'p1', 'coord-1', NULL, 'req-blank-title', '   ', 'Summary', '[]', 'open', NULL, NULL, 1, 1)
+    `).run(),
+    /CHECK constraint failed/,
+  );
+  assert.throws(
+    () => store.db.prepare(`
+      INSERT INTO project_decisions (
+        id, project_id, coordinator_actor_id, business_task_id, request_id,
+        title, summary, options_json, status, resolution_json, response_idempotency_key, created_at, updated_at
+      ) VALUES ('dec-open-with-res', 'p1', 'coord-1', NULL, 'req-open-res', 'Title', 'Summary', '[]', 'open', '{}', NULL, 1, 1)
+    `).run(),
+    /CHECK constraint failed/,
+  );
+  assert.throws(
+    () => store.db.prepare(`
+      INSERT INTO project_decisions (
+        id, project_id, coordinator_actor_id, business_task_id, request_id,
+        title, summary, options_json, status, resolution_json, response_idempotency_key, created_at, updated_at
+      ) VALUES ('dec-closed-no-res', 'p1', 'coord-1', NULL, 'req-closed-no-res', 'Title', 'Summary', '[]', 'resolved', NULL, NULL, 1, 1)
+    `).run(),
+    /CHECK constraint failed/,
+  );
+  assert.throws(
+    () => store.db.prepare(`
+      INSERT INTO project_decisions (
+        id, project_id, coordinator_actor_id, business_task_id, request_id,
+        title, summary, options_json, status, resolution_json, response_idempotency_key, created_at, updated_at
+      ) VALUES ('dec-bad-fk', 'p1', 'missing-coord', NULL, 'req-bad-fk', 'Title', 'Summary', '[]', 'open', NULL, NULL, 1, 1)
+    `).run(),
+    /FOREIGN KEY constraint failed/,
+  );
+  store.db.prepare(`
+    INSERT INTO project_decisions (
+      id, project_id, coordinator_actor_id, business_task_id, request_id,
+      title, summary, options_json, status, resolution_json, response_idempotency_key, created_at, updated_at
+    ) VALUES ('dec-ok-1', 'p1', 'coord-1', NULL, 'req-unique', 'Title', 'Summary', '[{"id":"a","label":"A"}]', 'open', NULL, NULL, 1, 1)
+  `).run();
+  assert.throws(
+    () => store.db.prepare(`
+      INSERT INTO project_decisions (
+        id, project_id, coordinator_actor_id, business_task_id, request_id,
+        title, summary, options_json, status, resolution_json, response_idempotency_key, created_at, updated_at
+      ) VALUES ('dec-ok-2', 'p1', 'coord-1', NULL, 'req-unique', 'Title 2', 'Summary', '[{"id":"a","label":"A"}]', 'open', NULL, NULL, 2, 2)
+    `).run(),
+    /UNIQUE constraint failed/,
+  );
 });
 
 test('transaction rollback reverts SQLite rows and in-memory threadId-to-actorId index together', async t => {

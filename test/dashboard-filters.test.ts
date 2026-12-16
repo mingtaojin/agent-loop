@@ -158,6 +158,7 @@ function makeTaskCard(input: {
     completionHistory: [],
     execution: input.execution !== undefined ? input.execution : { backend: 'codex', node: 'local', model: 'gpt-5.4', reasoningEffort: 'high' },
     interruptCards: [],
+    openDecisions: [],
     nextReminder,
     operational,
   };
@@ -202,6 +203,7 @@ function makeBusiness(
     owner: { taskId: 'coord-' + project.id, title: project.name + ' Coordinator' },
     project: { id: project.id, name: project.name, directory: '/' + project.id },
     workers: rows,
+    openDecisions: [],
     counts: {
       taskStatus: {
         pending: rows.filter(v => v.status === 'pending').length,

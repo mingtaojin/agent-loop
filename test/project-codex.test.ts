@@ -199,7 +199,8 @@ test('coordinator and worker threads receive distinct role-scoped dynamic tool s
   const workerActions = actionBranches(workerProjectTool.inputSchema);
   assert.deepEqual(coordinatorActions.map(item => item.name).sort(), [
     'cancel_reminder', 'complete_task', 'dispatch',
-    'open_group', 'record', 'schedule_reminder', 'set_business_task_lifecycle', 'status',
+    'open_group', 'record', 'request_decision', 'resolve_decision',
+    'schedule_reminder', 'set_business_task_lifecycle', 'status',
   ]);
   assert.deepEqual(workerActions.map(item => item.name).sort(), [
     'cancel_reminder', 'open_group', 'record', 'schedule_reminder', 'status',
@@ -219,7 +220,7 @@ test('coordinator and worker threads receive distinct role-scoped dynamic tool s
 
   const workerSerialized = JSON.stringify(workerTools);
   const coordinatorSerialized = JSON.stringify(coordinatorTools);
-  for (const coordinatorOnly of ['dispatch', 'set_business_task_lifecycle', 'complete_task']) {
+  for (const coordinatorOnly of ['dispatch', 'set_business_task_lifecycle', 'complete_task', 'request_decision', 'resolve_decision']) {
     assert.equal(workerSerialized.includes(`"${coordinatorOnly}"`), false, `Worker schema leaked coordinator action ${coordinatorOnly}`);
   }
   for (const retired of [
@@ -247,9 +248,11 @@ test('worker thread opens its own group without taskId and rejects every coordin
         { rpcId: 'worker-dispatch', arguments: { action: 'dispatch', requestId: 'forbid-dispatch', prompt: 'Nested worker', execution: testExecution.worker } },
         { rpcId: 'worker-complete', arguments: { action: 'complete_task', requestId: 'forbid-complete', taskId: 'target-task', outcome: 'delivered', summary: 'Done', deliveryReferences: [] } },
         { rpcId: 'worker-lifecycle', arguments: { action: 'set_business_task_lifecycle', requestId: 'forbid-lifecycle', businessTaskId: 'bt-1', expectedVersion: 1, lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Done' } } },
+        { rpcId: 'worker-request-decision', arguments: { action: 'request_decision', requestId: 'forbid-req-dec', title: 'Choice', summary: 'Choose.', options: [{ id: 'a', label: 'A' }] } },
+        { rpcId: 'worker-resolve-decision', arguments: { action: 'resolve_decision', requestId: 'forbid-res-dec', decisionId: 'decision:0123456789abcdef01234567', outcome: 'dismissed', note: 'No' } },
       ],
     },
-    expectedRepliesByThread: { 'thread-1': 1, 'thread-2': 4 },
+    expectedRepliesByThread: { 'thread-1': 1, 'thread-2': 6 },
   });
   const directory = await realpath(f.root);
   const dataDir = join(directory, 'runtime-data');
@@ -271,7 +274,7 @@ test('worker thread opens its own group without taskId and rejects every coordin
   await loop.tick();
   await f.results(1);
   await loop.tick();
-  await f.results(5);
+  await f.results(7);
 
   const wire = await f.records();
   const starts = wire.filter(row => row.method === 'thread/start').map(row => toolsSchema.parse(row.params).dynamicTools);
@@ -279,7 +282,7 @@ test('worker thread opens its own group without taskId and rejects every coordin
   const coordTool = starts[0]?.find(tool => tool.name === 'project_action');
   const workerTool = starts[1]?.find(tool => tool.name === 'project_action');
   assert.ok(coordTool && workerTool);
-  assert.equal(actionBranches(coordTool.inputSchema).length, 8);
+  assert.equal(actionBranches(coordTool.inputSchema).length, 10);
   assert.equal(actionBranches(workerTool.inputSchema).length, 5);
 
   const project = loop.store.projects.project('app');
@@ -303,7 +306,7 @@ test('worker thread opens its own group without taskId and rejects every coordin
     chatId: workerTask.chatId,
   });
 
-  for (const forbiddenId of ['worker-dispatch', 'worker-complete', 'worker-lifecycle']) {
+  for (const forbiddenId of ['worker-dispatch', 'worker-complete', 'worker-lifecycle', 'worker-request-decision', 'worker-resolve-decision']) {
     const rejected = replyFor(forbiddenId);
     assert.equal(rejected.success, false, `Expected ${forbiddenId} to be rejected for worker`);
   }
@@ -337,13 +340,15 @@ test('role reasoning is sent on Thread creation, resume and every new Turn', asy
 
 const coordinatorValidActions = [
   { action: 'status' },
-  ...['overview', 'issues', 'comments', 'records', 'tasks', 'messages', 'business_tasks'].map(section => ({ action: 'status', section, offset: 2, limit: 10 })),
+  ...['overview', 'issues', 'comments', 'records', 'tasks', 'messages', 'business_tasks', 'decisions'].map(section => ({ action: 'status', section, offset: 2, limit: 10 })),
   { action: 'schedule_reminder', requestId: 'rem-1', dueAt: 1_700_000_000_000, text: 'Follow up on review.' },
   { action: 'cancel_reminder', requestId: 'rem-cancel', reminderId: 'reminder-1' },
   { action: 'dispatch', execution: testExecution.worker, requestId: 'dispatch-default', prompt: 'Investigate within the assigned scope.' },
   { action: 'dispatch', execution: testExecution.worker, requestId: 'dispatch-worker', prompt: 'Verify the fixed artifact.', source: { kind: 'issue', issueId: 'issue-1' }, issueId: 'issue-1', role: 'worker' },
   { action: 'set_business_task_lifecycle', requestId: 'biz-archive', businessTaskId: 'bt-1', expectedVersion: 1, lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Shipped.' } },
   { action: 'complete_task', requestId: 'complete-1', taskId: 'task-1', outcome: 'delivered', summary: 'Completed.', deliveryReferences: ['commit:abc'] },
+  { action: 'request_decision', requestId: 'dec-req-1', title: 'Choose storage', summary: 'Compare SQLite vs file.', options: [{ id: 'sqlite', label: 'SQLite', recommended: true }, { id: 'file', label: 'JSON file' }] },
+  { action: 'resolve_decision', requestId: 'dec-res-1', decisionId: 'decision:0123456789abcdef01234567', outcome: 'resolved', selectedOptionId: 'sqlite', note: 'User confirmed SQLite.' },
   { action: 'open_group', requestId: 'open-worker', taskId: 'task-1' },
   { action: 'record', requestId: 'record-1', key: 'decision', text: 'Confirmed scope', expectedVersion: 0 },
 ];

@@ -109,6 +109,7 @@ const openToolKeys = new Set();
 const closedToolKeys = new Set();
 const inFlightActions = new Set();
 const localResolvedGates = new Map();
+const decisionDrafts = new Map();
 
 function setClass(el, name, enabled) {
   if (!el) return;
@@ -205,39 +206,60 @@ function showToast(message) {
 }
 
 const BACKTICK = String.fromCharCode(96);
+const INLINE_TOKEN_RE = new RegExp(
+  BACKTICK + '([^' + BACKTICK + '\\r\\n]+)' + BACKTICK
+  + '|\\[([^\\]\\r\\n]+)\\]\\(([^)\\s\\r\\n]+)\\)'
+  + '|\\*\\*([^\\r\\n]+?)\\*\\*',
+  'g',
+);
+
+function appendTextNode(parent, str) {
+  if (!str) return;
+  if (typeof document.createTextNode === 'function') parent.append(document.createTextNode(str));
+  else parent.append(node('span', '', str));
+}
 
 function appendFormattedText(container, text) {
   const raw = String(text ?? '');
-  if (raw.indexOf(BACKTICK) === -1) {
-    container.textContent = raw;
+  if (!raw) {
+    container.textContent = '';
     return;
   }
-  const parts = raw.split(BACKTICK);
-  const hasClosing = parts.length >= 3;
-  if (!hasClosing) {
+  INLINE_TOKEN_RE.lastIndex = 0;
+  let match = INLINE_TOKEN_RE.exec(raw);
+  if (!match) {
     container.textContent = raw;
     return;
   }
   const frag = document.createDocumentFragment();
-  const lastIndex = parts.length - 1;
-  const trailingOdd = parts.length % 2 === 0;
-  for (let i = 0; i < parts.length; i++) {
-    const part = parts[i];
-    if (i % 2 === 1 && !(trailingOdd && i === lastIndex)) {
-      if (part.length > 0) {
-        frag.append(node('code', '', part));
-      } else {
-        const emptyTicks = BACKTICK + BACKTICK;
-        if (typeof document.createTextNode === 'function') frag.append(document.createTextNode(emptyTicks));
-        else frag.append(node('span', '', emptyTicks));
-      }
-    } else {
-      const literal = trailingOdd && i === lastIndex ? BACKTICK + part : part;
-      if (literal.length > 0) {
-        if (typeof document.createTextNode === 'function') frag.append(document.createTextNode(literal));
-        else frag.append(node('span', '', literal));
-      }
+  let lastIndex = 0;
+  while (match) {
+    if (match.index > lastIndex) {
+      appendTextNode(frag, raw.slice(lastIndex, match.index));
     }
+    if (match[1] !== undefined) {
+      frag.append(node('code', '', match[1]));
+    } else if (match[2] !== undefined && match[3] !== undefined) {
+      const safe = safeHttpUrl(match[3]);
+      if (safe) {
+        const a = node('a', '', match[2]);
+        a.href = safe;
+        a.target = '_blank';
+        a.rel = 'noreferrer';
+        frag.append(a);
+      } else {
+        appendTextNode(frag, match[0]);
+      }
+    } else if (match[4] !== undefined) {
+      frag.append(node('strong', '', match[4]));
+    } else {
+      appendTextNode(frag, match[0]);
+    }
+    lastIndex = match.index + match[0].length;
+    match = INLINE_TOKEN_RE.exec(raw);
+  }
+  if (lastIndex < raw.length) {
+    appendTextNode(frag, raw.slice(lastIndex));
   }
   container.replaceChildren(frag);
 }
@@ -413,6 +435,16 @@ function fallbackActorOperational(actor) {
       guidance: { kind: req.kind || 'unsupported', headline: '需人工介入 · ' + sub, prompt: req.prompt || '', destinations: [] },
     };
   }
+  const openDecisions = (actor?.openDecisions || []).filter(d => !d.status || d.status === 'open');
+  if (openDecisions.length > 0) {
+    const count = openDecisions.length;
+    return {
+      status: 'attention',
+      subLabel: count > 1 ? '待拍板 (' + count + ')' : '待你拍板',
+      rank: 5,
+      guidance: { kind: 'decision', headline: '需人工拍板 · ' + (openDecisions[0].title || '待决策'), prompt: openDecisions[0].summary || '', destinations: [] },
+    };
+  }
   const reason = (actor?.reason || '').trim();
   if (actor?.status === 'paused' && reason) {
     return {
@@ -462,6 +494,11 @@ function businessRollup(biz) {
   if (biz?.lifecycle?.kind === 'historical') {
     return { status: 'completed', subLabel: biz.lifecycle.outcome === 'delivered' ? '已交付' : '已终止', rank: 1, counts, note: biz.lifecycle.summary || '' };
   }
+  const openDecisions = (biz?.openDecisions || []).filter(d => !d.status || d.status === 'open');
+  if (openDecisions.length > 0 && (!top || top.rank < 5)) {
+    const count = openDecisions.length;
+    return { status: 'attention', subLabel: count > 1 ? '待拍板 (' + count + ')' : '待你拍板', rank: 5, counts, note: '' };
+  }
   if (!top) return { status: 'idle', subLabel: '待派发', rank: 2, counts, note: '尚未委派 Worker' };
   if (top.status === 'completed') return { status: 'idle', subLabel: '待验收归档', rank: 2, counts, note: '子 Worker 已完工，待协调者确认归档' };
   return { status: top.status, subLabel: top.subLabel, rank: top.rank, counts, note: '' };
@@ -470,18 +507,72 @@ function businessRollup(biz) {
 function actorUrgentCount(actor) {
   if (!actor) return 0;
   const pending = (actor.pendingRequests || []).filter(r => r.kind === 'approval' || r.kind === 'permissions').length;
+  const decisions = (actor.openDecisions || []).filter(d => !d.status || d.status === 'open').length;
   const barrier = (actor.uncertainBarrierCount || 0) > 0 ? 1 : 0;
-  const failed = !barrier && (actor.status === 'failed' || (actor.status === 'paused' && pending === 0 && Boolean((actor.reason || '').trim()))) ? 1 : 0;
-  return pending + barrier + failed;
+  const failed = !barrier && (actor.status === 'failed' || (actor.status === 'paused' && pending === 0 && decisions === 0 && Boolean((actor.reason || '').trim()))) ? 1 : 0;
+  return pending + decisions + barrier + failed;
 }
 
 function businessUrgentCount(biz, byId) {
   if (!biz || biz.lifecycle?.kind === 'historical') return 0;
-  let total = 0;
+  let total = (biz.openDecisions || []).filter(d => !d.status || d.status === 'open').length;
   for (const row of biz.workers || []) {
     total += actorUrgentCount(byId.get(row.id) || row);
   }
   return total;
+}
+
+function collectOpenDecisions() {
+  const map = new Map();
+  const add = list => {
+    for (const d of list || []) {
+      if (!d || (d.status && d.status !== 'open')) continue;
+      if (!map.has(d.id)) map.set(d.id, d);
+    }
+  };
+  add(snapshot?.decisions);
+  for (const t of allTasks()) add(t.openDecisions);
+  for (const b of businessTasksList()) add(b.openDecisions);
+  return [...map.values()].filter(d => !projectFilter || d.projectId === projectFilter);
+}
+
+function countUniqueUrgentTotal() {
+  const byId = taskMap();
+  const seenDecisionIds = new Set();
+  let total = 0;
+
+  const countNonDecisionActorUrgent = actor => {
+    if (!actor) return 0;
+    const pending = (actor.pendingRequests || []).filter(r => r.kind === 'approval' || r.kind === 'permissions').length;
+    const decisions = (actor.openDecisions || []).filter(d => !d.status || d.status === 'open');
+    for (const d of decisions) seenDecisionIds.add(d.id);
+    const barrier = (actor.uncertainBarrierCount || 0) > 0 ? 1 : 0;
+    const failed = !barrier && (actor.status === 'failed' || (actor.status === 'paused' && pending === 0 && decisions.length === 0 && Boolean((actor.reason || '').trim()))) ? 1 : 0;
+    return pending + barrier + failed;
+  };
+
+  for (const biz of businessTasksList()) {
+    if (projectFilter && biz.projectId !== projectFilter) continue;
+    if (biz.lifecycle?.kind === 'historical') continue;
+    for (const d of (biz.openDecisions || []).filter(x => !x.status || x.status === 'open')) {
+      seenDecisionIds.add(d.id);
+    }
+    for (const row of biz.workers || []) {
+      total += countNonDecisionActorUrgent(byId.get(row.id) || row);
+    }
+  }
+  for (const worker of unassociatedWorkersList()) {
+    if (projectFilter && worker.projectId !== projectFilter) continue;
+    total += countNonDecisionActorUrgent(worker);
+  }
+  for (const project of projectsList()) {
+    if (projectFilter && project.id !== projectFilter) continue;
+    total += countNonDecisionActorUrgent(byId.get(project.coordinatorTaskId));
+  }
+  for (const d of collectOpenDecisions()) {
+    seenDecisionIds.add(d.id);
+  }
+  return total + seenDecisionIds.size;
 }
 
 function listUrgentTargets() {
@@ -504,7 +595,8 @@ function listUrgentTargets() {
   for (const project of projectsList()) {
     if (projectFilter && project.id !== projectFilter) continue;
     const coord = byId.get(project.coordinatorTaskId);
-    const count = actorUrgentCount(coord);
+    const openProjDecisions = (snapshot?.decisions || []).filter(d => d.projectId === project.id && d.status === 'open');
+    const count = Math.max(actorUrgentCount(coord), openProjDecisions.length);
     if (count > 0) {
       targets.push({ kind: 'coordinator', id: project.id, taskId: project.coordinatorTaskId, count, label: project.name + ' 协调者' });
     }
@@ -570,12 +662,17 @@ function computeSnapshotTargetSignature() {
       return [row.id, full.status, full.executionStatus, full.formalCompletion || full.lifecycle?.kind || '', reqIds, full.uncertainBarrierCount || 0, full.updatedAt || 0].join(':');
     });
     const coordReqs = (coord?.pendingRequests || []).map(r => r.id).join(',');
-    return JSON.stringify([biz.id, biz.version, biz.lifecycle?.kind, biz.lifecycle?.outcome || '', biz.updatedAt, coord?.status || '', coordReqs, coord?.uncertainBarrierCount || 0, workerSigs]);
+    const bizDecisions = (biz.openDecisions || []).map(d => d.id + ':' + d.updatedAt).join(',');
+    return JSON.stringify([biz.id, biz.version, biz.lifecycle?.kind, biz.lifecycle?.outcome || '', biz.updatedAt, coord?.status || '', coordReqs, coord?.uncertainBarrierCount || 0, bizDecisions, workerSigs]);
   }
   const actor = byId.get(activeView.taskId);
   if (!actor) return null;
   const reqIds = (actor.pendingRequests || []).map(r => r.id).join(',');
-  return JSON.stringify([actor.id, actor.threadId || '', actor.status, actor.executionStatus, reqIds, actor.uncertainBarrierCount || 0, actor.updatedAt || 0]);
+  const decisionSig = (actor.openDecisions || []).map(d => d.id + ':' + d.updatedAt).join(',');
+  const projDecisionSig = activeView.kind === 'coordinator'
+    ? (snapshot.decisions || []).filter(d => d.projectId === activeView.projectId).map(d => d.id + ':' + d.updatedAt).join(',')
+    : '';
+  return JSON.stringify([actor.id, actor.threadId || '', actor.status, actor.executionStatus, reqIds, decisionSig, projDecisionSig, actor.uncertainBarrierCount || 0, actor.updatedAt || 0]);
 }
 
 function renderNotice() {
@@ -760,7 +857,7 @@ function renderSidebar(force) {
       return [p.id, p.name, p.coordinatorTaskId, op.status, op.subLabel, actorUrgentCount(c)];
     }),
     [urgentBiz, runningBiz, idleBiz, archivedBiz].map(list => list.map(({ biz, rollup }) => [
-      biz.id, biz.title, biz.version, rollup.status, rollup.subLabel, (biz.workers || []).length, businessUrgentCount(biz, byId),
+      biz.id, biz.title, biz.version, rollup.status, rollup.subLabel, (biz.workers || []).length, businessUrgentCount(biz, byId), (biz.openDecisions || []).length,
     ])),
     unassoc.map(w => {
       const op = fallbackActorOperational(w);
@@ -808,6 +905,7 @@ function renderSidebar(force) {
     for (const { biz, rollup } of items) {
       const selected = activeView?.kind === 'business' && activeView.businessTaskId === biz.id;
       const urgent = businessUrgentCount(biz, byId);
+      const bizDecisionCount = (biz.openDecisions || []).filter(d => !d.status || d.status === 'open').length;
       const runningWorkers = (biz.workers || []).filter(w => fallbackActorOperational(byId.get(w.id) || w).status === 'running').length;
       let rightText = rollup.subLabel || relativeTime(biz.updatedAt);
       let rightClass = '';
@@ -815,7 +913,9 @@ function renderSidebar(force) {
         rightText = '失败/阻塞';
         rightClass = 'nav-flag-err';
       } else if (urgent > 0) {
-        rightText = urgent + ' 待处理';
+        rightText = bizDecisionCount > 0 && urgent === bizDecisionCount
+          ? (bizDecisionCount > 1 ? '待拍板 (' + bizDecisionCount + ')' : '待你拍板')
+          : urgent + ' 待处理';
         rightClass = 'nav-flag-warn';
       } else if (rollup.status === 'running') {
         rightText = (runningWorkers || 1) + ' 运行中';
@@ -953,8 +1053,7 @@ function renderTopbar(force) {
     }
   }
 
-  const urgentTargets = listUrgentTargets();
-  const urgentTotal = urgentTargets.reduce((sum, item) => sum + item.count, 0);
+  const urgentTotal = countUniqueUrgentTotal();
 
   const nextKey = JSON.stringify([codeText, titleText, badgeText, badgeStatus, urgentTotal, expandAllTools]);
   if (!force && nextKey === topbarRenderKey) return;
@@ -1184,6 +1283,20 @@ function buildCollabBlock(item) {
   return sec;
 }
 
+function buildGroupReportBlock(item) {
+  const sec = node('section', 'group-report-block');
+  if (item.id) sec.dataset.messageId = item.id;
+  const head = node('div', 'group-report-head');
+  head.append(node('span', 'group-report-badge', '✦ 对外群汇报 · 飞书项目群'));
+  const statusText = DISPOSITION_LABELS[item.disposition || item.status] || item.status || '已发送';
+  const timeText = item.createdAt ? formatClock(item.createdAt) : '';
+  head.append(node('span', 'tnum', timeText ? (statusText + ' · ' + timeText) : statusText));
+  const body = node('div', 'group-report-text');
+  appendFormattedText(body, item.text);
+  sec.append(head, body);
+  return sec;
+}
+
 function buildPhaseLine(label, text, createdAt, severity) {
   const row = node('div', 'phase-line' + (severity ? ' ' + severity : ''));
   row.append(
@@ -1330,6 +1443,167 @@ function appendReadonlyLinks(container, actor) {
     link.rel = 'noreferrer';
     container.append(link);
   }
+}
+
+function getOrInitDecisionDraft(decision) {
+  let draft = decisionDrafts.get(decision.id);
+  const opts = Array.isArray(decision.options) ? decision.options : [];
+  if (!draft) {
+    const rec = opts.find(o => o.recommended);
+    const defaultId = rec ? rec.id : (opts.length === 1 ? opts[0].id : null);
+    draft = { selectedOptionId: defaultId, note: '' };
+    decisionDrafts.set(decision.id, draft);
+  } else if (draft.selectedOptionId && !opts.some(o => o.id === draft.selectedOptionId)) {
+    draft.selectedOptionId = null;
+  }
+  return draft;
+}
+
+function pruneClosedDecisionDrafts(decisions) {
+  if (!Array.isArray(decisions)) return;
+  for (const d of decisions) {
+    if (d && d.id && d.status && d.status !== 'open') {
+      decisionDrafts.delete(d.id);
+    }
+  }
+}
+
+function decisionHintText(interactive, busy) {
+  if (!interactive) return '只读模式 · 写操作已禁用';
+  if (busy) return '正在提交拍板决定…';
+  const mirrorChk = $('mirror-chk');
+  const mirrorChecked = mirrorChk ? Boolean(mirrorChk.checked) : true;
+  return '提交后自动回传协调者'
+    + (mirrorChecked ? ' · 同步飞书群' : '')
+    + (interruptCurrentTurn ? ' · 将打断当前回合' : '');
+}
+
+function refreshDecisionGateHints() {
+  const outputEl = $('output');
+  if (!outputEl || typeof outputEl.querySelectorAll !== 'function') return;
+  const interactive = isInteractive();
+  for (const el of outputEl.querySelectorAll('.gate-block.kind-decision')) {
+    const gateKey = el.dataset?.gateKey || '';
+    const busy = inFlightActions.has(gateKey);
+    const hints = typeof el.querySelectorAll === 'function' ? el.querySelectorAll('.gate-hint') : [];
+    for (const hint of hints) {
+      hint.textContent = decisionHintText(interactive, busy);
+    }
+  }
+}
+
+function buildDecisionGate(decision, projectId) {
+  const gateKey = 'decision:' + decision.id;
+  const resolved = localResolvedGates.get(gateKey);
+  if (resolved) return buildResolvedReceiptCard(gateKey, resolved);
+
+  const sec = node('section', 'gate-block kind-decision');
+  sec.dataset.gateKey = gateKey;
+  sec.dataset.decisionId = decision.id;
+
+  const head = node('div', 'gate-head');
+  head.append(node('span', 'gate-label', '▲ 待你拍板 · ' + decision.title));
+  const headRight = node('span', 'gate-head-right');
+  if (decision.businessTaskId && activeView?.kind === 'coordinator') {
+    const linkedBiz = businessById(decision.businessTaskId);
+    const linkBtn = node('button', 'gate-link-btn', linkedBiz ? businessShortCode(linkedBiz) : decision.businessTaskId);
+    linkBtn.type = 'button';
+    linkBtn.dataset.selectBusiness = decision.businessTaskId;
+    linkBtn.addEventListener('click', () => { void selectBusinessTask(decision.businessTaskId); });
+    headRight.append(linkBtn);
+  }
+  headRight.append(node('span', 'gate-fence tnum', formatClock(decision.createdAt || decision.updatedAt)));
+  head.append(headRight);
+
+  const promptEl = node('div', 'gate-prompt');
+  appendFormattedText(promptEl, decision.summary || '');
+
+  const draft = getOrInitDecisionDraft(decision);
+  const interactive = isInteractive();
+  const busy = inFlightActions.has(gateKey);
+
+  const optsWrap = node('div', 'gate-opts');
+  const optRefs = [];
+  for (const option of decision.options || []) {
+    const isSel = draft.selectedOptionId === option.id;
+    const btn = node('button', 'gate-opt' + (isSel ? ' selected' : ''));
+    btn.type = 'button';
+    btn.dataset.decisionOptionId = option.id;
+    if (typeof btn.setAttribute === 'function') btn.setAttribute('aria-pressed', String(isSel));
+    btn.disabled = !interactive || busy;
+
+    const radio = node('span', 'gate-radio', isSel ? '◉' : '○');
+    const body = node('span', 'gate-opt-body');
+    const optHead = node('span', 'gate-opt-head');
+    optHead.append(node('span', 'gate-opt-title', option.label));
+    if (option.recommended) optHead.append(node('span', 'gate-opt-rec', '推荐'));
+    body.append(optHead);
+    if (option.description) body.append(node('span', 'gate-opt-desc', option.description));
+    btn.append(radio, body);
+
+    optRefs.push({ btn, radio, optionId: option.id });
+    btn.addEventListener('click', () => {
+      if (!isInteractive() || inFlightActions.has(gateKey)) return;
+      draft.selectedOptionId = option.id;
+      for (const ref of optRefs) {
+        const active = ref.optionId === draft.selectedOptionId;
+        setClass(ref.btn, 'selected', active);
+        ref.radio.textContent = active ? '◉' : '○';
+        if (typeof ref.btn.setAttribute === 'function') {
+          ref.btn.setAttribute('aria-pressed', String(active));
+        }
+      }
+    });
+    optsWrap.append(btn);
+  }
+
+  const noteInput = node('input', 'gate-note');
+  noteInput.type = 'text';
+  noteInput.dataset.decisionNote = decision.id;
+  noteInput.value = draft.note || '';
+  noteInput.placeholder = '补充意见、限制条件，或不选方案直接输入自定义拍板决定（选填）…';
+  noteInput.disabled = !interactive || busy;
+  noteInput.addEventListener('input', () => {
+    draft.note = noteInput.value || '';
+  });
+
+  const foot = node('div', 'gate-foot');
+  const actions = node('div', 'gate-actions');
+
+  const confirmBtn = node('button', 'btn-cta', '确认拍板');
+  confirmBtn.type = 'button';
+  confirmBtn.dataset.gateAction = 'resolve-decision';
+  confirmBtn.dataset.decisionId = decision.id;
+  confirmBtn.disabled = !interactive || busy;
+  confirmBtn.addEventListener('click', () => {
+    const rawNote = typeof noteInput.value === 'string' ? noteInput.value : (draft.note || '');
+    draft.note = rawNote;
+    const trimmedNote = rawNote.trim();
+    if (!draft.selectedOptionId && !trimmedNote) {
+      showToast('请先选择一个方案或填写拍板意见');
+      if (typeof noteInput.focus === 'function') noteInput.focus();
+      return;
+    }
+    void submitDecisionResponse(projectId, decision, 'resolved', draft.selectedOptionId, trimmedNote, gateKey);
+  });
+
+  const dismissBtn = node('button', 'btn-ghost', '关闭/暂不处理');
+  dismissBtn.type = 'button';
+  dismissBtn.dataset.gateAction = 'dismiss-decision';
+  dismissBtn.dataset.decisionId = decision.id;
+  dismissBtn.disabled = !interactive || busy;
+  dismissBtn.addEventListener('click', () => {
+    const rawNote = typeof noteInput.value === 'string' ? noteInput.value : (draft.note || '');
+    draft.note = rawNote;
+    void submitDecisionResponse(projectId, decision, 'dismissed', null, rawNote.trim(), gateKey);
+  });
+
+  actions.append(confirmBtn, dismissBtn);
+  const hint = node('span', 'gate-hint', decisionHintText(interactive, busy));
+  foot.append(actions, hint);
+
+  sec.append(head, promptEl, optsWrap, noteInput, foot);
+  return sec;
 }
 
 function buildApprovalGate(actor, req) {
@@ -1659,6 +1933,79 @@ async function submitBusinessLifecycle(biz, lifecycle, gateKey, titleLabel) {
   }
 }
 
+async function submitDecisionResponse(projectId, decision, outcome, selectedOptionId, note, gateKey) {
+  if (!isInteractive() || inFlightActions.has(gateKey)) return;
+  inFlightActions.add(gateKey);
+  renderStream(true);
+  try {
+    const mirrorChk = $('mirror-chk');
+    const mirrorToFeishu = mirrorChk ? Boolean(mirrorChk.checked) : true;
+    const payload = {
+      outcome,
+      mirrorToFeishu,
+      interruptCurrentTurn,
+    };
+    if (outcome === 'resolved' && selectedOptionId) {
+      payload.selectedOptionId = selectedOptionId;
+    }
+    if (note) {
+      payload.note = note;
+    }
+    const res = await postJson(
+      '/api/projects/' + encodeURIComponent(projectId) + '/decisions/' + encodeURIComponent(decision.id) + '/respond',
+      payload,
+      'decision',
+    );
+    const titleLabel = '待你拍板 · ' + decision.title;
+    if (res.ok) {
+      decisionDrafts.delete(decision.id);
+      let receiptText;
+      let metaLabel;
+      if (outcome === 'dismissed') {
+        receiptText = note ? ('已关闭待决策 · ' + note) : '已关闭待决策，暂不处理';
+        metaLabel = '已关闭';
+      } else {
+        const chosenOpt = (decision.options || []).find(o => o.id === selectedOptionId);
+        const parts = [];
+        if (chosenOpt) parts.push('已选：' + chosenOpt.label);
+        if (note) parts.push(note);
+        receiptText = parts.length > 0 ? parts.join(' · ') : '已拍板并通知协调者';
+        metaLabel = '已拍板';
+      }
+      localResolvedGates.set(gateKey, {
+        label: titleLabel,
+        text: receiptText,
+        meta: metaLabel + ' · ' + formatClock(Date.now()),
+        projectId,
+        businessTaskId: decision.businessTaskId || null,
+      });
+      ++resolvedGatesRevision;
+      showToast(outcome === 'dismissed' ? '已关闭待决策' : '已拍板并通知协调者');
+      await refreshActiveAfterWrite();
+    } else if (res.status === 409) {
+      decisionDrafts.delete(decision.id);
+      localResolvedGates.set(gateKey, {
+        label: titleLabel,
+        text: '该待决策已在飞书或其他端处理，已同步最新状态',
+        meta: '409 已收敛 · ' + formatClock(Date.now()),
+        projectId,
+        businessTaskId: decision.businessTaskId || null,
+      });
+      ++resolvedGatesRevision;
+      showToast('该待决策已在飞书或其他端处理，已同步最新状态');
+      await refreshActiveAfterWrite();
+    } else {
+      showToast((res.data && res.data.error) || ('拍板提交失败 · HTTP ' + res.status));
+    }
+  } catch (error) {
+    showToast('拍板提交失败：' + (error?.message || String(error)));
+  } finally {
+    inFlightActions.delete(gateKey);
+    renderStream(true);
+    if (inspectorOpen) renderInspector();
+  }
+}
+
 async function refreshActiveAfterWrite() {
   await refresh();
   if (!activeView) return;
@@ -1708,6 +2055,17 @@ function buildActorStreamItems(actor) {
           sortAt: msg.createdAt ?? Infinity,
           sortSeq: msg.seq ?? 0,
           renderKind: 'collab',
+          data: msg,
+        });
+      } else if (
+        msg.kind === 'group_output'
+        && msg.outboxKind === 'explicit_group'
+        && msg.disposition !== 'filtered_no_group'
+      ) {
+        items.push({
+          sortAt: msg.createdAt ?? Infinity,
+          sortSeq: msg.seq ?? 0,
+          renderKind: 'group_report',
           data: msg,
         });
       } else if (msg.kind === 'source_event') {
@@ -1780,6 +2138,23 @@ function buildActorStreamItems(actor) {
   return items;
 }
 
+function openDecisionsForBusiness(biz) {
+  if (!biz) return [];
+  const hasDetail = businessDetail && businessDetail.businessTask?.id === biz.id && Array.isArray(businessDetail.decisions);
+  const source = hasDetail ? businessDetail.decisions : (biz.openDecisions || []);
+  return source.filter(d => d && d.status === 'open');
+}
+
+function openDecisionsForCoordinator(projectId, actor) {
+  if (Array.isArray(actorDetail?.decisions)) {
+    return actorDetail.decisions.filter(d => d && d.status === 'open');
+  }
+  if (Array.isArray(actor?.openDecisions) && actor.openDecisions.length > 0) {
+    return actor.openDecisions.filter(d => d && d.status === 'open');
+  }
+  return (snapshot?.decisions || []).filter(d => d && d.projectId === projectId && d.status === 'open');
+}
+
 function renderStream(force) {
   const outputEl = $('output');
   if (!outputEl) return;
@@ -1812,7 +2187,9 @@ function renderStream(force) {
       if (target) gateActors.push(byId.get(target.id) || target);
     }
 
+    const bizOpenDecisions = openDecisionsForBusiness(biz);
     const gateSig = gateActors.map(a => [a.id, a.status, a.uncertainBarrierCount || 0, (a.pendingRequests || []).map(r => r.id).join(',')]);
+    const decisionSig = bizOpenDecisions.map(d => d.id + ':' + d.updatedAt);
     const nextKey = JSON.stringify([
       'biz',
       biz?.id,
@@ -1825,6 +2202,7 @@ function renderStream(force) {
       resolvedGatesRevision,
       [...inFlightActions],
       gateSig,
+      decisionSig,
     ]);
     if (!force && nextKey === streamRenderKey) return;
     streamRenderKey = nextKey;
@@ -1925,6 +2303,12 @@ function renderStream(force) {
 
     let renderedGateCount = 0;
     const seenGateKeys = new Set();
+    for (const decision of bizOpenDecisions) {
+      const key = 'decision:' + decision.id;
+      seenGateKeys.add(key);
+      frag.append(buildDecisionGate(decision, biz.projectId));
+      renderedGateCount++;
+    }
     for (const actor of gateActors) {
       const pending = (actor.pendingRequests || []).filter(r => r.kind === 'approval' || r.kind === 'permissions');
       for (const req of pending) {
@@ -1950,7 +2334,11 @@ function renderStream(force) {
 
     for (const [key, receipt] of localResolvedGates.entries()) {
       if (seenGateKeys.has(key)) continue;
-      if (key.startsWith('biz-lifecycle:' + (biz?.id || '') + ':') || gateActors.some(a => key.includes(':' + a.id + ':'))) {
+      if (
+        key.startsWith('biz-lifecycle:' + (biz?.id || '') + ':')
+        || (key.startsWith('decision:') && receipt.businessTaskId === biz?.id)
+        || gateActors.some(a => key.includes(':' + a.id + ':'))
+      ) {
         frag.append(buildResolvedReceiptCard(key, receipt));
         renderedGateCount++;
       }
@@ -1968,6 +2356,7 @@ function renderStream(force) {
 
   const actor = currentActorCard();
   const pending = (actor?.pendingRequests || []).filter(r => r.kind === 'approval' || r.kind === 'permissions');
+  const coordOpenDecisions = activeView.kind === 'coordinator' ? openDecisionsForCoordinator(activeView.projectId, actor) : [];
   const nextKey = JSON.stringify([
     activeView.kind,
     activeView.taskId,
@@ -1979,6 +2368,7 @@ function renderStream(force) {
     actor?.status || '',
     actor?.uncertainBarrierCount || 0,
     pending.map(r => r.id),
+    coordOpenDecisions.map(d => d.id + ':' + d.updatedAt),
     activeView.kind === 'coordinator'
       ? businessTasksList().filter(b => b.projectId === activeView.projectId && b.lifecycle?.kind === 'active').map(b => [b.id, businessRollup(b).status, businessUrgentCount(b, byId)])
       : null,
@@ -2044,12 +2434,21 @@ function renderStream(force) {
     flushTurn();
     if (item.renderKind === 'prompt') frag.append(buildPromptBlock(item.data));
     else if (item.renderKind === 'collab') frag.append(buildCollabBlock(item.data));
+    else if (item.renderKind === 'group_report') frag.append(buildGroupReportBlock(item.data));
     else if (item.renderKind === 'phase') frag.append(buildPhaseLine(item.data.label, item.data.text, item.data.createdAt, item.data.severity));
   }
   flushTurn();
 
   const seenGateKeys = new Set();
   let gateCount = 0;
+  if (activeView.kind === 'coordinator') {
+    for (const decision of coordOpenDecisions) {
+      const key = 'decision:' + decision.id;
+      seenGateKeys.add(key);
+      frag.append(buildDecisionGate(decision, activeView.projectId));
+      gateCount++;
+    }
+  }
   if (actor) {
     for (const req of pending) {
       const key = 'approval:' + actor.id + ':' + req.id;
@@ -2063,11 +2462,15 @@ function renderStream(force) {
       frag.append(ctrl);
       gateCount++;
     }
-    for (const [key, receipt] of localResolvedGates.entries()) {
-      if (!seenGateKeys.has(key) && key.includes(':' + actor.id + ':')) {
-        frag.append(buildResolvedReceiptCard(key, receipt));
-        gateCount++;
-      }
+  }
+  for (const [key, receipt] of localResolvedGates.entries()) {
+    if (seenGateKeys.has(key)) continue;
+    if (
+      (actor && key.includes(':' + actor.id + ':'))
+      || (activeView.kind === 'coordinator' && key.startsWith('decision:') && receipt.projectId === activeView.projectId)
+    ) {
+      frag.append(buildResolvedReceiptCard(key, receipt));
+      gateCount++;
     }
   }
 
@@ -2347,6 +2750,43 @@ function renderInspector() {
   }
   frag.append(auditSec);
 
+  const inspectorDecisions = isBiz
+    ? (Array.isArray(businessDetail?.decisions) ? businessDetail.decisions : (biz?.openDecisions || []))
+    : (Array.isArray(actorDetail?.decisions)
+      ? actorDetail.decisions
+      : (focusActor?.openDecisions?.length
+        ? focusActor.openDecisions
+        : (activeView?.kind === 'coordinator' ? (snapshot?.decisions || []).filter(d => d.projectId === activeView.projectId) : [])));
+  if (inspectorDecisions.length > 0) {
+    const decSec = node('section', 'ins-section');
+    decSec.append(node('div', 'ins-sec-title', '拍板记录 (' + inspectorDecisions.length + ')'));
+    const decList = node('div', 'audit-list');
+    const decStatusLabels = { open: '待拍板', resolved: '已拍板', dismissed: '已关闭' };
+    for (const d of inspectorDecisions) {
+      const row = node('div', 'audit-item');
+      const head = node('div', 'audit-item-head');
+      head.append(
+        node('span', '', (decStatusLabels[d.status] || d.status) + ' · ' + d.title),
+        node('span', 'tnum', formatClock(d.updatedAt || d.createdAt)),
+      );
+      const detailParts = [];
+      if (d.resolution?.kind === 'resolved') {
+        if (d.resolution.selectedOptionLabel || d.resolution.selectedOptionId) {
+          detailParts.push('方案：' + (d.resolution.selectedOptionLabel || d.resolution.selectedOptionId));
+        }
+        if (d.resolution.note) detailParts.push(d.resolution.note);
+      } else if (d.resolution?.kind === 'dismissed') {
+        detailParts.push('原因：' + (d.resolution.reason || '已关闭'));
+      } else if (d.summary) {
+        detailParts.push(d.summary);
+      }
+      row.append(head, node('div', 'audit-item-body', detailParts.join(' · ') || '—'));
+      decList.append(row);
+    }
+    decSec.append(decList);
+    frag.append(decSec);
+  }
+
   if (isInteractive() && (focusActor || biz)) {
     const ctrlSec = node('section', 'ins-section');
     ctrlSec.append(node('div', 'ins-sec-title', '控制操作'));
@@ -2434,13 +2874,34 @@ function getCommands() {
     });
   }
   const urgentTargets = listUrgentTargets();
+  const urgentTotal = countUniqueUrgentTotal();
   if (urgentTargets.length > 0) {
     cmds.push({
       group: '导航',
-      title: '跳到下一个待处理项 (' + urgentTargets.reduce((s, x) => s + x.count, 0) + ')',
+      title: '跳到下一个待处理项 (' + urgentTotal + ')',
       sub: 'urgent',
-      keywords: 'gate approval barrier 审批 屏障 待处理',
+      keywords: 'gate approval barrier decision 审批 屏障 待处理 拍板 决策',
       run: jumpNextUrgentGate,
+    });
+  }
+  for (const d of collectOpenDecisions()) {
+    const linkedBiz = d.businessTaskId ? businessById(d.businessTaskId) : null;
+    cmds.push({
+      group: '待你拍板',
+      title: d.title,
+      sub: linkedBiz ? businessShortCode(linkedBiz) : projectName(d.projectId),
+      keywords: [
+        d.id,
+        d.summary || '',
+        projectName(d.projectId),
+        linkedBiz ? businessShortCode(linkedBiz) : '',
+        linkedBiz ? linkedBiz.title : '',
+        'decision 拍板 决策',
+      ].filter(Boolean).join(' '),
+      run: () => {
+        if (linkedBiz) void selectBusinessTask(linkedBiz.id);
+        else void selectCoordinator(d.projectId);
+      },
     });
   }
   for (const biz of businessTasksList()) {
@@ -2739,6 +3200,7 @@ async function fetchActorDetail(taskId, token, backgroundOnly) {
   }
 
   actorDetail = nextDetail;
+  pruneClosedDecisionDrafts(nextDetail.decisions);
   const incoming = (nextDetail.timeline || nextDetail.events || []).map(normalizeActorEvent);
   if (nextDetail.history?.kind === 'unavailable') {
     if (threadChanged) {
@@ -2890,6 +3352,7 @@ async function fetchBusinessDetail(businessTaskId, token, backgroundOnly) {
   if (token !== activeRequestToken || activeView?.kind !== 'business' || activeView.businessTaskId !== businessTaskId) return false;
 
   businessDetail = nextDetail;
+  pruneClosedDecisionDrafts(nextDetail.decisions);
   const incoming = Array.isArray(nextDetail.timeline) ? nextDetail.timeline : [];
   if (backgroundOnly && businessTimeline.length > 0) {
     const merged = new Map();
@@ -3210,6 +3673,14 @@ function bindEvents() {
     interruptBtn.addEventListener('click', () => {
       interruptCurrentTurn = !interruptCurrentTurn;
       renderComposer();
+      refreshDecisionGateHints();
+    });
+  }
+
+  const mirrorChk = $('mirror-chk');
+  if (mirrorChk) {
+    mirrorChk.addEventListener('change', () => {
+      refreshDecisionGateHints();
     });
   }
 
