@@ -58,7 +58,8 @@ function decisionMailboxText(decision: ProjectDecision): string {
       lines.push(`选择方案：${label} (${decision.resolution.selectedOptionId})`);
     }
     if (decision.resolution.note !== undefined) {
-      lines.push(`补充意见：${decision.resolution.note}`);
+      const label = decision.resolution.selectedOptionId !== undefined ? '补充意见' : '自定义方案';
+      lines.push(`${label}：${decision.resolution.note}`);
     }
   } else if (decision.resolution?.kind === 'dismissed') {
     lines.push('处置结果：操作员已关闭此待决策');
@@ -75,7 +76,8 @@ function decisionMirrorText(decision: ProjectDecision): string {
       lines.push(`方案：${label}`);
     }
     if (decision.resolution.note !== undefined) {
-      lines.push(`意见：${decision.resolution.note}`);
+      const label = decision.resolution.selectedOptionId !== undefined ? '意见' : '自定义方案';
+      lines.push(`${label}：${decision.resolution.note}`);
     }
   } else if (decision.resolution?.kind === 'dismissed') {
     lines.push(`结果：已关闭（${decision.resolution.reason}）`);

@@ -1451,7 +1451,7 @@ function getOrInitDecisionDraft(decision) {
   if (!draft) {
     const rec = opts.find(o => o.recommended);
     const defaultId = rec ? rec.id : (opts.length === 1 ? opts[0].id : null);
-    draft = { selectedOptionId: defaultId, note: '' };
+    draft = { selectedOptionId: defaultId, customMode: false, note: '' };
     decisionDrafts.set(decision.id, draft);
   } else if (draft.selectedOptionId && !opts.some(o => o.id === draft.selectedOptionId)) {
     draft.selectedOptionId = null;
@@ -1524,6 +1524,49 @@ function buildDecisionGate(decision, projectId) {
 
   const optsWrap = node('div', 'gate-opts');
   const optRefs = [];
+  const noteInput = node('input', 'gate-note');
+  noteInput.type = 'text';
+  noteInput.dataset.decisionNote = decision.id;
+  noteInput.value = draft.note || '';
+  noteInput.disabled = !interactive || busy;
+
+  const customActiveInit = !draft.selectedOptionId && Boolean(draft.customMode);
+  const customBtn = node('button', 'gate-opt gate-opt-custom' + (customActiveInit ? ' selected' : ''));
+  customBtn.type = 'button';
+  customBtn.dataset.decisionCustomOption = 'true';
+  if (typeof customBtn.setAttribute === 'function') customBtn.setAttribute('aria-pressed', String(customActiveInit));
+  customBtn.disabled = !interactive || busy;
+  const customRadio = node('span', 'gate-radio', customActiveInit ? '◉' : '○');
+  const customBody = node('span', 'gate-opt-body');
+  const customHead = node('span', 'gate-opt-head');
+  customHead.append(node('span', 'gate-opt-title', '自定义方案'));
+  customBody.append(customHead, node('span', 'gate-opt-desc', '不选以上预设，按下方输入的自定义决定执行'));
+  customBtn.append(customRadio, customBody);
+
+  const syncSelectionUi = () => {
+    for (const ref of optRefs) {
+      const active = ref.optionId === draft.selectedOptionId;
+      setClass(ref.btn, 'selected', active);
+      ref.radio.textContent = active ? '◉' : '○';
+      if (typeof ref.btn.setAttribute === 'function') {
+        ref.btn.setAttribute('aria-pressed', String(active));
+      }
+    }
+    const customActive = !draft.selectedOptionId && Boolean(draft.customMode);
+    setClass(customBtn, 'selected', customActive);
+    customRadio.textContent = customActive ? '◉' : '○';
+    if (typeof customBtn.setAttribute === 'function') {
+      customBtn.setAttribute('aria-pressed', String(customActive));
+    }
+    if (customActive) {
+      noteInput.placeholder = '请输入你的自定义拍板方案（必填）…';
+    } else if (draft.selectedOptionId) {
+      noteInput.placeholder = '补充意见或限制条件（选填）…';
+    } else {
+      noteInput.placeholder = '补充意见、限制条件，或直接输入自定义拍板方案…';
+    }
+  };
+
   for (const option of decision.options || []) {
     const isSel = draft.selectedOptionId === option.id;
     const btn = node('button', 'gate-opt' + (isSel ? ' selected' : ''));
@@ -1544,27 +1587,34 @@ function buildDecisionGate(decision, projectId) {
     optRefs.push({ btn, radio, optionId: option.id });
     btn.addEventListener('click', () => {
       if (!isInteractive() || inFlightActions.has(gateKey)) return;
-      draft.selectedOptionId = option.id;
-      for (const ref of optRefs) {
-        const active = ref.optionId === draft.selectedOptionId;
-        setClass(ref.btn, 'selected', active);
-        ref.radio.textContent = active ? '◉' : '○';
-        if (typeof ref.btn.setAttribute === 'function') {
-          ref.btn.setAttribute('aria-pressed', String(active));
-        }
+      if (draft.selectedOptionId === option.id) {
+        draft.selectedOptionId = null;
+        draft.customMode = Boolean((draft.note || '').trim());
+      } else {
+        draft.selectedOptionId = option.id;
+        draft.customMode = false;
       }
+      syncSelectionUi();
     });
     optsWrap.append(btn);
   }
 
-  const noteInput = node('input', 'gate-note');
-  noteInput.type = 'text';
-  noteInput.dataset.decisionNote = decision.id;
-  noteInput.value = draft.note || '';
-  noteInput.placeholder = '补充意见、限制条件，或不选方案直接输入自定义拍板决定（选填）…';
-  noteInput.disabled = !interactive || busy;
+  customBtn.addEventListener('click', () => {
+    if (!isInteractive() || inFlightActions.has(gateKey)) return;
+    draft.selectedOptionId = null;
+    draft.customMode = true;
+    syncSelectionUi();
+    if (typeof noteInput.focus === 'function') noteInput.focus();
+  });
+  optsWrap.append(customBtn);
+
+  syncSelectionUi();
   noteInput.addEventListener('input', () => {
     draft.note = noteInput.value || '';
+    if (!draft.selectedOptionId && draft.note.trim() && !draft.customMode) {
+      draft.customMode = true;
+      syncSelectionUi();
+    }
   });
 
   const foot = node('div', 'gate-foot');
@@ -1580,7 +1630,7 @@ function buildDecisionGate(decision, projectId) {
     draft.note = rawNote;
     const trimmedNote = rawNote.trim();
     if (!draft.selectedOptionId && !trimmedNote) {
-      showToast('请先选择一个方案或填写拍板意见');
+      showToast(draft.customMode ? '请输入自定义拍板方案' : '请先选择一个方案或填写拍板意见');
       if (typeof noteInput.focus === 'function') noteInput.focus();
       return;
     }
@@ -1968,7 +2018,7 @@ async function submitDecisionResponse(projectId, decision, outcome, selectedOpti
         const chosenOpt = (decision.options || []).find(o => o.id === selectedOptionId);
         const parts = [];
         if (chosenOpt) parts.push('已选：' + chosenOpt.label);
-        if (note) parts.push(note);
+        if (note) parts.push(chosenOpt ? note : ('自定义方案：' + note));
         receiptText = parts.length > 0 ? parts.join(' · ') : '已拍板并通知协调者';
         metaLabel = '已拍板';
       }
@@ -2773,8 +2823,10 @@ function renderInspector() {
       if (d.resolution?.kind === 'resolved') {
         if (d.resolution.selectedOptionLabel || d.resolution.selectedOptionId) {
           detailParts.push('方案：' + (d.resolution.selectedOptionLabel || d.resolution.selectedOptionId));
+          if (d.resolution.note) detailParts.push(d.resolution.note);
+        } else if (d.resolution.note) {
+          detailParts.push('自定义方案：' + d.resolution.note);
         }
-        if (d.resolution.note) detailParts.push(d.resolution.note);
       } else if (d.resolution?.kind === 'dismissed') {
         detailParts.push('原因：' + (d.resolution.reason || '已关闭'));
       } else if (d.summary) {

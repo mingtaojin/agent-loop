@@ -962,6 +962,8 @@ a:hover { text-decoration: underline; }
   border-color: var(--border-strong);
   background: var(--bg-active);
 }
+.gate-opt-custom { border-style: dashed; }
+.gate-opt-custom.selected { border-style: solid; }
 .gate-opt:disabled { opacity: 0.55; cursor: not-allowed; }
 .gate-radio {
   font-family: var(--mono);
