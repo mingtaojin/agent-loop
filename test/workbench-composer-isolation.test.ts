@@ -123,9 +123,9 @@ function makeActor(input: {
   projectId: string;
   role: 'coordinator' | 'worker';
   title: string;
-  status?: string;
-  executionStatus?: string;
-  formalCompletion?: string;
+  status?: 'pending' | 'running' | 'idle' | 'paused' | 'failed';
+  executionStatus?: 'unknown' | 'completed' | 'running' | 'idle' | 'failed' | 'unbound' | 'interrupted';
+  formalCompletion?: 'open' | 'delivered' | 'terminated';
   uncertainBarrierCount?: number;
   updatedAt?: number;
 }) {
@@ -722,3 +722,81 @@ test('control gate notes and business lifecycle summary inputs are isolated per 
   assert.ok(summary1Restored);
   assert.equal(summary1Restored.value, 'Alpha 验收通过：单测与真机均绿');
 });
+
+test('concurrent sends across targets and switching back mid-flight isolate sending state, drafts, and errors', async () => {
+  const wb = await createMultiTargetHarness({ deferMessagePosts: true });
+
+  // Start sending on worker-a
+  await runInContext('selectTask("worker-a")', wb.context);
+  await flushMicrotasks();
+  wb.typeComposer('A 并发消息');
+  wb.getEl('composer-send').click();
+  await flushMicrotasks(2);
+  assert.equal(wb.pendingPosts.length, 1);
+
+  // Switch to worker-b and send concurrently
+  await runInContext('selectTask("worker-b")', wb.context);
+  await flushMicrotasks();
+  wb.typeComposer('B 并发消息');
+  wb.getEl('composer-send').click();
+  await flushMicrotasks(2);
+  assert.equal(wb.pendingPosts.length, 2);
+  assert.equal(wb.getEl('composer-send').textContent, '发送中…');
+
+  // Switch back to worker-a while both are still in flight: worker-a still shows its own sending state and text
+  await runInContext('selectTask("worker-a")', wb.context);
+  await flushMicrotasks();
+  assert.equal(wb.getEl('composer-input').value, 'A 并发消息');
+  assert.equal(wb.getEl('composer-input').disabled, true);
+  assert.equal(wb.getEl('composer-send').textContent, '发送中…');
+
+  // Resolve worker-b (background) with success; must NOT clear worker-a
+  wb.pendingPosts[1]!.resolve({
+    ok: true,
+    status: 200,
+    data: { accepted: true, duplicate: false, interrupted: false, mirrored: true },
+  });
+  await flushMicrotasks();
+  assert.equal(wb.getEl('composer-input').value, 'A 并发消息');
+  assert.equal(wb.getEl('composer-input').disabled, true);
+
+  // Fail worker-a (active) with network error; worker-a keeps draft and shows error
+  wb.pendingPosts[0]!.reject(new Error('network reset'));
+  await flushMicrotasks();
+  assert.equal(wb.getEl('composer-input').value, 'A 并发消息');
+  assert.equal(wb.getEl('composer-input').disabled, false);
+  assert.equal(wb.getEl('composer-feedback').hidden, false);
+  assert.match(wb.getEl('composer-feedback').textContent, /network reset/);
+
+  // Switch to worker-b: worker-b was cleanly cleared and has no error from worker-a
+  await runInContext('selectTask("worker-b")', wb.context);
+  await flushMicrotasks();
+  assert.equal(wb.getEl('composer-input').value, '');
+  assert.equal(wb.getEl('composer-feedback').hidden, true);
+  assert.equal(wb.getEl('composer-send').disabled, true);
+});
+
+test('switching coordinator via project filter dropdown isolates drafts cleanly', async () => {
+  const wb = await createMultiTargetHarness();
+
+  // Initial view is coord-1 (proj-1)
+  wb.typeComposer('proj-1 专属计划');
+  assert.equal(wb.getEl('composer-input').value, 'proj-1 专属计划');
+
+  const projSelect = wb.getEl('project-filter');
+  projSelect.value = 'proj-2';
+  projSelect.dispatch('change');
+  await flushMicrotasks();
+
+  assert.equal(wb.getEl('composer-input').value, '');
+  assert.equal(wb.getEl('composer-send').disabled, true);
+  wb.typeComposer('proj-2 专属计划');
+
+  projSelect.value = 'proj-1';
+  projSelect.dispatch('change');
+  await flushMicrotasks();
+
+  assert.equal(wb.getEl('composer-input').value, 'proj-1 专属计划');
+  assert.equal(wb.getEl('composer-send').disabled, false);
+});
+
