@@ -6,6 +6,9 @@ import {
   TurnChangedError,
   type ApprovalAction,
   type BusinessTask,
+  type DecisionResolution,
+  type ProjectDecision,
+  type Task,
 } from '../domain.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
 import type { ApprovalActionRow, ControlPlaneStore } from '../storage/index.js';
@@ -20,6 +23,8 @@ import {
   type WorkbenchCommands,
   type WorkbenchControlInput,
   type WorkbenchControlResult,
+  type WorkbenchRespondDecisionInput,
+  type WorkbenchRespondDecisionResult,
   type WorkbenchSendMessageInput,
   type WorkbenchSendMessageResult,
 } from '../dashboard/commands.js';
@@ -40,6 +45,42 @@ function lifecycleMirrorText(businessTask: BusinessTask, lifecycle: WorkbenchBus
     return `[工作台] 业务任务「${businessTask.title}」已标记为${label}\n${lifecycle.summary}`;
   }
   return `[工作台] 业务任务「${businessTask.title}」已重新激活\n${lifecycle.summary}`;
+}
+
+function decisionMailboxText(decision: ProjectDecision): string {
+  const header = decision.businessTaskId
+    ? `[工作台拍板 · 业务任务 ${decision.businessTaskId}]`
+    : '[工作台拍板]';
+  const lines = [header, `待决策：${decision.title} (${decision.id})`];
+  if (decision.resolution?.kind === 'resolved') {
+    if (decision.resolution.selectedOptionId !== undefined) {
+      const label = decision.resolution.selectedOptionLabel ?? decision.resolution.selectedOptionId;
+      lines.push(`选择方案：${label} (${decision.resolution.selectedOptionId})`);
+    }
+    if (decision.resolution.note !== undefined) {
+      lines.push(`补充意见：${decision.resolution.note}`);
+    }
+  } else if (decision.resolution?.kind === 'dismissed') {
+    lines.push('处置结果：操作员已关闭此待决策');
+    lines.push(`关闭说明：${decision.resolution.reason}`);
+  }
+  return lines.join('\n');
+}
+
+function decisionMirrorText(decision: ProjectDecision): string {
+  const lines = [`[工作台拍板] ${decision.title}`];
+  if (decision.resolution?.kind === 'resolved') {
+    if (decision.resolution.selectedOptionId !== undefined) {
+      const label = decision.resolution.selectedOptionLabel ?? decision.resolution.selectedOptionId;
+      lines.push(`方案：${label}`);
+    }
+    if (decision.resolution.note !== undefined) {
+      lines.push(`意见：${decision.resolution.note}`);
+    }
+  } else if (decision.resolution?.kind === 'dismissed') {
+    lines.push(`结果：已关闭（${decision.resolution.reason}）`);
+  }
+  return lines.join('\n');
 }
 
 function resolveExistingApproval(
@@ -322,37 +363,9 @@ export class WorkbenchCommandService implements WorkbenchCommands {
         mirrored = true;
       }
 
-      let interrupted = false;
-      if (
-        input.interruptCurrentTurn
-        && coordinator.threadId
-        && coordinator.status !== 'paused'
-        && (coordinator.executionStatus === 'running' || coordinator.status === 'running')
-      ) {
-        try {
-          const obs = await this.reconciler.observation(coordinator);
-          const obsStatus = 'kind' in obs ? obs.kind : obs.status;
-          if (obsStatus === 'running' && obs.turnId) {
-            try {
-              await this.executionRouter.interrupt({ threadId: coordinator.threadId, turnId: obs.turnId });
-              interrupted = true;
-            } catch (error) {
-              if (error instanceof TurnChangedError) {
-                interrupted = false;
-              } else {
-                const after = await this.reconciler.inspect(coordinator.threadId).catch(() => null);
-                if (after && after.status !== 'running') {
-                  interrupted = false;
-                } else {
-                  this.reportProblem(`workbench-interrupt:${coordinatorTaskId}`, error);
-                }
-              }
-            }
-          }
-        } catch (error) {
-          this.reportProblem(`workbench-interrupt:${coordinatorTaskId}`, error);
-        }
-      }
+      const interrupted = input.interruptCurrentTurn
+        ? await this.interruptActiveTurn(coordinatorTaskId, coordinator)
+        : false;
 
       shouldAdvance = true;
       return {
@@ -373,5 +386,187 @@ export class WorkbenchCommandService implements WorkbenchCommands {
     }
 
     return result;
+  }
+
+  async respondDecision(input: WorkbenchRespondDecisionInput): Promise<WorkbenchRespondDecisionResult> {
+    if (this.lifecycle.isStopping()) {
+      throw new WorkbenchCommandError(503, '控制平面正在停止');
+    }
+    const routing = this.store.projects.routing(input.projectId);
+    if (!routing) {
+      throw new WorkbenchCommandError(404, '项目不存在');
+    }
+    const trimmedNote = input.note?.trim() || undefined;
+    if (input.outcome === 'resolved' && !input.selectedOptionId && !trimmedNote) {
+      throw new WorkbenchCommandError(400, '拍板需选择方案或填写处理意见');
+    }
+    if (input.outcome === 'dismissed' && input.selectedOptionId !== undefined) {
+      throw new WorkbenchCommandError(400, '关闭待决策时不能指定方案选项');
+    }
+
+    const coordinatorTaskId = routing.coordinatorTaskId;
+    const inputId = 'dashboard:decision:' + input.idempotencyKey;
+
+    const result = await this.lanes.run(coordinatorTaskId, async (): Promise<WorkbenchRespondDecisionResult> => {
+      if (this.lifecycle.isStopping()) {
+        throw new WorkbenchCommandError(503, '控制平面正在停止');
+      }
+      const existing = this.store.projects.findDecision(input.decisionId);
+      if (!existing || existing.projectId !== input.projectId) {
+        throw new WorkbenchCommandError(404, '待决策事项不存在');
+      }
+
+      const now = Date.now();
+      const resolution: DecisionResolution = input.outcome === 'resolved'
+        ? {
+            kind: 'resolved',
+            channel: 'dashboard',
+            ...(input.selectedOptionId !== undefined ? { selectedOptionId: input.selectedOptionId } : {}),
+            ...(trimmedNote !== undefined ? { note: trimmedNote } : {}),
+            actor: 'dashboard:operator',
+            at: now,
+          }
+        : {
+            kind: 'dismissed',
+            channel: 'dashboard',
+            reason: trimmedNote || '操作员在工作台关闭此待决策',
+            actor: 'dashboard:operator',
+            at: now,
+          };
+
+      const coordinator = this.store.actors.task(coordinatorTaskId);
+      const txResult = this.store.transaction(() => {
+        let resolved: { decision: ProjectDecision; duplicate: boolean };
+        try {
+          resolved = this.store.projects.resolveDecision({
+            projectId: input.projectId,
+            decisionId: input.decisionId,
+            resolution,
+            responseIdempotencyKey: 'dashboard:' + input.idempotencyKey,
+            now,
+          });
+        } catch (error) {
+          if (error instanceof z.ZodError) {
+            throw new WorkbenchCommandError(400, error.issues[0]?.message ?? '拍板参数无效');
+          }
+          const message = errorMessage(error);
+          if (message === 'Decision is already closed' || message === 'Decision response idempotency conflict') {
+            throw new WorkbenchCommandError(409, message);
+          }
+          if (message === 'Selected decision option does not exist') {
+            throw new WorkbenchCommandError(400, message);
+          }
+          if (message === 'Decision is not owned by this project') {
+            throw new WorkbenchCommandError(404, message);
+          }
+          throw error;
+        }
+
+        if (resolved.duplicate) {
+          const existingInput = this.store.mailbox.input(coordinatorTaskId, inputId);
+          return {
+            duplicate: true as const,
+            decision: resolved.decision,
+            inputId: existingInput ? inputId : null,
+            mirrored: false,
+          };
+        }
+
+        this.store.mailbox.receive(coordinatorTaskId, {
+          id: inputId,
+          chatId: coordinator.chatId ?? '',
+          senderId: this.config.feishu.userOpenId,
+          chatType: 'group',
+          text: decisionMailboxText(resolved.decision),
+          attachments: [],
+          createdAt: now,
+        }, 'user');
+
+        let mirrored = false;
+        if (input.mirrorToFeishu && coordinator.chatId) {
+          this.store.outbox.enqueue(
+            coordinatorTaskId,
+            decisionMirrorText(resolved.decision),
+            'dashboard-decision-mirror:' + input.idempotencyKey,
+          );
+          mirrored = true;
+        }
+
+        return {
+          duplicate: false as const,
+          decision: resolved.decision,
+          inputId,
+          mirrored,
+        };
+      });
+
+      if (txResult.duplicate) {
+        return {
+          accepted: true,
+          duplicate: true,
+          projectId: input.projectId,
+          coordinatorTaskId,
+          decision: txResult.decision,
+          inputId: txResult.inputId,
+          interrupted: false,
+          mirrored: false,
+        };
+      }
+
+      const interrupted = input.interruptCurrentTurn
+        ? await this.interruptActiveTurn(coordinatorTaskId, coordinator)
+        : false;
+
+      return {
+        accepted: true,
+        duplicate: false,
+        projectId: input.projectId,
+        coordinatorTaskId,
+        decision: txResult.decision,
+        inputId: txResult.inputId,
+        interrupted,
+        mirrored: txResult.mirrored,
+      };
+    });
+
+    if (!result.duplicate && (this.lifecycle.isRunning() || !this.lifecycle.isStarted())) {
+      void this.wakeup.advance(coordinatorTaskId).catch(error => this.reportProblem(coordinatorTaskId, error));
+    }
+
+    return result;
+  }
+
+  private async interruptActiveTurn(coordinatorTaskId: string, coordinator: Task): Promise<boolean> {
+    if (
+      !coordinator.threadId
+      || coordinator.status === 'paused'
+      || (coordinator.executionStatus !== 'running' && coordinator.status !== 'running')
+    ) {
+      return false;
+    }
+    try {
+      const obs = await this.reconciler.observation(coordinator);
+      const obsStatus = 'kind' in obs ? obs.kind : obs.status;
+      if (obsStatus !== 'running' || !obs.turnId) {
+        return false;
+      }
+      try {
+        await this.executionRouter.interrupt({ threadId: coordinator.threadId, turnId: obs.turnId });
+        return true;
+      } catch (error) {
+        if (error instanceof TurnChangedError) {
+          return false;
+        }
+        const after = await this.reconciler.inspect(coordinator.threadId).catch(() => null);
+        if (after && after.status !== 'running') {
+          return false;
+        }
+        this.reportProblem(`workbench-interrupt:${coordinatorTaskId}`, error);
+        return false;
+      }
+    } catch (error) {
+      this.reportProblem(`workbench-interrupt:${coordinatorTaskId}`, error);
+      return false;
+    }
   }
 }

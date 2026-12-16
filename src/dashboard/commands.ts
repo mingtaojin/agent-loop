@@ -1,4 +1,4 @@
-import type { BusinessTask, Task } from '../domain.js';
+import type { BusinessTask, ProjectDecision, Task } from '../domain.js';
 
 export type WorkbenchCommandStatusCode = 400 | 403 | 404 | 409 | 503;
 
@@ -91,9 +91,32 @@ export interface WorkbenchSendMessageResult {
   mirrored: boolean;
 }
 
+export interface WorkbenchRespondDecisionInput {
+  projectId: string;
+  decisionId: string;
+  outcome: 'resolved' | 'dismissed';
+  selectedOptionId?: string;
+  note?: string;
+  idempotencyKey: string;
+  mirrorToFeishu: boolean;
+  interruptCurrentTurn: boolean;
+}
+
+export interface WorkbenchRespondDecisionResult {
+  accepted: true;
+  duplicate: boolean;
+  projectId: string;
+  coordinatorTaskId: string;
+  decision: ProjectDecision;
+  inputId: string | null;
+  interrupted: boolean;
+  mirrored: boolean;
+}
+
 export interface WorkbenchCommands {
   respondApproval(input: WorkbenchApprovalInput): Promise<WorkbenchApprovalResult>;
   controlActor(input: WorkbenchControlInput): Promise<WorkbenchControlResult>;
   setBusinessTaskLifecycle(input: WorkbenchBusinessLifecycleInput): Promise<WorkbenchBusinessLifecycleResult>;
   sendCoordinatorMessage(input: WorkbenchSendMessageInput): Promise<WorkbenchSendMessageResult>;
+  respondDecision(input: WorkbenchRespondDecisionInput): Promise<WorkbenchRespondDecisionResult>;
 }

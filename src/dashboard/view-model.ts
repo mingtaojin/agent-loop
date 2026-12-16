@@ -196,7 +196,7 @@ export function buildDeliveryAudit(
 }
 
 export interface ActionGuidance {
-  kind: 'approval' | 'permissions' | 'question' | 'unsupported' | 'failed' | 'uncertain_barrier';
+  kind: 'approval' | 'permissions' | 'question' | 'unsupported' | 'failed' | 'uncertain_barrier' | 'decision';
   headline: string;
   prompt: string;
   destinations: ActionDestination[];
@@ -245,12 +245,14 @@ export interface ActorOperationalInput {
   interruptCards?: readonly InterruptCardSummary[];
   nextReminder?: NextReminderSummary | null;
   uncertainBarrierCount?: number;
+  openDecisionCount?: number;
+  firstOpenDecisionTitle?: string | null;
 }
 
 const FEISHU_CHAT_ID_PATTERN = /^oc_[A-Za-z0-9_-]+$/;
 const HTTP_URL_PATTERN = /^https?:\/\//;
 
-const REQUEST_KIND_TABLE: Readonly<Record<string, { kind: Exclude<ActionGuidance['kind'], 'failed' | 'uncertain_barrier'>; subLabel: string }>> = {
+const REQUEST_KIND_TABLE: Readonly<Record<string, { kind: Exclude<ActionGuidance['kind'], 'failed' | 'uncertain_barrier' | 'decision'>; subLabel: string }>> = {
   approval: { kind: 'approval', subLabel: '等待审批' },
   permissions: { kind: 'permissions', subLabel: '权限确认' },
   question: { kind: 'question', subLabel: '等待回答' },
@@ -369,6 +371,21 @@ export function deriveActorOperational(input: ActorOperationalInput): ActorOpera
     };
   }
 
+  const openDecisionCount = input.openDecisionCount ?? 0;
+  if (openDecisionCount > 0) {
+    return {
+      status: 'attention',
+      subLabel: openDecisionCount > 1 ? `待拍板 (${openDecisionCount})` : '待你拍板',
+      rank: OPERATIONAL_STATUS_META.attention.rank,
+      guidance: {
+        kind: 'decision',
+        headline: `需人工拍板 · ${openDecisionCount} 项待确认`,
+        prompt: input.firstOpenDecisionTitle?.trim() || `存在 ${openDecisionCount} 项待拍板事项，请确认处置方案。`,
+        destinations: buildDestinations(input, false),
+      },
+    };
+  }
+
   if (input.status === 'failed' || input.executionStatus === 'failed') {
     const subLabel = input.recovery.attempts > 0 ? `已重试 ${input.recovery.attempts} 次` : '执行异常';
     const prompt = input.recovery.lastError?.trim() || trimmedReason || '执行异常，已停止自动恢复';
@@ -420,6 +437,7 @@ export function deriveActorOperational(input: ActorOperationalInput): ActorOpera
 export function deriveBusinessRollup(
   lifecycle: BusinessTask['lifecycle'],
   workerOperationalViews: readonly ActorOperationalView[],
+  openDecisionCount = 0,
 ): BusinessRollupView {
   const counts: Record<OperationalStatus, number> = {
     attention: 0,
@@ -444,6 +462,16 @@ export function deriveBusinessRollup(
       rank: OPERATIONAL_STATUS_META.completed.rank,
       counts,
       note: lifecycle.summary,
+    };
+  }
+
+  if (openDecisionCount > 0 && top?.status !== 'attention') {
+    return {
+      status: 'attention',
+      subLabel: openDecisionCount > 1 ? `待拍板 (${openDecisionCount})` : '待你拍板',
+      rank: OPERATIONAL_STATUS_META.attention.rank,
+      counts,
+      note: '存在待人工拍板事项',
     };
   }
 

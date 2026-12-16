@@ -13,7 +13,7 @@ import {
   type NextReminderSummary,
   type OutboxDisposition,
 } from './view-model.js';
-import { presentTaskSource, type BusinessTask, type PendingRequest, type ProjectState, type Task, type TaskCompletionLedger } from '../domain.js';
+import { presentTaskSource, type BusinessTask, type PendingRequest, type ProjectDecision, type ProjectState, type Task, type TaskCompletionLedger } from '../domain.js';
 import { normalizeExecutionNode } from '../execution.js';
 import type { VisibleExecution } from '../execution-events.js';
 import type { ActorDeliveryAlertCounts, ControlPlaneStore, DiagnosticEntry, Inbox, Outbox } from '../storage/index.js';
@@ -78,6 +78,7 @@ export interface DashboardMessageItem {
   seq: number;
   direction: 'in' | 'out';
   kind: DashboardMessageKind;
+  outboxKind?: Outbox['kind'];
   channel: DashboardMessageChannel;
   disposition: InboxDisposition | OutboxDisposition;
   fromActorId: string | null;
@@ -124,6 +125,7 @@ export interface DashboardBusinessTaskDetail {
   businessTask: BusinessTaskCard;
   coordinator: ProjectTaskCard | null;
   workers: ProjectTaskCard[];
+  decisions: ProjectDecision[];
   cursor: string;
   deliveryAudit: DeliveryAuditSummary;
   timeline: BusinessTimelineEntry[];
@@ -164,6 +166,7 @@ export interface ProjectTaskCard {
   completionHistory: TaskCompletionLedger['completionHistory'];
   execution: DashboardExecutionIdentity | null;
   interruptCards: InterruptCardSummary[];
+  openDecisions: ProjectDecision[];
   nextReminder: NextReminderSummary | null;
   operational: ActorOperationalView;
 }
@@ -207,6 +210,7 @@ export interface BusinessTaskCard {
   owner: { taskId: string; title: string };
   project: Pick<ProjectDashboard, 'id' | 'name' | 'directory'>;
   workers: BusinessWorkerRow[];
+  openDecisions: ProjectDecision[];
   counts: {
     taskStatus: Record<Task['status'], number>;
     executionStatus: Record<Task['executionStatus'], number>;
@@ -221,6 +225,7 @@ export interface DashboardOverview {
   projects: ProjectDashboard[];
   businessTasks: BusinessTaskCard[];
   unassociatedWorkers: ProjectTaskCard[];
+  decisions: ProjectDecision[];
 }
 
 const compactText = (value: string) => value.length > 240 ? value.slice(0, 240) + '…' : value;
@@ -245,6 +250,7 @@ export interface DashboardTaskDetail {
   inputs: Inbox[];
   outputs: Outbox[];
   messages: DashboardMessageItem[];
+  decisions: ProjectDecision[];
   deliveryAudit: DeliveryAuditSummary;
   cursor: string;
   history: ExecutionObservation['history'];
@@ -285,6 +291,8 @@ interface DashboardContext {
   coordinatorChatIds: Map<string, string | null>;
   deliveryAlerts: Map<string, ActorDeliveryAlertCounts>;
   filteredOutboxCounts: Map<string, number>;
+  openDecisionsByActor: Map<string, ProjectDecision[]>;
+  openDecisionsByBusinessTask: Map<string, ProjectDecision[]>;
   taskTitles: Map<string, string>;
 }
 
@@ -311,11 +319,16 @@ export class ProjectDashboardReader {
     }
     const deliveryAlerts = this.store.mailbox.actorDeliveryAlertCounts();
     const filteredOutboxCounts = this.store.outbox.filteredNoGroupCountsByActor();
+    const openDecisionsByActor = this.store.projects.openDecisionsByActor();
+    const openDecisionsByBusinessTask = this.store.projects.openDecisionsByBusinessTask();
     const taskTitles = new Map<string, string>();
     for (const task of tasks) {
       taskTitles.set(task.id, presentTaskSource(task.source, 200).title);
     }
-    return { tasks, states, ownership, coordinatorChatIds, deliveryAlerts, filteredOutboxCounts, taskTitles };
+    return {
+      tasks, states, ownership, coordinatorChatIds, deliveryAlerts, filteredOutboxCounts,
+      openDecisionsByActor, openDecisionsByBusinessTask, taskTitles,
+    };
   }
 
   private actorTitle(context: DashboardContext, actorId: string | null): string | null {
@@ -416,6 +429,7 @@ export class ProjectDashboardReader {
         seq: output.seq,
         direction: 'out',
         kind: 'group_output',
+        outboxKind: output.kind,
         channel: 'feishu',
         disposition,
         fromActorId: taskId,
@@ -437,6 +451,7 @@ export class ProjectDashboardReader {
     business: BusinessTask,
     project: Pick<ProjectDashboard, 'id' | 'name' | 'directory' | 'coordinatorTaskId'>,
     byTask: Map<string, ProjectTaskCard>,
+    openDecisions: ProjectDecision[],
   ): BusinessTaskCard {
     const workers = business.workerTaskIds.map(id => {
       const task = byTask.get(id);
@@ -455,7 +470,7 @@ export class ProjectDashboardReader {
       counts.executionStatus[worker.executionStatus]++;
       counts.formalCompletion[worker.formalCompletion]++;
     }
-    const rollup = deriveBusinessRollup(business.lifecycle, workers.map(worker => worker.operational));
+    const rollup = deriveBusinessRollup(business.lifecycle, workers.map(worker => worker.operational), openDecisions.length);
     const updatedAt = Math.max(business.updatedAt, ...workers.map(worker => worker.updatedAt));
     return {
       id: business.id,
@@ -470,6 +485,7 @@ export class ProjectDashboardReader {
       },
       project: { id: project.id, name: project.name, directory: project.directory },
       workers,
+      openDecisions,
       counts,
       rollup,
       updatedAt,
@@ -523,6 +539,7 @@ export class ProjectDashboardReader {
     const uncertainBarrierCount = alerts?.uncertainBarrierCount ?? 0;
     const failedInputCount = alerts?.failedInputCount ?? 0;
     const filteredOutboxCount = context.filteredOutboxCounts.get(task.id) ?? 0;
+    const openDecisions = context.openDecisionsByActor.get(task.id) ?? [];
     const sourceUrl = issue?.url ?? source.url;
     const formalCompletion = completion.lifecycle.kind === 'completed' ? completion.lifecycle.outcome : 'open';
     const operational = deriveActorOperational({
@@ -539,6 +556,8 @@ export class ProjectDashboardReader {
       interruptCards,
       nextReminder,
       uncertainBarrierCount,
+      openDecisionCount: openDecisions.length,
+      firstOpenDecisionTitle: openDecisions[0]?.title ?? null,
     });
     return {
       completion: completion.lifecycle,
@@ -553,7 +572,7 @@ export class ProjectDashboardReader {
       requests, pendingRequests,
       uncertainBarrierCount, failedInputCount, filteredOutboxCount,
       recovery: task.recovery, createdAt: task.createdAt, updatedAt: task.updatedAt,
-      execution, interruptCards, nextReminder, operational,
+      execution, interruptCards, openDecisions, nextReminder, operational,
     };
   }
 
@@ -570,10 +589,16 @@ export class ProjectDashboardReader {
     }));
     const byTask = new Map(projected.map(task => [task.id, task]));
     const businessTasks = projects.flatMap(project =>
-      this.store.projects.listBusinessTasks(project.id).map(business => this.buildBusinessTaskCard(business, project, byTask)),
+      this.store.projects.listBusinessTasks(project.id).map(business =>
+        this.buildBusinessTaskCard(business, project, byTask, context.openDecisionsByBusinessTask.get(business.id) ?? []),
+      ),
     );
+    const decisions = [...context.openDecisionsByActor.values()]
+      .flat()
+      .filter(decision => context.states.has(decision.projectId))
+      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
     const assigned = new Set(businessTasks.flatMap(task => task.workers.map(worker => worker.id)));
-    return { tasks: projected, projects, businessTasks, unassociatedWorkers: projected.filter(task => task.role === 'worker' && !assigned.has(task.id)) };
+    return { tasks: projected, projects, businessTasks, unassociatedWorkers: projected.filter(task => task.role === 'worker' && !assigned.has(task.id)), decisions };
   }
 
   projects(tasks = this.store.actors.tasks()): ProjectDashboard[] { return this.overview(tasks).projects; }
@@ -623,11 +648,15 @@ export class ProjectDashboardReader {
     const inputs = this.store.mailbox.inputs(taskId);
     const sent = this.store.mailbox.sentByActor(taskId);
     const outputs = this.store.outbox.outputs(taskId);
+    const decisions = ownership?.role === 'coordinator'
+      ? this.store.projects.listDecisions(ownership.projectId).slice(-100)
+      : [];
     return {
       task: this.card(task, context, ownership?.issueId ?? null),
       threadId: task.threadId, projectId: ownership?.projectId ?? null,
       inputs, outputs,
       messages: this.buildTaskMessages(taskId, inputs, sent, outputs, context),
+      decisions,
       deliveryAudit: buildDeliveryAudit(inputs, outputs),
       cursor: observation.cursor, history: observation.history,
       events: entries.flatMap(event => { const visible = dashboardEvent(event); return visible ? [visible] : []; }),
@@ -654,11 +683,17 @@ export class ProjectDashboardReader {
       cardsById.set(id, this.card(task, context, ownership?.issueId ?? null));
     }
 
-    const businessTask = this.buildBusinessTaskCard(business, projectState, cardsById);
+    const businessTask = this.buildBusinessTaskCard(
+      business,
+      projectState,
+      cardsById,
+      context.openDecisionsByBusinessTask.get(business.id) ?? [],
+    );
     const coordinator = cardsById.get(business.coordinatorTaskId) ?? null;
     const workers = business.workerTaskIds
       .map(id => cardsById.get(id))
       .filter((card): card is ProjectTaskCard => card !== undefined);
+    const decisions = this.store.projects.listDecisions(business.projectId, { businessTaskId: business.id }).slice(-100);
 
     const roleFor = (actorId: string): 'coordinator' | 'worker' | null =>
       context.ownership.get(actorId)?.role ?? (actorId === business.coordinatorTaskId ? 'coordinator' : null);
@@ -890,6 +925,7 @@ export class ProjectDashboardReader {
       businessTask,
       coordinator,
       workers,
+      decisions,
       cursor,
       deliveryAudit: buildDeliveryAudit(allWorkerInputs, allWorkerOutputs),
       timeline: boundedTimeline,

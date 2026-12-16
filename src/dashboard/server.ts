@@ -56,6 +56,15 @@ const sendMessageBodySchema = z.strictObject({
   interruptCurrentTurn: z.boolean().default(false),
 });
 
+const respondDecisionBodySchema = z.strictObject({
+  outcome: z.enum(['resolved', 'dismissed']).default('resolved'),
+  selectedOptionId: idSchema.optional(),
+  note: z.string().max(16_384).optional(),
+  idempotencyKey: idempotencyKeySchema.optional(),
+  mirrorToFeishu: z.boolean().default(true),
+  interruptCurrentTurn: z.boolean().default(false),
+});
+
 function decodeRouteParam(raw: string): string {
   try {
     return decodeURIComponent(raw);
@@ -126,7 +135,7 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
     const db = readStore();
     const version = db?.dataVersion() ?? 0;
     if (readModelCache && readModelCache.version === version && readModelCache.cursor === execution.cursor && readModelCache.expiresAt > now) return readModelCache;
-    const overview = db ? readerFor(db).overview() : { tasks: [], projects: [], businessTasks: [], unassociatedWorkers: [] };
+    const overview = db ? readerFor(db).overview() : { tasks: [], projects: [], businessTasks: [], unassociatedWorkers: [], decisions: [] };
     const diagnostics = db?.diagnostics() ?? [];
     readModelCache = { version, cursor: execution.cursor, expiresAt: now + 250, ...overview, diagnostics };
     return readModelCache;
@@ -138,7 +147,8 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
     const heartbeat = db?.heartbeat() ?? null;
     return {
       dataDir: options.dataDir, now, runtime: heartbeat, interactive: Boolean(options.commands),
-      tasks: model.tasks, projects: model.projects, businessTasks: model.businessTasks, unassociatedWorkers: model.unassociatedWorkers, diagnostics: model.diagnostics,
+      tasks: model.tasks, projects: model.projects, businessTasks: model.businessTasks, unassociatedWorkers: model.unassociatedWorkers,
+      decisions: model.decisions, diagnostics: model.diagnostics,
     };
   };
   const server = createServer(async (request, response) => {
@@ -235,6 +245,25 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
           readModelCache = null;
           json(response, 200, result); return;
         }
+        const decisionMatch = /^\/api\/projects\/([^/]+)\/decisions\/([^/]+)\/respond$/.exec(url.pathname);
+        if (decisionMatch?.[1] && decisionMatch?.[2]) {
+          const projectId = decodeRouteParam(decisionMatch[1]);
+          const decisionId = decodeRouteParam(decisionMatch[2]);
+          const body = respondDecisionBodySchema.parse(await readJsonObjectBody(request));
+          const idempotencyKey = resolveIdempotencyKey(request, body.idempotencyKey);
+          const result = await options.commands.respondDecision({
+            projectId,
+            decisionId,
+            outcome: body.outcome,
+            ...(body.selectedOptionId !== undefined ? { selectedOptionId: body.selectedOptionId } : {}),
+            ...(body.note !== undefined ? { note: body.note } : {}),
+            idempotencyKey,
+            mirrorToFeishu: body.mirrorToFeishu,
+            interruptCurrentTurn: body.interruptCurrentTurn,
+          });
+          readModelCache = null;
+          json(response, 200, result); return;
+        }
         json(response, 404, { error: '未找到' }); return;
       } catch (error) {
         if (error instanceof HttpBodyError) { json(response, error.statusCode, { error: error.message }); return; }
@@ -283,6 +312,7 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
           inputs: detail.inputs.map(input => ({ id: input.id, text: boundedDashboardText(input.message.text), createdAt: input.message.createdAt, origin: input.origin, status: input.status, error: input.error ? boundedDashboardText(input.error) : null, attachments: input.message.attachments.map(attachment => ({ name: attachment.name, kind: attachment.kind })) })),
           outputs: detail.outputs.map(output => ({ id: output.id, task_id: output.task_id, text: boundedDashboardText(output.text), status: output.status, error: output.error ? boundedDashboardText(output.error) : null })),
           messages: detail.messages,
+          decisions: detail.decisions,
           deliveryAudit: detail.deliveryAudit,
           projectId: detail.projectId, task: detail.task,
           threadId: detail.threadId, cursor: detail.cursor, history: detail.history, timeline: detail.timeline, diagnostics: detail.diagnostics,
