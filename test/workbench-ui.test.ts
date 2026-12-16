@@ -900,7 +900,6 @@ test('inline decision cards highlight urgent state, support ⌘K jump, preserve 
     updatedAt: 1080,
   };
 
-  // 1) Highlighting, ⌘K jump, draft preservation across idle poll, and 200 resolve with interruptCurrentTurn
   const wb = await createWorkbenchHarness({
     interactive: true,
     withoutApproval: true,
@@ -912,14 +911,12 @@ test('inline decision cards highlight urgent state, support ⌘K jump, preserve 
   assert.equal(wb.getEl('tb-urgent-btn').hidden, false);
   assert.match(wb.getEl('tb-urgent-btn').textContent, /待处理 1/);
 
-  // Coordinator view renders decision card with link to business task
   const coordCard = wb.getEl('output').descendants().find(el => el.classList.contains('kind-decision'));
   assert.ok(coordCard);
   assert.equal(coordCard.dataset.decisionId, 'dec-1016');
   const linkBtn = coordCard.descendants().find(el => el.classList.contains('gate-link-btn'));
   assert.equal(linkBtn?.textContent, '#842');
 
-  // ⌘K lists open decision under 待你拍板 and jumps to linked business task
   wb.dispatchDocKey({ metaKey: true, key: 'k', preventDefault() {} });
   wb.getEl('cmdk-input').value = '1016';
   wb.getEl('cmdk-input').dispatch('input');
@@ -933,7 +930,6 @@ test('inline decision cards highlight urgent state, support ⌘K jump, preserve 
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(wb.getEl('tb-code').textContent, '#842');
 
-  // Business task view renders decision card with recommended option pre-selected
   const bizCard = wb.getEl('output').descendants().find(el => el.classList.contains('kind-decision'));
   assert.ok(bizCard);
   const optBtns = bizCard.descendants().filter(el => el.classList.contains('gate-opt'));
@@ -944,7 +940,6 @@ test('inline decision cards highlight urgent state, support ⌘K jump, preserve 
   assert.match(optBtns[1]!.textContent, /◉/);
   assert.match(optBtns[1]!.textContent, /推荐/);
 
-  // Switch option and type note, then run idle background refresh() -> draft must survive!
   optBtns[0]!.click();
   assert.equal(optBtns[0]!.classList.contains('selected'), true);
   assert.equal(optBtns[1]!.classList.contains('selected'), false);
@@ -961,7 +956,6 @@ test('inline decision cards highlight urgent state, support ⌘K jump, preserve 
   const noteAfterPoll = cardAfterPoll.descendants().find(el => el.dataset.decisionNote === 'dec-1016');
   assert.equal(noteAfterPoll?.value, '先按立即重连上线并观察 24h');
 
-  // Toggle interruptCurrentTurn and submit resolve
   wb.getEl('interrupt-toggle').click();
   const confirmBtn = cardAfterPoll.descendants().find(el => el.dataset.gateAction === 'resolve-decision');
   assert.ok(confirmBtn);
@@ -982,12 +976,10 @@ test('inline decision cards highlight urgent state, support ⌘K jump, preserve 
   assert.match(wb.getEl('toast').textContent, /已拍板并通知协调者/);
   assert.match(wb.getEl('output').innerText, /已选：立即重连并清空缓冲/);
 
-  // Inspector drawer lists decision record
   wb.getEl('tb-inspect-btn').click();
   assert.match(wb.getEl('ins-body').innerText, /拍板记录/);
   assert.match(wb.getEl('ins-body').innerText, /已拍板 · 选择 #1016 断连恢复策略/);
 
-  // 2) 409 conflict converges cleanly
   const wbConflict = await createWorkbenchHarness({
     interactive: true,
     withoutApproval: true,
@@ -1002,7 +994,6 @@ test('inline decision cards highlight urgent state, support ⌘K jump, preserve 
   assert.match(wbConflict.getEl('toast').textContent, /飞书或其他端处理/);
   assert.match(wbConflict.getEl('output').innerText, /409 已收敛/);
 
-  // 3) Dismiss sends outcome: 'dismissed' without selectedOptionId
   const wbDismiss = await createWorkbenchHarness({
     interactive: true,
     withoutApproval: true,
@@ -1022,7 +1013,6 @@ test('inline decision cards highlight urgent state, support ⌘K jump, preserve 
   });
   assert.match(wbDismiss.getEl('toast').textContent, /已关闭待决策/);
 
-  // 4) Unselected + empty note blocks submission with toast
   const wbNoDefault = await createWorkbenchHarness({
     interactive: true,
     withoutApproval: true,
@@ -1042,7 +1032,6 @@ test('inline decision cards highlight urgent state, support ⌘K jump, preserve 
   assert.equal(wbNoDefault.posts.length, 0);
   assert.match(wbNoDefault.getEl('toast').textContent, /请先选择一个方案或填写拍板意见/);
 
-  // 5) Read-only mode disables all decision controls
   const wbReadonly = await createWorkbenchHarness({
     interactive: false,
     withoutApproval: true,
