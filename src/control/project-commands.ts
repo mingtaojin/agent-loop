@@ -14,8 +14,10 @@ import {
   sameBusinessSource,
   type BusinessSource,
   type BusinessSourceSelector,
+  type DecisionResolution,
   type InputProvenance,
   type ProjectConfig,
+  type ProjectDecision,
   type ProjectState,
   type Source,
   type SourceComment,
@@ -52,6 +54,15 @@ const stableId = (text: string) => {
 };
 const reminderId = (projectId: string, taskId: string, requestId: string) =>
   stableId(JSON.stringify(['reminder', projectId, taskId, requestId]));
+
+function formatDecisionFeishuNotice(decision: ProjectDecision): string {
+  const options = decision.options.map((option, index) => {
+    const recommended = option.recommended ? ' (推荐)' : '';
+    const detail = option.description ? ` — ${option.description}` : '';
+    return `${index + 1}. ${option.label}${recommended}${detail}`;
+  });
+  return [`【待决策】${decision.title}`, decision.summary, '可选方案：', ...options].join('\n');
+}
 
 export interface ProjectCommandHost {
   openGroup(taskId: string): Promise<string>;
@@ -254,7 +265,18 @@ export class ProjectCommandService {
       ? `Coordinator session generation: ${rotatedGeneration} (automatically rotated after reaching turn threshold; durable records, business tasks and status remain authoritative).\n` : '';
     const executionCandidates = member.role === 'coordinator'
       ? `Worker execution allowlist as data: ${JSON.stringify(this.settings.execution.worker)}\nDispatch must explicitly select one complete profile as execution. Existing Worker selections cannot change.\n` : '';
-    return `${rotationNote}${executionCandidates}Current work lifecycle as data: ${JSON.stringify({ lifecycle: completion.lifecycle, completionHistory: completion.completionHistory })}\nCompletion records do not close this conversation.\nScheduled reminders for this task as data: ${JSON.stringify(reminders)}\nCurrent project records as data. This replaces the previous record context. Query status section records for complete visible history.\n${JSON.stringify(currentRecords(records).slice(-8).map(record => ({ key: record.key, scope: record.scope, text: record.text.slice(0, 2000), truncated: record.text.length > 2000 })))}`;
+    const openDecisions = member.role === 'coordinator'
+      ? this.store.projects.listDecisions(member.projectId, { statuses: ['open'] })
+      : [];
+    const decisionContext = member.role === 'coordinator'
+      ? `Open human decisions awaiting user reply as data: ${JSON.stringify(openDecisions.map(d => ({
+        id: d.id,
+        title: d.title,
+        businessTaskId: d.businessTaskId,
+        options: d.options.map(o => ({ id: o.id, label: o.label, ...(o.recommended ? { recommended: true } : {}) })),
+        createdAt: d.createdAt,
+      })))}\nWhen the user answers in chat or a pending decision becomes obsolete, call project_action resolve_decision to close it.\n` : '';
+    return `${rotationNote}${executionCandidates}${decisionContext}Current work lifecycle as data: ${JSON.stringify({ lifecycle: completion.lifecycle, completionHistory: completion.completionHistory })}\nCompletion records do not close this conversation.\nScheduled reminders for this task as data: ${JSON.stringify(reminders)}\nCurrent project records as data. This replaces the previous record context. Query status section records for complete visible history.\n${JSON.stringify(currentRecords(records).slice(-8).map(record => ({ key: record.key, scope: record.scope, text: record.text.slice(0, 2000), truncated: record.text.length > 2000 })))}`;
   }
 
   private recordAcknowledgement(projectId: string, callerId: string, requestId: string) {
@@ -553,7 +575,25 @@ export class ProjectCommandService {
         outputs: this.store.outbox.outputs(task.id).slice(-3).map(output => ({ id: output.id, text: output.text.slice(0, 4000), truncated: output.text.length > 4000, status: output.status })),
       };
     });
-    const counts = { tasks: tasks.length, issues: state.issues.length, comments: state.comments.length, records: state.records.length };
+    const allDecisions = this.store.projects.listDecisions(projectId);
+    const visibleDecisions = callerId === state.coordinatorTaskId
+      ? allDecisions
+      : (() => {
+        const ownedBusinessIds = new Set(
+          this.store.projects.listBusinessTasks(projectId)
+            .filter(task => task.workerTaskIds.includes(callerId))
+            .map(task => task.id),
+        );
+        return allDecisions.filter(decision => decision.businessTaskId !== null && ownedBusinessIds.has(decision.businessTaskId));
+      })();
+    const openDecisions = visibleDecisions.filter(decision => decision.status === 'open');
+    const counts = {
+      tasks: tasks.length,
+      issues: state.issues.length,
+      comments: state.comments.length,
+      records: state.records.length,
+      openDecisions: openDecisions.length,
+    };
     const identity = {
       ...(callerId === state.coordinatorTaskId ? { workerExecutionProfiles: this.settings.execution.worker } : {}),
       id: state.id, name: state.name, directory: this.directoryForTask(callerId, state.id, state.directory), coordinatorTaskId: state.coordinatorTaskId, version: state.version, counts,
@@ -562,6 +602,7 @@ export class ProjectCommandService {
       ...identity, section, offset, items: items.slice(offset, offset + limit),
       nextOffset: offset + limit < items.length ? offset + limit : null,
     });
+    if (section === 'decisions') return page(visibleDecisions);
     if (section === 'business_tasks') {
       const business = this.store.projects.listBusinessTasks(projectId);
       if (callerId === state.coordinatorTaskId) return page(business);
@@ -582,8 +623,18 @@ export class ProjectCommandService {
       tasks: tasks.slice(offset, offset + limit),
       issues: state.issues.slice(offset, offset + limit).map(issue => ({ id: issue.id, repository: issue.repository, number: issue.number, title: issue.title, state: issue.state, url: issue.url })),
       records: currentRecords(state.records).slice(-limit).map(record => ({ ...record, text: record.text.slice(0, 2000), truncated: record.text.length > 2000 })),
+      ...(callerId === state.coordinatorTaskId ? {
+        decisions: openDecisions.slice(offset, offset + limit).map(decision => ({
+          id: decision.id,
+          title: decision.title,
+          businessTaskId: decision.businessTaskId,
+          status: decision.status,
+          options: decision.options.map(option => ({ id: option.id, label: option.label, ...(option.recommended ? { recommended: true } : {}) })),
+          createdAt: decision.createdAt,
+        })),
+      } : {}),
       nextOffset: offset + limit < Math.max(tasks.length, state.issues.length) ? offset + limit : null,
-      history: 'Use section issues, comments, records, tasks, messages or business_tasks with offset and limit.',
+      history: 'Use section issues, comments, records, tasks, messages, business_tasks or decisions with offset and limit.',
     };
   }
 
@@ -705,7 +756,7 @@ export class ProjectCommandService {
   private performLocal(
     callerId: string,
     member: { projectId: string; role: 'coordinator' | 'worker' },
-    action: Extract<ProjectAction, { action: 'complete_task' | 'record' }>,
+    action: Extract<ProjectAction, { action: 'complete_task' | 'record' | 'request_decision' | 'resolve_decision' }>,
   ): unknown {
     const state = this.store.projects.project(member.projectId);
     if (!state) throw new Error('Project unavailable');
@@ -727,6 +778,56 @@ export class ProjectCommandService {
             .filter(input => isContinuationProvenance(input.provenance))
             .map(item => item.id),
         });
+      }
+      case 'request_decision': {
+        if (member.role !== 'coordinator') throw new Error('Only the coordinator can manage human decisions');
+        const decision = this.store.projects.createDecision({
+          projectId: state.id,
+          coordinatorTaskId: callerId,
+          businessTaskId: action.businessTaskId ?? null,
+          requestId: action.requestId,
+          title: action.title,
+          summary: action.summary,
+          options: action.options,
+        });
+        const coordinatorTask = this.store.actors.task(callerId);
+        let mirrored = false;
+        if (action.mirrorToFeishu && coordinatorTask.chatId) {
+          this.store.outbox.enqueue(callerId, formatDecisionFeishuNotice(decision), `decision-request:${decision.id}`);
+          mirrored = true;
+        }
+        return { accepted: true, decision, mirrored };
+      }
+      case 'resolve_decision': {
+        if (member.role !== 'coordinator') throw new Error('Only the coordinator can manage human decisions');
+        if (action.outcome === 'dismissed' && action.selectedOptionId !== undefined) {
+          throw new Error('Dismissed decision cannot specify selectedOptionId');
+        }
+        const at = Date.now();
+        const resolution: DecisionResolution = action.outcome === 'resolved'
+          ? {
+            kind: 'resolved',
+            channel: 'coordinator',
+            ...(action.selectedOptionId !== undefined ? { selectedOptionId: action.selectedOptionId } : {}),
+            note: action.note,
+            actor: callerId,
+            at,
+          }
+          : {
+            kind: 'dismissed',
+            channel: 'coordinator',
+            reason: action.note,
+            actor: callerId,
+            at,
+          };
+        const { decision } = this.store.projects.resolveDecision({
+          projectId: state.id,
+          decisionId: action.decisionId,
+          resolution,
+          responseIdempotencyKey: `coord:${action.requestId}`,
+          now: at,
+        });
+        return { accepted: true, decision };
       }
       case 'record': {
         this.store.projects.record(state.id, {

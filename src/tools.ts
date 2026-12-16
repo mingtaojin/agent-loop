@@ -3,6 +3,8 @@ import {
   businessLifecycleChangeSchema,
   businessSourceSelectorSchema,
   businessTaskIdSchema,
+  decisionIdSchema,
+  decisionOptionSchema,
   epochMillisecondsSchema,
   idSchema,
   projectRoleSchema,
@@ -22,8 +24,8 @@ const workerRecordScopeSchema = z.strictObject({
   taskId: idSchema.describe('Your own Worker taskId.'),
 });
 
-const statusSectionSchema = z.enum(['overview', 'issues', 'comments', 'records', 'tasks', 'messages', 'business_tasks'])
-  .describe('Status partition to query. Use business_tasks for business task versions, messages for actual delivery state, or records/tasks/issues/comments for paginated history.');
+const statusSectionSchema = z.enum(['overview', 'issues', 'comments', 'records', 'tasks', 'messages', 'business_tasks', 'decisions'])
+  .describe('Status partition to query. Use business_tasks for business task versions, decisions for structured human decisions, messages for actual delivery state, or records/tasks/issues/comments for paginated history.');
 const sharedActionSchemas = [
   z.strictObject({
     action: z.literal('status'),
@@ -90,11 +92,35 @@ const completeTaskActionSchema = z.strictObject({
   deliveryReferences: z.array(textSchema).describe('Verifiable delivery references such as artifact paths, commits, or PR links.'),
 }).describe('Record formal completion for an owned Worker without deleting files.');
 
+const requestDecisionActionSchema = z.strictObject({
+  action: z.literal('request_decision'),
+  requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
+  title: z.string().trim().min(1).max(240).describe('Concise decision title shown to the user.'),
+  summary: textSchema.describe('Decision background, tradeoffs, and recommendation.'),
+  options: z.array(decisionOptionSchema).min(1).max(6).refine(
+    opts => new Set(opts.map(o => o.id)).size === opts.length,
+    'Duplicate decision option id',
+  ).describe('1 to 6 selectable options with unique ids.'),
+  businessTaskId: businessTaskIdSchema.describe('Optional related business task ID.').optional(),
+  mirrorToFeishu: z.boolean().default(true).describe('Whether to mirror the decision notice to the project Feishu group.'),
+}).describe('Register a structured human decision awaiting user confirmation and optionally mirror it to Feishu.');
+
+const resolveDecisionActionSchema = z.strictObject({
+  action: z.literal('resolve_decision'),
+  requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
+  decisionId: decisionIdSchema.describe('Target open decision ID.'),
+  outcome: z.enum(['resolved', 'dismissed']).describe('Close outcome: resolved with user reply or dismissed as obsolete.'),
+  selectedOptionId: idSchema.describe('Selected option ID when outcome is resolved.').optional(),
+  note: z.string().trim().min(1).max(16_384).describe('Resolution note or dismissal reason.'),
+}).describe('Close an open human decision once the user responds or the decision becomes obsolete.');
+
 export const coordinatorActionSchema = z.discriminatedUnion('action', [
   ...sharedActionSchemas,
   dispatchActionSchema,
   setBusinessTaskLifecycleActionSchema,
   completeTaskActionSchema,
+  requestDecisionActionSchema,
+  resolveDecisionActionSchema,
   z.strictObject({
     action: z.literal('open_group'),
     requestId: idSchema.describe('Stable idempotency key.'),
@@ -108,6 +134,8 @@ export const projectActionSchema = z.discriminatedUnion('action', [
   dispatchActionSchema,
   setBusinessTaskLifecycleActionSchema,
   completeTaskActionSchema,
+  requestDecisionActionSchema,
+  resolveDecisionActionSchema,
   z.strictObject({
     action: z.literal('open_group'),
     requestId: idSchema.describe('Stable idempotency key.'),
@@ -168,7 +196,7 @@ export const hostToolNames = ['project_action', 'send_agent_message', 'send_grou
 export type HostToolName = typeof hostToolNames[number];
 
 export const projectActionDescriptions: Record<ProjectRole, string> = {
-  coordinator: 'Query project status, dispatch a Worker with optional business task source, update business task lifecycle, open a Worker group, complete a task, record project facts, or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
+  coordinator: 'Query project status, dispatch a Worker with optional business task source, update business task lifecycle, open a Worker group, complete a task, request and resolve structured human decisions, record project facts, or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
   worker: 'Query your visible project status, open your own task group, record task facts, or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
 };
 

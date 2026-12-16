@@ -55,7 +55,20 @@ function assertOwnerLockReleased(dir: string): void {
   ownerCheck.close();
 }
 
-test('read-write open upgrades a v4 database to v5 in place and preserves actors, threads, migrations and events', async t => {
+function createV5Database(dir: string, seed?: (db: DatabaseSync) => void): void {
+  new ControlPlaneStore(dir).close();
+  const db = new DatabaseSync(join(dir, 'tasks.sqlite'));
+  try {
+    db.exec('PRAGMA foreign_keys=ON; BEGIN IMMEDIATE');
+    db.exec('DROP TABLE project_decisions');
+    seed?.(db);
+    db.exec('PRAGMA user_version = 5; COMMIT');
+  } finally {
+    db.close();
+  }
+}
+
+test('read-write open chains v4 -> v5 -> v6 upgrade in place and preserves actors, threads, migrations and events', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v4-upgrade-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await createV4Database(dir, seedV4State);
@@ -120,11 +133,22 @@ test('read-write open upgrades a v4 database to v5 in place and preserves actors
   assert.equal(reopened.actors.task('worker-neo').threadNode, 'neo');
   assert.equal(reopened.actors.task('coord').threadNode, 'local');
 
-  const freshDir = await mkdtemp(join(tmpdir(), 'agent-loop-v5-fresh-'));
+  const freshDir = await mkdtemp(join(tmpdir(), 'agent-loop-v6-fresh-'));
   t.after(() => rm(freshDir, { recursive: true, force: true }));
   const fresh = new ControlPlaneStore(freshDir);
   t.after(() => fresh.close());
   assert.deepEqual(upgradedColumns, columnsByTable(fresh.db));
+
+  const decision = reopened.projects.createDecision({
+    projectId: 'p1',
+    coordinatorTaskId: 'coord',
+    requestId: 'after-v4-upgrade',
+    title: 'Confirm rollout window',
+    summary: 'Choose release schedule after v4->v6 migration.',
+    options: [{ id: 'now', label: 'Release now', recommended: true }, { id: 'later', label: 'Wait for Monday' }],
+  });
+  assert.equal(decision.status, 'open');
+  assert.equal(reopened.projects.getDecision('p1', decision.id).title, 'Confirm rollout window');
 
   assert.throws(() => reopened.db.prepare("UPDATE actors SET execution_node = 'neo' WHERE id = 'coord'").run(), /CHECK constraint failed/);
   assert.throws(() => reopened.db.prepare("UPDATE actors SET execution_node = NULL WHERE id = 'worker-a'").run(), /CHECK constraint failed/);
@@ -171,6 +195,94 @@ test('a v5 database missing required node columns fails fast and releases owner 
     error => error instanceof SchemaVersionMismatchError && /missing columns:.*actors\.execution_node/.test(error.message),
   );
   assertOwnerLockReleased(dir);
+});
+
+test('read-write open upgrades a v5 database to v6 in place, preserves data, and enables project_decisions constraints', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v5-to-v6-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  createV5Database(dir, db => {
+    db.exec(`
+      INSERT INTO projects (id, name, canonical_directory, created_at, updated_at) VALUES ('p1', 'P1', '/work/p1', 1, 1);
+      INSERT INTO actors (
+        id, project_id, source_id, role, context_directory, lifecycle_status, execution_status, coordinator_prompt,
+        thread_id, thread_backend, thread_node, session_generation, created_at, updated_at
+      ) VALUES ('coord', 'p1', 'project:p1', 'coordinator', '/data/tasks/coord', 'idle', 'idle', 'Coordinate p1',
+        'thread-coord', 'agy', 'local', 1, 1, 1);
+      INSERT INTO actors (
+        id, project_id, source_id, role, context_directory, lifecycle_status, execution_status,
+        delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+        execution_backend, execution_model, execution_effort, execution_node,
+        thread_id, thread_backend, thread_node, session_generation, created_at, updated_at
+      ) VALUES ('worker-a', 'p1', 'project:p1:dispatch:coord:req-a', 'worker', '/data/tasks/worker-a', 'idle', 'idle',
+        'Do A', 2, 'req-a', 'coord', 'agy', 'gemini-4-neon', 'high', 'neo',
+        'thread-a', 'agy', 'neo', 0, 2, 2);
+      INSERT INTO project_records (
+        project_id, version, request_id, author_actor_id, scope_kind, scope_actor_id, record_key, text, created_at
+      ) VALUES ('p1', 1, 'rec-1', 'coord', 'project', NULL, 'note', 'Keep v5 record', 3);
+    `);
+  });
+
+  const store = new ControlPlaneStore(dir);
+  t.after(() => store.close());
+  assert.equal((store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 6);
+  assert.equal(store.actors.task('worker-a').threadNode, 'neo');
+  assert.deepEqual(store.projects.project('p1')?.records.map(r => r.text), ['Keep v5 record']);
+
+  const decision = store.projects.createDecision({
+    projectId: 'p1',
+    coordinatorTaskId: 'coord',
+    requestId: 'v5-upgrade-dec',
+    title: 'Approve migration path',
+    summary: 'Choose target schema rollout.',
+    options: [{ id: 'a', label: 'Option A', recommended: true }, { id: 'b', label: 'Option B' }],
+  });
+  assert.equal(store.projects.findDecision(decision.id)?.status, 'open');
+  assert.throws(
+    () => store.db.prepare(`
+      INSERT INTO project_decisions (
+        id, project_id, coordinator_actor_id, business_task_id, request_id,
+        title, summary, options_json, status, resolution_json, response_idempotency_key, created_at, updated_at
+      ) VALUES ('bad-open', 'p1', 'coord', NULL, 'req-bad', 'Title', 'Summary', '[]', 'open', '{"kind":"resolved"}', NULL, 1, 1)
+    `).run(),
+    /CHECK constraint failed/,
+  );
+
+  const freshDir = await mkdtemp(join(tmpdir(), 'agent-loop-v6-compare-'));
+  t.after(() => rm(freshDir, { recursive: true, force: true }));
+  const fresh = new ControlPlaneStore(freshDir);
+  t.after(() => fresh.close());
+  assert.deepEqual(columnsByTable(store.db), columnsByTable(fresh.db));
+});
+
+test('read-only stores refuse an unmigrated v5 database without modifying it and read after read-write upgrade', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v5-readonly-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  createV5Database(dir, db => {
+    db.exec(`
+      INSERT INTO projects (id, name, canonical_directory, created_at, updated_at) VALUES ('p1', 'P1', '/work/p1', 1, 1);
+      INSERT INTO actors (
+        id, project_id, source_id, role, context_directory, lifecycle_status, execution_status, coordinator_prompt,
+        session_generation, created_at, updated_at
+      ) VALUES ('coord', 'p1', 'project:p1', 'coordinator', '/data/tasks/coord', 'idle', 'unbound', 'Coordinate p1', 0, 1, 1);
+    `);
+  });
+
+  assert.throws(
+    () => new ControlPlaneStore(dir, { readOnly: true }),
+    error => error instanceof SchemaVersionMismatchError
+      && error.foundVersion === 5
+      && error.expectedVersion === SCHEMA_VERSION,
+  );
+  assertOwnerLockReleased(dir);
+  const checkRaw = new DatabaseSync(join(dir, 'tasks.sqlite'), { readOnly: true });
+  assert.equal((checkRaw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 5);
+  checkRaw.close();
+
+  new ControlPlaneStore(dir).close();
+  const reader = new ControlPlaneStore(dir, { readOnly: true });
+  t.after(() => reader.close());
+  assert.deepEqual(reader.projects.listDecisions('p1'), []);
+  assert.equal(reader.actors.task('coord').id, 'coord');
 });
 
 test('read-only stores refuse an unmigrated v4 database but read it after a read-write upgrade', async t => {

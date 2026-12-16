@@ -8,6 +8,7 @@ import { test, type TestContext } from 'node:test';
 import { configSchema } from '../src/config.js';
 import {
   businessTaskIdSchema,
+  decisionIdSchema,
   matchesProjectIssue,
   projectConfigSchema,
   projectStateSchema,
@@ -177,6 +178,14 @@ test('project actions are discriminated strict shapes with role-scoped coordinat
       lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Shipped.' },
     },
     { action: 'complete_task', requestId: 'done', taskId: 'worker-1', outcome: 'delivered', summary: 'Done.', deliveryReferences: [] },
+    {
+      action: 'request_decision', requestId: 'dec-req', title: 'Choose rollout', summary: 'Pick rollout path.',
+      options: [{ id: 'a', label: 'Canary', recommended: true }, { id: 'b', label: 'Full' }], mirrorToFeishu: true,
+    },
+    {
+      action: 'resolve_decision', requestId: 'dec-res', decisionId: decisionIdSchema.parse('decision:0123456789abcdef01234567'),
+      outcome: 'resolved', selectedOptionId: 'a', note: 'Owner picked canary.',
+    },
     { action: 'open_group', requestId: 'grp', taskId: 'worker-1' },
     { action: 'record', requestId: 'n', key: 'decision', text: 'CSV.', expectedVersion: 0 },
   ];
@@ -192,7 +201,7 @@ test('project actions are discriminated strict shapes with role-scoped coordinat
   for (const scope of [{ kind: 'project' }, { kind: 'coordinator' }]) {
     assert.equal(workerActionSchema.safeParse({ action: 'record', requestId: 'n', key: 'note', text: 'Global.', expectedVersion: 0, scope }).success, false);
   }
-  for (const coordinatorOnly of actions.filter(item => ['dispatch', 'set_business_task_lifecycle', 'complete_task'].includes(item.action))) {
+  for (const coordinatorOnly of actions.filter(item => ['dispatch', 'set_business_task_lifecycle', 'complete_task', 'request_decision', 'resolve_decision'].includes(item.action))) {
     assert.equal(workerActionSchema.safeParse(coordinatorOnly).success, false);
   }
   for (const action of actions) assert.equal(projectActionSchema.safeParse({ ...action, projectId: 'other' }).success, false);
@@ -201,7 +210,7 @@ test('project actions are discriminated strict shapes with role-scoped coordinat
 test('status accepts optional bounded paging without injecting defaults', () => {
   const unpaged: ProjectAction = { action: 'status' };
   assert.deepEqual(projectActionSchema.parse(unpaged), unpaged);
-  for (const section of ['overview', 'issues', 'comments', 'records', 'tasks', 'messages', 'business_tasks'] as const) {
+  for (const section of ['overview', 'issues', 'comments', 'records', 'tasks', 'messages', 'business_tasks', 'decisions'] as const) {
     const action = { action: 'status' as const, section, offset: 0, limit: 100 };
     assert.deepEqual(projectActionSchema.parse(action), action);
   }
