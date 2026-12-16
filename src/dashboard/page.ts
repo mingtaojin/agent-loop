@@ -81,11 +81,12 @@ export const dashboardHtml = String.raw`<!doctype html>
 
     <section class="composer-area" aria-label="协调者指令输入">
       <div class="composer-col">
-        <div class="composer-box">
+        <div class="composer-box" id="composer-box">
           <span class="composer-prompt-glyph" aria-hidden="true">›</span>
           <textarea class="composer-input" id="composer-input" rows="1" placeholder="向项目协调者发指令、追问或调整方向…"></textarea>
           <button type="button" class="composer-send" id="composer-send">发送</button>
         </div>
+        <div class="composer-feedback" id="composer-feedback" role="alert" hidden></div>
         <div class="composer-meta">
           <span id="composer-scope-hint">等待连接工作台…</span>
           <div class="composer-opts">

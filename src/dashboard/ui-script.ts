@@ -118,8 +118,6 @@ let loadedHistoryPages = 0;
 let followingBottom = true;
 let unreadCount = 0;
 let programmaticScroll = false;
-let interruptCurrentTurn = false;
-let composerSending = false;
 let inspectorOpen = false;
 let cmdkOpen = false;
 let cmdkQuery = '';
@@ -149,6 +147,10 @@ const closedToolKeys = new Set();
 const inFlightActions = new Set();
 const localResolvedGates = new Map();
 const decisionDrafts = new Map();
+const composerStates = new Map();
+let renderedComposerKey = null;
+const controlGateDrafts = new Map();
+const lifecycleGateDrafts = new Map();
 
 function hasClass(el, name) {
   if (!el) return false;
@@ -1687,11 +1689,10 @@ function pruneClosedDecisionDrafts(decisions) {
 function decisionHintText(interactive, busy) {
   if (!interactive) return '只读模式 · 写操作已禁用';
   if (busy) return '正在提交拍板决定…';
-  const mirrorChk = $('mirror-chk');
-  const mirrorChecked = mirrorChk ? Boolean(mirrorChk.checked) : true;
+  const opts = currentComposerOptions();
   return '提交后自动回传协调者'
-    + (mirrorChecked ? ' · 同步飞书群' : '')
-    + (interruptCurrentTurn ? ' · 将打断当前回合' : '');
+    + (opts.mirrorToFeishu ? ' · 同步飞书群' : '')
+    + (opts.interruptCurrentTurn ? ' · 将打断当前回合' : '');
 }
 
 function refreshDecisionGateHints() {
@@ -1957,11 +1958,18 @@ function buildControlGate(actor) {
 
   const interactive = isInteractive();
   const busy = inFlightActions.has(gateKey);
+  const draftKey = 'control:' + actor.id + ':' + action;
 
   const noteInput = node('input', 'gate-note');
   noteInput.type = 'text';
+  noteInput.value = controlGateDrafts.get(draftKey) || '';
   noteInput.placeholder = hasBarrier ? '可选审计备注（如：已确认远端无重复副作用）' : '可选恢复备注…';
   noteInput.disabled = !interactive || busy;
+  noteInput.addEventListener('input', () => {
+    const val = noteInput.value || '';
+    if (val) controlGateDrafts.set(draftKey, val);
+    else controlGateDrafts.delete(draftKey);
+  });
 
   const foot = node('div', 'gate-foot');
   const actions = node('div', 'gate-actions');
@@ -2022,11 +2030,16 @@ function buildBusinessLifecycleGate(biz) {
     ? ('归档摘要：' + (biz.lifecycle.summary || '无') + '。如需继续推进，可重新激活此业务任务。')
     : '全部关联执行者已完成正式交付，可确认交付归档或终止此业务任务。';
 
+  const summaryDraftKey = 'biz-lifecycle:' + biz.id + ':' + (isHistorical ? 'historical' : 'active');
+  const defaultSummary = isHistorical ? ('重新激活：' + biz.title) : ('全部执行者已完工，确认交付：' + biz.title);
   const summaryInput = node('input', 'gate-note');
   summaryInput.type = 'text';
-  summaryInput.value = isHistorical ? ('重新激活：' + biz.title) : ('全部执行者已完工，确认交付：' + biz.title);
+  summaryInput.value = lifecycleGateDrafts.has(summaryDraftKey) ? lifecycleGateDrafts.get(summaryDraftKey) : defaultSummary;
   summaryInput.placeholder = isHistorical ? '重新激活说明…' : '交付或终止摘要…';
   summaryInput.disabled = !interactive || busy;
+  summaryInput.addEventListener('input', () => {
+    lifecycleGateDrafts.set(summaryDraftKey, summaryInput.value || '');
+  });
 
   const foot = node('div', 'gate-foot');
   const actions = node('div', 'gate-actions');
@@ -2132,6 +2145,7 @@ async function submitActorControl(taskId, action, reason, gateKey, titleLabel) {
     const payload = reason ? { action, reason } : { action };
     const res = await postJson('/api/tasks/' + encodeURIComponent(taskId) + '/control', payload, 'ctrl');
     if (res.ok) {
+      controlGateDrafts.delete('control:' + taskId + ':' + action);
       const msg = action === 'release_uncertain'
         ? '已释放未确认投递屏障并恢复投递'
         : action === 'pause'
@@ -2163,14 +2177,15 @@ async function submitBusinessLifecycle(biz, lifecycle, gateKey, titleLabel) {
   renderStream(true);
   if (inspectorOpen) renderInspector();
   try {
-    const mirrorChk = $('mirror-chk');
-    const mirrorToFeishu = mirrorChk ? Boolean(mirrorChk.checked) : true;
+    const { mirrorToFeishu } = currentComposerOptions();
     const res = await postJson('/api/business-tasks/' + encodeURIComponent(biz.id) + '/lifecycle', {
       expectedVersion: biz.version,
       lifecycle,
       mirrorToFeishu,
     }, 'biz');
     if (res.ok) {
+      lifecycleGateDrafts.delete('biz-lifecycle:' + biz.id + ':active');
+      lifecycleGateDrafts.delete('biz-lifecycle:' + biz.id + ':historical');
       const doneMsg = lifecycle.kind === 'active'
         ? '已重新激活业务任务'
         : lifecycle.outcome === 'delivered'
@@ -2185,6 +2200,8 @@ async function submitBusinessLifecycle(biz, lifecycle, gateKey, titleLabel) {
       showToast(doneMsg);
       await refreshActiveAfterWrite();
     } else if (res.status === 409) {
+      lifecycleGateDrafts.delete('biz-lifecycle:' + biz.id + ':active');
+      lifecycleGateDrafts.delete('biz-lifecycle:' + biz.id + ':historical');
       showToast('业务任务版本已变更，正在同步最新状态');
       await refreshActiveAfterWrite();
     } else {
@@ -2204,12 +2221,11 @@ async function submitDecisionResponse(projectId, decision, outcome, selectedOpti
   inFlightActions.add(gateKey);
   renderStream(true);
   try {
-    const mirrorChk = $('mirror-chk');
-    const mirrorToFeishu = mirrorChk ? Boolean(mirrorChk.checked) : true;
+    const { mirrorToFeishu, interruptCurrentTurn: interruptOn } = currentComposerOptions();
     const payload = {
       outcome,
       mirrorToFeishu,
-      interruptCurrentTurn,
+      interruptCurrentTurn: interruptOn,
     };
     if (outcome === 'resolved' && selectedOptionId) {
       payload.selectedOptionId = selectedOptionId;
@@ -2843,34 +2859,95 @@ function renderStream(force) {
   if (followingBottom) scrollStreamToBottom(false);
 }
 
+function createDefaultComposerState() {
+  return {
+    text: '',
+    sending: false,
+    error: '',
+    mirrorToFeishu: true,
+    interruptCurrentTurn: false,
+  };
+}
+
+function getComposerState(key, create) {
+  if (!key) return null;
+  let state = composerStates.get(key);
+  if (!state && create) {
+    state = createDefaultComposerState();
+    composerStates.set(key, state);
+  }
+  return state || null;
+}
+
+function pruneComposerState(key) {
+  if (!key) return;
+  const state = composerStates.get(key);
+  if (!state) return;
+  if (!state.text && !state.sending && !state.error && state.mirrorToFeishu === true && !state.interruptCurrentTurn) {
+    composerStates.delete(key);
+  }
+}
+
+function syncComposerHeight(input) {
+  if (!input || !input.style) return;
+  if (!input.value) {
+    input.style.height = 'auto';
+    return;
+  }
+  input.style.height = 'auto';
+  const nextH = Math.min(input.scrollHeight || 24, 120);
+  input.style.height = nextH + 'px';
+}
+
+function currentComposerOptions() {
+  const target = resolveComposerTarget();
+  const state = target.draftKey ? getComposerState(target.draftKey, false) : null;
+  const mirrorChk = $('mirror-chk');
+  const mirrorToFeishu = state
+    ? state.mirrorToFeishu
+    : ((target.draftKey && renderedComposerKey === target.draftKey && mirrorChk) ? Boolean(mirrorChk.checked) : true);
+  return {
+    mirrorToFeishu,
+    interruptCurrentTurn: Boolean(state && state.interruptCurrentTurn),
+  };
+}
+
 function resolveComposerTarget() {
-  if (!snapshot) return { projectId: null, businessTaskId: null, label: '等待连接工作台…' };
+  if (!snapshot) return { draftKey: null, projectId: null, businessTaskId: null, label: '等待连接工作台…' };
   if (activeView?.kind === 'business') {
+    const draftKey = 'biz:' + activeView.businessTaskId;
     const biz = currentBusinessCard();
     if (biz) {
       return {
+        draftKey,
         projectId: biz.projectId,
         businessTaskId: biz.id,
         label: '附带当前业务任务上下文 -> 项目协调者 (' + businessShortCode(biz) + ')',
       };
     }
+    return { draftKey, projectId: null, businessTaskId: activeView.businessTaskId, label: '正在加载业务任务上下文…' };
   }
   if (activeView?.kind === 'coordinator') {
+    const draftKey = 'coord:' + activeView.projectId;
     const proj = projectById(activeView.projectId);
     if (proj) {
       return {
+        draftKey,
         projectId: proj.id,
         businessTaskId: null,
         label: '直连项目协调者（全局 · ' + proj.name + '）',
       };
     }
+    return { draftKey, projectId: null, businessTaskId: null, label: '正在加载项目协调者…' };
   }
   if (activeView?.kind === 'task') {
+    const draftKey = 'actor:' + activeView.taskId;
     const actor = currentActorCard();
     const biz = actor ? businessForWorker(actor.id) : null;
     const pid = actor?.projectId || projectFilter || projectsList()[0]?.id || null;
     if (pid) {
       return {
+        draftKey,
         projectId: pid,
         businessTaskId: biz?.id || null,
         label: biz
@@ -2878,31 +2955,75 @@ function resolveComposerTarget() {
           : ('直连项目协调者（全局 · ' + projectName(pid) + '）'),
       };
     }
+    return { draftKey, projectId: null, businessTaskId: null, label: '尚未初始化项目' };
   }
   const fallbackProj = (projectFilter ? projectById(projectFilter) : null) || projectsList()[0] || null;
   if (fallbackProj) {
     return {
+      draftKey: 'coord:' + fallbackProj.id,
       projectId: fallbackProj.id,
       businessTaskId: null,
       label: '直连项目协调者（全局 · ' + fallbackProj.name + '）',
     };
   }
-  return { projectId: null, businessTaskId: null, label: '尚未初始化项目' };
+  return { draftKey: null, projectId: null, businessTaskId: null, label: '尚未初始化项目' };
 }
 
 function renderComposer() {
+  const box = $('composer-box');
   const input = $('composer-input');
   const sendBtn = $('composer-send');
   const hint = $('composer-scope-hint');
+  const feedback = $('composer-feedback');
   const interruptBtn = $('interrupt-toggle');
   const mirrorChk = $('mirror-chk');
 
   const target = resolveComposerTarget();
-  const canSend = isInteractive() && Boolean(target.projectId) && !composerSending;
+  const nextKey = target.draftKey;
+
+  if (nextKey !== renderedComposerKey) {
+    if (renderedComposerKey && input) {
+      const prevState = getComposerState(renderedComposerKey, false);
+      if (!prevState?.sending) {
+        const domVal = input.value || '';
+        if (domVal || prevState) {
+          getComposerState(renderedComposerKey, true).text = domVal;
+          pruneComposerState(renderedComposerKey);
+        }
+      }
+    }
+    renderedComposerKey = nextKey;
+    const nextState = getComposerState(nextKey, false);
+    if (input) {
+      input.value = nextState ? nextState.text : '';
+      syncComposerHeight(input);
+    }
+    if (mirrorChk) {
+      mirrorChk.checked = nextState ? nextState.mirrorToFeishu : true;
+    }
+  } else if (nextKey && input) {
+    const curState = getComposerState(nextKey, false);
+    if (!curState?.sending) {
+      const domVal = input.value || '';
+      if (domVal !== (curState?.text || '')) {
+        getComposerState(nextKey, true).text = domVal;
+        pruneComposerState(nextKey);
+      }
+    }
+  }
+
+  const state = getComposerState(nextKey, false);
+  const currentText = input ? String(input.value || '') : (state ? state.text : '');
+  const isSending = Boolean(state && state.sending);
+  const errorText = state ? state.error : '';
+  const interruptOn = Boolean(state && state.interruptCurrentTurn);
+  const mirrorChecked = state ? state.mirrorToFeishu : true;
+  const canEdit = isInteractive() && Boolean(target.projectId) && !isSending;
+  const canSend = canEdit && Boolean(currentText.trim());
 
   if (hint) hint.textContent = target.label;
   if (input) {
-    input.disabled = !isInteractive() || !target.projectId || composerSending;
+    input.disabled = !canEdit;
     input.placeholder = !isInteractive()
       ? '只读模式 · 无法从工作台发送指令'
       : !target.projectId
@@ -2913,17 +3034,26 @@ function renderComposer() {
   }
   if (sendBtn) {
     sendBtn.disabled = !canSend;
-    sendBtn.textContent = composerSending ? '发送中…' : '发送';
+    sendBtn.textContent = isSending ? '发送中…' : '发送';
+  }
+  if (box) {
+    setClass(box, 'has-error', Boolean(errorText));
+  }
+  if (feedback) {
+    feedback.hidden = !errorText;
+    feedback.textContent = errorText || '';
+    setClass(feedback, 'is-error', Boolean(errorText));
   }
   if (mirrorChk) {
-    mirrorChk.disabled = !isInteractive() || !target.projectId;
+    mirrorChk.disabled = !canEdit;
+    mirrorChk.checked = mirrorChecked;
   }
   if (interruptBtn) {
-    interruptBtn.disabled = !isInteractive() || !target.projectId;
-    interruptBtn.textContent = interruptCurrentTurn ? '忙碌: 打断当前回合' : '忙碌: 排队';
-    setClass(interruptBtn, 'active', interruptCurrentTurn);
+    interruptBtn.disabled = !canEdit;
+    interruptBtn.textContent = interruptOn ? '忙碌: 打断当前回合' : '忙碌: 排队';
+    setClass(interruptBtn, 'active', interruptOn);
     if (typeof interruptBtn.setAttribute === 'function') {
-      interruptBtn.setAttribute('aria-pressed', String(interruptCurrentTurn));
+      interruptBtn.setAttribute('aria-pressed', String(interruptOn));
     }
   }
 }
@@ -2931,42 +3061,83 @@ function renderComposer() {
 async function submitComposer() {
   const input = $('composer-input');
   const target = resolveComposerTarget();
-  if (!isInteractive() || !target.projectId || composerSending || !input) return;
-  const text = (input.value || '').trim();
+  const draftKey = target.draftKey;
+  if (!isInteractive() || !target.projectId || !draftKey || !input) return;
+
+  const state = getComposerState(draftKey, true);
+  if (state.sending) return;
+  if (renderedComposerKey === draftKey) {
+    state.text = input.value || '';
+  }
+  const text = (state.text || '').trim();
   if (!text) return;
 
   const mirrorChk = $('mirror-chk');
-  const mirrorToFeishu = mirrorChk ? Boolean(mirrorChk.checked) : true;
+  const mirrorToFeishu = (renderedComposerKey === draftKey && mirrorChk)
+    ? Boolean(mirrorChk.checked)
+    : state.mirrorToFeishu;
+  state.mirrorToFeishu = mirrorToFeishu;
+  const interruptOn = Boolean(state.interruptCurrentTurn);
+  const submittedViewCacheKey = currentViewCacheKey();
   const payload = {
     text,
     mirrorToFeishu,
-    interruptCurrentTurn,
+    interruptCurrentTurn: interruptOn,
   };
   if (target.businessTaskId) payload.businessTaskId = target.businessTaskId;
 
-  composerSending = true;
+  state.sending = true;
+  state.error = '';
   renderComposer();
   try {
     const res = await postJson('/api/projects/' + encodeURIComponent(target.projectId) + '/messages', payload, 'msg');
     if (res.ok) {
-      input.value = '';
-      if (input.style) input.style.height = 'auto';
+      state.text = '';
+      state.error = '';
+      state.sending = false;
+      const stillOnTarget = renderedComposerKey === draftKey;
+      if (stillOnTarget) {
+        input.value = '';
+        syncComposerHeight(input);
+      }
+      pruneComposerState(draftKey);
+      renderComposer();
+
       const interrupted = Boolean(res.data?.interrupted);
       const mirrored = Boolean(res.data?.mirrored);
       const toastMsg = interrupted
         ? (mirrored ? '已打断当前回合并同步至飞书群' : '已打断当前回合并发送')
         : (mirrored ? '已发送给协调者并同步至飞书群' : '已发送给协调者');
-      showToast(toastMsg);
-      await refreshActiveAfterWrite();
-      scrollStreamToBottom(false);
+      showToast(stillOnTarget ? toastMsg : ('后台发送完成 · ' + toastMsg));
+
+      invalidateViewCache(submittedViewCacheKey);
+      if (currentViewCacheKey() === submittedViewCacheKey) {
+        await refreshActiveAfterWrite();
+        if (currentViewCacheKey() === submittedViewCacheKey) {
+          scrollStreamToBottom(false);
+        }
+      } else {
+        snapshotEtag = '';
+        void refresh();
+      }
     } else {
-      showToast((res.data && res.data.error) || ('发送失败 · HTTP ' + res.status));
+      const errMsg = (res.data && res.data.error) || ('发送失败 · HTTP ' + res.status);
+      state.sending = false;
+      state.error = errMsg;
+      renderComposer();
+      showToast(renderedComposerKey === draftKey ? errMsg : ('后台发送失败：' + errMsg));
     }
   } catch (error) {
-    showToast('发送失败：' + (error?.message || String(error)));
-  } finally {
-    composerSending = false;
+    const errMsg = '发送失败：' + (error?.message || String(error));
+    state.sending = false;
+    state.error = errMsg;
     renderComposer();
+    showToast(renderedComposerKey === draftKey ? errMsg : ('后台' + errMsg));
+  } finally {
+    if (state.sending) {
+      state.sending = false;
+      renderComposer();
+    }
   }
 }
 
@@ -4632,6 +4803,7 @@ async function refresh() {
     if (nextEtag) snapshotEtag = nextEtag;
     snapshot = await response.json();
     rebuildSnapshotIndex();
+    pruneClosedDecisionDrafts(snapshot?.decisions);
     snapshotStale = false;
     snapshotReceivedAt = Date.now();
     if (noticeMessage.includes('最后已知状态') || noticeMessage.includes('读取工作台失败')) {
@@ -4790,7 +4962,12 @@ function bindEvents() {
   const interruptBtn = $('interrupt-toggle');
   if (interruptBtn) {
     interruptBtn.addEventListener('click', () => {
-      interruptCurrentTurn = !interruptCurrentTurn;
+      const target = resolveComposerTarget();
+      if (!target.draftKey) return;
+      const state = getComposerState(target.draftKey, true);
+      if (state.sending) return;
+      state.interruptCurrentTurn = !state.interruptCurrentTurn;
+      pruneComposerState(target.draftKey);
       renderComposer();
       refreshDecisionGateHints();
     });
@@ -4799,6 +4976,14 @@ function bindEvents() {
   const mirrorChk = $('mirror-chk');
   if (mirrorChk) {
     mirrorChk.addEventListener('change', () => {
+      const target = resolveComposerTarget();
+      if (target.draftKey) {
+        const state = getComposerState(target.draftKey, true);
+        if (!state.sending) {
+          state.mirrorToFeishu = Boolean(mirrorChk.checked);
+          pruneComposerState(target.draftKey);
+        }
+      }
       refreshDecisionGateHints();
     });
   }
@@ -4815,11 +5000,17 @@ function bindEvents() {
       }
     });
     composerInput.addEventListener('input', () => {
-      if (composerInput.style) {
-        composerInput.style.height = 'auto';
-        const nextH = Math.min(composerInput.scrollHeight || 24, 120);
-        composerInput.style.height = nextH + 'px';
+      const target = resolveComposerTarget();
+      if (target.draftKey) {
+        const state = getComposerState(target.draftKey, true);
+        if (!state.sending) {
+          state.text = composerInput.value || '';
+          if (state.error) state.error = '';
+          pruneComposerState(target.draftKey);
+        }
       }
+      syncComposerHeight(composerInput);
+      renderComposer();
     });
   }
 

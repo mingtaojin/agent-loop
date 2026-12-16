@@ -1207,6 +1207,14 @@ a:hover { text-decoration: underline; }
   transition: border-color 0.14s ease;
 }
 .composer-box:focus-within { border-color: var(--border-strong); }
+.composer-box.has-error { border-color: var(--sig-err); }
+.composer-feedback {
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 0 2px;
+  color: var(--fg-secondary);
+}
+.composer-feedback.is-error { color: var(--sig-err); }
 .composer-prompt-glyph {
   font-family: var(--mono);
   font-size: 14px;
