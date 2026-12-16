@@ -91,8 +91,24 @@ export class LiveExecution {
   current(taskId: string, threadId?: string | null): VisibleExecution[] {
     return [...this.items.values()].flatMap(item => item.kind === 'snapshot' && item.event.taskId === taskId && (threadId === undefined || item.event.threadId === threadId) ? [item.event] : []);
   }
+  ownsCanonicalHistory(backend?: string): boolean {
+    if (this.history?.ownsCanonicalHistory) return this.history.ownsCanonicalHistory(backend);
+    return isSupportedExecutionBackend(backend) ? defaultExecutionCapabilities(backend).ownsCanonicalHistory : true;
+  }
+  latestLive(taskId: string, threadId: string | null): VisibleExecution | null {
+    return this.changes.findLast(change => change.event.taskId === taskId && change.event.threadId === threadId)?.event ?? null;
+  }
+  latestLiveByActorThread(): Map<string, VisibleExecution> {
+    const map = new Map<string, VisibleExecution>();
+    for (let index = this.changes.length - 1; index >= 0; index--) {
+      const event = this.changes[index]!.event;
+      const key = `${event.taskId}\0${event.threadId}`;
+      if (!map.has(key)) map.set(key, event);
+    }
+    return map;
+  }
   latestPublished(taskId: string, threadId: string | null, store?: ControlPlaneStore): VisibleExecution | null {
-    const live = this.changes.findLast(change => change.event.taskId === taskId && change.event.threadId === threadId)?.event;
+    const live = this.latestLive(taskId, threadId);
     if (live) return live;
     const persisted = (store ?? this.store)?.actors.latestExecutionEvent(taskId, threadId) ?? null;
     return persisted ? normalizeProjected(persisted) : null;

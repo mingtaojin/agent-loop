@@ -1,8 +1,8 @@
 import { ControlPlaneDatabase, diagnosticRetentionLimit, REQUIRED_TABLES, SCHEMA_VERSION, type DiagnosticEntry, type RuntimeHeartbeat } from './database.js';
 import { ActorRepository, executionEventRetentionLimit, type ArchivedThreadRecord, type BackfillFailureState, type BackfillState, type CreateCoordinatorInput, type CreateWorkerInput, type DurableOperation, type SavedMigrationRecord } from './actor-repo.js';
-import { MailboxRepository, type ActorDeliveryAlertCounts, type DownloadedAttachmentRecord, type Inbox, type InboxFilter, type MailboxOrigin, type MailboxStatus, type UncertainBarrierReleaseResult } from './mailbox-repo.js';
-import { NO_GROUP_SUPPRESSION_ERROR, OutboxRepository, type ApprovalActionRow, type GroupDelivery, type Outbox, type OutboxKind, type OutboxStatus, type WorkerDelivery } from './outbox-repo.js';
-import { ProjectRepository, type ActionReceipt, type ActiveTrackedIssue, type CreateDecisionInput, type ResolveDecisionInput } from './project-repo.js';
+import { MailboxRepository, type ActorDeliveryAlertCounts, type DownloadedAttachmentRecord, type Inbox, type InboxFilter, type MailboxAuditData, type MailboxOrigin, type MailboxStatus, type NextActorReminder, type UncertainBarrierReleaseResult } from './mailbox-repo.js';
+import { NO_GROUP_SUPPRESSION_ERROR, OutboxRepository, type ApprovalActionRow, type GroupDelivery, type Outbox, type OutboxAuditData, type OutboxKind, type OutboxStatus, type WorkerDelivery } from './outbox-repo.js';
+import { ProjectRepository, type ActionReceipt, type ActiveTrackedIssue, type CreateDecisionInput, type DashboardProjectMeta, type ProjectIssueRef, type ResolveDecisionInput } from './project-repo.js';
 
 export {
   ActorRepository,
@@ -25,17 +25,22 @@ export {
   type CreateCoordinatorInput,
   type CreateDecisionInput,
   type CreateWorkerInput,
+  type DashboardProjectMeta,
   type DiagnosticEntry,
   type DownloadedAttachmentRecord,
   type DurableOperation,
   type GroupDelivery,
   type Inbox,
   type InboxFilter,
+  type MailboxAuditData,
   type MailboxOrigin,
   type MailboxStatus,
+  type NextActorReminder,
   type Outbox,
+  type OutboxAuditData,
   type OutboxKind,
   type OutboxStatus,
+  type ProjectIssueRef,
   type ResolveDecisionInput,
   type RuntimeHeartbeat,
   type SavedMigrationRecord,

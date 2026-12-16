@@ -131,34 +131,80 @@ function hydrateReminder(raw: unknown): Reminder {
   return reminderSchema.parse({ ...base, status: 'scheduled' });
 }
 
+export interface MailboxAuditData {
+  uncertainBarrierCount: number;
+  failedCount: number;
+  releasedBarrierCount: number;
+  items: Array<{
+    id: string;
+    status: MailboxStatus;
+    provenanceKind: string;
+    error: string | null;
+    text: string;
+    createdAt: number;
+  }>;
+}
+
+export interface NextActorReminder {
+  dueAt: number;
+  text: string;
+}
+
 export class MailboxRepository {
   constructor(private readonly db: ControlPlaneDatabase, private readonly actors: ActorRepository) {}
 
   private loadAttachmentsForItems(ids: string[]): Map<string, Attachment[]> {
     const map = new Map<string, Attachment[]>();
     if (!ids.length) return map;
-    const placeholders = ids.map(() => '?').join(',');
-    const rows = this.db.prepare(
-      `SELECT mailbox_item_id, ordinal, attachment_key, name, kind, local_path, size_bytes, sha256, downloaded_at
-       FROM mailbox_attachments
-       WHERE mailbox_item_id IN (${placeholders})
-       ORDER BY mailbox_item_id, ordinal ASC`,
-    ).all(...ids);
-    for (const raw of rows) {
-      const row = attachmentRowSchema.parse(raw);
-      const list = map.get(row.mailbox_item_id) ?? [];
-      list.push(attachmentSchema.parse({ key: row.attachment_key, name: row.name, kind: row.kind }));
-      map.set(row.mailbox_item_id, list);
+    const chunkSize = 500;
+    for (let offset = 0; offset < ids.length; offset += chunkSize) {
+      const slice = ids.slice(offset, offset + chunkSize);
+      const placeholders = slice.map(() => '?').join(',');
+      const rows = this.db.prepare(
+        `SELECT mailbox_item_id, ordinal, attachment_key, name, kind
+         FROM mailbox_attachments
+         WHERE mailbox_item_id IN (${placeholders})
+         ORDER BY mailbox_item_id, ordinal ASC`,
+      ).all(...slice) as Array<{
+        mailbox_item_id: string;
+        ordinal: number;
+        attachment_key: string;
+        name: string;
+        kind: 'image' | 'file';
+      }>;
+      for (const row of rows) {
+        const list = map.get(row.mailbox_item_id) ?? [];
+        list.push({ key: row.attachment_key, name: row.name, kind: row.kind });
+        map.set(row.mailbox_item_id, list);
+      }
     }
     return map;
   }
 
   private hydrateRows(rawRows: unknown[]): Inbox[] {
-    const rows = rawRows.map(raw => mailboxRowSchema.parse(raw));
+    if (!rawRows.length) return [];
+    const rows = rawRows as Array<{
+      seq: number;
+      id: string;
+      actor_id: string;
+      provenance_kind: 'user' | 'agent_message' | 'agent' | 'github_issue' | 'github_comment' | 'reminder' | 'recovery';
+      sender_id: string;
+      source_chat_id: string | null;
+      chat_type: 'group' | 'p2p';
+      from_actor_id: string | null;
+      text: string;
+      reply_to_json: string | null;
+      provenance_json: string;
+      associated_request_id: string | null;
+      status: MailboxStatus;
+      error: string | null;
+      created_at: number;
+      updated_at: number;
+    }>;
     const attachmentsByItem = this.loadAttachmentsForItems(rows.map(row => row.id));
     return rows.map(row => {
-      const replyTo = row.reply_to_json !== null ? replyTargetSchema.parse(JSON.parse(row.reply_to_json)) : undefined;
-      const message = incomingSchema.parse({
+      const replyTo = row.reply_to_json !== null ? JSON.parse(row.reply_to_json) : undefined;
+      const message: IncomingMessage = {
         id: row.id,
         chatId: row.source_chat_id ?? '',
         senderId: row.sender_id,
@@ -167,8 +213,8 @@ export class MailboxRepository {
         createdAt: row.created_at,
         chatType: row.chat_type,
         ...(replyTo ? { replyTo } : {}),
-      });
-      const provenance = inputProvenanceSchema.parse(JSON.parse(row.provenance_json));
+      };
+      const provenance = JSON.parse(row.provenance_json) as InputProvenance;
       return {
         seq: row.seq,
         id: row.id,
@@ -260,6 +306,104 @@ export class MailboxRepository {
     if (!this.db.isAvailable()) return [];
     const rows = this.db.prepare('SELECT * FROM actor_mailbox WHERE from_actor_id = ? ORDER BY seq ASC').all(actorId);
     return this.hydrateRows(rows);
+  }
+
+  inputsWindow(actorId: string, options: { beforeSeq?: number | null; limit: number }): Inbox[] {
+    if (!this.db.isAvailable() || options.limit <= 0) return [];
+    const rows = options.beforeSeq !== undefined && options.beforeSeq !== null
+      ? this.db.prepare('SELECT * FROM actor_mailbox WHERE actor_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?').all(actorId, options.beforeSeq, options.limit)
+      : this.db.prepare('SELECT * FROM actor_mailbox WHERE actor_id = ? ORDER BY seq DESC LIMIT ?').all(actorId, options.limit);
+    return this.hydrateRows(rows);
+  }
+
+  sentByActorWindow(actorId: string, options: { beforeSeq?: number | null; limit: number }): Inbox[] {
+    if (!this.db.isAvailable() || options.limit <= 0) return [];
+    const rows = options.beforeSeq !== undefined && options.beforeSeq !== null
+      ? this.db.prepare('SELECT * FROM actor_mailbox WHERE from_actor_id = ? AND actor_id != ? AND seq < ? ORDER BY seq DESC LIMIT ?').all(actorId, actorId, options.beforeSeq, options.limit)
+      : this.db.prepare('SELECT * FROM actor_mailbox WHERE from_actor_id = ? AND actor_id != ? ORDER BY seq DESC LIMIT ?').all(actorId, actorId, options.limit);
+    return this.hydrateRows(rows);
+  }
+
+  coordinatorBusinessUserInputs(
+    coordinatorId: string,
+    businessId: string,
+    manualMessageId: string | null,
+    receivedGoalInputId: string | null,
+  ): Inbox[] {
+    if (!this.db.isAvailable()) return [];
+    const matchClauses: string[] = ['instr(text, ?) > 0'];
+    const params: (string | number)[] = [coordinatorId, businessId];
+    if (manualMessageId !== null) {
+      matchClauses.push('id = ?');
+      params.push(manualMessageId);
+    }
+    if (receivedGoalInputId !== null) {
+      matchClauses.push('id = ?');
+      params.push(receivedGoalInputId);
+    }
+    const rows = this.db.prepare(
+      `SELECT * FROM actor_mailbox WHERE actor_id = ? AND provenance_kind = 'user' AND (${matchClauses.join(' OR ')}) ORDER BY seq ASC`,
+    ).all(...params);
+    return this.hydrateRows(rows);
+  }
+
+  auditData(actorId: string, itemLimit = 100): MailboxAuditData {
+    if (!this.db.isAvailable()) {
+      return { uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] };
+    }
+    const counts = this.db.prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN status IN ('delivering', 'uncertain') THEN 1 ELSE 0 END), 0) AS uncertain_count,
+        COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed_count,
+        COALESCE(SUM(CASE WHEN status = 'dropped' THEN 1 ELSE 0 END), 0) AS dropped_count
+      FROM actor_mailbox
+      WHERE actor_id = ? AND status IN ('delivering', 'uncertain', 'failed', 'dropped')
+    `).get(actorId) as { uncertain_count: number; failed_count: number; dropped_count: number } | undefined;
+    const total = (counts?.uncertain_count ?? 0) + (counts?.failed_count ?? 0) + (counts?.dropped_count ?? 0);
+    if (total === 0) {
+      return { uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] };
+    }
+    const rows = this.db.prepare(`
+      SELECT id, status, provenance_kind, error, text, created_at
+      FROM actor_mailbox
+      WHERE actor_id = ? AND status IN ('delivering', 'uncertain', 'failed', 'dropped')
+      ORDER BY created_at DESC, id ASC
+      LIMIT ?
+    `).all(actorId, itemLimit) as Array<{
+      id: string;
+      status: MailboxStatus;
+      provenance_kind: string;
+      error: string | null;
+      text: string;
+      created_at: number;
+    }>;
+    return {
+      uncertainBarrierCount: counts?.uncertain_count ?? 0,
+      failedCount: counts?.failed_count ?? 0,
+      releasedBarrierCount: counts?.dropped_count ?? 0,
+      items: rows.map(row => ({
+        id: row.id,
+        status: row.status,
+        provenanceKind: row.provenance_kind,
+        error: row.error,
+        text: row.text,
+        createdAt: row.created_at,
+      })),
+    };
+  }
+
+  nextScheduledRemindersByActor(): Map<string, NextActorReminder> {
+    const map = new Map<string, NextActorReminder>();
+    if (!this.db.isAvailable()) return map;
+    const rows = this.db.prepare(
+      "SELECT actor_id, due_at, text FROM actor_reminders WHERE status = 'scheduled' ORDER BY due_at ASC, id ASC",
+    ).all() as Array<{ actor_id: string; due_at: number; text: string }>;
+    for (const row of rows) {
+      if (!map.has(row.actor_id)) {
+        map.set(row.actor_id, { dueAt: row.due_at, text: row.text });
+      }
+    }
+    return map;
   }
 
   uncertainBarrierCount(actorId: string): number {

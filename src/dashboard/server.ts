@@ -3,15 +3,42 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { hostname, networkInterfaces } from 'node:os';
+import { gzipSync } from 'node:zlib';
 import { z } from 'zod';
-import { ControlPlaneStore, type DiagnosticEntry } from '../storage/index.js';
+import { ControlPlaneStore, type DiagnosticEntry, type RuntimeHeartbeat } from '../storage/index.js';
 import { businessLifecycleChangeSchema, errorMessage, idSchema } from '../domain.js';
 import { WorkbenchCommandError, type WorkbenchCommands } from './commands.js';
 import { LiveExecution } from './live-execution.js';
-import { boundedDashboardText, dashboardEvent, ProjectDashboardReader } from './reader.js';
+import { boundedDashboardText, dashboardEvent, ProjectDashboardReader, toWorkbenchOverview } from './reader.js';
 import { dashboardHtml, dashboardCss, dashboardScript } from './page.js';
 
 const MAX_POST_BODY_BYTES = 262_144;
+const GZIP_MIN_BYTES = 2_048;
+
+function acceptsGzip(request: IncomingMessage): boolean {
+  const raw = request.headers['accept-encoding'];
+  const header = Array.isArray(raw) ? raw.join(',') : (raw ?? '');
+  return /\bgzip\b/i.test(header);
+}
+
+function firstHeaderValue(request: IncomingMessage, name: string): string | null {
+  const raw = request.headers[name];
+  if (raw === undefined) return null;
+  return Array.isArray(raw) ? (raw[0] ?? null) : raw;
+}
+
+function parseOptionalPositiveInt(raw: string | null): number | undefined {
+  if (raw === null || raw.trim() === '') return undefined;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
+  return Math.floor(parsed);
+}
+
+const STATIC_ASSETS = new Map([
+  ['/', { type: 'text/html; charset=utf-8', raw: Buffer.from(dashboardHtml, 'utf8'), gzip: gzipSync(Buffer.from(dashboardHtml, 'utf8')) }],
+  ['/app.css', { type: 'text/css; charset=utf-8', raw: Buffer.from(dashboardCss, 'utf8'), gzip: gzipSync(Buffer.from(dashboardCss, 'utf8')) }],
+  ['/app.js', { type: 'text/javascript; charset=utf-8', raw: Buffer.from(dashboardScript, 'utf8'), gzip: gzipSync(Buffer.from(dashboardScript, 'utf8')) }],
+]);
 
 class HttpBodyError extends Error {
   constructor(
@@ -120,36 +147,102 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
   const clients = new Set<ServerResponse>();
   let dashboardReader: ProjectDashboardReader | null = null;
   const readerFor = (db: ControlPlaneStore) => dashboardReader ??= new ProjectDashboardReader(db, execution);
-  let readModelCache: (ReturnType<ProjectDashboardReader['overview']> & { version: number; cursor: string; expiresAt: number; diagnostics: DiagnosticEntry[] }) | null = null;
+  interface SerializedSnapshotEntry {
+    builtAt: number;
+    raw: Buffer;
+    gzip: Buffer | null;
+  }
+  interface CachedReadModel extends ReturnType<ProjectDashboardReader['overview']> {
+    version: number;
+    cursor: string;
+    heartbeat: RuntimeHeartbeat | null;
+    diagnostics: DiagnosticEntry[];
+    projectsRaw?: Buffer;
+    projectsGzip?: Buffer;
+    snapshotRest?: string;
+    snapshotCache?: SerializedSnapshotEntry;
+    etagBase: string;
+  }
+  let fullReadModelCache: CachedReadModel | null = null;
+  let workbenchReadModelCache: CachedReadModel | null = null;
+  let writeGeneration = 0;
+  const invalidateReadCaches = () => {
+    writeGeneration++;
+    fullReadModelCache = null;
+    workbenchReadModelCache = null;
+  };
   const readStore = () => {
     if (!store && existsSync(join(options.dataDir, 'tasks.sqlite'))) store = new ControlPlaneStore(options.dataDir, { readOnly: true });
     return store;
   };
   readStore();
-  const json = (response: ServerResponse, status: number, value: unknown) => {
-    response.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
-    response.end(JSON.stringify(value));
+  const json = (response: ServerResponse, status: number, value: unknown, request?: IncomingMessage, extraHeaders?: Record<string, string>) => {
+    const raw = Buffer.from(JSON.stringify(value), 'utf8');
+    const useGzip = Boolean(request && raw.length >= GZIP_MIN_BYTES && acceptsGzip(request));
+    const body = useGzip ? gzipSync(raw) : raw;
+    const headers: Record<string, string> = {
+      'content-type': 'application/json; charset=utf-8',
+      ...(useGzip ? { 'content-encoding': 'gzip', vary: 'accept-encoding' } : {}),
+      ...(extraHeaders ?? {}),
+    };
+    response.writeHead(status, headers);
+    response.end(body);
   };
-  const readModel = () => {
-    const now = Date.now();
+  const sendBuffer = (response: ServerResponse, status: number, contentType: string, raw: Buffer, gzip: Buffer | null, request: IncomingMessage, extraHeaders?: Record<string, string>) => {
+    const useGzip = Boolean(gzip && raw.length >= GZIP_MIN_BYTES && acceptsGzip(request));
+    const headers: Record<string, string> = {
+      'content-type': contentType,
+      ...(useGzip ? { 'content-encoding': 'gzip', vary: 'accept-encoding' } : {}),
+      ...(extraHeaders ?? {}),
+    };
+    response.writeHead(status, headers);
+    response.end(useGzip ? gzip! : raw);
+  };
+  const buildCachedModel = (view: 'full' | 'workbench'): CachedReadModel => {
     const db = readStore();
     const version = db?.dataVersion() ?? 0;
-    if (readModelCache && readModelCache.version === version && readModelCache.cursor === execution.cursor && readModelCache.expiresAt > now) return readModelCache;
-    const overview = db ? readerFor(db).overview() : { tasks: [], projects: [], businessTasks: [], unassociatedWorkers: [], decisions: [] };
+    const existing = view === 'workbench' ? workbenchReadModelCache : fullReadModelCache;
+    if (existing && existing.version === version && existing.cursor === execution.cursor) return existing;
+    const empty = { tasks: [], projects: [], businessTasks: [], unassociatedWorkers: [], decisions: [] };
+    const overview = !db
+      ? empty
+      : view === 'workbench'
+        ? (fullReadModelCache && fullReadModelCache.version === version && fullReadModelCache.cursor === execution.cursor
+            ? toWorkbenchOverview(fullReadModelCache)
+            : readerFor(db).workbenchOverview())
+        : readerFor(db).overview();
     const diagnostics = db?.diagnostics() ?? [];
-    readModelCache = { version, cursor: execution.cursor, expiresAt: now + 250, ...overview, diagnostics };
-    return readModelCache;
-  };
-  const snapshot = () => {
-    const now = Date.now();
-    const db = readStore();
-    const model = readModel();
     const heartbeat = db?.heartbeat() ?? null;
-    return {
-      dataDir: options.dataDir, now, runtime: heartbeat, interactive: Boolean(options.commands),
-      tasks: model.tasks, projects: model.projects, businessTasks: model.businessTasks, unassociatedWorkers: model.unassociatedWorkers,
-      decisions: model.decisions, diagnostics: model.diagnostics,
+    const interactiveFlag = options.commands ? '1' : '0';
+    const hbKey = heartbeat ? `${heartbeat.pid}:${heartbeat.status}:${heartbeat.lastSeenAt}` : 'none';
+    const next: CachedReadModel = {
+      version,
+      cursor: execution.cursor,
+      heartbeat,
+      ...overview,
+      diagnostics,
+      etagBase: `${version}:${writeGeneration}:${execution.cursor}:${hbKey}:${interactiveFlag}`,
     };
+    if (view === 'workbench') workbenchReadModelCache = next;
+    else fullReadModelCache = next;
+    return next;
+  };
+  const readModel = (): CachedReadModel => buildCachedModel('full');
+  const snapshotRestFor = (model: CachedReadModel): string => {
+    if (model.snapshotRest === undefined) {
+      model.snapshotRest = JSON.stringify({
+        dataDir: options.dataDir,
+        runtime: model.heartbeat,
+        interactive: Boolean(options.commands),
+        tasks: model.tasks,
+        projects: model.projects,
+        businessTasks: model.businessTasks,
+        unassociatedWorkers: model.unassociatedWorkers,
+        decisions: model.decisions,
+        diagnostics: model.diagnostics,
+      }).slice(1);
+    }
+    return model.snapshotRest;
   };
   const server = createServer(async (request, response) => {
     response.setHeader('cache-control', 'no-store');
@@ -197,7 +290,7 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
             decision: body.decision,
             idempotencyKey,
           });
-          readModelCache = null;
+          invalidateReadCaches();
           json(response, 200, result); return;
         }
         const controlMatch = /^\/api\/tasks\/([^/]+)\/control$/.exec(url.pathname);
@@ -211,7 +304,7 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
             ...(body.reason !== undefined ? { reason: body.reason } : {}),
             idempotencyKey,
           });
-          readModelCache = null;
+          invalidateReadCaches();
           json(response, 200, result); return;
         }
         const lifecycleMatch = /^\/api\/business-tasks\/([^/]+)\/lifecycle$/.exec(url.pathname);
@@ -226,7 +319,7 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
             requestId,
             mirrorToFeishu: body.mirrorToFeishu,
           });
-          readModelCache = null;
+          invalidateReadCaches();
           json(response, 200, result); return;
         }
         const messageMatch = /^\/api\/projects\/([^/]+)\/messages$/.exec(url.pathname);
@@ -242,7 +335,7 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
             mirrorToFeishu: body.mirrorToFeishu,
             interruptCurrentTurn: body.interruptCurrentTurn,
           });
-          readModelCache = null;
+          invalidateReadCaches();
           json(response, 200, result); return;
         }
         const decisionMatch = /^\/api\/projects\/([^/]+)\/decisions\/([^/]+)\/respond$/.exec(url.pathname);
@@ -261,7 +354,7 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
             mirrorToFeishu: body.mirrorToFeishu,
             interruptCurrentTurn: body.interruptCurrentTurn,
           });
-          readModelCache = null;
+          invalidateReadCaches();
           json(response, 200, result); return;
         }
         json(response, 404, { error: '未找到' }); return;
@@ -272,41 +365,120 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
         json(response, 500, { error: errorMessage(error) }); return;
       }
     }
-    const assets = new Map([
-      ['/', { type: 'text/html; charset=utf-8', body: dashboardHtml }],
-      ['/app.css', { type: 'text/css; charset=utf-8', body: dashboardCss }],
-      ['/app.js', { type: 'text/javascript; charset=utf-8', body: dashboardScript }],
-    ]);
-    const asset = assets.get(url.pathname);
-    if (asset) { response.writeHead(200, { 'content-type': asset.type }); response.end(asset.body); return; }
+    const asset = STATIC_ASSETS.get(url.pathname);
+    if (asset) {
+      sendBuffer(response, 200, asset.type, asset.raw, asset.gzip, request);
+      return;
+    }
     try {
-      if (url.pathname === '/api/snapshot') { json(response, 200, snapshot()); return; }
+      if (url.pathname === '/api/snapshot') {
+        const viewParam = url.searchParams.get('view') ?? firstHeaderValue(request, 'x-dashboard-view');
+        const view = viewParam === 'workbench' ? 'workbench' : 'full';
+        const model = buildCachedModel(view);
+        const now = Date.now();
+        const etag = `"snap:${view}:${model.etagBase}"`;
+        const rawInm = request.headers['if-none-match'];
+        const inm = Array.isArray(rawInm) ? rawInm[0] : rawInm;
+        if (inm && inm.trim() === etag) {
+          response.writeHead(304, { etag, 'x-dashboard-now': String(now) });
+          response.end();
+          return;
+        }
+        const needGzip = acceptsGzip(request);
+        let entry = model.snapshotCache;
+        if (!entry || now - entry.builtAt >= 1_000) {
+          const rest = snapshotRestFor(model);
+          const raw = Buffer.from(`{"now":${now},${rest}`, 'utf8');
+          entry = {
+            builtAt: now,
+            raw,
+            gzip: needGzip && raw.length >= GZIP_MIN_BYTES ? gzipSync(raw) : null,
+          };
+          model.snapshotCache = entry;
+        } else if (needGzip && !entry.gzip && entry.raw.length >= GZIP_MIN_BYTES) {
+          entry.gzip = gzipSync(entry.raw);
+        }
+        sendBuffer(response, 200, 'application/json; charset=utf-8', entry.raw, entry.gzip, request, {
+          etag,
+          'x-dashboard-now': String(now),
+        });
+        return;
+      }
       if (url.pathname === '/api/projects') {
-        json(response, 200, readModel().projects); return;
+        const model = readModel();
+        if (!model.projectsRaw) {
+          model.projectsRaw = Buffer.from(JSON.stringify(model.projects), 'utf8');
+          if (model.projectsRaw.length >= GZIP_MIN_BYTES) model.projectsGzip = gzipSync(model.projectsRaw);
+        }
+        sendBuffer(response, 200, 'application/json; charset=utf-8', model.projectsRaw, model.projectsGzip ?? null, request);
+        return;
       }
       const projectMatch = /^\/api\/projects\/([^/]+)$/.exec(url.pathname);
       if (projectMatch?.[1]) {
-        const projectId = decodeURIComponent(projectMatch[1]);
+        const projectId = decodeRouteParam(projectMatch[1]);
         const project = readModel().projects.find(candidate => candidate.id === projectId) ?? null;
         if (!project) { json(response, 404, { error: '项目不存在' }); return; }
-        json(response, 200, project); return;
+        json(response, 200, project, request); return;
+      }
+      const businessHistoryMatch = /^\/api\/business-tasks\/([^/]+)\/history$/.exec(url.pathname);
+      if (businessHistoryMatch?.[1]) {
+        const businessTaskId = decodeRouteParam(businessHistoryMatch[1]);
+        const before = url.searchParams.get('before') ?? '';
+        if (!before) { json(response, 400, { error: '缺少历史游标 before' }); return; }
+        const limit = parseOptionalPositiveInt(url.searchParams.get('limit'));
+        const db = readStore();
+        if (!db) { json(response, 404, { error: '业务任务不存在' }); return; }
+        try {
+          const page = await readerFor(db).businessTaskHistoryPage(businessTaskId, { before, ...(limit !== undefined ? { limit } : {}) });
+          if (!page) { json(response, 404, { error: '业务任务不存在' }); return; }
+          json(response, 200, page, request); return;
+        } catch (error) {
+          if (error instanceof Error && error.message.includes('游标')) { json(response, 400, { error: error.message }); return; }
+          throw error;
+        }
       }
       const businessTaskMatch = /^\/api\/business-tasks\/([^/]+)$/.exec(url.pathname);
       if (businessTaskMatch?.[1]) {
-        const businessTaskId = decodeURIComponent(businessTaskMatch[1]);
+        const businessTaskId = decodeRouteParam(businessTaskMatch[1]);
+        const limit = parseOptionalPositiveInt(url.searchParams.get('limit') ?? firstHeaderValue(request, 'x-dashboard-limit'));
         const db = readStore();
         if (!db) { json(response, 404, { error: '业务任务不存在' }); return; }
-        const detail = await readerFor(db).businessTaskDetail(businessTaskId);
+        const detail = await readerFor(db).businessTaskDetail(
+          businessTaskId,
+          undefined,
+          limit !== undefined ? { limit } : undefined,
+        );
         if (!detail) { json(response, 404, { error: '业务任务不存在' }); return; }
-        json(response, 200, detail); return;
+        json(response, 200, detail, request); return;
+      }
+      const taskHistoryMatch = /^\/api\/tasks\/([^/]+)\/history$/.exec(url.pathname);
+      if (taskHistoryMatch?.[1]) {
+        const taskId = decodeRouteParam(taskHistoryMatch[1]);
+        const before = url.searchParams.get('before') ?? '';
+        if (!before) { json(response, 400, { error: '缺少历史游标 before' }); return; }
+        const limit = parseOptionalPositiveInt(url.searchParams.get('limit'));
+        const db = readStore();
+        if (!db || !db.actors.findTask(taskId)) { json(response, 404, { error: '任务不存在' }); return; }
+        try {
+          const page = await readerFor(db).taskHistoryPage(taskId, { before, ...(limit !== undefined ? { limit } : {}) });
+          if (!page) { json(response, 404, { error: '任务不存在' }); return; }
+          json(response, 200, page, request); return;
+        } catch (error) {
+          if (error instanceof Error && error.message.includes('游标')) { json(response, 400, { error: error.message }); return; }
+          throw error;
+        }
       }
       const taskMatch = /^\/api\/tasks\/([^/]+)$/.exec(url.pathname);
       if (taskMatch?.[1]) {
-        const taskId = decodeURIComponent(taskMatch[1]);
+        const taskId = decodeRouteParam(taskMatch[1]);
         const db = readStore();
-        const tasks = db?.actors.tasks() ?? [];
-        if (!db || !tasks.some(task => task.id === taskId)) { json(response, 404, { error: '任务不存在' }); return; }
-        const detail = await readerFor(db).taskDetail(taskId, tasks);
+        if (!db || !db.actors.findTask(taskId)) { json(response, 404, { error: '任务不存在' }); return; }
+        const limit = parseOptionalPositiveInt(url.searchParams.get('limit') ?? firstHeaderValue(request, 'x-dashboard-limit'));
+        const compactFlag = url.searchParams.get('compact') ?? firstHeaderValue(request, 'x-dashboard-compact');
+        const compact = compactFlag === '1' || compactFlag === 'true';
+        const detail = limit !== undefined || compact
+          ? await readerFor(db).taskDetailPage(taskId, { ...(limit !== undefined ? { limit } : {}), compact })
+          : await readerFor(db).taskDetail(taskId);
         if (!detail) { json(response, 404, { error: '任务不存在' }); return; }
         json(response, 200, {
           inputs: detail.inputs.map(input => ({ id: input.id, text: boundedDashboardText(input.message.text), createdAt: input.message.createdAt, origin: input.origin, status: input.status, error: input.error ? boundedDashboardText(input.error) : null, attachments: input.message.attachments.map(attachment => ({ name: attachment.name, kind: attachment.kind })) })),
@@ -316,7 +488,8 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
           deliveryAudit: detail.deliveryAudit,
           projectId: detail.projectId, task: detail.task,
           threadId: detail.threadId, cursor: detail.cursor, history: detail.history, timeline: detail.timeline, diagnostics: detail.diagnostics,
-        }); return;
+          ...(detail.pageInfo ? { pageInfo: detail.pageInfo } : {}),
+        }, request); return;
       }
       if (url.pathname !== '/api/events') { json(response, 404, { error: '未找到' }); return; }
       const taskId = url.searchParams.get('taskId');

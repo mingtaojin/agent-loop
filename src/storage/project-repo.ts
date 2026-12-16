@@ -210,6 +210,19 @@ export interface ActiveTrackedIssue {
   updatedAt: string;
 }
 
+export interface DashboardProjectMeta {
+  id: string;
+  name: string;
+  directory: string;
+  coordinatorTaskId: string;
+  members: ProjectState['members'];
+}
+
+export interface ProjectIssueRef {
+  url: string;
+  repository: string;
+}
+
 function hydrateIssue(row: z.infer<typeof issueRowSchema>): Source {
   return sourceSchema.parse({
     id: row.issue_id,
@@ -289,6 +302,90 @@ export class ProjectRepository {
   projectIds(): string[] {
     if (!this.db.isAvailable()) return [];
     return (this.db.prepare('SELECT id FROM projects ORDER BY name ASC, id ASC').all() as { id: string }[]).map(row => row.id);
+  }
+
+  dashboardProjects(): Map<string, DashboardProjectMeta> {
+    const map = new Map<string, DashboardProjectMeta>();
+    if (!this.db.isAvailable()) return map;
+    const projectRows = this.db.prepare('SELECT id, name, canonical_directory FROM projects ORDER BY name ASC, id ASC').all() as Array<{
+      id: string;
+      name: string;
+      canonical_directory: string;
+    }>;
+    if (!projectRows.length) return map;
+    const memberRows = this.db.prepare('SELECT id, project_id, role, issue_id FROM actors ORDER BY created_at ASC, rowid ASC').all() as Array<{
+      id: string;
+      project_id: string;
+      role: 'coordinator' | 'worker';
+      issue_id: string | null;
+    }>;
+    const membersByProject = new Map<string, ProjectState['members']>();
+    const coordinatorByProject = new Map<string, string>();
+    for (const row of memberRows) {
+      if (row.role === 'coordinator') coordinatorByProject.set(row.project_id, row.id);
+      const list = membersByProject.get(row.project_id) ?? [];
+      list.push({
+        taskId: row.id,
+        role: row.role,
+        ...(row.issue_id !== null ? { issueId: row.issue_id } : {}),
+      });
+      membersByProject.set(row.project_id, list);
+    }
+    for (const project of projectRows) {
+      const coordinatorTaskId = coordinatorByProject.get(project.id);
+      if (!coordinatorTaskId) continue;
+      map.set(project.id, {
+        id: project.id,
+        name: project.name,
+        directory: project.canonical_directory,
+        coordinatorTaskId,
+        members: membersByProject.get(project.id) ?? [],
+      });
+    }
+    return map;
+  }
+
+  dashboardProject(projectId: string): DashboardProjectMeta | null {
+    if (!this.db.isAvailable()) return null;
+    const project = this.db.prepare('SELECT id, name, canonical_directory FROM projects WHERE id = ?').get(projectId) as
+      | { id: string; name: string; canonical_directory: string }
+      | undefined;
+    if (!project) return null;
+    const coordinatorTaskId = this.actors.coordinatorIdForProject(project.id);
+    if (!coordinatorTaskId) return null;
+    return {
+      id: project.id,
+      name: project.name,
+      directory: project.canonical_directory,
+      coordinatorTaskId,
+      members: this.actors.projectMembers(project.id),
+    };
+  }
+
+  actorLinkedIssueRefs(): Map<string, ProjectIssueRef> {
+    const map = new Map<string, ProjectIssueRef>();
+    if (!this.db.isAvailable()) return map;
+    const rows = this.db.prepare(`
+      SELECT DISTINCT pi.project_id, pi.issue_id, pi.url, pi.repository
+      FROM actors a
+      JOIN project_issues pi
+        ON pi.project_id = a.project_id
+       AND pi.issue_id = a.issue_id
+      WHERE a.issue_id IS NOT NULL
+        AND pi.match_status = 'tracked'
+    `).all() as Array<{ project_id: string; issue_id: string; url: string; repository: string }>;
+    for (const row of rows) {
+      map.set(`${row.project_id}:${row.issue_id}`, { url: row.url, repository: row.repository });
+    }
+    return map;
+  }
+
+  issueRef(projectId: string, issueId: string): ProjectIssueRef | null {
+    if (!this.db.isAvailable()) return null;
+    const row = this.db.prepare(
+      "SELECT url, repository FROM project_issues WHERE project_id = ? AND issue_id = ? AND match_status = 'tracked' LIMIT 1",
+    ).get(projectId, issueId) as { url: string; repository: string } | undefined;
+    return row ? { url: row.url, repository: row.repository } : null;
   }
 
   routing(projectId: string): ProjectRouting | null {
@@ -708,46 +805,101 @@ export class ProjectRepository {
     `).run(projectId, callerActorId, requestId, toolName, actionName, fingerprint, serialized, now, now);
   }
 
-  private hydrateBusinessTask(row: z.infer<typeof businessTaskRowSchema>): BusinessTask {
-    const events = this.db.prepare(
+  private parseBusinessEventRow(raw: unknown): BusinessTask['history'][number] {
+    const ev = raw as {
+      business_task_id: string;
+      version: number;
+      event_kind: 'created' | 'assigned' | 'lifecycle';
+      worker_actor_id: string | null;
+      lifecycle_kind: 'active' | 'historical' | null;
+      lifecycle_outcome: 'delivered' | 'terminated' | null;
+      lifecycle_summary: string | null;
+      author_actor_id: string;
+      at: number;
+    };
+    if (ev.event_kind === 'created') {
+      return { kind: 'created', version: 1, at: ev.at, authorTaskId: ev.author_actor_id };
+    }
+    if (ev.event_kind === 'assigned') {
+      return { kind: 'assigned', version: ev.version, taskId: ev.worker_actor_id!, at: ev.at, authorTaskId: ev.author_actor_id };
+    }
+    const lifecycle = ev.lifecycle_kind === 'historical'
+      ? { kind: 'historical' as const, outcome: ev.lifecycle_outcome!, summary: ev.lifecycle_summary!, at: ev.at, authorTaskId: ev.author_actor_id }
+      : { kind: 'active' as const, summary: ev.lifecycle_summary!, at: ev.at, authorTaskId: ev.author_actor_id };
+    return { kind: 'lifecycle', version: ev.version, lifecycle, at: ev.at, authorTaskId: ev.author_actor_id };
+  }
+
+  private hydrateBusinessTask(
+    row: z.infer<typeof businessTaskRowSchema>,
+    prefetchedEvents?: BusinessTask['history'],
+  ): BusinessTask {
+    const events = prefetchedEvents ?? this.db.prepare(
       'SELECT * FROM business_task_events WHERE business_task_id = ? ORDER BY version ASC',
-    ).all(row.id).map(raw => {
-      const ev = businessEventRowSchema.parse(raw);
-      if (ev.event_kind === 'created') {
-        return businessChangeSchema.parse({ kind: 'created', version: 1, at: ev.at, authorTaskId: ev.author_actor_id });
-      }
-      if (ev.event_kind === 'assigned') {
-        return businessChangeSchema.parse({ kind: 'assigned', version: ev.version, taskId: ev.worker_actor_id!, at: ev.at, authorTaskId: ev.author_actor_id });
-      }
-      const lifecycle = ev.lifecycle_kind === 'historical'
-        ? { kind: 'historical' as const, outcome: ev.lifecycle_outcome!, summary: ev.lifecycle_summary!, at: ev.at, authorTaskId: ev.author_actor_id }
-        : { kind: 'active' as const, summary: ev.lifecycle_summary!, at: ev.at, authorTaskId: ev.author_actor_id };
-      return businessChangeSchema.parse({ kind: 'lifecycle', version: ev.version, lifecycle, at: ev.at, authorTaskId: ev.author_actor_id });
-    });
+    ).all(row.id).map(raw => this.parseBusinessEventRow(businessEventRowSchema.parse(raw)));
     const workerTaskIds = events.flatMap(ev => ev.kind === 'assigned' ? [ev.taskId] : []);
     const lifecycle = row.lifecycle_kind === 'historical'
       ? { kind: 'historical' as const, outcome: row.lifecycle_outcome!, summary: row.lifecycle_summary, at: row.lifecycle_at, authorTaskId: row.lifecycle_author_actor_id }
       : { kind: 'active' as const, summary: row.lifecycle_summary, at: row.lifecycle_at, authorTaskId: row.lifecycle_author_actor_id };
-    return businessTaskSchema.parse({
-      id: row.id,
+    return {
+      id: row.id as BusinessTask['id'],
       projectId: row.project_id,
       coordinatorTaskId: row.coordinator_actor_id,
       title: row.title,
-      source: businessSourceSchema.parse(JSON.parse(row.source_json)),
+      source: JSON.parse(row.source_json) as BusinessSource,
       workerTaskIds,
       lifecycle,
       version: row.version,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       history: events,
-    });
+    };
   }
 
   listBusinessTasks(projectId: string): BusinessTask[] {
     if (!this.db.isAvailable()) return [];
-    return this.db.prepare('SELECT * FROM business_tasks WHERE project_id = ? ORDER BY created_at ASC, rowid ASC')
-      .all(projectId)
-      .map(raw => this.hydrateBusinessTask(businessTaskRowSchema.parse(raw)));
+    const taskRows = this.db.prepare('SELECT * FROM business_tasks WHERE project_id = ? ORDER BY created_at ASC, rowid ASC')
+      .all(projectId) as z.infer<typeof businessTaskRowSchema>[];
+    if (!taskRows.length) return [];
+    const eventRows = this.db.prepare(`
+      SELECT e.*
+      FROM business_task_events e
+      JOIN business_tasks b ON b.id = e.business_task_id
+      WHERE b.project_id = ?
+      ORDER BY e.business_task_id ASC, e.version ASC
+    `).all(projectId) as Array<{ business_task_id: string }>;
+    const eventsByTask = new Map<string, BusinessTask['history']>();
+    for (const raw of eventRows) {
+      const parsed = this.parseBusinessEventRow(raw);
+      const list = eventsByTask.get(raw.business_task_id);
+      if (list) list.push(parsed);
+      else eventsByTask.set(raw.business_task_id, [parsed]);
+    }
+    return taskRows.map(row => this.hydrateBusinessTask(row, eventsByTask.get(row.id) ?? []));
+  }
+
+  listAllBusinessTasksByProject(): Map<string, BusinessTask[]> {
+    const grouped = new Map<string, BusinessTask[]>();
+    if (!this.db.isAvailable()) return grouped;
+    const taskRows = this.db.prepare('SELECT * FROM business_tasks ORDER BY created_at ASC, rowid ASC')
+      .all() as z.infer<typeof businessTaskRowSchema>[];
+    if (!taskRows.length) return grouped;
+    const eventRows = this.db.prepare(
+      'SELECT * FROM business_task_events ORDER BY business_task_id ASC, version ASC',
+    ).all() as Array<{ business_task_id: string }>;
+    const eventsByTask = new Map<string, BusinessTask['history']>();
+    for (const raw of eventRows) {
+      const parsed = this.parseBusinessEventRow(raw);
+      const list = eventsByTask.get(raw.business_task_id);
+      if (list) list.push(parsed);
+      else eventsByTask.set(raw.business_task_id, [parsed]);
+    }
+    for (const row of taskRows) {
+      const task = this.hydrateBusinessTask(row, eventsByTask.get(row.id) ?? []);
+      const list = grouped.get(task.projectId);
+      if (list) list.push(task);
+      else grouped.set(task.projectId, [task]);
+    }
+    return grouped;
   }
 
   getBusinessTask(projectId: string, businessTaskId: BusinessTask['id']): BusinessTask {

@@ -5,6 +5,15 @@ const $ = id => document.getElementById(id);
 
 const THEME_STORAGE_KEY = 'agent-loop-workbench-theme';
 const MAX_STREAM_EVENTS = 500;
+const MAX_HISTORY_EVENTS = 4000;
+const ACTOR_PAGE_LIMIT = 80;
+const BUSINESS_PAGE_LIMIT = 120;
+const DETAIL_CACHE_LIMIT = 10;
+const HISTORY_PREFETCH_PX = 360;
+const SNAPSHOT_POLL_MS = 2000;
+const CMDK_RENDER_LIMIT = 80;
+const ARCHIVED_INITIAL_LIMIT = 30;
+const ARCHIVED_PAGE_STEP = 60;
 const RETRY_BASE_MS = 1000;
 const RETRY_MAX_MS = 8000;
 
@@ -57,14 +66,24 @@ const DISPOSITION_LABELS = {
 };
 
 let snapshot = null;
+let snapshotEtag = '';
 let snapshotStale = false;
 let snapshotReceivedAt = 0;
 let polling = false;
+let snapshotIndex = {
+  tasks: [],
+  taskById: new Map(),
+  projectById: new Map(),
+  businessById: new Map(),
+  businessByWorkerId: new Map(),
+  unassociatedWorkers: [],
+};
 
 let theme = 'dark';
 let sidebarHidden = false;
 let projectFilter = '';
 let archivedOpen = false;
+let archivedRenderLimit = ARCHIVED_INITIAL_LIMIT;
 let expandAllTools = false;
 
 let activeView = null;
@@ -72,19 +91,29 @@ let hasInitializedView = false;
 let selectedScope = 'all';
 
 let activeRequestToken = 0;
+let detailAbortController = null;
+let historyAbortController = null;
 let stream = null;
 let streamState = 'idle';
 let activeCursor = '';
 let actorDetail = null;
 let actorEvents = [];
+let actorEventIndexById = new Map();
 let businessDetail = null;
 let businessTimeline = [];
+let businessTimelineIndexById = new Map();
 let detailLoading = false;
 let needsDetail = false;
 let detailRetryAt = 0;
 let detailRetryDelay = RETRY_BASE_MS;
 let noticeMessage = '';
 let noticeRight = '';
+
+let historyHasMore = false;
+let historyNextCursor = null;
+let historyLoading = false;
+let historyError = '';
+let loadedHistoryPages = 0;
 
 let followingBottom = true;
 let unreadCount = 0;
@@ -95,21 +124,39 @@ let inspectorOpen = false;
 let cmdkOpen = false;
 let cmdkQuery = '';
 let cmdkIndex = 0;
+let cachedCmdkCommands = null;
 
 let streamRevision = 0;
 let resolvedGatesRevision = 0;
-let sidebarRenderKey = null;
+let sidebarDataKey = null;
+let sidebarSelectedKey = null;
 let topbarRenderKey = null;
 let scopeRenderKey = null;
 let streamRenderKey = null;
 let activeSnapshotSig = null;
 let toastTimer = null;
 
+let liveFlushRafId = 0;
+let pendingLiveActorEvents = [];
+let pendingLiveBusinessEvents = [];
+let streamItemsHostEl = null;
+let historyBannerEl = null;
+const liveNarrativeNodes = new Map();
+const viewDetailCache = new Map();
+
 const openToolKeys = new Set();
 const closedToolKeys = new Set();
 const inFlightActions = new Set();
 const localResolvedGates = new Map();
 const decisionDrafts = new Map();
+
+function hasClass(el, name) {
+  if (!el) return false;
+  if (el.classList && typeof el.classList.contains === 'function') {
+    return el.classList.contains(name);
+  }
+  return (' ' + (el.className || '') + ' ').includes(' ' + name + ' ');
+}
 
 function setClass(el, name, enabled) {
   if (!el) return;
@@ -309,20 +356,49 @@ function toggleTheme() {
   setTheme(THEME_ORDER[nextIndex]);
 }
 
-function allTasks() {
-  if (!snapshot) return [];
-  const map = new Map();
-  for (const task of snapshot.tasks || []) map.set(task.id, task);
-  for (const project of snapshot.projects || []) {
-    for (const task of project.tasks || []) map.set(task.id, task);
+function rebuildSnapshotIndex() {
+  const taskById = new Map();
+  const projectByIdMap = new Map();
+  const businessByIdMap = new Map();
+  const businessByWorkerId = new Map();
+  if (snapshot) {
+    for (const task of snapshot.tasks || []) taskById.set(task.id, task);
+    for (const project of snapshot.projects || []) {
+      projectByIdMap.set(project.id, project);
+      for (const task of project.tasks || []) {
+        if (!taskById.has(task.id)) taskById.set(task.id, task);
+      }
+    }
+    for (const biz of snapshot.businessTasks || []) {
+      businessByIdMap.set(biz.id, biz);
+      for (const worker of biz.workers || []) {
+        if (!businessByWorkerId.has(worker.id)) businessByWorkerId.set(worker.id, biz);
+      }
+    }
   }
-  return [...map.values()];
+  const tasks = [...taskById.values()];
+  const unassociatedWorkers = snapshot
+    ? (Array.isArray(snapshot.unassociatedWorkers)
+      ? snapshot.unassociatedWorkers
+      : tasks.filter(task => task.role !== 'coordinator' && !businessByWorkerId.has(task.id)))
+    : [];
+  snapshotIndex = {
+    tasks,
+    taskById,
+    projectById: projectByIdMap,
+    businessById: businessByIdMap,
+    businessByWorkerId,
+    unassociatedWorkers,
+  };
+  cachedCmdkCommands = null;
+}
+
+function allTasks() {
+  return snapshotIndex.tasks;
 }
 
 function taskMap() {
-  const map = new Map();
-  for (const task of allTasks()) map.set(task.id, task);
-  return map;
+  return snapshotIndex.taskById;
 }
 
 function projectsList() {
@@ -331,7 +407,7 @@ function projectsList() {
 
 function projectById(id) {
   if (!id) return null;
-  return projectsList().find(project => project.id === id) || null;
+  return snapshotIndex.projectById.get(id) || null;
 }
 
 function projectName(id) {
@@ -344,18 +420,16 @@ function businessTasksList() {
 
 function businessById(id) {
   if (!id) return null;
-  return businessTasksList().find(item => item.id === id) || null;
+  return snapshotIndex.businessById.get(id) || null;
 }
 
 function businessForWorker(workerId) {
-  return businessTasksList().find(item => (item.workers || []).some(worker => worker.id === workerId)) || null;
+  if (!workerId) return null;
+  return snapshotIndex.businessByWorkerId.get(workerId) || null;
 }
 
 function unassociatedWorkersList() {
-  if (!snapshot) return [];
-  if (Array.isArray(snapshot.unassociatedWorkers)) return snapshot.unassociatedWorkers;
-  const assigned = new Set(businessTasksList().flatMap(biz => (biz.workers || []).map(w => w.id)));
-  return allTasks().filter(task => task.role !== 'coordinator' && !assigned.has(task.id));
+  return snapshotIndex.unassociatedWorkers;
 }
 
 function isInteractive() {
@@ -835,6 +909,28 @@ function standaloneWorkerMetaLeft(worker) {
   return issueMatch ? ('#' + issueMatch[1] + ' · ' + route) : route;
 }
 
+function activeSidebarKey() {
+  if (!activeView) return '';
+  if (activeView.kind === 'coordinator') return 'coord:' + activeView.projectId;
+  if (activeView.kind === 'business') return 'biz:' + activeView.businessTaskId;
+  return 'actor:' + activeView.taskId;
+}
+
+function syncSidebarSelectionInPlace(container) {
+  const nextSel = activeSidebarKey();
+  if (sidebarSelectedKey === nextSel) return;
+  sidebarSelectedKey = nextSel;
+  if (!container || typeof container.querySelectorAll !== 'function') return;
+  const rows = container.querySelectorAll('.nav-row');
+  for (const row of rows) {
+    let rowKey = '';
+    if (row.dataset?.selectCoordinator) rowKey = 'coord:' + row.dataset.selectCoordinator;
+    else if (row.dataset?.selectBusiness) rowKey = 'biz:' + row.dataset.selectBusiness;
+    else if (row.dataset?.selectActor) rowKey = 'actor:' + row.dataset.selectActor;
+    setClass(row, 'selected', rowKey === nextSel);
+  }
+}
+
 function renderSidebar(force) {
   syncProjectFilterOptions();
   const container = $('sidebar-list');
@@ -881,11 +977,11 @@ function renderSidebar(force) {
   activeUnassoc.sort((a, b) => (b.op.rank - a.op.rank) || ((b.worker.updatedAt || 0) - (a.worker.updatedAt || 0)));
   archivedUnassoc.sort((a, b) => (b.worker.updatedAt || 0) - (a.worker.updatedAt || 0));
 
-  const nextKey = JSON.stringify([
+  const nextDataKey = JSON.stringify([
     projectFilter,
     archivedOpen,
+    archivedOpen ? archivedRenderLimit : 0,
     snapshotStale,
-    activeView,
     projects.map(p => {
       const c = byId.get(p.coordinatorTaskId);
       const op = fallbackActorOperational(c);
@@ -900,8 +996,12 @@ function renderSidebar(force) {
     }),
   ]);
 
-  if (!force && nextKey === sidebarRenderKey) return;
-  sidebarRenderKey = nextKey;
+  if (!force && nextDataKey === sidebarDataKey) {
+    syncSidebarSelectionInPlace(container);
+    return;
+  }
+  sidebarDataKey = nextDataKey;
+  sidebarSelectedKey = activeSidebarKey();
 
   const frag = document.createDocumentFragment();
 
@@ -1018,6 +1118,7 @@ function renderSidebar(force) {
     );
     toggleBtn.addEventListener('click', () => {
       archivedOpen = !archivedOpen;
+      if (!archivedOpen) archivedRenderLimit = ARCHIVED_INITIAL_LIMIT;
       renderSidebar(true);
     });
     archGroup.append(toggleBtn);
@@ -1026,7 +1127,19 @@ function renderSidebar(force) {
         ...archivedBiz.map(({ biz, rollup }) => ({ kind: 'business', updatedAt: biz.updatedAt || 0, biz, rollup })),
         ...archivedUnassoc.map(({ worker, op }) => ({ kind: 'worker', updatedAt: worker.updatedAt || 0, worker, op })),
       ].sort((a, b) => b.updatedAt - a.updatedAt);
-      for (const entry of archivedEntries) {
+      const visibleArchived = archivedEntries.slice(0, archivedRenderLimit);
+      const hasSelectedBeyondLimit = archivedEntries.length > archivedRenderLimit && activeView && (
+        (activeView.kind === 'business' && !visibleArchived.some(e => e.kind === 'business' && e.biz.id === activeView.businessTaskId))
+        || (activeView.kind === 'task' && !visibleArchived.some(e => e.kind === 'worker' && e.worker.id === activeView.taskId))
+      );
+      if (hasSelectedBeyondLimit) {
+        const selectedEntry = archivedEntries.find(e =>
+          (activeView.kind === 'business' && e.kind === 'business' && e.biz.id === activeView.businessTaskId)
+          || (activeView.kind === 'task' && e.kind === 'worker' && e.worker.id === activeView.taskId),
+        );
+        if (selectedEntry) visibleArchived.push(selectedEntry);
+      }
+      for (const entry of visibleArchived) {
         if (entry.kind === 'business') {
           const { biz, rollup } = entry;
           const selected = activeView?.kind === 'business' && activeView.businessTaskId === biz.id;
@@ -1054,6 +1167,21 @@ function renderSidebar(force) {
             onClick: () => { void selectTask(worker.id); },
           }));
         }
+      }
+      const remainingArchived = archivedEntries.length - visibleArchived.length;
+      if (remainingArchived > 0) {
+        const moreBtn = node('button', 'sb-section-toggle');
+        moreBtn.type = 'button';
+        moreBtn.id = 'archived-load-more';
+        moreBtn.append(
+          node('span', '', '展开更多已归档'),
+          node('span', 'mono tnum', '+' + remainingArchived),
+        );
+        moreBtn.addEventListener('click', () => {
+          archivedRenderLimit += ARCHIVED_PAGE_STEP;
+          renderSidebar(true);
+        });
+        archGroup.append(moreBtn);
       }
     }
     frag.append(archGroup);
@@ -1306,6 +1434,15 @@ function buildPromptBlock(item) {
   const body = node('div', 'prompt-text', item.text);
   sec.append(head, body);
 
+  if (Array.isArray(item.attachments) && item.attachments.length > 0) {
+    const attWrap = node('div', 'prompt-attachments');
+    for (const att of item.attachments) {
+      const prefix = att.kind === 'image' ? '🖼 ' : '📎 ';
+      attWrap.append(node('span', 'prompt-att-chip', prefix + (att.name || att.kind || '附件')));
+    }
+    sec.append(attWrap);
+  }
+
   const disp = item.disposition || item.status;
   if (disp) {
     const label = DISPOSITION_LABELS[disp] || disp;
@@ -1359,6 +1496,17 @@ function buildPhaseLine(label, text, createdAt, severity) {
   return row;
 }
 
+function ensureToolGroupMounted(details) {
+  if (!details || details.__mounted) return;
+  details.__mounted = true;
+  const stack = details.__toolStack;
+  const items = details.__toolItems;
+  if (!stack || !Array.isArray(items)) return;
+  const frag = document.createDocumentFragment();
+  for (const item of items) frag.append(buildToolItem(item));
+  stack.replaceChildren(frag);
+}
+
 function buildToolGroup(items) {
   const first = items[0];
   const last = items[items.length - 1];
@@ -1402,9 +1550,19 @@ function buildToolGroup(items) {
   summary.append(left, node('span', 'tool-dur tnum', formatClock(last.createdAt)));
   details.append(summary);
 
+  const stack = node('div', 'tool-stack');
+  details.__toolStack = stack;
+  details.__toolItems = items;
+  details.__mounted = false;
+  details.__updateLabel = () => { labelEl.textContent = groupLabelText(details.open); };
+  details.append(stack);
+
+  if (isOpen) ensureToolGroupMounted(details);
+
   details.addEventListener('toggle', () => {
     labelEl.textContent = groupLabelText(details.open);
     if (details.open) {
+      ensureToolGroupMounted(details);
       openToolKeys.add(groupKey);
       closedToolKeys.delete(groupKey);
     } else {
@@ -1413,14 +1571,25 @@ function buildToolGroup(items) {
     }
   });
 
-  const stack = node('div', 'tool-stack');
-  for (const item of items) stack.append(buildToolItem(item));
-  details.append(stack);
   return details;
+}
+
+function buildNarrativeParagraph(item, isLiveTail) {
+  const para = node('div', 'narrative');
+  if (item.id) para.dataset.eventId = item.id;
+  appendFormattedText(para, item.text);
+  const isDelta = item.eventKind === 'agent_delta' || item.kind === 'agent_delta' || item.eventKind === 'agent_start' || item.kind === 'agent_start';
+  if (isDelta && isLiveTail) {
+    para.append(node('span', 'cursor-blink'));
+  }
+  if (item.id) liveNarrativeNodes.set(item.id, para);
+  return para;
 }
 
 function buildTurnBlock(group) {
   const sec = node('section', 'turn-block');
+  sec.dataset.actorId = group.actorId || '';
+  sec.dataset.turnId = group.turnId || '';
   const meta = node('div', 'turn-meta');
   const actorWrap = node('span', 'turn-actor');
   actorWrap.append(
@@ -1451,13 +1620,7 @@ function buildTurnBlock(group) {
       sec.append(buildPhaseLine(item.label, item.text, item.createdAt, sev));
       continue;
     }
-    const para = node('div', 'narrative');
-    appendFormattedText(para, item.text);
-    const isDelta = item.eventKind === 'agent_delta' || item.kind === 'agent_delta' || item.eventKind === 'agent_start' || item.kind === 'agent_start';
-    if (isDelta && group.isLive && i === group.items.length - 1) {
-      para.append(node('span', 'cursor-blink'));
-    }
-    sec.append(para);
+    sec.append(buildNarrativeParagraph(item, group.isLive && i === group.items.length - 1));
   }
   flushTools();
   return sec;
@@ -2110,6 +2273,8 @@ async function submitDecisionResponse(projectId, decision, outcome, selectedOpti
 }
 
 async function refreshActiveAfterWrite() {
+  invalidateViewCache(currentViewCacheKey());
+  snapshotEtag = '';
   await refresh();
   if (!activeView) return;
   if (activeView.kind === 'business') {
@@ -2139,13 +2304,59 @@ function filteredBusinessEntries() {
   });
 }
 
-function buildActorStreamItems(actor) {
+function rebuildActorEventIndex() {
+  actorEventIndexById = new Map();
+  for (let i = 0; i < actorEvents.length; i++) {
+    actorEventIndexById.set(actorEvents[i].id, i);
+  }
+}
+
+function rebuildBusinessTimelineIndex() {
+  businessTimelineIndexById = new Map();
+  for (let i = 0; i < businessTimeline.length; i++) {
+    businessTimelineIndexById.set(businessTimeline[i].id, i);
+  }
+}
+
+function mergeMessagesById(existing, incoming) {
+  const map = new Map();
+  for (const item of existing || []) if (item && item.id) map.set(item.id, item);
+  for (const item of incoming || []) if (item && item.id) map.set(item.id, item);
+  return [...map.values()].sort((a, b) => ((a.createdAt ?? Infinity) - (b.createdAt ?? Infinity)) || ((a.seq || 0) - (b.seq || 0)) || String(a.id).localeCompare(String(b.id)));
+}
+
+function mergeNormalizedEventsById(existing, incoming, maxKeep) {
+  const map = new Map();
+  for (const item of existing || []) if (item && item.id) map.set(item.id, item);
+  for (const item of incoming || []) if (item && item.id) map.set(item.id, item);
+  const sorted = [...map.values()].sort((a, b) => ((a.createdAt ?? Infinity) - (b.createdAt ?? Infinity)) || ((a.seq || 0) - (b.seq || 0)) || String(a.id).localeCompare(String(b.id)));
+  return maxKeep && sorted.length > maxKeep ? sorted.slice(-maxKeep) : sorted;
+}
+
+function refreshHistoryBanner() {
+  const banner = canUseDomNode(historyBannerEl) ? historyBannerEl : null;
+  if (!banner) return;
+  const frag = document.createDocumentFragment();
+  if (historyHasMore) {
+    const btn = node('button', 'history-load-btn', historyLoading ? '正在加载更早历史…' : historyError ? '加载失败，点击重试' : '↑ 加载更早历史记录');
+    btn.type = 'button';
+    btn.id = 'history-load-btn';
+    btn.disabled = historyLoading;
+    btn.addEventListener('click', () => { void loadOlderHistory(); });
+    frag.append(btn);
+  } else if (loadedHistoryPages > 0) {
+    frag.append(node('span', 'history-end-note', '已显示全部历史记录'));
+  }
+  banner.replaceChildren(frag);
+  banner.hidden = !historyHasMore && loadedHistoryPages === 0;
+}
+
+function buildActorStreamItemsFrom(actor, messagesSource, eventsSource, detailFallback) {
   const items = [];
-  const messages = actorDetail?.messages;
-  const hasMessages = Array.isArray(messages) && messages.length > 0;
+  const hasMessages = Array.isArray(messagesSource) && messagesSource.length > 0;
 
   if (hasMessages) {
-    for (const msg of messages) {
+    for (const msg of messagesSource) {
       if (msg.kind === 'user_input') {
         items.push({
           sortAt: msg.createdAt ?? Infinity,
@@ -2186,9 +2397,9 @@ function buildActorStreamItems(actor) {
         });
       }
     }
-  } else if (actorDetail) {
-    const inputs = actorDetail.inputs || [];
-    const hasInputInEvents = actorEvents.some(ev => ev.type === 'INPUT');
+  } else if (detailFallback) {
+    const inputs = detailFallback.inputs || [];
+    const hasInputInEvents = (eventsSource || []).some(ev => ev.type === 'INPUT');
     if (!hasInputInEvents) {
       inputs.forEach((inp, idx) => {
         items.push({
@@ -2201,12 +2412,13 @@ function buildActorStreamItems(actor) {
             text: inp.text || '',
             status: inp.status || '',
             error: inp.error || null,
+            attachments: inp.attachments || [],
           },
         });
       });
     }
-    const outputs = actorDetail.outputs || [];
-    if (outputs.length > 0 && actorEvents.length === 0) {
+    const outputs = detailFallback.outputs || [];
+    if (outputs.length > 0 && (eventsSource || []).length === 0) {
       outputs.forEach((out, idx) => {
         items.push({
           sortAt: Infinity,
@@ -2227,7 +2439,7 @@ function buildActorStreamItems(actor) {
     }
   }
 
-  for (const ev of actorEvents) {
+  for (const ev of eventsSource || []) {
     if (hasMessages && ev.type === 'INPUT') continue;
     items.push({
       sortAt: ev.createdAt ?? Infinity,
@@ -2239,6 +2451,123 @@ function buildActorStreamItems(actor) {
 
   items.sort((a, b) => (a.sortAt - b.sortAt) || (a.sortSeq - b.sortSeq));
   return items;
+}
+
+function buildActorStreamItems(actor) {
+  return buildActorStreamItemsFrom(actor, actorDetail?.messages, actorEvents, actorDetail);
+}
+
+function buildActorItemsFragment(merged, actor) {
+  const frag = document.createDocumentFragment();
+  let currentTurn = null;
+  const flushTurn = () => {
+    if (currentTurn) {
+      frag.append(buildTurnBlock(currentTurn));
+      currentTurn = null;
+    }
+  };
+  const actorModel = actor?.execution ? executionIdentityText(actor.execution) : '';
+  const actorLive = Boolean(actor && (actor.status === 'running' || actor.executionStatus === 'running'));
+  const defaultActorTitle = actorDisplayName(actor?.id || '', actor?.title);
+
+  for (const item of merged) {
+    if (item.renderKind === 'execution') {
+      const ev = item.data;
+      const sameTurn = currentTurn && (currentTurn.turnId || '') === (ev.turnId || '');
+      if (!sameTurn) {
+        flushTurn();
+        currentTurn = {
+          actorId: actor?.id || ev.taskId,
+          actorTitle: actor?.id ? defaultActorTitle : actorDisplayName(ev.taskId, ''),
+          model: actorModel,
+          turnId: ev.turnId || null,
+          createdAt: ev.createdAt,
+          isLive: actorLive,
+          items: [],
+        };
+      }
+      currentTurn.items.push(ev);
+      continue;
+    }
+    flushTurn();
+    if (item.renderKind === 'prompt') frag.append(buildPromptBlock(item.data));
+    else if (item.renderKind === 'collab') frag.append(buildCollabBlock(item.data));
+    else if (item.renderKind === 'group_report') frag.append(buildGroupReportBlock(item.data));
+    else if (item.renderKind === 'phase') frag.append(buildPhaseLine(item.data.label, item.data.text, item.data.createdAt, item.data.severity));
+  }
+  flushTurn();
+  return frag;
+}
+
+function buildBusinessEntriesFragment(entries, workers, coord, byId) {
+  const frag = document.createDocumentFragment();
+  let currentTurn = null;
+  const flushTurn = () => {
+    if (currentTurn) {
+      frag.append(buildTurnBlock(currentTurn));
+      currentTurn = null;
+    }
+  };
+
+  const actorModelMap = new Map();
+  if (coord?.execution) actorModelMap.set(coord.id, executionIdentityText(coord.execution));
+  for (const w of workers) {
+    const full = byId.get(w.id) || w;
+    if (full.execution) actorModelMap.set(full.id, executionIdentityText(full.execution));
+  }
+
+  for (const entry of entries) {
+    if (entry.kind === 'execution') {
+      const sameTurn = currentTurn
+        && currentTurn.actorId === entry.actorId
+        && (currentTurn.turnId || '') === (entry.turnId || '');
+      if (!sameTurn) {
+        flushTurn();
+        const card = byId.get(entry.actorId);
+        currentTurn = {
+          actorId: entry.actorId,
+          actorTitle: actorDisplayName(entry.actorId, entry.actorTitle, workers),
+          model: actorModelMap.get(entry.actorId) || '',
+          turnId: entry.turnId || null,
+          createdAt: entry.createdAt,
+          isLive: Boolean(card && (card.status === 'running' || card.executionStatus === 'running')),
+          items: [],
+        };
+      }
+      currentTurn.items.push(entry);
+      continue;
+    }
+    flushTurn();
+    if (entry.kind === 'lifecycle') {
+      let phaseText = entry.text;
+      if (entry.eventKind === 'assigned') {
+        const idMatch = /\(([^()]+)\)\s*$/.exec(String(entry.text || ''));
+        if (idMatch?.[1]) phaseText = actorDisplayName(idMatch[1], '', workers);
+      }
+      frag.append(buildPhaseLine(entry.label, phaseText, entry.createdAt, ''));
+    } else if (entry.kind === 'user_input') {
+      frag.append(buildPromptBlock({
+        channel: entry.meta?.channel || 'feishu',
+        createdAt: entry.createdAt,
+        text: entry.text,
+        status: entry.meta?.status,
+        disposition: entry.meta?.disposition,
+      }));
+    } else if (entry.kind === 'agent_message') {
+      frag.append(buildCollabBlock({
+        fromActorId: entry.meta?.fromActorId || entry.actorId,
+        fromActorTitle: entry.meta?.fromActorTitle || entry.actorTitle,
+        toActorId: entry.meta?.toActorId,
+        toActorTitle: entry.meta?.toActorTitle,
+        status: entry.meta?.status,
+        disposition: entry.meta?.disposition,
+        createdAt: entry.createdAt,
+        text: entry.text,
+      }));
+    }
+  }
+  flushTurn();
+  return frag;
 }
 
 function openDecisionsForBusiness(biz) {
@@ -2266,6 +2595,8 @@ function renderStream(force) {
     const emptyKey = JSON.stringify(['empty', Boolean(snapshot)]);
     if (!force && streamRenderKey === emptyKey) return;
     streamRenderKey = emptyKey;
+    streamItemsHostEl = null;
+    historyBannerEl = null;
     outputEl.replaceChildren(node('div', 'empty-stage', snapshot ? '从左侧选择一个项目协调者、业务任务或执行者，或按 ⌘K 快速跳转。' : '正在连接控制平面…'));
     return;
   }
@@ -2300,7 +2631,6 @@ function renderStream(force) {
       biz?.lifecycle?.kind,
       selectedScope,
       streamRevision,
-      expandAllTools,
       interactive,
       resolvedGatesRevision,
       [...inFlightActions],
@@ -2309,6 +2639,7 @@ function renderStream(force) {
     ]);
     if (!force && nextKey === streamRenderKey) return;
     streamRenderKey = nextKey;
+    liveNarrativeNodes.clear();
 
     const frag = document.createDocumentFragment();
     if (biz) {
@@ -2337,79 +2668,23 @@ function renderStream(force) {
       frag.append(srcBlock);
     }
 
-    let currentTurn = null;
-    const flushTurn = () => {
-      if (currentTurn) {
-        frag.append(buildTurnBlock(currentTurn));
-        currentTurn = null;
-      }
-    };
+    const banner = node('div', 'history-banner');
+    banner.id = 'history-banner';
+    frag.append(banner);
 
-    const actorModelMap = new Map();
-    if (coord?.execution) actorModelMap.set(coord.id, executionIdentityText(coord.execution));
-    for (const w of workers) {
-      const full = byId.get(w.id) || w;
-      if (full.execution) actorModelMap.set(full.id, executionIdentityText(full.execution));
-    }
+    const itemsHost = node('div', 'stream-items-host');
+    itemsHost.id = 'stream-items-host';
+    itemsHost.append(buildBusinessEntriesFragment(visible, workers, coord, byId));
+    frag.append(itemsHost);
 
-    for (const entry of visible) {
-      if (entry.kind === 'execution') {
-        const sameTurn = currentTurn
-          && currentTurn.actorId === entry.actorId
-          && (currentTurn.turnId || '') === (entry.turnId || '');
-        if (!sameTurn) {
-          flushTurn();
-          const card = byId.get(entry.actorId);
-          currentTurn = {
-            actorId: entry.actorId,
-            actorTitle: actorDisplayName(entry.actorId, entry.actorTitle, workers),
-            model: actorModelMap.get(entry.actorId) || '',
-            turnId: entry.turnId || null,
-            createdAt: entry.createdAt,
-            isLive: Boolean(card && (card.status === 'running' || card.executionStatus === 'running')),
-            items: [],
-          };
-        }
-        currentTurn.items.push(entry);
-        continue;
-      }
-      flushTurn();
-      if (entry.kind === 'lifecycle') {
-        let phaseText = entry.text;
-        if (entry.eventKind === 'assigned') {
-          const idMatch = /\(([^()]+)\)\s*$/.exec(String(entry.text || ''));
-          if (idMatch?.[1]) phaseText = actorDisplayName(idMatch[1], '', workers);
-        }
-        frag.append(buildPhaseLine(entry.label, phaseText, entry.createdAt, ''));
-      } else if (entry.kind === 'user_input') {
-        frag.append(buildPromptBlock({
-          channel: entry.meta?.channel || 'feishu',
-          createdAt: entry.createdAt,
-          text: entry.text,
-          status: entry.meta?.status,
-          disposition: entry.meta?.disposition,
-        }));
-      } else if (entry.kind === 'agent_message') {
-        frag.append(buildCollabBlock({
-          fromActorId: entry.meta?.fromActorId || entry.actorId,
-          fromActorTitle: entry.meta?.fromActorTitle || entry.actorTitle,
-          toActorId: entry.meta?.toActorId,
-          toActorTitle: entry.meta?.toActorTitle,
-          status: entry.meta?.status,
-          disposition: entry.meta?.disposition,
-          createdAt: entry.createdAt,
-          text: entry.text,
-        }));
-      }
-    }
-    flushTurn();
-
+    const gatesHost = node('div', 'stream-gates-host');
+    gatesHost.id = 'stream-gates-host';
     let renderedGateCount = 0;
     const seenGateKeys = new Set();
     for (const decision of bizOpenDecisions) {
       const key = 'decision:' + decision.id;
       seenGateKeys.add(key);
-      frag.append(buildDecisionGate(decision, biz.projectId));
+      gatesHost.append(buildDecisionGate(decision, biz.projectId));
       renderedGateCount++;
     }
     for (const actor of gateActors) {
@@ -2417,13 +2692,13 @@ function renderStream(force) {
       for (const req of pending) {
         const key = 'approval:' + actor.id + ':' + req.id;
         seenGateKeys.add(key);
-        frag.append(buildApprovalGate(actor, req));
+        gatesHost.append(buildApprovalGate(actor, req));
         renderedGateCount++;
       }
       const ctrl = buildControlGate(actor);
       if (ctrl) {
         if (ctrl.dataset.gateKey) seenGateKeys.add(ctrl.dataset.gateKey);
-        frag.append(ctrl);
+        gatesHost.append(ctrl);
         renderedGateCount++;
       }
     }
@@ -2431,7 +2706,7 @@ function renderStream(force) {
     const bizGate = buildBusinessLifecycleGate(biz);
     if (bizGate) {
       if (bizGate.dataset.gateKey) seenGateKeys.add(bizGate.dataset.gateKey);
-      frag.append(bizGate);
+      gatesHost.append(bizGate);
       renderedGateCount++;
     }
 
@@ -2442,16 +2717,20 @@ function renderStream(force) {
         || (key.startsWith('decision:') && receipt.businessTaskId === biz?.id)
         || gateActors.some(a => key.includes(':' + a.id + ':'))
       ) {
-        frag.append(buildResolvedReceiptCard(key, receipt));
+        gatesHost.append(buildResolvedReceiptCard(key, receipt));
         renderedGateCount++;
       }
     }
+    frag.append(gatesHost);
 
     if (visible.length === 0 && renderedGateCount === 0) {
-      frag.append(node('div', 'empty-stage', detailLoading ? '正在加载任务执行流…' : '当前筛选下暂无可见事件。'));
+      itemsHost.append(node('div', 'empty-stage', detailLoading ? '正在加载任务执行流…' : '当前筛选下暂无可见事件。'));
     }
 
     outputEl.replaceChildren(frag);
+    streamItemsHostEl = itemsHost;
+    historyBannerEl = banner;
+    refreshHistoryBanner();
     renderScopeBar(false);
     if (followingBottom) scrollStreamToBottom(false);
     return;
@@ -2464,7 +2743,6 @@ function renderStream(force) {
     activeView.kind,
     activeView.taskId,
     streamRevision,
-    expandAllTools,
     interactive,
     resolvedGatesRevision,
     [...inFlightActions],
@@ -2478,6 +2756,7 @@ function renderStream(force) {
   ]);
   if (!force && nextKey === streamRenderKey) return;
   streamRenderKey = nextKey;
+  liveNarrativeNodes.clear();
 
   const frag = document.createDocumentFragment();
 
@@ -2504,51 +2783,25 @@ function renderStream(force) {
     }
   }
 
+  const banner = node('div', 'history-banner');
+  banner.id = 'history-banner';
+  frag.append(banner);
+
+  const itemsHost = node('div', 'stream-items-host');
+  itemsHost.id = 'stream-items-host';
   const merged = buildActorStreamItems(actor);
-  let currentTurn = null;
-  const flushTurn = () => {
-    if (currentTurn) {
-      frag.append(buildTurnBlock(currentTurn));
-      currentTurn = null;
-    }
-  };
-  const actorModel = actor?.execution ? executionIdentityText(actor.execution) : '';
-  const actorLive = Boolean(actor && (actor.status === 'running' || actor.executionStatus === 'running'));
+  itemsHost.append(buildActorItemsFragment(merged, actor));
+  frag.append(itemsHost);
 
-  for (const item of merged) {
-    if (item.renderKind === 'execution') {
-      const ev = item.data;
-      const sameTurn = currentTurn && (currentTurn.turnId || '') === (ev.turnId || '');
-      if (!sameTurn) {
-        flushTurn();
-        currentTurn = {
-          actorId: actor?.id || ev.taskId,
-          actorTitle: actorDisplayName(actor?.id || ev.taskId, actor?.title),
-          model: actorModel,
-          turnId: ev.turnId || null,
-          createdAt: ev.createdAt,
-          isLive: actorLive,
-          items: [],
-        };
-      }
-      currentTurn.items.push(ev);
-      continue;
-    }
-    flushTurn();
-    if (item.renderKind === 'prompt') frag.append(buildPromptBlock(item.data));
-    else if (item.renderKind === 'collab') frag.append(buildCollabBlock(item.data));
-    else if (item.renderKind === 'group_report') frag.append(buildGroupReportBlock(item.data));
-    else if (item.renderKind === 'phase') frag.append(buildPhaseLine(item.data.label, item.data.text, item.data.createdAt, item.data.severity));
-  }
-  flushTurn();
-
+  const gatesHost = node('div', 'stream-gates-host');
+  gatesHost.id = 'stream-gates-host';
   const seenGateKeys = new Set();
   let gateCount = 0;
   if (activeView.kind === 'coordinator') {
     for (const decision of coordOpenDecisions) {
       const key = 'decision:' + decision.id;
       seenGateKeys.add(key);
-      frag.append(buildDecisionGate(decision, activeView.projectId));
+      gatesHost.append(buildDecisionGate(decision, activeView.projectId));
       gateCount++;
     }
   }
@@ -2556,13 +2809,13 @@ function renderStream(force) {
     for (const req of pending) {
       const key = 'approval:' + actor.id + ':' + req.id;
       seenGateKeys.add(key);
-      frag.append(buildApprovalGate(actor, req));
+      gatesHost.append(buildApprovalGate(actor, req));
       gateCount++;
     }
     const ctrl = buildControlGate(actor);
     if (ctrl) {
       if (ctrl.dataset.gateKey) seenGateKeys.add(ctrl.dataset.gateKey);
-      frag.append(ctrl);
+      gatesHost.append(ctrl);
       gateCount++;
     }
   }
@@ -2572,16 +2825,20 @@ function renderStream(force) {
       (actor && key.includes(':' + actor.id + ':'))
       || (activeView.kind === 'coordinator' && key.startsWith('decision:') && receipt.projectId === activeView.projectId)
     ) {
-      frag.append(buildResolvedReceiptCard(key, receipt));
+      gatesHost.append(buildResolvedReceiptCard(key, receipt));
       gateCount++;
     }
   }
+  frag.append(gatesHost);
 
   if (merged.length === 0 && gateCount === 0) {
-    frag.append(node('div', 'empty-stage', detailLoading ? '正在加载执行记录…' : '暂无可见输出记录。'));
+    itemsHost.append(node('div', 'empty-stage', detailLoading ? '正在加载执行记录…' : '暂无可见输出记录。'));
   }
 
   outputEl.replaceChildren(frag);
+  streamItemsHostEl = itemsHost;
+  historyBannerEl = banner;
+  refreshHistoryBanner();
   renderScopeBar(false);
   if (followingBottom) scrollStreamToBottom(false);
 }
@@ -2966,7 +3223,7 @@ function renderInspector() {
   body.replaceChildren(frag);
 }
 
-function getCommands() {
+function buildBaseCommands() {
   const byId = taskMap();
   const cmds = [];
   for (const project of projectsList()) {
@@ -3079,10 +3336,17 @@ function getCommands() {
       run: () => { if (inspectorOpen) closeInspector(); else openInspector(); },
     },
   );
+  for (const c of cmds) {
+    c._search = (c.title + ' ' + c.sub + ' ' + c.group + ' ' + (c.keywords || '')).toLowerCase();
+  }
+  return cmds;
+}
 
+function getCommands() {
+  const cmds = cachedCmdkCommands || (cachedCmdkCommands = buildBaseCommands());
   const q = cmdkQuery.trim().toLowerCase();
   if (!q) return cmds;
-  return cmds.filter(c => (c.title + ' ' + c.sub + ' ' + c.group + ' ' + (c.keywords || '')).toLowerCase().includes(q));
+  return cmds.filter(c => c._search.includes(q));
 }
 
 function renderCmdk() {
@@ -3094,14 +3358,15 @@ function renderCmdk() {
   if (!cmdkOpen || !listEl) return;
 
   const list = getCommands();
-  if (cmdkIndex >= list.length) cmdkIndex = 0;
+  const visible = list.length > CMDK_RENDER_LIMIT ? list.slice(0, CMDK_RENDER_LIMIT) : list;
+  if (cmdkIndex >= visible.length) cmdkIndex = 0;
 
   const frag = document.createDocumentFragment();
-  if (!list.length) {
+  if (!visible.length) {
     frag.append(node('div', 'cmdk-empty', '无匹配命令或任务'));
   } else {
     let lastGroup = '';
-    list.forEach((cmd, idx) => {
+    visible.forEach((cmd, idx) => {
       if (cmd.group !== lastGroup) {
         lastGroup = cmd.group;
         frag.append(node('div', 'cmdk-group', cmd.group));
@@ -3118,6 +3383,9 @@ function renderCmdk() {
       });
       frag.append(btn);
     });
+    if (list.length > visible.length) {
+      frag.append(node('div', 'cmdk-empty', '还有 ' + (list.length - visible.length) + ' 条结果，请输入关键词进一步筛选'));
+    }
   }
   listEl.replaceChildren(frag);
 }
@@ -3126,6 +3394,7 @@ function openCmdk() {
   cmdkOpen = true;
   cmdkQuery = '';
   cmdkIndex = 0;
+  cachedCmdkCommands = buildBaseCommands();
   const input = $('cmdk-input');
   if (input) input.value = '';
   renderCmdk();
@@ -3134,6 +3403,7 @@ function openCmdk() {
 
 function closeCmdk() {
   cmdkOpen = false;
+  cachedCmdkCommands = null;
   renderCmdk();
 }
 
@@ -3148,7 +3418,25 @@ function toggleExpandAllTools() {
   expandAllTools = !expandAllTools;
   openToolKeys.clear();
   closedToolKeys.clear();
+  cachedCmdkCommands = null;
   renderTopbar(true);
+  const outputEl = $('output');
+  if (outputEl && typeof outputEl.querySelectorAll === 'function') {
+    const groups = outputEl.querySelectorAll('.tool-group');
+    if (groups.length > 0) {
+      for (const group of groups) {
+        if (expandAllTools) ensureToolGroupMounted(group);
+        group.open = expandAllTools;
+        if (typeof group.__updateLabel === 'function') group.__updateLabel();
+        if (typeof group.querySelectorAll === 'function') {
+          for (const item of group.querySelectorAll('.tool-item')) {
+            item.open = expandAllTools;
+          }
+        }
+      }
+      return;
+    }
+  }
   renderStream(true);
 }
 
@@ -3192,6 +3480,104 @@ function closeActiveStream() {
   streamState = 'idle';
 }
 
+function abortDetailRequests() {
+  if (detailAbortController) {
+    try { detailAbortController.abort(); } catch {}
+    detailAbortController = null;
+  }
+  if (historyAbortController) {
+    try { historyAbortController.abort(); } catch {}
+    historyAbortController = null;
+  }
+  historyLoading = false;
+}
+
+function createAbortSignal(kind) {
+  if (typeof AbortController !== 'function') return undefined;
+  const ctrl = new AbortController();
+  if (kind === 'history') {
+    if (historyAbortController) {
+      try { historyAbortController.abort(); } catch {}
+    }
+    historyAbortController = ctrl;
+  } else {
+    if (detailAbortController) {
+      try { detailAbortController.abort(); } catch {}
+    }
+    detailAbortController = ctrl;
+  }
+  return ctrl.signal;
+}
+
+function isAbortError(error) {
+  return Boolean(error && (error.name === 'AbortError' || error.code === 20));
+}
+
+function currentViewCacheKey() {
+  if (!activeView) return null;
+  return activeView.kind === 'business'
+    ? ('biz:' + activeView.businessTaskId)
+    : ('actor:' + activeView.taskId);
+}
+
+function invalidateViewCache(key) {
+  if (key) viewDetailCache.delete(key);
+}
+
+function saveCurrentViewToCache() {
+  const key = currentViewCacheKey();
+  if (!key) return;
+  const scroller = $('stream-scroll');
+  if (activeView.kind === 'business') {
+    if (!businessDetail || businessDetail.businessTask?.id !== activeView.businessTaskId) return;
+    viewDetailCache.delete(key);
+    viewDetailCache.set(key, {
+      kind: 'business',
+      detail: businessDetail,
+      timeline: businessTimeline.slice(),
+      cursor: activeCursor,
+      historyHasMore,
+      historyNextCursor,
+      loadedHistoryPages,
+      scrollTop: scroller ? (scroller.scrollTop || 0) : 0,
+      followingBottom,
+      openToolKeys: new Set(openToolKeys),
+      closedToolKeys: new Set(closedToolKeys),
+    });
+  } else {
+    if (!actorDetail || actorDetail.task?.id !== activeView.taskId) return;
+    viewDetailCache.delete(key);
+    viewDetailCache.set(key, {
+      kind: 'actor',
+      threadId: actorDetail.threadId ?? null,
+      detail: actorDetail,
+      events: actorEvents.slice(),
+      cursor: activeCursor,
+      historyHasMore,
+      historyNextCursor,
+      loadedHistoryPages,
+      scrollTop: scroller ? (scroller.scrollTop || 0) : 0,
+      followingBottom,
+      openToolKeys: new Set(openToolKeys),
+      closedToolKeys: new Set(closedToolKeys),
+    });
+  }
+  while (viewDetailCache.size > DETAIL_CACHE_LIMIT) {
+    const oldest = viewDetailCache.keys().next().value;
+    if (oldest !== undefined) viewDetailCache.delete(oldest);
+    else break;
+  }
+}
+
+function cancelPendingLiveFlush() {
+  pendingLiveActorEvents = [];
+  pendingLiveBusinessEvents = [];
+  if (liveFlushRafId && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+    window.cancelAnimationFrame(liveFlushRafId);
+  }
+  liveFlushRafId = 0;
+}
+
 function scheduleDetailRetry() {
   needsDetail = true;
   detailRetryAt = Date.now() + detailRetryDelay;
@@ -3200,14 +3586,23 @@ function scheduleDetailRetry() {
 
 function resetViewStateForSwitch() {
   closeActiveStream();
+  abortDetailRequests();
+  cancelPendingLiveFlush();
   actorDetail = null;
   actorEvents = [];
+  actorEventIndexById = new Map();
   businessDetail = null;
   businessTimeline = [];
+  businessTimelineIndexById = new Map();
   activeCursor = '';
   detailLoading = false;
   needsDetail = false;
   detailRetryDelay = RETRY_BASE_MS;
+  historyHasMore = false;
+  historyNextCursor = null;
+  historyLoading = false;
+  historyError = '';
+  loadedHistoryPages = 0;
   noticeMessage = '';
   noticeRight = '';
   followingBottom = true;
@@ -3215,10 +3610,225 @@ function resetViewStateForSwitch() {
   openToolKeys.clear();
   closedToolKeys.clear();
   localResolvedGates.clear();
+  liveNarrativeNodes.clear();
+  streamItemsHostEl = null;
+  historyBannerEl = null;
   ++streamRevision;
   streamRenderKey = null;
   scopeRenderKey = null;
   topbarRenderKey = null;
+}
+
+function patchNarrativeNodeInPlace(paraEl, ev, isLive) {
+  appendFormattedText(paraEl, ev.text);
+  const isDelta = ev.eventKind === 'agent_delta' || ev.kind === 'agent_delta' || ev.eventKind === 'agent_start' || ev.kind === 'agent_start';
+  if (isDelta && isLive) {
+    paraEl.append(node('span', 'cursor-blink'));
+  }
+}
+
+function canUseDomNode(el) {
+  if (!el) return false;
+  if ('isConnected' in el) return Boolean(el.isConnected);
+  return true;
+}
+
+function lastChildElement(container) {
+  if (!container) return null;
+  if (container.lastElementChild) return container.lastElementChild;
+  const kids = container.childNodes;
+  return kids && kids.length > 0 ? kids[kids.length - 1] : null;
+}
+
+function tryPatchActorEventInPlace(ev) {
+  const actor = currentActorCard();
+  const actorLive = Boolean(actor && (actor.status === 'running' || actor.executionStatus === 'running'));
+  const existingNode = liveNarrativeNodes.get(ev.id);
+  if (existingNode && canUseDomNode(existingNode) && (ev.type === 'NARRATIVE' || ev.type === 'OUTPUT')) {
+    patchNarrativeNodeInPlace(existingNode, ev, actorLive);
+    return true;
+  }
+
+  const itemsHost = canUseDomNode(streamItemsHostEl) ? streamItemsHostEl : null;
+  if (!itemsHost) return false;
+
+  const firstChild = itemsHost.childNodes && itemsHost.childNodes[0];
+  if (firstChild && hasClass(firstChild, 'empty-stage')) {
+    itemsHost.replaceChildren();
+  }
+
+  const lastEl = lastChildElement(itemsHost);
+  const actorId = actor?.id || ev.taskId || '';
+  const turnKey = ev.turnId || '';
+  const sameTurnBlock = lastEl
+    && hasClass(lastEl, 'turn-block')
+    && (lastEl.dataset?.actorId || '') === actorId
+    && (lastEl.dataset?.turnId || '') === turnKey;
+
+  if (ev.type === 'TOOL_CALL') {
+    if (!sameTurnBlock) {
+      itemsHost.append(buildTurnBlock({
+        actorId,
+        actorTitle: actorDisplayName(actorId, actor?.title),
+        model: actor?.execution ? executionIdentityText(actor.execution) : '',
+        turnId: ev.turnId || null,
+        createdAt: ev.createdAt,
+        isLive: actorLive,
+        items: [ev],
+      }));
+      return true;
+    }
+    return false;
+  }
+
+  if (sameTurnBlock) {
+    if (ev.type === 'PHASE' || ev.type === 'RETRY' || ev.type === 'WAITING' || ev.type === 'BLOCKER') {
+      const sev = ev.type === 'BLOCKER' ? 'err' : (ev.type === 'RETRY' || ev.type === 'WAITING') ? 'warn' : '';
+      lastEl.append(buildPhaseLine(ev.label, ev.text, ev.createdAt, sev));
+    } else {
+      lastEl.append(buildNarrativeParagraph(ev, actorLive));
+    }
+    return true;
+  }
+
+  itemsHost.append(buildTurnBlock({
+    actorId,
+    actorTitle: actorDisplayName(actorId, actor?.title),
+    model: actor?.execution ? executionIdentityText(actor.execution) : '',
+    turnId: ev.turnId || null,
+    createdAt: ev.createdAt,
+    isLive: actorLive,
+    items: [ev],
+  }));
+  return true;
+}
+
+function tryPatchBusinessEntryInPlace(entry) {
+  const biz = currentBusinessCard();
+  if (!biz) return false;
+  const coordId = businessDetail?.coordinator?.id || biz.owner?.taskId || null;
+  const visibleInScope = selectedScope === 'all'
+    || (selectedScope === 'coordinator' && (entry.actorRole === 'coordinator' || entry.actorId === coordId))
+    || selectedScope === entry.actorId;
+  if (!visibleInScope) return true;
+
+  const byId = taskMap();
+  const card = byId.get(entry.actorId);
+  const isLive = Boolean(card && (card.status === 'running' || card.executionStatus === 'running'));
+  const existingNode = liveNarrativeNodes.get(entry.id);
+  if (existingNode && canUseDomNode(existingNode) && (entry.type === 'NARRATIVE' || entry.type === 'OUTPUT')) {
+    patchNarrativeNodeInPlace(existingNode, entry, isLive);
+    return true;
+  }
+
+  const itemsHost = canUseDomNode(streamItemsHostEl) ? streamItemsHostEl : null;
+  if (!itemsHost) return false;
+  const firstChild = itemsHost.childNodes && itemsHost.childNodes[0];
+  if (firstChild && hasClass(firstChild, 'empty-stage')) {
+    itemsHost.replaceChildren();
+  }
+
+  const lastEl = lastChildElement(itemsHost);
+  const sameTurnBlock = lastEl
+    && hasClass(lastEl, 'turn-block')
+    && (lastEl.dataset?.actorId || '') === (entry.actorId || '')
+    && (lastEl.dataset?.turnId || '') === (entry.turnId || '');
+
+  const workers = businessDetail?.workers || biz.workers || [];
+  if (entry.type === 'TOOL_CALL') {
+    if (!sameTurnBlock) {
+      itemsHost.append(buildTurnBlock({
+        actorId: entry.actorId,
+        actorTitle: actorDisplayName(entry.actorId, entry.actorTitle, workers),
+        model: card?.execution ? executionIdentityText(card.execution) : '',
+        turnId: entry.turnId || null,
+        createdAt: entry.createdAt,
+        isLive,
+        items: [entry],
+      }));
+      return true;
+    }
+    return false;
+  }
+
+  if (sameTurnBlock) {
+    if (entry.type === 'PHASE' || entry.type === 'RETRY' || entry.type === 'WAITING' || entry.type === 'BLOCKER') {
+      const sev = entry.type === 'BLOCKER' ? 'err' : (entry.type === 'RETRY' || entry.type === 'WAITING') ? 'warn' : '';
+      lastEl.append(buildPhaseLine(entry.label, entry.text, entry.createdAt, sev));
+    } else {
+      lastEl.append(buildNarrativeParagraph(entry, isLive));
+    }
+    return true;
+  }
+
+  itemsHost.append(buildTurnBlock({
+    actorId: entry.actorId,
+    actorTitle: actorDisplayName(entry.actorId, entry.actorTitle, workers),
+    model: card?.execution ? executionIdentityText(card.execution) : '',
+    turnId: entry.turnId || null,
+    createdAt: entry.createdAt,
+    isLive,
+    items: [entry],
+  }));
+  return true;
+}
+
+function flushLiveUpdates() {
+  liveFlushRafId = 0;
+  if (pendingLiveActorEvents.length > 0) {
+    const batch = pendingLiveActorEvents;
+    pendingLiveActorEvents = [];
+    const dedup = new Map();
+    for (const ev of batch) dedup.set(ev.id, ev);
+    let needFullRender = false;
+    for (const ev of dedup.values()) {
+      if (!tryPatchActorEventInPlace(ev)) {
+        needFullRender = true;
+        break;
+      }
+    }
+    if (needFullRender) {
+      ++streamRevision;
+      renderStream(true);
+    } else {
+      const countEl = $('event-count');
+      if (countEl) countEl.textContent = actorEvents.length + ' 条事件';
+      if (followingBottom) scrollStreamToBottom(false);
+    }
+    updateFollowUI();
+  }
+  if (pendingLiveBusinessEvents.length > 0) {
+    const batch = pendingLiveBusinessEvents;
+    pendingLiveBusinessEvents = [];
+    const dedup = new Map();
+    for (const entry of batch) dedup.set(entry.id, entry);
+    let needFullRender = false;
+    for (const entry of dedup.values()) {
+      if (!tryPatchBusinessEntryInPlace(entry)) {
+        needFullRender = true;
+        break;
+      }
+    }
+    if (needFullRender) {
+      ++streamRevision;
+      renderStream(true);
+    } else {
+      const countEl = $('event-count');
+      if (countEl) countEl.textContent = filteredBusinessEntries().length + ' 条事件';
+      if (followingBottom) scrollStreamToBottom(false);
+    }
+    updateFollowUI();
+  }
+}
+
+function scheduleLiveFlush() {
+  if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+    if (!liveFlushRafId) {
+      liveFlushRafId = window.requestAnimationFrame(flushLiveUpdates);
+    }
+    return;
+  }
+  flushLiveUpdates();
 }
 
 function mergeActorLiveEvent(rawEvent) {
@@ -3228,19 +3838,21 @@ function mergeActorLiveEvent(rawEvent) {
   if ((rawEvent.threadId || null) !== (actorDetail?.threadId || null)) return;
 
   const next = normalizeActorEvent({ ...rawEvent, id: 'event:' + rawEvent.key });
-  const idx = actorEvents.findIndex(item => item.id === next.id);
-  if (idx < 0) {
+  const existingIdx = actorEventIndexById.get(next.id);
+  if (existingIdx === undefined) {
+    actorEventIndexById.set(next.id, actorEvents.length);
     actorEvents.push(next);
     if (!followingBottom) unreadCount++;
   } else {
-    actorEvents[idx] = next;
+    actorEvents[existingIdx] = next;
   }
-  if (actorEvents.length > MAX_STREAM_EVENTS) {
-    actorEvents = actorEvents.slice(-MAX_STREAM_EVENTS);
+  const maxEvents = loadedHistoryPages > 0 ? MAX_HISTORY_EVENTS : MAX_STREAM_EVENTS;
+  if (actorEvents.length > maxEvents) {
+    actorEvents = actorEvents.slice(-maxEvents);
+    rebuildActorEventIndex();
   }
-  ++streamRevision;
-  renderStream(true);
-  updateFollowUI();
+  pendingLiveActorEvents.push(next);
+  scheduleLiveFlush();
 }
 
 function mergeBusinessLiveEvent(rawEvent) {
@@ -3272,28 +3884,192 @@ function mergeBusinessLiveEvent(rawEvent) {
     meta: { threadId: rawEvent.threadId ?? null },
   };
 
-  const idx = businessTimeline.findIndex(item => item.id === entryId);
-  if (idx < 0) {
+  const existingIdx = businessTimelineIndexById.get(entryId);
+  if (existingIdx === undefined) {
+    businessTimelineIndexById.set(entryId, businessTimeline.length);
     businessTimeline.push(nextEntry);
     const matchesScope = selectedScope === 'all'
       || (selectedScope === 'coordinator' && isCoord)
       || selectedScope === rawEvent.taskId;
     if (!followingBottom && matchesScope) unreadCount++;
   } else {
-    businessTimeline[idx] = nextEntry;
+    businessTimeline[existingIdx] = nextEntry;
   }
-  if (businessTimeline.length > MAX_STREAM_EVENTS) {
-    businessTimeline = businessTimeline.slice(-MAX_STREAM_EVENTS);
+  const maxEvents = loadedHistoryPages > 0 ? MAX_HISTORY_EVENTS : MAX_STREAM_EVENTS;
+  if (businessTimeline.length > maxEvents) {
+    businessTimeline = businessTimeline.slice(-maxEvents);
+    rebuildBusinessTimelineIndex();
   }
-  ++streamRevision;
-  renderStream(true);
-  updateFollowUI();
+  pendingLiveBusinessEvents.push(nextEntry);
+  scheduleLiveFlush();
 }
 
-async function fetchActorDetail(taskId, token, backgroundOnly) {
-  const response = await fetch('/api/tasks/' + encodeURIComponent(taskId));
+async function loadOlderHistory() {
+  if (!activeView || historyLoading || !historyHasMore || !historyNextCursor) return;
+  const token = activeRequestToken;
+  const viewSnap = { ...activeView };
+  const cursorToLoad = historyNextCursor;
+  historyLoading = true;
+  historyError = '';
+  refreshHistoryBanner();
+
+  const signal = createAbortSignal('history');
+  try {
+    if (viewSnap.kind === 'business') {
+      const url = '/api/business-tasks/' + encodeURIComponent(viewSnap.businessTaskId)
+        + '/history?before=' + encodeURIComponent(cursorToLoad)
+        + '&limit=' + BUSINESS_PAGE_LIMIT;
+      const response = await fetch(url, signal ? { signal } : undefined);
+      if (token !== activeRequestToken || activeView?.kind !== 'business' || activeView.businessTaskId !== viewSnap.businessTaskId) return;
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      const page = await response.json();
+      if (token !== activeRequestToken || activeView?.kind !== 'business' || activeView.businessTaskId !== viewSnap.businessTaskId) return;
+
+      const existingIds = new Set(businessTimeline.map(item => item.id));
+      const olderEntries = (Array.isArray(page.timeline) ? page.timeline : []).filter(item => item && !existingIds.has(item.id));
+      historyHasMore = Boolean(page.pageInfo?.hasMore);
+      historyNextCursor = page.pageInfo?.nextCursor || null;
+      loadedHistoryPages++;
+
+      if (olderEntries.length > 0) {
+        businessTimeline = [...olderEntries, ...businessTimeline];
+        rebuildBusinessTimelineIndex();
+        const scroller = $('stream-scroll');
+        const itemsHost = canUseDomNode(streamItemsHostEl) ? streamItemsHostEl : null;
+        if (itemsHost && typeof itemsHost.prepend === 'function') {
+          const prevH = scroller ? (scroller.scrollHeight || 0) : 0;
+          const prevTop = scroller ? (scroller.scrollTop || 0) : 0;
+          const anchorEl = itemsHost.firstElementChild || null;
+          const anchorTopBefore = anchorEl && typeof anchorEl.getBoundingClientRect === 'function'
+            ? anchorEl.getBoundingClientRect().top
+            : null;
+          const byId = taskMap();
+          const biz = currentBusinessCard();
+          const workers = businessDetail?.workers || (biz?.workers || []).map(w => byId.get(w.id) || w);
+          const coord = businessDetail?.coordinator || (biz?.owner?.taskId ? byId.get(biz.owner.taskId) : null);
+          const coordId = coord?.id || biz?.owner?.taskId || null;
+          const filteredOlder = olderEntries.filter(entry => {
+            if (entry.kind === 'gate') return false;
+            if (selectedScope === 'all') return true;
+            if (selectedScope === 'coordinator') {
+              return entry.actorRole === 'coordinator'
+                || entry.actorId === coordId
+                || entry.kind === 'lifecycle'
+                || entry.kind === 'user_input'
+                || (entry.kind === 'agent_message' && (entry.meta?.fromActorId === coordId || entry.meta?.toActorId === coordId));
+            }
+            return entry.actorId === selectedScope || entry.meta?.fromActorId === selectedScope || entry.meta?.toActorId === selectedScope;
+          });
+          if (filteredOlder.length > 0) {
+            itemsHost.prepend(buildBusinessEntriesFragment(filteredOlder, workers, coord, byId));
+            if (scroller) {
+              programmaticScroll = true;
+              const delta = anchorEl && anchorTopBefore !== null
+                ? (anchorEl.getBoundingClientRect().top - anchorTopBefore)
+                : ((scroller.scrollHeight || 0) - prevH);
+              if (delta > 0) scroller.scrollTop = prevTop + delta;
+              programmaticScroll = false;
+            }
+          }
+          const countEl = $('event-count');
+          if (countEl) countEl.textContent = filteredBusinessEntries().length + ' 条事件';
+        } else {
+          ++streamRevision;
+          renderStream(true);
+        }
+      }
+      saveCurrentViewToCache();
+      return;
+    }
+
+    const taskId = viewSnap.taskId;
+    const url = '/api/tasks/' + encodeURIComponent(taskId)
+      + '/history?before=' + encodeURIComponent(cursorToLoad)
+      + '&limit=' + ACTOR_PAGE_LIMIT;
+    const response = await fetch(url, signal ? { signal } : undefined);
+    if (token !== activeRequestToken || activeActorId() !== taskId) return;
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const page = await response.json();
+    if (token !== activeRequestToken || activeActorId() !== taskId) return;
+
+    const existingMsgIds = new Set((actorDetail?.messages || []).map(m => m.id));
+    const olderMsgs = (Array.isArray(page.messages) ? page.messages : []).filter(m => m && !existingMsgIds.has(m.id));
+    const olderEvs = (Array.isArray(page.timeline) ? page.timeline : [])
+      .map(normalizeActorEvent)
+      .filter(ev => !actorEventIndexById.has(ev.id));
+
+    historyHasMore = Boolean(page.pageInfo?.hasMore);
+    historyNextCursor = page.pageInfo?.nextCursor || null;
+    loadedHistoryPages++;
+
+    if (olderMsgs.length > 0 || olderEvs.length > 0) {
+      if (actorDetail) {
+        actorDetail = {
+          ...actorDetail,
+          messages: mergeMessagesById(olderMsgs, actorDetail.messages || []),
+        };
+      }
+      if (olderEvs.length > 0) {
+        actorEvents = mergeNormalizedEventsById(olderEvs, actorEvents, MAX_HISTORY_EVENTS);
+        rebuildActorEventIndex();
+      }
+
+      const scroller = $('stream-scroll');
+      const itemsHost = canUseDomNode(streamItemsHostEl) ? streamItemsHostEl : null;
+      if (itemsHost && typeof itemsHost.prepend === 'function') {
+        const prevH = scroller ? (scroller.scrollHeight || 0) : 0;
+        const prevTop = scroller ? (scroller.scrollTop || 0) : 0;
+        const anchorEl = itemsHost.firstElementChild || null;
+        const anchorTopBefore = anchorEl && typeof anchorEl.getBoundingClientRect === 'function'
+          ? anchorEl.getBoundingClientRect().top
+          : null;
+        const actor = currentActorCard();
+        const olderStreamItems = buildActorStreamItemsFrom(actor, olderMsgs, olderEvs, null);
+        if (olderStreamItems.length > 0) {
+          itemsHost.prepend(buildActorItemsFragment(olderStreamItems, actor));
+          if (scroller) {
+            programmaticScroll = true;
+            const delta = anchorEl && anchorTopBefore !== null
+              ? (anchorEl.getBoundingClientRect().top - anchorTopBefore)
+              : ((scroller.scrollHeight || 0) - prevH);
+            if (delta > 0) scroller.scrollTop = prevTop + delta;
+            programmaticScroll = false;
+          }
+        }
+        const countEl = $('event-count');
+        if (countEl) countEl.textContent = actorEvents.length + ' 条事件';
+      } else {
+        ++streamRevision;
+        renderStream(true);
+      }
+    }
+    saveCurrentViewToCache();
+  } catch (error) {
+    if (isAbortError(error)) return;
+    if (token === activeRequestToken) {
+      historyError = error?.message || '加载失败';
+    }
+  } finally {
+    if (token === activeRequestToken) {
+      historyLoading = false;
+      refreshHistoryBanner();
+    }
+  }
+}
+
+async function fetchActorDetail(taskId, token, backgroundOnly, preserveLoadedHistory) {
+  const signal = backgroundOnly ? undefined : createAbortSignal('detail');
+  const fetchInit = {
+    headers: {
+      'X-Dashboard-Limit': String(ACTOR_PAGE_LIMIT),
+      'X-Dashboard-Compact': '1',
+    },
+    ...(signal ? { signal } : {}),
+  };
+  const response = await fetch('/api/tasks/' + encodeURIComponent(taskId), fetchInit);
   if (token !== activeRequestToken || activeActorId() !== taskId) return false;
   if (response.status === 404) {
+    invalidateViewCache('actor:' + taskId);
     activeView = null;
     resetViewStateForSwitch();
     renderAll(true);
@@ -3303,31 +4079,56 @@ async function fetchActorDetail(taskId, token, backgroundOnly) {
   const nextDetail = await response.json();
   if (token !== activeRequestToken || activeActorId() !== taskId) return false;
 
-  const prevThreadId = actorDetail ? actorDetail.threadId : undefined;
+  const prevDetail = actorDetail;
+  const prevThreadId = prevDetail ? prevDetail.threadId : undefined;
   const threadChanged = prevThreadId !== undefined && prevThreadId !== nextDetail.threadId;
   if (threadChanged) {
     actorEvents = [];
+    actorEventIndexById = new Map();
     openToolKeys.clear();
     closedToolKeys.clear();
+    historyHasMore = false;
+    historyNextCursor = null;
+    loadedHistoryPages = 0;
   }
 
-  actorDetail = nextDetail;
+  const keepHistory = Boolean(preserveLoadedHistory && !threadChanged && prevDetail && loadedHistoryPages > 0);
+  const mergedMessages = keepHistory
+    ? mergeMessagesById(prevDetail.messages || [], nextDetail.messages || [])
+    : (nextDetail.messages || []);
+
+  const prevMsgCount = prevDetail?.messages?.length ?? -1;
+  const prevLastMsgId = prevDetail?.messages?.at?.(-1)?.id ?? '';
+  const prevLastMsgStatus = prevDetail?.messages?.at?.(-1)?.status ?? '';
+  const prevEventCount = actorEvents.length;
+  const prevLastEv = actorEvents.at(-1);
+  const prevLastEvSig = prevLastEv ? (prevLastEv.id + ':' + (prevLastEv.text || '').length + ':' + prevLastEv.kind) : '';
+
+  actorDetail = { ...nextDetail, messages: mergedMessages };
   pruneClosedDecisionDrafts(nextDetail.decisions);
   const incoming = (nextDetail.timeline || nextDetail.events || []).map(normalizeActorEvent);
   if (nextDetail.history?.kind === 'unavailable') {
     if (threadChanged) {
       actorEvents = incoming.slice(-MAX_STREAM_EVENTS);
     } else {
-      const mergedMap = new Map();
-      for (const item of actorEvents) mergedMap.set(item.id, item);
-      for (const item of incoming) mergedMap.set(item.id, item);
-      actorEvents = [...mergedMap.values()].slice(-MAX_STREAM_EVENTS);
+      actorEvents = mergeNormalizedEventsById(actorEvents, incoming, keepHistory ? MAX_HISTORY_EVENTS : MAX_STREAM_EVENTS);
     }
     if (!backgroundOnly) scheduleDetailRetry();
     noticeMessage = (nextDetail.history.reason || '执行历史暂不可用') + ' · 保留可见记录并自动重试';
     noticeRight = nextDetail.cursor ? '游标 ' + nextDetail.cursor : '';
   } else {
-    actorEvents = incoming.slice(-MAX_STREAM_EVENTS);
+    if (keepHistory) {
+      actorEvents = mergeNormalizedEventsById(actorEvents, incoming, MAX_HISTORY_EVENTS);
+    } else {
+      actorEvents = incoming.slice(-MAX_STREAM_EVENTS);
+      if (nextDetail.pageInfo) {
+        historyHasMore = Boolean(nextDetail.pageInfo.hasMore);
+        historyNextCursor = nextDetail.pageInfo.nextCursor || null;
+      } else {
+        historyHasMore = false;
+        historyNextCursor = null;
+      }
+    }
     if (!backgroundOnly) {
       needsDetail = false;
       detailRetryDelay = RETRY_BASE_MS;
@@ -3337,71 +4138,45 @@ async function fetchActorDetail(taskId, token, backgroundOnly) {
       noticeRight = '';
     }
   }
+  rebuildActorEventIndex();
   activeCursor = nextDetail.cursor || activeCursor;
   activeSnapshotSig = computeSnapshotTargetSignature();
-  ++streamRevision;
+
+  const nextLastMsg = mergedMessages.at(-1);
+  const nextLastEv = actorEvents.at(-1);
+  const nextLastEvSig = nextLastEv ? (nextLastEv.id + ':' + (nextLastEv.text || '').length + ':' + nextLastEv.kind) : '';
+  const dataChanged = !backgroundOnly
+    || threadChanged
+    || prevMsgCount !== mergedMessages.length
+    || prevLastMsgId !== (nextLastMsg?.id ?? '')
+    || prevLastMsgStatus !== (nextLastMsg?.status ?? '')
+    || prevEventCount !== actorEvents.length
+    || prevLastEvSig !== nextLastEvSig
+    || (prevDetail?.decisions?.length ?? -1) !== (nextDetail.decisions?.length ?? 0);
+
+  if (dataChanged) {
+    ++streamRevision;
+  }
   renderNotice();
-  renderTopbar(true);
-  renderScopeBar(true);
-  renderStream(true);
+  renderTopbar(false);
+  renderScopeBar(false);
+  renderStream(dataChanged && !backgroundOnly);
+  if (backgroundOnly && dataChanged) renderStream(false);
   if (inspectorOpen) renderInspector();
+  saveCurrentViewToCache();
   return true;
 }
 
 async function refreshActorDetailInBackground(taskId, token) {
   if (detailLoading || activeActorId() !== taskId) return;
   try {
-    await fetchActorDetail(taskId, token, true);
+    await fetchActorDetail(taskId, token, true, true);
   } catch {}
 }
 
-async function connectActor(taskId, recovering) {
-  const token = ++activeRequestToken;
-  closeActiveStream();
-  detailLoading = true;
-
-  if (!recovering) {
-    resetViewStateForSwitch();
-  } else if (actorDetail && (currentActorCard()?.threadId ?? null) !== actorDetail.threadId) {
-    actorDetail = {
-      ...actorDetail,
-      threadId: currentActorCard()?.threadId ?? null,
-      history: { kind: 'unavailable', reason: 'Thread 已切换，正在重新读取执行历史' },
-      timeline: [],
-      events: [],
-    };
-    actorEvents = [];
-    activeCursor = '';
-    openToolKeys.clear();
-    closedToolKeys.clear();
-    ++streamRevision;
-    noticeMessage = 'Thread 已切换，正在重新读取执行历史';
-    noticeRight = '';
-  }
-
-  renderSidebar(true);
-  renderTopbar(true);
-  renderScopeBar(true);
-  renderNotice();
-  renderStream(true);
-  renderComposer();
-  renderConnection();
-
-  try {
-    const ok = await fetchActorDetail(taskId, token, false);
-    if (!ok || token !== activeRequestToken || activeActorId() !== taskId) return;
-  } catch (error) {
-    if (token !== activeRequestToken || activeActorId() !== taskId) return;
-    noticeMessage = (error?.message || '读取执行详情失败') + ' · 自动重试中';
-    scheduleDetailRetry();
-    renderNotice();
-    renderConnection();
-    return;
-  } finally {
-    if (token === activeRequestToken) detailLoading = false;
-  }
-
+function openActorEventStream(taskId, token) {
   if (token !== activeRequestToken || activeActorId() !== taskId) return;
+  closeActiveStream();
   const nextStream = new EventSource(
     '/api/events?taskId=' + encodeURIComponent(taskId)
     + '&after=' + encodeURIComponent(activeCursor)
@@ -3431,6 +4206,7 @@ async function connectActor(taskId, recovering) {
   };
   nextStream.addEventListener('reset', () => {
     if (token !== activeRequestToken || stream !== nextStream) return;
+    invalidateViewCache('actor:' + taskId);
     ++activeRequestToken;
     nextStream.close();
     stream = null;
@@ -3450,10 +4226,132 @@ async function connectActor(taskId, recovering) {
   });
 }
 
-async function fetchBusinessDetail(businessTaskId, token, backgroundOnly) {
-  const response = await fetch('/api/business-tasks/' + encodeURIComponent(businessTaskId));
+async function connectActor(taskId, recovering) {
+  const token = ++activeRequestToken;
+  closeActiveStream();
+  abortDetailRequests();
+  cancelPendingLiveFlush();
+
+  const cached = !recovering ? viewDetailCache.get('actor:' + taskId) : null;
+  const expectedThread = currentActorCard()?.threadId ?? null;
+  const canUseCache = Boolean(
+    cached
+    && cached.kind === 'actor'
+    && cached.detail
+    && (cached.threadId ?? null) === expectedThread
+    && cached.detail.history?.kind !== 'unavailable',
+  );
+
+  if (canUseCache) {
+    actorDetail = cached.detail;
+    actorEvents = cached.events.slice();
+    rebuildActorEventIndex();
+    businessDetail = null;
+    businessTimeline = [];
+    businessTimelineIndexById = new Map();
+    activeCursor = cached.cursor || '';
+    historyHasMore = cached.historyHasMore;
+    historyNextCursor = cached.historyNextCursor;
+    loadedHistoryPages = cached.loadedHistoryPages;
+    historyLoading = false;
+    historyError = '';
+    followingBottom = cached.followingBottom;
+    unreadCount = 0;
+    openToolKeys.clear();
+    for (const k of cached.openToolKeys) openToolKeys.add(k);
+    closedToolKeys.clear();
+    for (const k of cached.closedToolKeys) closedToolKeys.add(k);
+    localResolvedGates.clear();
+    detailLoading = false;
+    needsDetail = false;
+    noticeMessage = '';
+    noticeRight = '';
+    ++streamRevision;
+    streamRenderKey = null;
+    scopeRenderKey = null;
+    topbarRenderKey = null;
+
+    renderSidebar(false);
+    renderTopbar(true);
+    renderScopeBar(true);
+    renderNotice();
+    renderStream(true);
+    if (!followingBottom) {
+      const scroller = $('stream-scroll');
+      if (scroller) {
+        programmaticScroll = true;
+        scroller.scrollTop = cached.scrollTop || 0;
+        programmaticScroll = false;
+      }
+    }
+    renderComposer();
+    renderConnection();
+    if (inspectorOpen) renderInspector();
+
+    openActorEventStream(taskId, token);
+    void refreshActorDetailInBackground(taskId, token);
+    return;
+  }
+
+  detailLoading = true;
+  if (!recovering) {
+    resetViewStateForSwitch();
+    detailLoading = true;
+  } else if (actorDetail && (currentActorCard()?.threadId ?? null) !== actorDetail.threadId) {
+    actorDetail = {
+      ...actorDetail,
+      threadId: currentActorCard()?.threadId ?? null,
+      history: { kind: 'unavailable', reason: 'Thread 已切换，正在重新读取执行历史' },
+      timeline: [],
+      events: [],
+    };
+    actorEvents = [];
+    actorEventIndexById = new Map();
+    activeCursor = '';
+    openToolKeys.clear();
+    closedToolKeys.clear();
+    ++streamRevision;
+    noticeMessage = 'Thread 已切换，正在重新读取执行历史';
+    noticeRight = '';
+  }
+
+  renderSidebar(false);
+  renderTopbar(true);
+  renderScopeBar(true);
+  renderNotice();
+  renderStream(true);
+  renderComposer();
+  renderConnection();
+
+  try {
+    const ok = await fetchActorDetail(taskId, token, false, false);
+    if (!ok || token !== activeRequestToken || activeActorId() !== taskId) return;
+  } catch (error) {
+    if (isAbortError(error) || token !== activeRequestToken || activeActorId() !== taskId) return;
+    noticeMessage = (error?.message || '读取执行详情失败') + ' · 自动重试中';
+    scheduleDetailRetry();
+    renderNotice();
+    renderConnection();
+    return;
+  } finally {
+    if (token === activeRequestToken) detailLoading = false;
+  }
+
+  openActorEventStream(taskId, token);
+}
+
+async function fetchBusinessDetail(businessTaskId, token, backgroundOnly, preserveLoadedHistory) {
+  const signal = backgroundOnly ? undefined : createAbortSignal('detail');
+  const fetchInit = {
+    headers: {
+      'X-Dashboard-Limit': String(BUSINESS_PAGE_LIMIT),
+    },
+    ...(signal ? { signal } : {}),
+  };
+  const response = await fetch('/api/business-tasks/' + encodeURIComponent(businessTaskId), fetchInit);
   if (token !== activeRequestToken || activeView?.kind !== 'business' || activeView.businessTaskId !== businessTaskId) return false;
   if (response.status === 404) {
+    invalidateViewCache('biz:' + businessTaskId);
     activeView = null;
     resetViewStateForSwitch();
     renderAll(true);
@@ -3463,21 +4361,28 @@ async function fetchBusinessDetail(businessTaskId, token, backgroundOnly) {
   const nextDetail = await response.json();
   if (token !== activeRequestToken || activeView?.kind !== 'business' || activeView.businessTaskId !== businessTaskId) return false;
 
+  const prevCount = businessTimeline.length;
+  const prevLast = businessTimeline.at(-1);
+  const prevLastSig = prevLast ? (prevLast.id + ':' + (prevLast.text || '').length) : '';
+  const prevDecCount = businessDetail?.decisions?.length ?? -1;
+
   businessDetail = nextDetail;
   pruneClosedDecisionDrafts(nextDetail.decisions);
   const incoming = Array.isArray(nextDetail.timeline) ? nextDetail.timeline : [];
-  if (backgroundOnly && businessTimeline.length > 0) {
-    const merged = new Map();
-    for (const item of incoming) merged.set(item.id, item);
-    for (const item of businessTimeline) {
-      if (!merged.has(item.id) && item.kind === 'execution') merged.set(item.id, item);
-    }
-    businessTimeline = [...merged.values()]
-      .sort((a, b) => ((a.createdAt ?? Infinity) - (b.createdAt ?? Infinity)) || ((a.seq || 0) - (b.seq || 0)))
-      .slice(-MAX_STREAM_EVENTS);
+  const keepHistory = Boolean((backgroundOnly || preserveLoadedHistory) && businessTimeline.length > 0);
+  if (keepHistory) {
+    businessTimeline = mergeNormalizedEventsById(businessTimeline, incoming, loadedHistoryPages > 0 ? MAX_HISTORY_EVENTS : MAX_STREAM_EVENTS);
   } else {
     businessTimeline = incoming.slice(-MAX_STREAM_EVENTS);
+    if (nextDetail.pageInfo) {
+      historyHasMore = Boolean(nextDetail.pageInfo.hasMore);
+      historyNextCursor = nextDetail.pageInfo.nextCursor || null;
+    } else {
+      historyHasMore = false;
+      historyNextCursor = null;
+    }
   }
+  rebuildBusinessTimelineIndex();
   activeCursor = nextDetail.cursor || activeCursor;
   if (!backgroundOnly) {
     needsDetail = false;
@@ -3488,55 +4393,38 @@ async function fetchBusinessDetail(businessTaskId, token, backgroundOnly) {
     }
   }
   activeSnapshotSig = computeSnapshotTargetSignature();
-  ++streamRevision;
+
+  const nextLast = businessTimeline.at(-1);
+  const nextLastSig = nextLast ? (nextLast.id + ':' + (nextLast.text || '').length) : '';
+  const dataChanged = !backgroundOnly
+    || prevCount !== businessTimeline.length
+    || prevLastSig !== nextLastSig
+    || prevDecCount !== (nextDetail.decisions?.length ?? 0);
+
+  if (dataChanged) {
+    ++streamRevision;
+  }
   renderNotice();
-  renderTopbar(true);
-  renderScopeBar(true);
-  renderStream(true);
+  renderTopbar(false);
+  renderScopeBar(false);
+  renderStream(dataChanged && !backgroundOnly);
+  if (backgroundOnly && dataChanged) renderStream(false);
   renderComposer();
   if (inspectorOpen) renderInspector();
+  saveCurrentViewToCache();
   return true;
 }
 
 async function refreshBusinessDetailInBackground(businessTaskId, token) {
   if (detailLoading || activeView?.kind !== 'business' || activeView.businessTaskId !== businessTaskId) return;
   try {
-    await fetchBusinessDetail(businessTaskId, token, true);
+    await fetchBusinessDetail(businessTaskId, token, true, true);
   } catch {}
 }
 
-async function connectBusiness(businessTaskId, recovering) {
-  const token = ++activeRequestToken;
-  closeActiveStream();
-  detailLoading = true;
-  if (!recovering) {
-    resetViewStateForSwitch();
-    selectedScope = 'all';
-  }
-
-  renderSidebar(true);
-  renderTopbar(true);
-  renderScopeBar(true);
-  renderNotice();
-  renderStream(true);
-  renderComposer();
-  renderConnection();
-
-  try {
-    const ok = await fetchBusinessDetail(businessTaskId, token, false);
-    if (!ok || token !== activeRequestToken || activeView?.kind !== 'business' || activeView.businessTaskId !== businessTaskId) return;
-  } catch (error) {
-    if (token !== activeRequestToken) return;
-    noticeMessage = (error?.message || '读取业务任务详情失败') + ' · 自动重试中';
-    scheduleDetailRetry();
-    renderNotice();
-    renderConnection();
-    return;
-  } finally {
-    if (token === activeRequestToken) detailLoading = false;
-  }
-
+function openBusinessEventStream(businessTaskId, token) {
   if (token !== activeRequestToken || activeView?.kind !== 'business' || activeView.businessTaskId !== businessTaskId) return;
+  closeActiveStream();
   const nextStream = new EventSource(
     '/api/events?businessTaskId=' + encodeURIComponent(businessTaskId)
     + '&after=' + encodeURIComponent(activeCursor),
@@ -3563,6 +4451,7 @@ async function connectBusiness(businessTaskId, recovering) {
   };
   nextStream.addEventListener('reset', () => {
     if (token !== activeRequestToken || stream !== nextStream) return;
+    invalidateViewCache('biz:' + businessTaskId);
     ++activeRequestToken;
     nextStream.close();
     stream = null;
@@ -3582,15 +4471,110 @@ async function connectBusiness(businessTaskId, recovering) {
   });
 }
 
+async function connectBusiness(businessTaskId, recovering) {
+  const token = ++activeRequestToken;
+  closeActiveStream();
+  abortDetailRequests();
+  cancelPendingLiveFlush();
+
+  const cached = !recovering ? viewDetailCache.get('biz:' + businessTaskId) : null;
+  if (cached && cached.kind === 'business' && cached.detail) {
+    businessDetail = cached.detail;
+    businessTimeline = cached.timeline.slice();
+    rebuildBusinessTimelineIndex();
+    actorDetail = null;
+    actorEvents = [];
+    actorEventIndexById = new Map();
+    activeCursor = cached.cursor || '';
+    historyHasMore = cached.historyHasMore;
+    historyNextCursor = cached.historyNextCursor;
+    loadedHistoryPages = cached.loadedHistoryPages;
+    historyLoading = false;
+    historyError = '';
+    followingBottom = cached.followingBottom;
+    unreadCount = 0;
+    selectedScope = 'all';
+    openToolKeys.clear();
+    for (const k of cached.openToolKeys) openToolKeys.add(k);
+    closedToolKeys.clear();
+    for (const k of cached.closedToolKeys) closedToolKeys.add(k);
+    localResolvedGates.clear();
+    detailLoading = false;
+    needsDetail = false;
+    noticeMessage = '';
+    noticeRight = '';
+    ++streamRevision;
+    streamRenderKey = null;
+    scopeRenderKey = null;
+    topbarRenderKey = null;
+
+    renderSidebar(false);
+    renderTopbar(true);
+    renderScopeBar(true);
+    renderNotice();
+    renderStream(true);
+    if (!followingBottom) {
+      const scroller = $('stream-scroll');
+      if (scroller) {
+        programmaticScroll = true;
+        scroller.scrollTop = cached.scrollTop || 0;
+        programmaticScroll = false;
+      }
+    }
+    renderComposer();
+    renderConnection();
+    if (inspectorOpen) renderInspector();
+
+    openBusinessEventStream(businessTaskId, token);
+    void refreshBusinessDetailInBackground(businessTaskId, token);
+    return;
+  }
+
+  detailLoading = true;
+  if (!recovering) {
+    resetViewStateForSwitch();
+    detailLoading = true;
+    selectedScope = 'all';
+  }
+
+  renderSidebar(false);
+  renderTopbar(true);
+  renderScopeBar(true);
+  renderNotice();
+  renderStream(true);
+  renderComposer();
+  renderConnection();
+
+  try {
+    const ok = await fetchBusinessDetail(businessTaskId, token, false, false);
+    if (!ok || token !== activeRequestToken || activeView?.kind !== 'business' || activeView.businessTaskId !== businessTaskId) return;
+  } catch (error) {
+    if (isAbortError(error) || token !== activeRequestToken) return;
+    noticeMessage = (error?.message || '读取业务任务详情失败') + ' · 自动重试中';
+    scheduleDetailRetry();
+    renderNotice();
+    renderConnection();
+    return;
+  } finally {
+    if (token === activeRequestToken) detailLoading = false;
+  }
+
+  openBusinessEventStream(businessTaskId, token);
+}
+
 async function selectCoordinator(projectId) {
   const project = projectById(projectId) || projectsList()[0];
   if (!project) return;
+  if (activeView?.kind === 'coordinator' && activeView.projectId === project.id) return;
+  saveCurrentViewToCache();
   hasInitializedView = true;
   activeView = { kind: 'coordinator', projectId: project.id, taskId: project.coordinatorTaskId };
   await connectActor(project.coordinatorTaskId, false);
 }
 
 async function selectBusinessTask(businessTaskId) {
+  if (activeView?.kind === 'business' && activeView.businessTaskId === businessTaskId) return;
+  saveCurrentViewToCache();
   hasInitializedView = true;
   activeView = { kind: 'business', businessTaskId };
   selectedScope = 'all';
@@ -3598,6 +4582,7 @@ async function selectBusinessTask(businessTaskId) {
 }
 
 async function selectTask(taskId, recovering = false) {
+  if (!recovering) saveCurrentViewToCache();
   hasInitializedView = true;
   const project = projectsList().find(p => p.coordinatorTaskId === taskId);
   if (project) {
@@ -3625,9 +4610,28 @@ async function refresh() {
   if (polling) return;
   polling = true;
   try {
-    const response = await fetch('/api/snapshot');
+    const reqHeaders = { 'X-Dashboard-View': 'workbench' };
+    if (snapshotEtag && snapshot) reqHeaders['If-None-Match'] = snapshotEtag;
+    const response = await fetch('/api/snapshot', { headers: reqHeaders });
+    if (response.status === 304 && snapshot) {
+      snapshotStale = false;
+      const serverNowRaw = response.headers && typeof response.headers.get === 'function' ? response.headers.get('x-dashboard-now') : null;
+      if (serverNowRaw && Number.isFinite(Number(serverNowRaw))) {
+        snapshot.now = Number(serverNowRaw);
+      }
+      snapshotReceivedAt = Date.now();
+      renderRuntime();
+      if (activeView && !detailLoading && needsDetail && Date.now() >= detailRetryAt) {
+        if (activeView.kind === 'business') await connectBusiness(activeView.businessTaskId, true);
+        else await connectActor(activeView.taskId, true);
+      }
+      return;
+    }
     if (!response.ok) throw new Error('读取工作台失败 · HTTP ' + response.status);
+    const nextEtag = response.headers && typeof response.headers.get === 'function' ? response.headers.get('etag') : null;
+    if (nextEtag) snapshotEtag = nextEtag;
     snapshot = await response.json();
+    rebuildSnapshotIndex();
     snapshotStale = false;
     snapshotReceivedAt = Date.now();
     if (noticeMessage.includes('最后已知状态') || noticeMessage.includes('读取工作台失败')) {
@@ -3653,6 +4657,7 @@ async function refresh() {
 
     if (activeView?.kind === 'business') {
       if (!businessById(activeView.businessTaskId)) {
+        invalidateViewCache('biz:' + activeView.businessTaskId);
         activeView = null;
         resetViewStateForSwitch();
         renderAll(true);
@@ -3671,10 +4676,12 @@ async function refresh() {
       const taskId = activeView.taskId;
       const latestTask = taskMap().get(taskId);
       if (!latestTask) {
+        invalidateViewCache('actor:' + taskId);
         activeView = null;
         resetViewStateForSwitch();
         renderAll(true);
       } else if (actorDetail && (latestTask.threadId ?? null) !== (actorDetail.threadId ?? null)) {
+        invalidateViewCache('actor:' + taskId);
         await connectActor(taskId, true);
       } else if (!detailLoading && needsDetail && Date.now() >= detailRetryAt) {
         await connectActor(taskId, true);
@@ -3820,7 +4827,8 @@ function bindEvents() {
   if (scroller) {
     scroller.addEventListener('scroll', () => {
       if (programmaticScroll) return;
-      const dist = (scroller.scrollHeight || 0) - (scroller.scrollTop || 0) - (scroller.clientHeight || 0);
+      const topPos = scroller.scrollTop || 0;
+      const dist = (scroller.scrollHeight || 0) - topPos - (scroller.clientHeight || 0);
       if (dist > 48) {
         if (followingBottom) {
           followingBottom = false;
@@ -3831,6 +4839,9 @@ function bindEvents() {
         unreadCount = 0;
         updateFollowUI();
       }
+      if (topPos <= HISTORY_PREFETCH_PX && historyHasMore && historyNextCursor && !historyLoading && !detailLoading) {
+        void loadOlderHistory();
+      }
     });
   }
 
@@ -3838,6 +4849,12 @@ function bindEvents() {
   if (jumpBtn) jumpBtn.addEventListener('click', () => scrollStreamToBottom(true));
 
   if (typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        renderRuntime();
+        void refresh();
+      }
+    });
     document.addEventListener('keydown', event => {
       const key = String(event.key || '');
       if ((event.metaKey || event.ctrlKey) && key.toLowerCase() === 'k') {
@@ -3860,7 +4877,10 @@ function bindEvents() {
   }
 
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('beforeunload', () => { closeActiveStream(); });
+    window.addEventListener('beforeunload', () => {
+      abortDetailRequests();
+      closeActiveStream();
+    });
   }
 }
 
@@ -3871,8 +4891,9 @@ bindEvents();
 refresh();
 if (typeof window !== 'undefined' && typeof window.setInterval === 'function') {
   window.setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return;
     renderRuntime();
     refresh();
-  }, 1000);
+  }, SNAPSHOT_POLL_MS);
 }
 `;
