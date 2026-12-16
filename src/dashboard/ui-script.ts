@@ -813,6 +813,12 @@ function buildSidebarNavRow(options) {
   return btn;
 }
 
+function standaloneWorkerMetaLeft(worker) {
+  const route = worker.execution ? executionRouteLabel(worker.execution) : (worker.sourceLabel || 'worker');
+  const issueMatch = /#(\d+)/.exec(String(worker.title || ''));
+  return issueMatch ? ('#' + issueMatch[1] + ' · ' + route) : route;
+}
+
 function renderSidebar(force) {
   syncProjectFilterOptions();
   const container = $('sidebar-list');
@@ -845,6 +851,19 @@ function renderSidebar(force) {
   runningBiz.sort((a, b) => (b.biz.updatedAt || 0) - (a.biz.updatedAt || 0));
   idleBiz.sort((a, b) => (b.biz.updatedAt || 0) - (a.biz.updatedAt || 0));
   archivedBiz.sort((a, b) => (b.biz.updatedAt || 0) - (a.biz.updatedAt || 0));
+
+  const activeUnassoc = [];
+  const archivedUnassoc = [];
+  for (const worker of unassoc) {
+    const op = fallbackActorOperational(worker);
+    if (op.status === 'completed' && actorUrgentCount(worker) === 0) {
+      archivedUnassoc.push({ worker, op });
+    } else {
+      activeUnassoc.push({ worker, op });
+    }
+  }
+  activeUnassoc.sort((a, b) => (b.op.rank - a.op.rank) || ((b.worker.updatedAt || 0) - (a.worker.updatedAt || 0)));
+  archivedUnassoc.sort((a, b) => (b.worker.updatedAt || 0) - (a.worker.updatedAt || 0));
 
   const nextKey = JSON.stringify([
     projectFilter,
@@ -943,7 +962,32 @@ function renderSidebar(force) {
   renderBizGroup('nav-group-running', '推进中', runningBiz);
   renderBizGroup('nav-group-idle', '待命', idleBiz);
 
-  if (archivedBiz.length > 0) {
+  if (activeUnassoc.length > 0) {
+    frag.append(node('div', 'sb-divider'));
+    const section = node('div', 'sb-group');
+    section.id = 'nav-group-unassociated';
+    const head = node('div', 'sb-section');
+    head.append(node('span', '', '独立执行者'), node('span', 'mono tnum', activeUnassoc.length));
+    section.append(head);
+    for (const { worker, op } of activeUnassoc) {
+      const selected = activeView?.kind === 'task' && activeView.taskId === worker.id;
+      section.append(buildSidebarNavRow({
+        selected,
+        actorId: worker.id,
+        projectId: worker.projectId || '',
+        dot: op.status,
+        title: worker.title || worker.id,
+        metaLeft: standaloneWorkerMetaLeft(worker),
+        metaRight: op.subLabel,
+        metaRightClass: op.status === 'failed' ? 'nav-flag-err' : op.status === 'attention' ? 'nav-flag-warn' : op.status === 'running' ? 'nav-flag-ok' : '',
+        onClick: () => { void selectTask(worker.id); },
+      }));
+    }
+    frag.append(section);
+  }
+
+  const archivedCount = archivedBiz.length + archivedUnassoc.length;
+  if (archivedCount > 0) {
     const archGroup = node('div', 'sb-group');
     archGroup.id = 'nav-group-archived';
     const toggleBtn = node('button', 'sb-section-toggle');
@@ -954,7 +998,7 @@ function renderSidebar(force) {
     }
     toggleBtn.append(
       node('span', '', (archivedOpen ? '▾ ' : '▸ ') + '已归档'),
-      node('span', 'mono tnum', archivedBiz.length),
+      node('span', 'mono tnum', archivedCount),
     );
     toggleBtn.addEventListener('click', () => {
       archivedOpen = !archivedOpen;
@@ -962,48 +1006,41 @@ function renderSidebar(force) {
     });
     archGroup.append(toggleBtn);
     if (archivedOpen) {
-      for (const { biz, rollup } of archivedBiz) {
-        const selected = activeView?.kind === 'business' && activeView.businessTaskId === biz.id;
-        archGroup.append(buildSidebarNavRow({
-          selected,
-          businessId: biz.id,
-          projectId: biz.projectId,
-          dot: 'completed',
-          title: biz.title,
-          metaLeft: businessShortCode(biz) + ' · ' + (biz.workers || []).length + 'w',
-          metaRight: rollup.subLabel || '已归档',
-          onClick: () => { void selectBusinessTask(biz.id); },
-        }));
+      const archivedEntries = [
+        ...archivedBiz.map(({ biz, rollup }) => ({ kind: 'business', updatedAt: biz.updatedAt || 0, biz, rollup })),
+        ...archivedUnassoc.map(({ worker, op }) => ({ kind: 'worker', updatedAt: worker.updatedAt || 0, worker, op })),
+      ].sort((a, b) => b.updatedAt - a.updatedAt);
+      for (const entry of archivedEntries) {
+        if (entry.kind === 'business') {
+          const { biz, rollup } = entry;
+          const selected = activeView?.kind === 'business' && activeView.businessTaskId === biz.id;
+          archGroup.append(buildSidebarNavRow({
+            selected,
+            businessId: biz.id,
+            projectId: biz.projectId,
+            dot: 'completed',
+            title: biz.title,
+            metaLeft: businessShortCode(biz) + ' · ' + (biz.workers || []).length + 'w',
+            metaRight: rollup.subLabel || '已归档',
+            onClick: () => { void selectBusinessTask(biz.id); },
+          }));
+        } else {
+          const { worker, op } = entry;
+          const selected = activeView?.kind === 'task' && activeView.taskId === worker.id;
+          archGroup.append(buildSidebarNavRow({
+            selected,
+            actorId: worker.id,
+            projectId: worker.projectId || '',
+            dot: 'completed',
+            title: worker.title || worker.id,
+            metaLeft: standaloneWorkerMetaLeft(worker),
+            metaRight: op.subLabel || '已归档',
+            onClick: () => { void selectTask(worker.id); },
+          }));
+        }
       }
     }
     frag.append(archGroup);
-  }
-
-  if (unassoc.length > 0) {
-    frag.append(node('div', 'sb-divider'));
-    const section = node('div', 'sb-group');
-    section.id = 'nav-group-unassociated';
-    const head = node('div', 'sb-section');
-    head.append(node('span', '', '独立执行者'), node('span', 'mono tnum', unassoc.length));
-    section.append(head);
-    const sortedUnassoc = [...unassoc].sort((a, b) => fallbackActorOperational(b).rank - fallbackActorOperational(a).rank || (b.updatedAt || 0) - (a.updatedAt || 0));
-    for (const worker of sortedUnassoc) {
-      const op = fallbackActorOperational(worker);
-      const selected = activeView?.kind === 'task' && activeView.taskId === worker.id;
-      const route = worker.execution ? executionRouteLabel(worker.execution) : (worker.sourceLabel || 'worker');
-      section.append(buildSidebarNavRow({
-        selected,
-        actorId: worker.id,
-        projectId: worker.projectId || '',
-        dot: op.status,
-        title: worker.title || worker.id,
-        metaLeft: route,
-        metaRight: op.subLabel,
-        metaRightClass: op.status === 'failed' ? 'nav-flag-err' : op.status === 'attention' ? 'nav-flag-warn' : op.status === 'running' ? 'nav-flag-ok' : '',
-        onClick: () => { void selectTask(worker.id); },
-      }));
-    }
-    frag.append(section);
   }
 
   if (projects.length === 0 && allBiz.length === 0 && unassoc.length === 0) {
@@ -2999,7 +3036,7 @@ function getCommands() {
     },
     {
       group: '视图与操作',
-      title: archivedOpen ? '隐藏已归档业务任务' : '显示已归档业务任务',
+      title: archivedOpen ? '隐藏已归档任务' : '显示已归档任务',
       sub: 'archived',
       keywords: '归档 历史',
       run: () => { archivedOpen = !archivedOpen; renderSidebar(true); },

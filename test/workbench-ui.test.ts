@@ -1105,3 +1105,218 @@ test('inline decision cards highlight urgent state, support ⌘K jump, preserve 
   assert.equal('selectedOptionId' in (wbCustom.posts[0]!.body as Record<string, unknown>), false);
   assert.match(wbCustom.getEl('output').innerText, /自定义方案：按方案四：先补齐单测并灰度发布/);
 });
+
+test('completed standalone workers fold into archived section while active standalone workers stay visible', async () => {
+  const elements = new Map<string, DomEl>();
+  const getEl = (id: string) => {
+    let el = elements.get(id);
+    if (!el) {
+      el = new DomEl(id === 'mirror-chk' ? 'input' : 'div');
+      el.id = id;
+      if (id === 'mirror-chk') el.checked = true;
+      elements.set(id, el);
+    }
+    return el;
+  };
+  const docRoot = new DomEl('html');
+  const storage = new Map<string, string>();
+  const streams: FakeEventSource[] = [];
+
+  const coord = {
+    id: 'coord-1',
+    projectId: 'proj-1',
+    role: 'coordinator',
+    title: 'OpenTest 项目协调者',
+    status: 'idle',
+    executionStatus: 'completed',
+    lifecycle: { kind: 'open' },
+    formalCompletion: 'open',
+    threadId: 'thr-coord',
+    turnId: null,
+    chatId: 'oc_group',
+    updatedAt: 1000,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    filteredOutboxCount: 0,
+    failedInputCount: 0,
+    execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    operational: deriveActorOperational({
+      role: 'coordinator',
+      status: 'idle',
+      executionStatus: 'completed',
+      formalCompletion: 'open',
+      reason: null,
+      requests: [],
+      recovery: { attempts: 0, lastError: null },
+      chatId: 'oc_group',
+      uncertainBarrierCount: 0,
+    }),
+  };
+
+  const completedStandalone = {
+    id: 'worker-done-1042',
+    projectId: 'proj-1',
+    role: 'worker',
+    title: '请使用 pstack poteto-mode 排查并修复 crysound/OpenTest#1042',
+    status: 'idle',
+    executionStatus: 'completed',
+    lifecycle: { kind: 'completed', outcome: 'delivered', summary: 'done', deliveryReferences: [], at: 1020, operationId: 'op-1042', inboxSequence: 1, pendingInputIds: [] },
+    formalCompletion: 'delivered',
+    threadId: 'thr-done',
+    turnId: null,
+    chatId: null,
+    updatedAt: 1020,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    filteredOutboxCount: 0,
+    failedInputCount: 0,
+    execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    operational: deriveActorOperational({
+      role: 'worker',
+      status: 'idle',
+      executionStatus: 'completed',
+      formalCompletion: 'delivered',
+      reason: null,
+      requests: [],
+      recovery: { attempts: 0, lastError: null },
+      chatId: null,
+      uncertainBarrierCount: 0,
+    }),
+  };
+
+  const runningStandalone = {
+    id: 'worker-live-1061',
+    projectId: 'proj-1',
+    role: 'worker',
+    title: '排查并修复 crysound/OpenTest#1061 目录查询瞬态 500',
+    status: 'running',
+    executionStatus: 'running',
+    lifecycle: { kind: 'open' },
+    formalCompletion: 'open',
+    threadId: 'thr-live',
+    turnId: 'turn-live',
+    chatId: null,
+    updatedAt: 1080,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    filteredOutboxCount: 0,
+    failedInputCount: 0,
+    execution: { backend: 'agy', node: 'neo', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    operational: deriveActorOperational({
+      role: 'worker',
+      status: 'running',
+      executionStatus: 'running',
+      formalCompletion: 'open',
+      reason: null,
+      requests: [],
+      recovery: { attempts: 0, lastError: null },
+      chatId: null,
+      uncertainBarrierCount: 0,
+    }),
+  };
+
+  const archivedBiz = {
+    id: 'biz-999',
+    projectId: 'proj-1',
+    version: 2,
+    title: '历史已归档业务任务',
+    source: { kind: 'issue', repository: 'crysound/OpenTest', issueId: 'I_999', number: 999, title: '历史已归档业务任务', url: 'https://github.com/crysound/OpenTest/issues/999' },
+    lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'done', at: 1010 },
+    owner: { taskId: 'coord-1' },
+    workers: [],
+    openDecisions: [],
+    updatedAt: 1010,
+    rollup: { status: 'completed', rank: 10, label: '已归档', subLabel: '已交付' },
+  };
+
+  let unassociatedList: Array<typeof completedStandalone | typeof runningStandalone> = [completedStandalone];
+
+  const context = createContext({
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    URL,
+    URLSearchParams,
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => { storage.set(k, v); },
+    },
+    document: {
+      documentElement: docRoot,
+      getElementById: getEl,
+      createElement: (tag: string) => new DomEl(tag),
+      createDocumentFragment: () => new DomEl('fragment'),
+      querySelectorAll: () => new MockNodeList<DomEl>(),
+      addEventListener() {},
+      activeElement: null,
+    },
+    window: { addEventListener() {}, removeEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {}, innerWidth: 1440 },
+    EventSource: class extends FakeEventSource { constructor(url: string) { super(url, streams); } },
+    fetch: async (url: string) => {
+      if (url === '/api/snapshot') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            interactive: true,
+            now: 2000,
+            dataDir: '/data',
+            runtime: null,
+            projects: [{ id: 'proj-1', name: 'OpenTest', directory: '/opentest', coordinatorTaskId: coord.id, members: [], tasks: [coord, ...unassociatedList] }],
+            tasks: [coord, ...unassociatedList],
+            businessTasks: [archivedBiz],
+            unassociatedWorkers: unassociatedList,
+            decisions: [],
+            diagnostics: [],
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          task: url.includes('worker-done-1042') ? completedStandalone : coord,
+          threadId: 'thr-x',
+          cursor: 'ep:1',
+          history: { kind: 'available' },
+          timeline: [],
+          inputs: [],
+          outputs: [],
+          messages: [],
+          decisions: [],
+          deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+          diagnostics: [],
+        }),
+      };
+    },
+  });
+
+  runInContext(dashboardScript, context);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  const sidebar = getEl('sidebar-list');
+  assert.equal(sidebar.descendants().find(el => el.id === 'nav-group-unassociated'), undefined);
+  const archGroup = sidebar.descendants().find(el => el.id === 'nav-group-archived');
+  assert.ok(archGroup);
+  assert.match(archGroup.textContent, /已归档.*2/);
+  assert.doesNotMatch(sidebar.innerText, /#1042/);
+
+  const toggleArchived = archGroup.descendants().find(el => el.id === 'toggle-archived');
+  assert.ok(toggleArchived);
+  toggleArchived.click();
+  const expandedSidebar = getEl('sidebar-list');
+  assert.match(expandedSidebar.innerText, /#1042 · agy/);
+  assert.match(expandedSidebar.innerText, /历史已归档业务任务/);
+
+  unassociatedList = [completedStandalone, runningStandalone];
+  await runInContext('refresh()', context);
+  const refreshedSidebar = getEl('sidebar-list');
+  const liveSection = refreshedSidebar.descendants().find(el => el.id === 'nav-group-unassociated');
+  assert.ok(liveSection);
+  assert.match(liveSection.innerText, /独立执行者/);
+  assert.match(liveSection.innerText, /#1061 · agy@neo/);
+  assert.doesNotMatch(liveSection.innerText, /#1042/);
+});
