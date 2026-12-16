@@ -606,6 +606,49 @@ test('POST respond with interruptCurrentTurn=true interrupts running non-steer c
   assert.equal(latestCoord.recovery.lastError, null);
 });
 
+test('POST respond accepts custom note-only decision without selectedOptionId and labels coordinator and Feishu output as custom plan', async t => {
+  const fx = await decisionFixture(t);
+  const coord = fx.loop.store.actors.task(fx.coordinatorTaskId);
+  assert.ok(coord.threadId);
+  fx.codex.complete(coord.threadId, 'ready');
+  await fx.loop.tick();
+
+  const created = await fx.loop.projectAction(fx.coordinatorTaskId, {
+    action: 'request_decision',
+    requestId: 'req-dec-custom-only',
+    title: '选择发布窗口',
+    summary: '可选今晚或明早，或自行指定窗口。',
+    options: [
+      { id: 'tonight', label: '今晚发布', recommended: true },
+      { id: 'tomorrow', label: '明早发布' },
+    ],
+    mirrorToFeishu: false,
+  }) as { decision: ProjectDecision };
+
+  const res = await postJson(
+    `${fx.dashboard.url}/api/projects/${fx.projectId}/decisions/${encodeURIComponent(created.decision.id)}/respond`,
+    {
+      outcome: 'resolved',
+      note: '改为周五下午 4 点统一封版发布',
+      mirrorToFeishu: true,
+    },
+    { 'Idempotency-Key': 'dec-custom-only-key' },
+  );
+  assert.equal(res.status, 200);
+  const resolved = res.body.decision as ProjectDecision;
+  assert.equal(resolved.status, 'resolved');
+  assert.equal(resolved.resolution?.kind, 'resolved');
+  assert.equal(resolved.resolution?.selectedOptionId, undefined);
+  assert.equal(resolved.resolution?.note, '改为周五下午 4 点统一封版发布');
+
+  await fx.loop.lanes.drain();
+  const mailboxInput = fx.loop.store.mailbox.input(fx.coordinatorTaskId, 'dashboard:decision:dec-custom-only-key');
+  assert.ok(mailboxInput);
+  assert.match(mailboxInput.message.text, /自定义方案：改为周五下午 4 点统一封版发布/);
+  assert.doesNotMatch(mailboxInput.message.text, /选择方案：/);
+  assert.ok(fx.feishu.sent.some(m => m.text.includes('自定义方案：改为周五下午 4 点统一封版发布')));
+});
+
 test('read-only dashboard returns 405 for decision respond endpoint and src/dashboard preserves ADR 0028 boundary', async t => {
   const readOnlyRoot = await mkdtemp(join(tmpdir(), 'workbench-decisions-ro-'));
   const readOnly = await startDashboard({ dataDir: readOnlyRoot, port: 0, host: '127.0.0.1' });

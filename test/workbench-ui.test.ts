@@ -932,10 +932,13 @@ test('inline decision cards highlight urgent state, support ⌘K jump, preserve 
 
   const bizCard = wb.getEl('output').descendants().find(el => el.classList.contains('kind-decision'));
   assert.ok(bizCard);
-  const optBtns = bizCard.descendants().filter(el => el.classList.contains('gate-opt'));
+  const optBtns = bizCard.descendants().filter(el => el.dataset.decisionOptionId);
+  const customOptBtn = bizCard.descendants().find(el => el.dataset.decisionCustomOption === 'true');
   assert.equal(optBtns.length, 2);
+  assert.ok(customOptBtn);
   assert.equal(optBtns[0]!.classList.contains('selected'), false);
   assert.equal(optBtns[1]!.classList.contains('selected'), true);
+  assert.equal(customOptBtn.classList.contains('selected'), false);
   assert.equal(optBtns[1]!.getAttribute('aria-pressed'), 'true');
   assert.match(optBtns[1]!.textContent, /◉/);
   assert.match(optBtns[1]!.textContent, /推荐/);
@@ -951,7 +954,7 @@ test('inline decision cards highlight urgent state, support ⌘K jump, preserve 
   await runInContext('refresh()', wb.context);
   const cardAfterPoll = wb.getEl('output').descendants().find(el => el.classList.contains('kind-decision'));
   assert.ok(cardAfterPoll);
-  const optsAfterPoll = cardAfterPoll.descendants().filter(el => el.classList.contains('gate-opt'));
+  const optsAfterPoll = cardAfterPoll.descendants().filter(el => el.dataset.decisionOptionId);
   assert.equal(optsAfterPoll[0]!.classList.contains('selected'), true);
   const noteAfterPoll = cardAfterPoll.descendants().find(el => el.dataset.decisionNote === 'dec-1016');
   assert.equal(noteAfterPoll?.value, '先按立即重连上线并观察 24h');
@@ -1048,4 +1051,57 @@ test('inline decision cards highlight urgent state, support ⌘K jump, preserve 
   assert.equal(roNote?.disabled, true);
   assert.ok(roOpts.every(btn => btn.disabled === true));
   assert.match(roCard.innerText, /只读模式 · 写操作已禁用/);
+
+  const wbCustom = await createWorkbenchHarness({
+    interactive: true,
+    withoutApproval: true,
+    decisionStatus: 200,
+    decisions: [sampleDecision],
+  });
+  const customCard = wbCustom.getEl('output').descendants().find(el => el.classList.contains('kind-decision'));
+  assert.ok(customCard);
+  const presetBtns = customCard.descendants().filter(el => el.dataset.decisionOptionId);
+  const customBtn = customCard.descendants().find(el => el.dataset.decisionCustomOption === 'true');
+  const customNote = customCard.descendants().find(el => el.dataset.decisionNote === 'dec-1016');
+  const customConfirm = customCard.descendants().find(el => el.dataset.gateAction === 'resolve-decision');
+  assert.ok(customBtn && customNote && customConfirm);
+  assert.equal(presetBtns[1]!.classList.contains('selected'), true);
+
+  presetBtns[1]!.click();
+  assert.equal(presetBtns[1]!.classList.contains('selected'), false);
+  assert.equal(customBtn.classList.contains('selected'), false);
+
+  customBtn.click();
+  assert.equal(customBtn.classList.contains('selected'), true);
+  assert.equal(presetBtns.every(btn => !btn.classList.contains('selected')), true);
+
+  customConfirm.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(wbCustom.posts.length, 0);
+  assert.match(wbCustom.getEl('toast').textContent, /请输入自定义拍板方案/);
+
+  customNote.value = '按方案四：先补齐单测并灰度发布';
+  customNote.dispatch('input');
+  await runInContext('refresh()', wbCustom.context);
+
+  const customCardAfterPoll = wbCustom.getEl('output').descendants().find(el => el.classList.contains('kind-decision'));
+  assert.ok(customCardAfterPoll);
+  const customBtnAfterPoll = customCardAfterPoll.descendants().find(el => el.dataset.decisionCustomOption === 'true');
+  const customNoteAfterPoll = customCardAfterPoll.descendants().find(el => el.dataset.decisionNote === 'dec-1016');
+  const customConfirmAfterPoll = customCardAfterPoll.descendants().find(el => el.dataset.gateAction === 'resolve-decision');
+  assert.equal(customBtnAfterPoll?.classList.contains('selected'), true);
+  assert.equal(customNoteAfterPoll?.value, '按方案四：先补齐单测并灰度发布');
+
+  customConfirmAfterPoll!.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(wbCustom.posts.length, 1);
+  assert.deepEqual(wbCustom.posts[0]!.body, {
+    outcome: 'resolved',
+    note: '按方案四：先补齐单测并灰度发布',
+    mirrorToFeishu: true,
+    interruptCurrentTurn: false,
+  });
+  assert.equal('selectedOptionId' in (wbCustom.posts[0]!.body as Record<string, unknown>), false);
+  assert.match(wbCustom.getEl('output').innerText, /自定义方案：按方案四：先补齐单测并灰度发布/);
 });
