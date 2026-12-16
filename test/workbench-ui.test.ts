@@ -67,6 +67,10 @@ class DomEl {
   click() { for (const fn of this.listeners.get('click') ?? []) fn({}); }
   dispatch(name: string, event: unknown = {}) { for (const fn of this.listeners.get(name) ?? []) fn(event); }
   descendants(): DomEl[] { return this._children.flatMap(c => [c, ...c.descendants()]); }
+  querySelectorAll(selector: string): DomEl[] {
+    const classes = selector.split('.').filter(Boolean);
+    return this.descendants().filter(el => classes.every(cls => el.classList.contains(cls)));
+  }
 }
 
 class FakeEventSource {
@@ -93,8 +97,12 @@ interface RecordedPost {
 async function createWorkbenchHarness(options?: {
   interactive?: boolean;
   approvalStatus?: number;
+  decisionStatus?: number;
   readyForArchive?: boolean;
   withBarrier?: boolean;
+  withoutApproval?: boolean;
+  coordMessages?: Record<string, unknown>[];
+  decisions?: Record<string, unknown>[];
 }) {
   const interactive = options?.interactive ?? true;
   const elements = new Map<string, DomEl>();
@@ -113,42 +121,52 @@ async function createWorkbenchHarness(options?: {
   const storage = new Map<string, string>();
   const streams: FakeEventSource[] = [];
   const posts: RecordedPost[] = [];
+  const decisionsState: Record<string, unknown>[] = (options?.decisions ?? []).map(d => ({ ...d }));
+  const openDecisions = () => decisionsState.filter(d => d.status === 'open');
+  const openBizDecisions = (bizId: string) => openDecisions().filter(d => d.businessTaskId === bizId);
 
-  const coord = {
-    id: 'coord-1',
-    projectId: 'proj-1',
-    role: 'coordinator',
-    title: '项目协调者',
-    status: 'running',
-    executionStatus: 'running',
-    threadId: 'thr-coord',
-    turnId: 'turn-c1',
-    chatId: 'oc_coord',
-    updatedAt: 1000,
-    pendingRequests: [],
-    uncertainBarrierCount: 0,
-    filteredOutboxCount: 0,
-    failedInputCount: 0,
-    execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high' },
-    operational: deriveActorOperational({
+  const buildCoord = () => {
+    const open = openDecisions();
+    return {
+      id: 'coord-1',
+      projectId: 'proj-1',
       role: 'coordinator',
+      title: '项目协调者',
       status: 'running',
       executionStatus: 'running',
-      formalCompletion: 'open',
-      reason: null,
-      requests: [],
-      recovery: { attempts: 0, lastError: null },
+      threadId: 'thr-coord',
+      turnId: 'turn-c1',
       chatId: 'oc_coord',
-    }),
+      updatedAt: 1000,
+      pendingRequests: [],
+      openDecisions: open,
+      uncertainBarrierCount: 0,
+      filteredOutboxCount: 0,
+      failedInputCount: 0,
+      execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high' },
+      operational: deriveActorOperational({
+        role: 'coordinator',
+        status: 'running',
+        executionStatus: 'running',
+        formalCompletion: 'open',
+        reason: null,
+        requests: [],
+        recovery: { attempts: 0, lastError: null },
+        chatId: 'oc_coord',
+        openDecisionCount: open.length,
+        firstOpenDecisionTitle: typeof open[0]?.title === 'string' ? open[0].title : null,
+      }),
+    };
   };
 
+  const noApproval = Boolean(options?.readyForArchive || options?.withBarrier || options?.withoutApproval);
   const w1 = {
     id: 'worker-1',
     projectId: 'proj-1',
     role: 'worker',
     title: '后端修复',
-    status: options?.readyForArchive ? 'idle' : (options?.withBarrier ? 'failed' : 'paused'),
-    executionStatus: options?.readyForArchive ? 'completed' : 'interrupted',
+    status: options?.readyForArchive ? 'idle' : (options?.withBarrier ? 'failed' : (options?.withoutApproval ? 'running' : 'paused')),
+    executionStatus: options?.readyForArchive ? 'completed' : (options?.withoutApproval ? 'running' : 'interrupted'),
     lifecycle: options?.readyForArchive
       ? { kind: 'completed', outcome: 'delivered', summary: 'done', deliveryReferences: [], at: 900, operationId: 'op1', inboxSequence: 1, pendingInputIds: [] }
       : { kind: 'open' },
@@ -157,7 +175,7 @@ async function createWorkbenchHarness(options?: {
     turnId: 'turn-w1',
     chatId: null,
     updatedAt: 1100,
-    pendingRequests: options?.readyForArchive || options?.withBarrier ? [] : [{
+    pendingRequests: noApproval ? [] : [{
       id: 'req-perm-77',
       kind: 'permissions',
       prompt: 'Allow restarting QA USB device',
@@ -172,11 +190,11 @@ async function createWorkbenchHarness(options?: {
     execution: { backend: 'agy', node: 'win-qa', model: 'gemini-4-neon', reasoningEffort: 'medium' },
     operational: deriveActorOperational({
       role: 'worker',
-      status: options?.readyForArchive ? 'idle' : (options?.withBarrier ? 'failed' : 'paused'),
-      executionStatus: options?.readyForArchive ? 'completed' : 'interrupted',
+      status: options?.readyForArchive ? 'idle' : (options?.withBarrier ? 'failed' : (options?.withoutApproval ? 'running' : 'paused')),
+      executionStatus: options?.readyForArchive ? 'completed' : (options?.withoutApproval ? 'running' : 'interrupted'),
       formalCompletion: options?.readyForArchive ? 'delivered' : 'open',
       reason: null,
-      requests: options?.readyForArchive || options?.withBarrier ? [] : [{ kind: 'permissions', prompt: 'Allow restarting QA USB device' }],
+      requests: noApproval ? [] : [{ kind: 'permissions', prompt: 'Allow restarting QA USB device' }],
       recovery: { attempts: 0, lastError: null },
       chatId: null,
       uncertainBarrierCount: options?.withBarrier ? 2 : 0,
@@ -222,19 +240,23 @@ async function createWorkbenchHarness(options?: {
     authorTaskId: 'coord-1',
   };
 
-  const buildBiz = () => ({
-    id: 'biz-rt60',
-    projectId: 'proj-1',
-    title: '[RT60] USB 断连未能收口恢复',
-    version: 4,
-    source: { kind: 'issue', repository: 'org/opentest', number: 842, title: 'RT60 disconnect', url: 'https://github.com/org/opentest/issues/842' },
-    lifecycle: bizLifecycle,
-    owner: { taskId: 'coord-1', title: '项目协调者' },
-    project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
-    workers: [w1, w2],
-    rollup: deriveBusinessRollup(bizLifecycle as never, [w1.operational, w2.operational]),
-    updatedAt: 1100,
-  });
+  const buildBiz = () => {
+    const bizOpen = openBizDecisions('biz-rt60');
+    return {
+      id: 'biz-rt60',
+      projectId: 'proj-1',
+      title: '[RT60] USB 断连未能收口恢复',
+      version: 4,
+      source: { kind: 'issue', repository: 'org/opentest', number: 842, title: 'RT60 disconnect', url: 'https://github.com/org/opentest/issues/842' },
+      lifecycle: bizLifecycle,
+      owner: { taskId: 'coord-1', title: '项目协调者' },
+      project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
+      workers: [w1, w2],
+      openDecisions: bizOpen,
+      rollup: deriveBusinessRollup(bizLifecycle as never, [w1.operational, w2.operational], bizOpen.length),
+      updatedAt: 1100,
+    };
+  };
 
   const timeline = [
     { id: 'biz:biz-rt60:v1', kind: 'lifecycle', actorId: 'coord-1', actorTitle: '项目协调者', actorRole: 'coordinator', type: 'PHASE', eventKind: 'created', label: '创建业务任务', text: 'RT60 断连问题', turnId: null, createdAt: 900, seq: 1 },
@@ -306,8 +328,38 @@ async function createWorkbenchHarness(options?: {
         if (url.endsWith('/messages')) {
           return { ok: true, status: 200, json: async () => ({ accepted: true, duplicate: false, projectId: 'proj-1', coordinatorTaskId: 'coord-1', businessTaskId: body.businessTaskId ?? null, inputId: 'dashboard:1', status: 'pending', interrupted: Boolean(body.interruptCurrentTurn), mirrored: Boolean(body.mirrorToFeishu) }) };
         }
+        if (url.includes('/decisions/') && url.endsWith('/respond')) {
+          const decisionId = decodeURIComponent(url.split('/decisions/')[1]!.replace(/\/respond$/, ''));
+          const status = options?.decisionStatus ?? 200;
+          const target = decisionsState.find(d => d.id === decisionId);
+          if (status === 200) {
+            if (target) {
+              target.status = body.outcome === 'dismissed' ? 'dismissed' : 'resolved';
+              target.updatedAt = 2100;
+              const opts = (target.options as { id: string; label: string }[] | undefined) ?? [];
+              const chosen = opts.find(o => o.id === body.selectedOptionId);
+              target.resolution = body.outcome === 'dismissed'
+                ? { kind: 'dismissed', channel: 'dashboard', reason: String(body.note || '暂不处理'), actor: 'workbench', at: 2100 }
+                : {
+                    kind: 'resolved',
+                    channel: 'dashboard',
+                    ...(chosen ? { selectedOptionId: chosen.id, selectedOptionLabel: chosen.label } : {}),
+                    ...(body.note ? { note: String(body.note) } : {}),
+                    actor: 'workbench',
+                    at: 2100,
+                  };
+            }
+            return { ok: true, status: 200, json: async () => ({ accepted: true, duplicate: false, decision: target, mirrored: Boolean(body.mirrorToFeishu), interrupted: Boolean(body.interruptCurrentTurn) }) };
+          }
+          if (target) {
+            target.status = 'resolved';
+            target.updatedAt = 2100;
+          }
+          return { ok: false, status, json: async () => ({ error: '该待决策已被其他端处理' }) };
+        }
       }
       if (url === '/api/snapshot') {
+        const latestCoord = buildCoord();
         return {
           ok: true,
           status: 200,
@@ -316,10 +368,11 @@ async function createWorkbenchHarness(options?: {
             now: 2000,
             dataDir: '/data/opentest',
             runtime: { pid: 4242, status: 'running', lastSeenAt: 1900, intervalMs: 1000 },
-            projects: [{ id: 'proj-1', name: 'OpenTest', directory: '/opentest', coordinatorTaskId: 'coord-1', members: [], tasks: [coord, w1, w2] }],
-            tasks: [coord, w1, w2],
+            projects: [{ id: 'proj-1', name: 'OpenTest', directory: '/opentest', coordinatorTaskId: 'coord-1', members: [], tasks: [latestCoord, w1, w2] }],
+            tasks: [latestCoord, w1, w2],
             businessTasks: [buildBiz()],
             unassociatedWorkers: [],
+            decisions: openDecisions(),
             diagnostics: [],
           }),
         };
@@ -330,8 +383,9 @@ async function createWorkbenchHarness(options?: {
           status: 200,
           json: async () => ({
             businessTask: buildBiz(),
-            coordinator: coord,
+            coordinator: buildCoord(),
             workers: [w1, w2],
+            decisions: decisionsState.filter(d => d.businessTaskId === 'biz-rt60'),
             cursor: 'ep:10',
             deliveryAudit,
             timeline,
@@ -342,14 +396,15 @@ async function createWorkbenchHarness(options?: {
         ok: true,
         status: 200,
         json: async () => ({
-          task: coord,
+          task: buildCoord(),
           threadId: 'thr-coord',
           cursor: 'ep:10',
           history: { kind: 'available' },
           timeline: [{ id: 'ev-c1', seq: 1, taskId: 'coord-1', threadId: 'thr-coord', turnId: 'turn-c1', type: 'NARRATIVE', kind: 'agent_message', label: 'Agent', text: '协调者已就绪。', createdAt: 910 }],
           inputs: [],
           outputs: [],
-          messages: [],
+          messages: options?.coordMessages ?? [],
+          decisions: decisionsState,
           deliveryAudit,
           diagnostics: [],
         }),
@@ -724,4 +779,284 @@ test('long coordinator and worker dispatch prompts render as compact actor label
 
   getEl('tb-inspect-btn').click();
   assert.match(getEl('ins-body').innerText, /poteto-mode/);
+});
+
+test('coordinator explicit group reports render with safe rich formatting and skip system_notice / approval_card / filtered_no_group', async () => {
+  const wb = await createWorkbenchHarness({
+    withoutApproval: true,
+    coordMessages: [
+      {
+        id: 'out-explicit-1',
+        seq: 1,
+        direction: 'out',
+        kind: 'group_output',
+        outboxKind: 'explicit_group',
+        channel: 'feishu',
+        disposition: 'sent',
+        fromActorId: 'coord-1',
+        fromActorTitle: '项目协调者',
+        toActorId: null,
+        toActorTitle: null,
+        status: 'sent',
+        error: null,
+        createdAt: 1010,
+        text: '**方案 A 已验收**：已通过 `Rt60Test`，详见 [PR #1016](https://github.com/org/opentest/pull/1016)，忽略 [恶意链接](javascript:alert(1))。',
+      },
+      {
+        id: 'out-mirror-2',
+        seq: 2,
+        direction: 'out',
+        kind: 'group_output',
+        outboxKind: 'system_notice',
+        channel: 'feishu',
+        disposition: 'sent',
+        fromActorId: 'coord-1',
+        fromActorTitle: '项目协调者',
+        toActorId: null,
+        toActorTitle: null,
+        status: 'sent',
+        error: null,
+        createdAt: 1020,
+        text: '[工作台 -> 协调者] 不应重复渲染为群汇报',
+      },
+      {
+        id: 'out-card-3',
+        seq: 3,
+        direction: 'out',
+        kind: 'group_output',
+        outboxKind: 'approval_card',
+        channel: 'feishu',
+        disposition: 'sent',
+        fromActorId: 'coord-1',
+        fromActorTitle: '项目协调者',
+        toActorId: null,
+        toActorTitle: null,
+        status: 'sent',
+        error: null,
+        createdAt: 1030,
+        text: '审批卡片镜像不应重复渲染',
+      },
+      {
+        id: 'out-filtered-4',
+        seq: 4,
+        direction: 'out',
+        kind: 'group_output',
+        outboxKind: 'explicit_group',
+        channel: 'feishu',
+        disposition: 'filtered_no_group',
+        fromActorId: 'coord-1',
+        fromActorTitle: '项目协调者',
+        toActorId: null,
+        toActorTitle: null,
+        status: 'dropped',
+        error: null,
+        createdAt: 1040,
+        text: '无群静默消息不应渲染',
+      },
+    ],
+  });
+
+  const blocks = wb.getEl('output').descendants().filter(el => el.classList.contains('group-report-block'));
+  assert.equal(blocks.length, 1);
+  const block = blocks[0]!;
+  assert.match(block.innerText, /✦ 对外群汇报 · 飞书项目群/);
+  assert.match(block.innerText, /已发送/);
+
+  const strongs = block.descendants().filter(el => el.tagName === 'strong');
+  assert.deepEqual(strongs.map(el => el.textContent), ['方案 A 已验收']);
+
+  const codes = block.descendants().filter(el => el.tagName === 'code');
+  assert.deepEqual(codes.map(el => el.textContent), ['Rt60Test']);
+
+  const links = block.descendants().filter(el => el.tagName === 'a');
+  assert.equal(links.length, 1);
+  assert.equal(links[0]!.textContent, 'PR #1016');
+  assert.equal(links[0]!.href, 'https://github.com/org/opentest/pull/1016');
+  assert.equal(links[0]!.target, '_blank');
+  assert.equal(links[0]!.rel, 'noreferrer');
+
+  assert.match(block.textContent, /\[恶意链接\]\(javascript:alert\(1\)\)/);
+  assert.doesNotMatch(wb.getEl('output').innerText, /不应重复渲染/);
+  assert.doesNotMatch(wb.getEl('output').innerText, /无群静默消息不应渲染/);
+});
+
+test('inline decision cards highlight urgent state, support ⌘K jump, preserve draft across idle refresh, and converge on 200/409/dismiss/readonly', async () => {
+  const sampleDecision = {
+    id: 'dec-1016',
+    projectId: 'proj-1',
+    coordinatorTaskId: 'coord-1',
+    businessTaskId: 'biz-rt60',
+    requestId: 'req-dec-1',
+    title: '选择 #1016 断连恢复策略',
+    summary: '请确认 `RT60` 断连后的默认重试策略，详见 [方案对比](https://github.com/org/opentest/issues/842)。',
+    options: [
+      { id: 'opt-fast', label: '立即重连并清空缓冲', description: '恢复最快，可能丢弃 200ms 尾帧' },
+      { id: 'opt-safe', label: '等待硬件就绪后重连', description: '零丢帧，耗时增加约 150ms', recommended: true },
+    ],
+    status: 'open',
+    resolution: null,
+    responseIdempotencyKey: null,
+    createdAt: 1080,
+    updatedAt: 1080,
+  };
+
+  // 1) Highlighting, ⌘K jump, draft preservation across idle poll, and 200 resolve with interruptCurrentTurn
+  const wb = await createWorkbenchHarness({
+    interactive: true,
+    withoutApproval: true,
+    decisionStatus: 200,
+    decisions: [sampleDecision],
+  });
+
+  assert.match(wb.getEl('sidebar-list').innerText, /待你拍板/);
+  assert.equal(wb.getEl('tb-urgent-btn').hidden, false);
+  assert.match(wb.getEl('tb-urgent-btn').textContent, /待处理 1/);
+
+  // Coordinator view renders decision card with link to business task
+  const coordCard = wb.getEl('output').descendants().find(el => el.classList.contains('kind-decision'));
+  assert.ok(coordCard);
+  assert.equal(coordCard.dataset.decisionId, 'dec-1016');
+  const linkBtn = coordCard.descendants().find(el => el.classList.contains('gate-link-btn'));
+  assert.equal(linkBtn?.textContent, '#842');
+
+  // ⌘K lists open decision under 待你拍板 and jumps to linked business task
+  wb.dispatchDocKey({ metaKey: true, key: 'k', preventDefault() {} });
+  wb.getEl('cmdk-input').value = '1016';
+  wb.getEl('cmdk-input').dispatch('input');
+  const cmdkList = wb.getEl('cmdk-list');
+  assert.match(cmdkList.innerText, /待你拍板/);
+  const decCmd = cmdkList.descendants().find(el => el.classList.contains('cmdk-item'));
+  assert.ok(decCmd);
+  assert.match(decCmd.textContent, /选择 #1016 断连恢复策略/);
+  wb.getEl('cmdk-input').dispatch('keydown', { key: 'Enter', preventDefault() {} });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(wb.getEl('tb-code').textContent, '#842');
+
+  // Business task view renders decision card with recommended option pre-selected
+  const bizCard = wb.getEl('output').descendants().find(el => el.classList.contains('kind-decision'));
+  assert.ok(bizCard);
+  const optBtns = bizCard.descendants().filter(el => el.classList.contains('gate-opt'));
+  assert.equal(optBtns.length, 2);
+  assert.equal(optBtns[0]!.classList.contains('selected'), false);
+  assert.equal(optBtns[1]!.classList.contains('selected'), true);
+  assert.equal(optBtns[1]!.getAttribute('aria-pressed'), 'true');
+  assert.match(optBtns[1]!.textContent, /◉/);
+  assert.match(optBtns[1]!.textContent, /推荐/);
+
+  // Switch option and type note, then run idle background refresh() -> draft must survive!
+  optBtns[0]!.click();
+  assert.equal(optBtns[0]!.classList.contains('selected'), true);
+  assert.equal(optBtns[1]!.classList.contains('selected'), false);
+  const noteInput = bizCard.descendants().find(el => el.dataset.decisionNote === 'dec-1016');
+  assert.ok(noteInput);
+  noteInput.value = '先按立即重连上线并观察 24h';
+  noteInput.dispatch('input');
+
+  await runInContext('refresh()', wb.context);
+  const cardAfterPoll = wb.getEl('output').descendants().find(el => el.classList.contains('kind-decision'));
+  assert.ok(cardAfterPoll);
+  const optsAfterPoll = cardAfterPoll.descendants().filter(el => el.classList.contains('gate-opt'));
+  assert.equal(optsAfterPoll[0]!.classList.contains('selected'), true);
+  const noteAfterPoll = cardAfterPoll.descendants().find(el => el.dataset.decisionNote === 'dec-1016');
+  assert.equal(noteAfterPoll?.value, '先按立即重连上线并观察 24h');
+
+  // Toggle interruptCurrentTurn and submit resolve
+  wb.getEl('interrupt-toggle').click();
+  const confirmBtn = cardAfterPoll.descendants().find(el => el.dataset.gateAction === 'resolve-decision');
+  assert.ok(confirmBtn);
+  confirmBtn.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  assert.equal(wb.posts.length, 1);
+  assert.equal(wb.posts[0]!.url, '/api/projects/proj-1/decisions/dec-1016/respond');
+  assert.ok(wb.posts[0]!.headers['Idempotency-Key']);
+  assert.deepEqual(wb.posts[0]!.body, {
+    outcome: 'resolved',
+    selectedOptionId: 'opt-fast',
+    note: '先按立即重连上线并观察 24h',
+    mirrorToFeishu: true,
+    interruptCurrentTurn: true,
+  });
+  assert.match(wb.getEl('toast').textContent, /已拍板并通知协调者/);
+  assert.match(wb.getEl('output').innerText, /已选：立即重连并清空缓冲/);
+
+  // Inspector drawer lists decision record
+  wb.getEl('tb-inspect-btn').click();
+  assert.match(wb.getEl('ins-body').innerText, /拍板记录/);
+  assert.match(wb.getEl('ins-body').innerText, /已拍板 · 选择 #1016 断连恢复策略/);
+
+  // 2) 409 conflict converges cleanly
+  const wbConflict = await createWorkbenchHarness({
+    interactive: true,
+    withoutApproval: true,
+    decisionStatus: 409,
+    decisions: [sampleDecision],
+  });
+  const conflictConfirm = wbConflict.getEl('output').descendants().find(el => el.dataset.gateAction === 'resolve-decision');
+  assert.ok(conflictConfirm);
+  conflictConfirm.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.match(wbConflict.getEl('toast').textContent, /飞书或其他端处理/);
+  assert.match(wbConflict.getEl('output').innerText, /409 已收敛/);
+
+  // 3) Dismiss sends outcome: 'dismissed' without selectedOptionId
+  const wbDismiss = await createWorkbenchHarness({
+    interactive: true,
+    withoutApproval: true,
+    decisionStatus: 200,
+    decisions: [sampleDecision],
+  });
+  const dismissBtn = wbDismiss.getEl('output').descendants().find(el => el.dataset.gateAction === 'dismiss-decision');
+  assert.ok(dismissBtn);
+  dismissBtn.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(wbDismiss.posts.length, 1);
+  assert.deepEqual(wbDismiss.posts[0]!.body, {
+    outcome: 'dismissed',
+    mirrorToFeishu: true,
+    interruptCurrentTurn: false,
+  });
+  assert.match(wbDismiss.getEl('toast').textContent, /已关闭待决策/);
+
+  // 4) Unselected + empty note blocks submission with toast
+  const wbNoDefault = await createWorkbenchHarness({
+    interactive: true,
+    withoutApproval: true,
+    decisions: [{
+      ...sampleDecision,
+      id: 'dec-no-rec',
+      options: [
+        { id: 'opt-a', label: '方案 A' },
+        { id: 'opt-b', label: '方案 B' },
+      ],
+    }],
+  });
+  const confirmEmpty = wbNoDefault.getEl('output').descendants().find(el => el.dataset.gateAction === 'resolve-decision');
+  assert.ok(confirmEmpty);
+  confirmEmpty.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(wbNoDefault.posts.length, 0);
+  assert.match(wbNoDefault.getEl('toast').textContent, /请先选择一个方案或填写拍板意见/);
+
+  // 5) Read-only mode disables all decision controls
+  const wbReadonly = await createWorkbenchHarness({
+    interactive: false,
+    withoutApproval: true,
+    decisions: [sampleDecision],
+  });
+  const roCard = wbReadonly.getEl('output').descendants().find(el => el.classList.contains('kind-decision'));
+  assert.ok(roCard);
+  const roConfirm = roCard.descendants().find(el => el.dataset.gateAction === 'resolve-decision');
+  const roDismiss = roCard.descendants().find(el => el.dataset.gateAction === 'dismiss-decision');
+  const roNote = roCard.descendants().find(el => el.dataset.decisionNote === 'dec-1016');
+  const roOpts = roCard.descendants().filter(el => el.classList.contains('gate-opt'));
+  assert.equal(roConfirm?.disabled, true);
+  assert.equal(roDismiss?.disabled, true);
+  assert.equal(roNote?.disabled, true);
+  assert.ok(roOpts.every(btn => btn.disabled === true));
+  assert.match(roCard.innerText, /只读模式 · 写操作已禁用/);
 });

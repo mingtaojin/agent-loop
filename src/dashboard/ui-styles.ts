@@ -644,13 +644,22 @@ a:hover { text-decoration: underline; }
   word-break: break-word;
 }
 .narrative code,
-.collab-text code {
+.collab-text code,
+.group-report-text code,
+.gate-prompt code {
   font-family: var(--mono);
   font-size: 12.5px;
   background: var(--bg-surface);
   border: 1px solid var(--border-hairline);
   padding: 1px 5px;
   border-radius: 4px;
+}
+.narrative strong,
+.collab-text strong,
+.group-report-text strong,
+.gate-prompt strong {
+  font-weight: 600;
+  color: var(--fg-primary);
 }
 .cursor-blink {
   display: inline-block;
@@ -822,6 +831,42 @@ a:hover { text-decoration: underline; }
   word-break: break-word;
 }
 
+.group-report-block {
+  padding: 10px 14px;
+  border: 1px solid var(--border-hairline);
+  border-left: 2px solid var(--sig-ok);
+  background: var(--bg-surface);
+  border-radius: 0 var(--radius) var(--radius) 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.group-report-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--fg-muted);
+}
+.group-report-badge {
+  color: var(--sig-ok);
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.group-report-head .tnum { flex-shrink: 0; white-space: nowrap; }
+.group-report-text {
+  font-size: 13.5px;
+  color: var(--fg-primary);
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .phase-line {
   display: flex;
   align-items: baseline;
@@ -850,6 +895,7 @@ a:hover { text-decoration: underline; }
 }
 .gate-block.kind-barrier { border-left-color: var(--sig-err); }
 .gate-block.kind-business { border-left-color: var(--sig-info); }
+.gate-block.kind-decision { border-left-color: var(--sig-warn); }
 .gate-block.resolved {
   border-left-color: var(--sig-ok);
   border-color: var(--border-hairline);
@@ -864,6 +910,23 @@ a:hover { text-decoration: underline; }
   font-family: var(--mono);
   font-size: 11.5px;
 }
+.gate-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.gate-link-btn {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--sig-info);
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  transition: border-color 0.12s ease, color 0.12s ease;
+}
+.gate-link-btn:hover { border-color: var(--border-strong); color: var(--fg-primary); }
 .gate-label { font-weight: 600; color: var(--sig-warn); }
 .gate-block.kind-barrier .gate-label { color: var(--sig-err); }
 .gate-block.kind-business .gate-label { color: var(--sig-info); }
@@ -874,6 +937,71 @@ a:hover { text-decoration: underline; }
   font-size: 13.5px;
   color: var(--fg-primary);
   line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.gate-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.gate-opt {
+  width: 100%;
+  text-align: left;
+  padding: 9px 11px;
+  border-radius: 5px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+.gate-opt:hover { border-color: var(--border-subtle); background: var(--bg-hover); }
+.gate-opt.selected {
+  border-color: var(--border-strong);
+  background: var(--bg-active);
+}
+.gate-opt:disabled { opacity: 0.55; cursor: not-allowed; }
+.gate-radio {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--fg-muted);
+  flex-shrink: 0;
+}
+.gate-opt.selected .gate-radio { color: var(--fg-primary); }
+.gate-opt-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.gate-opt-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.gate-opt-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--fg-primary);
+}
+.gate-opt-rec {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--sig-ok);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  padding: 0 5px;
+  line-height: 1.5;
+}
+.gate-opt-desc {
+  font-size: 12px;
+  color: var(--fg-secondary);
+  line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-word;
 }
