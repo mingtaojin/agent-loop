@@ -1,5 +1,5 @@
 import type { BusinessTask, Task } from '../domain.js';
-import { NO_GROUP_SUPPRESSION_ERROR, type Inbox, type MailboxStatus, type Outbox, type OutboxStatus } from '../storage/index.js';
+import { NO_GROUP_SUPPRESSION_ERROR, type Inbox, type MailboxAuditData, type MailboxStatus, type Outbox, type OutboxAuditData, type OutboxStatus } from '../storage/index.js';
 
 export type OperationalStatus = 'attention' | 'failed' | 'running' | 'idle' | 'completed';
 export type OperationalLane = 'urgent' | 'active' | 'idle' | 'archived';
@@ -68,7 +68,7 @@ export interface DeliveryAuditSummary {
   items: DeliveryAuditItem[];
 }
 
-const RETIRED_BINDING_ERRORS: ReadonlySet<string> = new Set([
+export const RETIRED_BINDING_ERROR_LIST = [
   '任务群已失效',
   '任务群绑定已改变',
   'Explicit group destination binding changed',
@@ -77,7 +77,9 @@ const RETIRED_BINDING_ERRORS: ReadonlySet<string> = new Set([
   '原生请求已结束',
   '原生审批请求已失效',
   '新任务群不补发历史',
-]);
+] as const;
+
+const RETIRED_BINDING_ERRORS: ReadonlySet<string> = new Set(RETIRED_BINDING_ERROR_LIST);
 
 const INBOX_STATUS_DISPOSITION: Readonly<Record<MailboxStatus, InboxDisposition>> = {
   delivered: 'delivered',
@@ -191,6 +193,58 @@ export function buildDeliveryAudit(
     uncertainBarrierCount,
     failedCount,
     releasedBarrierCount,
+    items,
+  };
+}
+
+export function buildDeliveryAuditFromData(
+  mailboxAudit: MailboxAuditData,
+  outboxAudit: OutboxAuditData,
+): DeliveryAuditSummary {
+  const items: DeliveryAuditItem[] = [];
+  for (const row of mailboxAudit.items) {
+    const disposition = INBOX_STATUS_DISPOSITION[row.status];
+    if (disposition !== 'uncertain_barrier' && disposition !== 'failed' && disposition !== 'released_barrier') continue;
+    items.push({
+      id: row.id,
+      direction: 'in',
+      disposition,
+      kind: row.provenanceKind,
+      status: row.status,
+      reason: row.error,
+      textPreview: auditPreview(row.text),
+      createdAt: row.createdAt,
+    });
+  }
+  for (const row of outboxAudit.items) {
+    const disposition = classifyOutboxDelivery({
+      kind: row.kind,
+      status: row.status,
+      error: row.error,
+      target_chat_id: row.targetChatId,
+    });
+    if (disposition !== 'filtered_no_group' && disposition !== 'retired_binding' && disposition !== 'uncertain' && disposition !== 'dropped_other') continue;
+    items.push({
+      id: row.id,
+      direction: 'out',
+      disposition,
+      kind: row.kind,
+      status: row.status,
+      reason: row.error,
+      textPreview: auditPreview(row.text),
+      createdAt: row.createdAt,
+    });
+  }
+  items.sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+  if (items.length > AUDIT_ITEM_LIMIT) {
+    items.length = AUDIT_ITEM_LIMIT;
+  }
+  return {
+    filteredNoGroupCount: outboxAudit.filteredNoGroupCount,
+    retiredBindingCount: outboxAudit.retiredBindingCount,
+    uncertainBarrierCount: mailboxAudit.uncertainBarrierCount,
+    failedCount: mailboxAudit.failedCount + outboxAudit.failedCount,
+    releasedBarrierCount: mailboxAudit.releasedBarrierCount,
     items,
   };
 }

@@ -250,6 +250,7 @@ a:hover { text-decoration: underline; }
   gap: 2px;
   transition: background 0.1s ease;
   margin-bottom: 1px;
+  contain: layout style;
 }
 .nav-row:hover { background: var(--bg-hover); }
 .nav-row.selected { background: var(--bg-active); }
@@ -542,6 +543,8 @@ a:hover { text-decoration: underline; }
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
+  contain: layout style;
   padding: var(--sp-6) var(--sp-6) var(--sp-8);
   position: relative;
 }
@@ -552,6 +555,42 @@ a:hover { text-decoration: underline; }
   flex-direction: column;
   gap: var(--sp-5);
   outline: none;
+}
+.stream-items-host,
+.stream-gates-host {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-5);
+}
+.stream-gates-host:empty { display: none; }
+.history-banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 4px 0;
+}
+.history-load-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--fg-secondary);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+.history-load-btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--fg-primary);
+  background: var(--bg-hover);
+}
+.history-load-btn:disabled { opacity: 0.6; cursor: default; }
+.history-end-note {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--fg-faint);
 }
 
 .empty-stage {
@@ -614,6 +653,25 @@ a:hover { text-decoration: underline; }
   display: flex;
   flex-direction: column;
   gap: 4px;
+  contain: layout style;
+}
+.prompt-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+.prompt-att-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--fg-secondary);
 }
 .prompt-head {
   display: flex;
@@ -648,6 +706,7 @@ a:hover { text-decoration: underline; }
   display: flex;
   flex-direction: column;
   gap: var(--sp-2);
+  contain: layout style;
 }
 .turn-meta {
   display: flex;
@@ -837,6 +896,7 @@ a:hover { text-decoration: underline; }
   display: flex;
   flex-direction: column;
   gap: 4px;
+  contain: layout style;
 }
 .collab-head {
   display: flex;
@@ -873,6 +933,7 @@ a:hover { text-decoration: underline; }
   display: flex;
   flex-direction: column;
   gap: 6px;
+  contain: layout style;
 }
 .group-report-head {
   display: flex;
@@ -910,6 +971,7 @@ a:hover { text-decoration: underline; }
   font-family: var(--mono);
   font-size: 11.5px;
   color: var(--fg-muted);
+  contain: layout style;
 }
 .phase-line.warn { color: var(--sig-warn); }
 .phase-line.err { color: var(--sig-err); }

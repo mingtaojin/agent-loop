@@ -118,8 +118,39 @@ const approvalActionRowSchema = z.object({
 const outboxKeyId = (actorId: string, key: string) =>
   createHash('sha256').update(`${actorId}:${key}`).digest('hex').slice(0, 32);
 
+export interface OutboxAuditData {
+  filteredNoGroupCount: number;
+  retiredBindingCount: number;
+  failedCount: number;
+  items: Array<{
+    id: string;
+    kind: OutboxKind;
+    status: OutboxStatus;
+    error: string | null;
+    targetChatId: string | null;
+    text: string;
+    createdAt: number;
+  }>;
+}
+
 function hydrateOutbox(raw: unknown): Outbox {
-  const row = outboxRowSchema.parse(raw);
+  const row = raw as {
+    seq: number;
+    id: string;
+    actor_id: string;
+    kind: OutboxKind;
+    text: string;
+    status: OutboxStatus;
+    error: string | null;
+    target_chat_id: string | null;
+    target_group_generation: number | null;
+    project_id: string | null;
+    request_id: string | null;
+    feishu_message_id: string | null;
+    worker_turn_key: string | null;
+    interrupt_card_id: string | null;
+    created_at: number;
+  };
   return {
     seq: row.seq,
     id: row.id,
@@ -319,6 +350,79 @@ export class OutboxRepository {
       .map(hydrateOutbox);
   }
 
+  visibleOutputsWindow(actorId: string, options: { beforeSeq?: number | null; limit: number }): Outbox[] {
+    if (!this.db.isAvailable() || options.limit <= 0) return [];
+    const clauses = [
+      'actor_id = ?',
+      "kind IN ('explicit_group', 'system_notice', 'approval_card')",
+      "NOT (status = 'dropped' AND (error = ? OR (target_chat_id IS NULL AND kind != 'approval_card')))",
+    ];
+    const params: (string | number)[] = [actorId, NO_GROUP_SUPPRESSION_ERROR];
+    if (options.beforeSeq !== undefined && options.beforeSeq !== null) {
+      clauses.push('seq < ?');
+      params.push(options.beforeSeq);
+    }
+    params.push(options.limit);
+    return this.db.prepare(`SELECT * FROM actor_outbox WHERE ${clauses.join(' AND ')} ORDER BY seq DESC LIMIT ?`)
+      .all(...params)
+      .map(hydrateOutbox);
+  }
+
+  auditData(actorId: string, retiredBindingErrors: readonly string[], itemLimit = 100): OutboxAuditData {
+    if (!this.db.isAvailable()) {
+      return { filteredNoGroupCount: 0, retiredBindingCount: 0, failedCount: 0, items: [] };
+    }
+    const retiredPlaceholders = retiredBindingErrors.map(() => '?').join(',');
+    const counts = this.db.prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN status = 'dropped' AND (error = ? OR (target_chat_id IS NULL AND kind != 'approval_card')) THEN 1 ELSE 0 END), 0) AS filtered_count,
+        COALESCE(SUM(CASE WHEN status = 'dropped' AND NOT (error = ? OR (target_chat_id IS NULL AND kind != 'approval_card')) AND error IN (${retiredPlaceholders}) THEN 1 ELSE 0 END), 0) AS retired_count,
+        COALESCE(SUM(CASE WHEN status = 'uncertain' OR (status = 'dropped' AND NOT (error = ? OR (target_chat_id IS NULL AND kind != 'approval_card')) AND (error IS NULL OR error NOT IN (${retiredPlaceholders}))) THEN 1 ELSE 0 END), 0) AS failed_count
+      FROM actor_outbox
+      WHERE actor_id = ? AND status IN ('dropped', 'uncertain')
+    `).get(
+      NO_GROUP_SUPPRESSION_ERROR,
+      NO_GROUP_SUPPRESSION_ERROR,
+      ...retiredBindingErrors,
+      NO_GROUP_SUPPRESSION_ERROR,
+      ...retiredBindingErrors,
+      actorId,
+    ) as { filtered_count: number; retired_count: number; failed_count: number } | undefined;
+    const total = (counts?.filtered_count ?? 0) + (counts?.retired_count ?? 0) + (counts?.failed_count ?? 0);
+    if (total === 0) {
+      return { filteredNoGroupCount: 0, retiredBindingCount: 0, failedCount: 0, items: [] };
+    }
+    const rows = this.db.prepare(`
+      SELECT id, kind, status, error, target_chat_id, text, created_at
+      FROM actor_outbox
+      WHERE actor_id = ? AND status IN ('dropped', 'uncertain')
+      ORDER BY created_at DESC, id ASC
+      LIMIT ?
+    `).all(actorId, itemLimit) as Array<{
+      id: string;
+      kind: OutboxKind;
+      status: OutboxStatus;
+      error: string | null;
+      target_chat_id: string | null;
+      text: string;
+      created_at: number;
+    }>;
+    return {
+      filteredNoGroupCount: counts?.filtered_count ?? 0,
+      retiredBindingCount: counts?.retired_count ?? 0,
+      failedCount: counts?.failed_count ?? 0,
+      items: rows.map(row => ({
+        id: row.id,
+        kind: row.kind,
+        status: row.status,
+        error: row.error,
+        targetChatId: row.target_chat_id,
+        text: row.text,
+        createdAt: row.created_at,
+      })),
+    };
+  }
+
   filteredNoGroupCount(actorId: string): number {
     if (!this.db.isAvailable()) return 0;
     return countRowSchema.parse(
@@ -425,6 +529,21 @@ export class OutboxRepository {
     return this.db.prepare(
       "SELECT * FROM interrupt_cards WHERE actor_id = ? AND status IN ('queued', 'pending') ORDER BY rowid ASC",
     ).all(actorId).map(hydrateCard);
+  }
+
+  allOpenInterruptCardsByActor(): Map<string, InterruptCardRecord[]> {
+    const map = new Map<string, InterruptCardRecord[]>();
+    if (!this.db.isAvailable()) return map;
+    const rows = this.db.prepare(
+      "SELECT * FROM interrupt_cards WHERE status IN ('queued', 'pending') ORDER BY rowid ASC",
+    ).all();
+    for (const raw of rows) {
+      const card = hydrateCard(raw);
+      const list = map.get(card.taskId);
+      if (list) list.push(card);
+      else map.set(card.taskId, [card]);
+    }
+    return map;
   }
 
   dropApprovalOutboxForCard(cardId: string, reason: string): void {

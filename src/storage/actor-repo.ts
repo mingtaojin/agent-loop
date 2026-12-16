@@ -264,7 +264,19 @@ export interface CreateWorkerInput {
 }
 
 function visibleExecutionFromRow(raw: unknown): VisibleExecution {
-  const row = executionEventRowSchema.parse(raw);
+  const row = raw as {
+    actor_id: string;
+    thread_id: string;
+    turn_id: string | null;
+    item_id: string | null;
+    event_key: string;
+    seq: number;
+    kind: VisibleExecution['kind'];
+    label: string;
+    text: string;
+    is_final_answer: number;
+    created_at: number | null;
+  };
   return {
     taskId: row.actor_id,
     threadId: row.thread_id,
@@ -309,53 +321,91 @@ export class ActorRepository {
     if (threadId) this.actorIdsByThread.set(threadId, actorId);
   }
 
+  private parsePendingRequestRow(raw: unknown): PendingRequest {
+    const row = pendingRequestRowSchema.parse(raw);
+    return requestSchema.parse({
+      id: row.request_id,
+      threadId: row.thread_id,
+      turnId: row.turn_id,
+      kind: row.kind,
+      prompt: row.prompt,
+      method: row.method,
+      payload: JSON.parse(row.payload_json),
+      isBlocking: row.is_blocking === 1,
+      connectionEpoch: row.connection_epoch,
+    });
+  }
+
   private loadPendingRequests(actorId: string): PendingRequest[] {
     return this.db.prepare('SELECT * FROM actor_pending_requests WHERE actor_id = ? ORDER BY observed_at ASC, request_id ASC')
       .all(actorId)
-      .map(raw => {
-        const row = pendingRequestRowSchema.parse(raw);
-        return requestSchema.parse({
-          id: row.request_id,
-          threadId: row.thread_id,
-          turnId: row.turn_id,
-          kind: row.kind,
-          prompt: row.prompt,
-          method: row.method,
-          payload: JSON.parse(row.payload_json),
-          isBlocking: row.is_blocking === 1,
-          connectionEpoch: row.connection_epoch,
-        });
-      });
+      .map(raw => this.parsePendingRequestRow(raw));
+  }
+
+  private loadAllPendingRequestsByActor(): Map<string, PendingRequest[]> {
+    const grouped = new Map<string, PendingRequest[]>();
+    const rows = this.db.prepare('SELECT * FROM actor_pending_requests ORDER BY actor_id ASC, observed_at ASC, request_id ASC').all();
+    for (const raw of rows) {
+      const actorId = (raw as { actor_id: string }).actor_id;
+      const list = grouped.get(actorId);
+      const req = this.parsePendingRequestRow(raw);
+      if (list) list.push(req);
+      else grouped.set(actorId, [req]);
+    }
+    return grouped;
+  }
+
+  private parseWorkerMigrationRow(raw: unknown): WorkerExecutionMigration | null {
+    const row = migrationRowSchema.parse(raw);
+    const { from, to } = savedMigrationProfiles(row);
+    if (!from) return null;
+    return {
+      from,
+      to,
+      previousThreadId: row.previous_thread_id,
+      previousThreadBackend: row.previous_thread_backend,
+      previousThreadNode: row.previous_thread_node,
+      requestId: row.request_id,
+      actor: row.operator_actor,
+      migratedAt: row.migrated_at,
+    };
   }
 
   private loadWorkerMigrations(actorId: string): WorkerExecutionMigration[] {
     return this.db.prepare('SELECT * FROM execution_migrations WHERE actor_id = ? ORDER BY migrated_at ASC, new_generation ASC')
       .all(actorId)
       .flatMap(raw => {
-        const row = migrationRowSchema.parse(raw);
-        const { from, to } = savedMigrationProfiles(row);
-        if (!from) return [];
-        return [{
-          from,
-          to,
-          previousThreadId: row.previous_thread_id,
-          previousThreadBackend: row.previous_thread_backend,
-          previousThreadNode: row.previous_thread_node,
-          requestId: row.request_id,
-          actor: row.operator_actor,
-          migratedAt: row.migrated_at,
-        }];
+        const parsed = this.parseWorkerMigrationRow(raw);
+        return parsed ? [parsed] : [];
       });
   }
 
-  private hydrateTask(row: ActorRow): Task {
-    const requests = this.loadPendingRequests(row.id);
+  private loadAllWorkerMigrationsByActor(): Map<string, WorkerExecutionMigration[]> {
+    const grouped = new Map<string, WorkerExecutionMigration[]>();
+    const rows = this.db.prepare('SELECT * FROM execution_migrations ORDER BY actor_id ASC, migrated_at ASC, new_generation ASC').all();
+    for (const raw of rows) {
+      const actorId = (raw as { actor_id: string }).actor_id;
+      const parsed = this.parseWorkerMigrationRow(raw);
+      if (!parsed) continue;
+      const list = grouped.get(actorId);
+      if (list) list.push(parsed);
+      else grouped.set(actorId, [parsed]);
+    }
+    return grouped;
+  }
+
+  private hydrateTask(
+    row: ActorRow,
+    pendingByActor?: Map<string, PendingRequest[]>,
+    migrationsByActor?: Map<string, WorkerExecutionMigration[]>,
+  ): Task {
+    const requests = pendingByActor ? (pendingByActor.get(row.id) ?? []) : this.loadPendingRequests(row.id);
     const source = row.role === 'coordinator'
       ? { kind: 'coordinator' as const, projectId: row.project_id, prompt: row.coordinator_prompt! }
       : { kind: 'dispatch' as const, projectId: row.project_id, prompt: row.delegation_prompt!, dispatchedAt: row.dispatched_at! };
     let workerExecution: WorkerExecutionIdentity | undefined;
     if (row.role === 'worker') {
-      const migrations = this.loadWorkerMigrations(row.id);
+      const migrations = migrationsByActor ? (migrationsByActor.get(row.id) ?? []) : this.loadWorkerMigrations(row.id);
       workerExecution = workerExecutionIdentitySchema.parse({
         profile: storedProfile(row.execution_backend!, row.execution_node, row.execution_model!, row.execution_effort!),
         source: {
@@ -525,9 +575,92 @@ export class ActorRepository {
 
   tasks(): Task[] {
     if (!this.db.isAvailable()) return [];
-    return this.db.prepare('SELECT * FROM actors ORDER BY created_at ASC, rowid ASC')
-      .all()
-      .map(row => this.hydrateTask(actorRowSchema.parse(row)));
+    const rows = this.db.prepare('SELECT * FROM actors ORDER BY created_at ASC, rowid ASC').all();
+    if (!rows.length) return [];
+    const pendingByActor = this.loadAllPendingRequestsByActor();
+    const migrationsByActor = this.loadAllWorkerMigrationsByActor();
+    return rows.map(row => this.hydrateTask(actorRowSchema.parse(row), pendingByActor, migrationsByActor));
+  }
+
+  tasksByIds(actorIds: readonly string[]): Map<string, Task> {
+    const map = new Map<string, Task>();
+    if (!this.db.isAvailable() || !actorIds.length) return map;
+    const unique = [...new Set(actorIds)];
+    const placeholders = unique.map(() => '?').join(',');
+    const rows = this.db.prepare(`SELECT * FROM actors WHERE id IN (${placeholders})`).all(...unique);
+    if (!rows.length) return map;
+    const pendingByActor = new Map<string, PendingRequest[]>();
+    const pendingRows = this.db.prepare(
+      `SELECT * FROM actor_pending_requests WHERE actor_id IN (${placeholders}) ORDER BY actor_id ASC, observed_at ASC, request_id ASC`,
+    ).all(...unique);
+    for (const raw of pendingRows) {
+      const actorId = (raw as { actor_id: string }).actor_id;
+      const list = pendingByActor.get(actorId);
+      const req = this.parsePendingRequestRow(raw);
+      if (list) list.push(req);
+      else pendingByActor.set(actorId, [req]);
+    }
+    const migrationsByActor = new Map<string, WorkerExecutionMigration[]>();
+    const migrationRows = this.db.prepare(
+      `SELECT * FROM execution_migrations WHERE actor_id IN (${placeholders}) ORDER BY actor_id ASC, migrated_at ASC, new_generation ASC`,
+    ).all(...unique);
+    for (const raw of migrationRows) {
+      const actorId = (raw as { actor_id: string }).actor_id;
+      const parsed = this.parseWorkerMigrationRow(raw);
+      if (!parsed) continue;
+      const list = migrationsByActor.get(actorId);
+      if (list) list.push(parsed);
+      else migrationsByActor.set(actorId, [parsed]);
+    }
+    for (const raw of rows) {
+      const parsed = this.hydrateTask(actorRowSchema.parse(raw), pendingByActor, migrationsByActor);
+      map.set(parsed.id, parsed);
+    }
+    return map;
+  }
+
+  allMemberships(): Map<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }> {
+    const map = new Map<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }>();
+    if (!this.db.isAvailable()) return map;
+    const rows = this.db.prepare('SELECT id, project_id, role, issue_id FROM actors').all() as Array<{
+      id: string;
+      project_id: string;
+      role: 'coordinator' | 'worker';
+      issue_id: string | null;
+    }>;
+    for (const row of rows) {
+      map.set(row.id, {
+        projectId: row.project_id,
+        role: row.role,
+        ...(row.issue_id !== null ? { issueId: row.issue_id } : {}),
+      });
+    }
+    return map;
+  }
+
+  actorPromptSources(actorIds?: readonly string[]): Map<string, { role: 'coordinator' | 'worker'; projectId: string; prompt: string; dispatchedAt: number | null }> {
+    const map = new Map<string, { role: 'coordinator' | 'worker'; projectId: string; prompt: string; dispatchedAt: number | null }>();
+    if (!this.db.isAvailable()) return map;
+    let rows: Array<{ id: string; project_id: string; role: 'coordinator' | 'worker'; coordinator_prompt: string | null; delegation_prompt: string | null; dispatched_at: number | null }>;
+    if (actorIds !== undefined) {
+      if (!actorIds.length) return map;
+      const unique = [...new Set(actorIds)];
+      const placeholders = unique.map(() => '?').join(',');
+      rows = this.db.prepare(
+        `SELECT id, project_id, role, coordinator_prompt, delegation_prompt, dispatched_at FROM actors WHERE id IN (${placeholders})`,
+      ).all(...unique) as typeof rows;
+    } else {
+      rows = this.db.prepare('SELECT id, project_id, role, coordinator_prompt, delegation_prompt, dispatched_at FROM actors').all() as typeof rows;
+    }
+    for (const row of rows) {
+      map.set(row.id, {
+        role: row.role,
+        projectId: row.project_id,
+        prompt: row.role === 'coordinator' ? (row.coordinator_prompt ?? '') : (row.delegation_prompt ?? ''),
+        dispatchedAt: row.dispatched_at,
+      });
+    }
+    return map;
   }
 
   task(id: string): Task {
@@ -982,6 +1115,72 @@ export class ActorRepository {
     });
   }
 
+  allCompletions(): Map<string, TaskCompletionLedger> {
+    const result = new Map<string, TaskCompletionLedger>();
+    if (!this.db.isAvailable()) return result;
+    const actorRows = this.db.prepare('SELECT id, project_id, completion_state, predecessor_actor_id FROM actors').all() as Array<{
+      id: string;
+      project_id: string;
+      completion_state: 'open' | 'delivered' | 'terminated';
+      predecessor_actor_id: string | null;
+    }>;
+    const historyByActor = new Map<string, TaskCompletionLedger['completionHistory']>();
+    const completionRows = this.db.prepare('SELECT * FROM actor_completions ORDER BY actor_id ASC, completed_at ASC, rowid ASC').all() as Array<{
+      operation_id: string;
+      actor_id: string;
+      project_id: string;
+      caller_actor_id: string;
+      request_id: string;
+      outcome: 'delivered' | 'terminated';
+      summary: string;
+      delivery_references_json: string;
+      inbox_watermark_seq: number;
+      retained_pending_input_ids_json: string;
+      completed_at: number;
+    }>;
+    for (const row of completionRows) {
+      const entry: TaskCompletionLedger['completionHistory'][number] = {
+        kind: 'completed',
+        outcome: row.outcome,
+        summary: row.summary,
+        deliveryReferences: JSON.parse(row.delivery_references_json) as string[],
+        at: row.completed_at,
+        operationId: row.operation_id,
+        inboxSequence: row.inbox_watermark_seq,
+        pendingInputIds: JSON.parse(row.retained_pending_input_ids_json) as string[],
+        requestId: row.request_id,
+        callerId: row.caller_actor_id,
+      };
+      const list = historyByActor.get(row.actor_id);
+      if (list) list.push(entry);
+      else historyByActor.set(row.actor_id, [entry]);
+    }
+    for (const actor of actorRows) {
+      const history = historyByActor.get(actor.id) ?? [];
+      const latest = history.at(-1);
+      const lifecycle = actor.completion_state !== 'open' && latest
+        ? {
+          kind: 'completed' as const,
+          outcome: latest.outcome,
+          summary: latest.summary,
+          deliveryReferences: latest.deliveryReferences,
+          at: latest.at,
+          operationId: latest.operationId,
+          inboxSequence: latest.inboxSequence,
+          pendingInputIds: latest.pendingInputIds,
+        }
+        : { kind: 'open' as const };
+      result.set(actor.id, {
+        taskId: actor.id,
+        projectId: history.length ? actor.project_id : null,
+        lifecycle,
+        completionHistory: history,
+        predecessorTaskId: actor.predecessor_actor_id,
+      });
+    }
+    return result;
+  }
+
   isCompleted(actorId: string): boolean {
     if (!this.db.isAvailable()) return false;
     const row = this.db.prepare('SELECT completion_state FROM actors WHERE id = ?').get(actorId) as { completion_state?: unknown } | undefined;
@@ -1214,5 +1413,49 @@ export class ActorRepository {
     const row = this.db.prepare('SELECT * FROM execution_events WHERE actor_id = ? AND thread_id = ? ORDER BY seq DESC LIMIT 1')
       .get(actorId, threadId);
     return row ? visibleExecutionFromRow(row) : null;
+  }
+
+  latestExecutionEventsByActor(): Map<string, VisibleExecution> {
+    const map = new Map<string, VisibleExecution>();
+    if (!this.db.isAvailable()) return map;
+    const actorsWithThread = this.db.prepare('SELECT id, thread_id FROM actors WHERE thread_id IS NOT NULL').all() as Array<{
+      id: string;
+      thread_id: string;
+    }>;
+    if (!actorsWithThread.length) return map;
+    const stmt = this.db.prepare('SELECT * FROM execution_events WHERE actor_id = ? AND thread_id = ? ORDER BY seq DESC LIMIT 1');
+    for (const actor of actorsWithThread) {
+      const row = stmt.get(actor.id, actor.thread_id);
+      if (row) map.set(actor.id, visibleExecutionFromRow(row));
+    }
+    return map;
+  }
+
+  readExecutionEventsWindow(
+    actorId: string,
+    options: { threadId?: string | null; beforeSeq?: number | null; limit: number },
+  ): VisibleExecution[] {
+    if (!this.db.isAvailable() || options.threadId === null || options.limit <= 0) return [];
+    const clauses = ['actor_id = ?'];
+    const params: (string | number)[] = [actorId];
+    if (options.threadId !== undefined) {
+      clauses.push('thread_id = ?');
+      params.push(options.threadId);
+    }
+    if (options.beforeSeq !== undefined && options.beforeSeq !== null) {
+      clauses.push('seq < ?');
+      params.push(options.beforeSeq);
+    }
+    params.push(options.limit);
+    const rows = this.db.prepare(
+      `SELECT * FROM execution_events WHERE ${clauses.join(' AND ')} ORDER BY seq DESC LIMIT ?`,
+    ).all(...params);
+    return rows.map(visibleExecutionFromRow);
+  }
+
+  executionEventCount(actorId: string): number {
+    if (!this.db.isAvailable()) return 0;
+    const row = this.db.prepare('SELECT COUNT(*) AS count FROM execution_events WHERE actor_id = ?').get(actorId) as { count?: number } | undefined;
+    return typeof row?.count === 'number' ? row.count : 0;
   }
 }
