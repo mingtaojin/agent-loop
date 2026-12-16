@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createContext, runInContext } from 'node:vm';
-import { dashboardScript } from '../src/dashboard/page.js';
+import { dashboardCss, dashboardHtml, dashboardScript } from '../src/dashboard/page.js';
 import { deriveActorOperational, deriveBusinessRollup } from '../src/dashboard/view-model.js';
 import { MockNodeList } from './helpers/dom-node-list.js';
 
@@ -1333,4 +1333,450 @@ test('completed standalone workers fold into archived section while active stand
   assert.match(liveSection.innerText, /独立执行者/);
   assert.match(liveSection.innerText, /#1061 · agy@neo/);
   assert.doesNotMatch(liveSection.innerText, /#1042/);
+});
+
+test('sidebar, topbar, scope bar, and inspector display consistent worker execution node badges across all sidebar positions and fallback rules', async () => {
+  const elements = new Map<string, DomEl>();
+  const getEl = (id: string) => {
+    let el = elements.get(id);
+    if (!el) {
+      el = new DomEl(id === 'mirror-chk' ? 'input' : 'div');
+      el.id = id;
+      if (id === 'mirror-chk') el.checked = true;
+      elements.set(id, el);
+    }
+    return el;
+  };
+  const docRoot = new DomEl('html');
+  const storage = new Map<string, string>();
+  const streams: FakeEventSource[] = [];
+  const fetchedUrls: string[] = [];
+
+  const coord = {
+    id: 'coord-1',
+    projectId: 'proj-1',
+    role: 'coordinator',
+    title: '项目协调者',
+    status: 'running',
+    executionStatus: 'running',
+    lifecycle: { kind: 'open' },
+    formalCompletion: 'open',
+    threadId: 'thr-coord',
+    threadBackend: 'agy',
+    threadNode: 'neo',
+    turnId: 'turn-c1',
+    chatId: 'oc_coord',
+    updatedAt: 1000,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    filteredOutboxCount: 0,
+    failedInputCount: 0,
+    execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    operational: deriveActorOperational({
+      role: 'coordinator', status: 'running', executionStatus: 'running', formalCompletion: 'open',
+      reason: null, requests: [], recovery: { attempts: 0, lastError: null }, chatId: 'oc_coord',
+    }),
+  };
+
+  const wThreadOverride = {
+    id: 'worker-thread-neo',
+    projectId: 'proj-1',
+    role: 'worker',
+    title: '远端热修',
+    status: 'running',
+    executionStatus: 'running',
+    lifecycle: { kind: 'open' },
+    formalCompletion: 'open',
+    threadId: 'thr-neo',
+    threadBackend: 'agy',
+    threadNode: 'neo',
+    turnId: 'turn-neo',
+    chatId: null,
+    updatedAt: 1200,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    operational: deriveActorOperational({
+      role: 'worker', status: 'running', executionStatus: 'running', formalCompletion: 'open',
+      reason: null, requests: [], recovery: { attempts: 0, lastError: null }, chatId: null,
+    }),
+  };
+
+  const wExecCustomRemote = {
+    id: 'worker-exec-mac',
+    projectId: 'proj-1',
+    role: 'worker',
+    title: 'Mac 构建验证',
+    status: 'idle',
+    executionStatus: 'idle',
+    lifecycle: { kind: 'open' },
+    formalCompletion: 'open',
+    threadId: null,
+    threadBackend: null,
+    threadNode: null,
+    turnId: null,
+    chatId: null,
+    updatedAt: 1180,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    execution: { backend: 'codex', node: 'mac-studio-02', model: 'gpt-5.4', reasoningEffort: 'medium' },
+    operational: deriveActorOperational({
+      role: 'worker', status: 'idle', executionStatus: 'idle', formalCompletion: 'open',
+      reason: null, requests: [], recovery: { attempts: 0, lastError: null }, chatId: null,
+    }),
+  };
+
+  const wThreadLocal = {
+    id: 'worker-thread-local',
+    projectId: 'proj-1',
+    role: 'worker',
+    title: '本机直跑',
+    status: 'running',
+    executionStatus: 'running',
+    lifecycle: { kind: 'open' },
+    formalCompletion: 'open',
+    threadId: 'thr-loc',
+    threadBackend: 'agy',
+    threadNode: 'local',
+    turnId: 'turn-loc',
+    chatId: null,
+    updatedAt: 1170,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    execution: { backend: 'agy', node: 'neo', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    operational: deriveActorOperational({
+      role: 'worker', status: 'running', executionStatus: 'running', formalCompletion: 'open',
+      reason: null, requests: [], recovery: { attempts: 0, lastError: null }, chatId: null,
+    }),
+  };
+
+  const wExecLocalFallback = {
+    id: 'worker-exec-local',
+    projectId: 'proj-1',
+    role: 'worker',
+    title: '计划本机执行者',
+    status: 'running',
+    executionStatus: 'running',
+    lifecycle: { kind: 'open' },
+    formalCompletion: 'open',
+    threadId: null,
+    threadBackend: null,
+    threadNode: null,
+    turnId: null,
+    chatId: null,
+    updatedAt: 1160,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'medium' },
+    operational: deriveActorOperational({
+      role: 'worker', status: 'running', executionStatus: 'running', formalCompletion: 'open',
+      reason: null, requests: [], recovery: { attempts: 0, lastError: null }, chatId: null,
+    }),
+  };
+
+  const wDefaultLocal = {
+    id: 'worker-default-local',
+    projectId: 'proj-1',
+    role: 'worker',
+    title: '无节点历史独立执行者',
+    status: 'idle',
+    executionStatus: 'completed',
+    lifecycle: { kind: 'completed', outcome: 'delivered', summary: 'done', deliveryReferences: [], at: 900, operationId: 'op-d', inboxSequence: 1, pendingInputIds: [] },
+    formalCompletion: 'delivered',
+    threadId: null,
+    threadBackend: null,
+    threadNode: null,
+    turnId: null,
+    chatId: null,
+    updatedAt: 900,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    execution: null,
+    operational: deriveActorOperational({
+      role: 'worker', status: 'idle', executionStatus: 'completed', formalCompletion: 'delivered',
+      reason: null, requests: [], recovery: { attempts: 0, lastError: null }, chatId: null,
+    }),
+  };
+
+  const wArchivedSub = {
+    id: 'worker-arch-sub',
+    projectId: 'proj-1',
+    role: 'worker',
+    title: '归档子任务执行者',
+    status: 'idle',
+    executionStatus: 'completed',
+    lifecycle: { kind: 'completed', outcome: 'delivered', summary: 'done', deliveryReferences: [], at: 850, operationId: 'op-a', inboxSequence: 1, pendingInputIds: [] },
+    formalCompletion: 'delivered',
+    threadId: 'thr-arch',
+    threadBackend: 'agy',
+    threadNode: 'win-qa',
+    turnId: null,
+    chatId: null,
+    updatedAt: 850,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    execution: { backend: 'agy', node: 'win-qa', model: 'gemini-4-neon', reasoningEffort: 'low' },
+    operational: deriveActorOperational({
+      role: 'worker', status: 'idle', executionStatus: 'completed', formalCompletion: 'delivered',
+      reason: null, requests: [], recovery: { attempts: 0, lastError: null }, chatId: null,
+    }),
+  };
+
+  const activeBiz = {
+    id: 'biz-nodes',
+    projectId: 'proj-1',
+    title: '跨机联调任务',
+    version: 2,
+    source: { kind: 'issue', repository: 'org/opentest', number: 1200, title: '跨机联调任务', url: 'https://github.com/org/opentest/issues/1200' },
+    lifecycle: { kind: 'active', summary: 'running', at: 1000, authorTaskId: coord.id },
+    owner: { taskId: coord.id, title: coord.title },
+    project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
+    workers: [wThreadOverride, wExecCustomRemote, wThreadLocal],
+    openDecisions: [],
+    rollup: deriveBusinessRollup({ kind: 'active', summary: 'running', at: 1000, authorTaskId: coord.id }, [wThreadOverride.operational, wExecCustomRemote.operational, wThreadLocal.operational]),
+    updatedAt: 1200,
+  };
+
+  const archivedBiz = {
+    id: 'biz-arch-nodes',
+    projectId: 'proj-1',
+    title: '历史跨机任务',
+    version: 1,
+    source: { kind: 'issue', repository: 'org/opentest', number: 1100, title: '历史跨机任务', url: 'https://github.com/org/opentest/issues/1100' },
+    lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'shipped', at: 850, authorTaskId: coord.id },
+    owner: { taskId: coord.id, title: coord.title },
+    project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
+    workers: [wArchivedSub],
+    openDecisions: [],
+    rollup: deriveBusinessRollup({ kind: 'historical', outcome: 'delivered', summary: 'shipped', at: 850, authorTaskId: coord.id }, [wArchivedSub.operational]),
+    updatedAt: 850,
+  };
+
+  const allTaskCards = [coord, wThreadOverride, wExecCustomRemote, wThreadLocal, wExecLocalFallback, wDefaultLocal, wArchivedSub];
+
+  const context = createContext({
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => { storage.set(k, v); },
+    },
+    document: {
+      documentElement: docRoot,
+      getElementById: getEl,
+      createElement: (tag: string) => new DomEl(tag),
+      createDocumentFragment: () => new DomEl('fragment'),
+      querySelectorAll: () => new MockNodeList<DomEl>(),
+      addEventListener() {},
+      activeElement: null,
+    },
+    window: { addEventListener() {}, removeEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {}, innerWidth: 1440 },
+    EventSource: class extends FakeEventSource { constructor(url: string) { super(url, streams); } },
+    fetch: async (url: string) => {
+      fetchedUrls.push(url);
+      if (url === '/api/snapshot') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            interactive: true,
+            now: 2000,
+            dataDir: '/data',
+            runtime: null,
+            projects: [{ id: 'proj-1', name: 'OpenTest', directory: '/opentest', coordinatorTaskId: coord.id, members: [], tasks: allTaskCards }],
+            tasks: allTaskCards,
+            businessTasks: [activeBiz, archivedBiz],
+            unassociatedWorkers: [wExecLocalFallback, wDefaultLocal],
+            decisions: [],
+            diagnostics: [],
+          }),
+        };
+      }
+      if (url === '/api/business-tasks/biz-nodes') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            businessTask: activeBiz,
+            coordinator: coord,
+            workers: [wThreadOverride, wExecCustomRemote, wThreadLocal],
+            decisions: [],
+            cursor: 'ep:1',
+            deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+            timeline: [
+              { id: 'exec:neo:1', kind: 'execution', actorId: wThreadOverride.id, actorTitle: wThreadOverride.title, actorRole: 'worker', type: 'NARRATIVE', eventKind: 'agent_message', label: 'Agent', text: '远端热修已就绪', turnId: 'turn-neo', createdAt: 1190, seq: 1 },
+              { id: 'exec:mac:1', kind: 'execution', actorId: wExecCustomRemote.id, actorTitle: wExecCustomRemote.title, actorRole: 'worker', type: 'NARRATIVE', eventKind: 'agent_message', label: 'Agent', text: 'Mac 节点待命', turnId: null, createdAt: 1195, seq: 2 },
+            ],
+          }),
+        };
+      }
+      const taskId = decodeURIComponent(url.replace('/api/tasks/', ''));
+      const found = allTaskCards.find(t => t.id === taskId) ?? coord;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          task: found,
+          threadId: found.threadId,
+          cursor: 'ep:1',
+          history: { kind: 'available' },
+          timeline: [],
+          inputs: [],
+          outputs: [],
+          messages: [],
+          decisions: [],
+          deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+          diagnostics: [],
+        }),
+      };
+    },
+  });
+
+  runInContext(dashboardScript, context);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  const sidebar = getEl('sidebar-list');
+
+  const coordRow = sidebar.descendants().find(el => el.dataset.selectCoordinator === 'proj-1');
+  assert.ok(coordRow);
+  assert.equal(coordRow.descendants().find(el => el.classList.contains('node-badge')), undefined);
+  assert.equal(getEl('tb-node-badge').hidden, true);
+
+  const subNeo = sidebar.descendants().find(el => el.dataset.selectBusinessWorker === 'worker-thread-neo');
+  const subMac = sidebar.descendants().find(el => el.dataset.selectBusinessWorker === 'worker-exec-mac');
+  const subLocal = sidebar.descendants().find(el => el.dataset.selectBusinessWorker === 'worker-thread-local');
+  assert.ok(subNeo && subMac && subLocal);
+  assert.equal(subNeo.dataset.selectBusiness, undefined);
+  assert.equal(subNeo.dataset.selectActor, undefined);
+
+  const neoBadge = subNeo.descendants().find(el => el.classList.contains('node-badge'));
+  assert.equal(neoBadge?.textContent, 'neo');
+  assert.equal(neoBadge?.classList.contains('node-badge-remote'), true);
+  assert.equal(neoBadge?.dataset.node, 'neo');
+  assert.equal(neoBadge?.dataset.nodeKind, 'remote');
+  assert.equal(neoBadge?.dataset.nodeSource, 'thread');
+  assert.match(neoBadge?.title ?? '', /运行节点：neo \(远端主机\) · 实际会话 · agy/);
+
+  const macBadge = subMac.descendants().find(el => el.classList.contains('node-badge'));
+  assert.equal(macBadge?.textContent, 'mac-studio-02');
+  assert.equal(macBadge?.classList.contains('node-badge-remote'), true);
+  assert.equal(macBadge?.dataset.node, 'mac-studio-02');
+  assert.equal(macBadge?.dataset.nodeSource, 'execution');
+  assert.match(macBadge?.title ?? '', /mac-studio-02 \(远端主机\) · 计划节点 · codex/);
+
+  const localThreadBadge = subLocal.descendants().find(el => el.classList.contains('node-badge'));
+  assert.equal(localThreadBadge?.textContent, '本机');
+  assert.equal(localThreadBadge?.classList.contains('node-badge-local'), true);
+  assert.equal(localThreadBadge?.dataset.node, 'local');
+  assert.equal(localThreadBadge?.dataset.nodeKind, 'local');
+  assert.equal(localThreadBadge?.dataset.nodeSource, 'thread');
+  assert.match(localThreadBadge?.title ?? '', /本机 \(local\) · 实际会话/);
+
+  const activeStandaloneRow = sidebar.descendants().find(el => el.dataset.selectActor === 'worker-exec-local');
+  assert.ok(activeStandaloneRow);
+  const execLocalBadge = activeStandaloneRow.descendants().find(el => el.classList.contains('node-badge'));
+  assert.equal(execLocalBadge?.textContent, '本机');
+  assert.equal(execLocalBadge?.classList.contains('node-badge-local'), true);
+  assert.equal(execLocalBadge?.dataset.node, 'local');
+  assert.equal(execLocalBadge?.dataset.nodeSource, 'execution');
+
+  const toggleArch = sidebar.descendants().find(el => el.id === 'toggle-archived');
+  assert.ok(toggleArch);
+  toggleArch.click();
+
+  const archGroup = getEl('sidebar-list').descendants().find(el => el.id === 'nav-group-archived');
+  assert.ok(archGroup);
+  const archivedStandalone = archGroup.descendants().find(el => el.dataset.selectActor === 'worker-default-local');
+  const defaultLocalBadge = archivedStandalone?.descendants().find(el => el.classList.contains('node-badge'));
+  assert.equal(defaultLocalBadge?.textContent, '本机');
+  assert.equal(defaultLocalBadge?.classList.contains('node-badge-local'), true);
+  assert.equal(defaultLocalBadge?.dataset.node, 'local');
+  assert.equal(defaultLocalBadge?.dataset.nodeSource, 'default');
+
+  const archivedSubWorker = archGroup.descendants().find(el => el.dataset.selectBusinessWorker === 'worker-arch-sub');
+  const archSubBadge = archivedSubWorker?.descendants().find(el => el.classList.contains('node-badge'));
+  assert.equal(archSubBadge?.textContent, 'win-qa');
+  assert.equal(archSubBadge?.classList.contains('node-badge-remote'), true);
+  assert.equal(archSubBadge?.dataset.nodeSource, 'thread');
+
+  const subNeoLive = getEl('sidebar-list').descendants().find(el => el.dataset.selectBusinessWorker === 'worker-thread-neo')!;
+  subNeoLive.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  const parentBizRow = getEl('sidebar-list').descendants().find(el => el.dataset.selectBusiness === 'biz-nodes');
+  assert.equal(parentBizRow?.classList.contains('selected-parent'), true);
+  assert.equal(parentBizRow?.classList.contains('selected'), false);
+  assert.equal(subNeoLive.classList.contains('selected'), true);
+
+  const tbBadge = getEl('tb-node-badge');
+  assert.equal(tbBadge.hidden, false);
+  assert.equal(tbBadge.textContent, 'neo');
+  assert.equal(tbBadge.classList.contains('node-badge-remote'), true);
+  assert.equal(tbBadge.dataset.node, 'neo');
+  assert.equal(tbBadge.dataset.nodeSource, 'thread');
+  assert.match(tbBadge.title, /neo \(远端主机\) · 实际会话/);
+
+  assert.equal(getEl('scope-identity').textContent, 'agy@neo · gemini-4-neon (high)');
+  assert.match(getEl('scope-identity').title, /neo \(远端主机\) · 实际会话/);
+  const neoScopeTab = getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'worker-thread-neo');
+  assert.equal(neoScopeTab?.textContent, '远端热修');
+  assert.match(neoScopeTab?.title ?? '', /neo \(远端主机\) · 实际会话/);
+
+  getEl('tb-inspect-btn').click();
+  assert.match(getEl('ins-body').innerText, /运行节点\nneo \(远端主机\) · 实际会话/);
+  assert.match(getEl('ins-body').innerText, /agy@neo · gemini-4-neon \(high\)/);
+
+  const fetchCountBeforeInPlace = fetchedUrls.length;
+  const sidebarChildrenBefore = Array.from(getEl('sidebar-list').childNodes);
+  const subMacLive = getEl('sidebar-list').descendants().find(el => el.dataset.selectBusinessWorker === 'worker-exec-mac')!;
+  subMacLive.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  assert.equal(fetchedUrls.length, fetchCountBeforeInPlace, 'switching sibling worker scope in place avoids extra network fetches');
+  assert.deepEqual(Array.from(getEl('sidebar-list').childNodes), sidebarChildrenBefore, 'switching sibling worker updates selection in place without rebuilding sidebar DOM');
+  assert.equal(subNeoLive.classList.contains('selected'), false);
+  assert.equal(subMacLive.classList.contains('selected'), true);
+  assert.equal(tbBadge.textContent, 'mac-studio-02');
+  assert.equal(tbBadge.dataset.nodeSource, 'execution');
+  assert.match(getEl('ins-body').innerText, /运行节点\nmac-studio-02 \(远端主机\) · 计划节点/);
+
+  await runInContext('refresh()', context);
+  assert.deepEqual(Array.from(getEl('sidebar-list').childNodes), sidebarChildrenBefore, 'idle refresh keeps sidebar DOM identity intact');
+
+  const allTab = getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'all')!;
+  allTab.click();
+  assert.equal(tbBadge.hidden, true);
+  assert.equal(parentBizRow?.classList.contains('selected'), true);
+  assert.equal(parentBizRow?.classList.contains('selected-parent'), false);
+  assert.equal(subMacLive.classList.contains('selected'), false);
+  assert.match(getEl('ins-body').innerText, /本机 \(local\) · 实际会话/);
+
+  const standaloneLive = getEl('sidebar-list').descendants().find(el => el.dataset.selectActor === 'worker-exec-local')!;
+  standaloneLive.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(tbBadge.hidden, false);
+  assert.equal(tbBadge.textContent, '本机');
+  assert.equal(tbBadge.classList.contains('node-badge-local'), true);
+  assert.equal(tbBadge.dataset.nodeSource, 'execution');
+  assert.match(getEl('ins-body').innerText, /运行节点\n本机 \(local\) · 计划节点/);
+});
+
+test('dashboard assets enforce CSP hygiene, three-theme node badge tokens, and anti-wrap sidebar CSS rules', () => {
+  for (const asset of [dashboardHtml, dashboardScript]) {
+    assert.doesNotMatch(asset, /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/);
+    assert.doesNotMatch(asset, /\bstyle=/i);
+  }
+
+  const darkBlock = dashboardCss.match(/:root,\s*\[data-theme="dark"\]\s*\{[^}]*\}/s)?.[0] ?? '';
+  const graphiteBlock = dashboardCss.match(/\[data-theme="graphite"\]\s*\{[^}]*\}/s)?.[0] ?? '';
+  const lightBlock = dashboardCss.match(/\[data-theme="light"\]\s*\{[^}]*\}/s)?.[0] ?? '';
+  for (const [name, block] of [['dark', darkBlock], ['graphite', graphiteBlock], ['light', lightBlock]] as const) {
+    assert.match(block, /--node-local-bg:/, `${name} theme defines --node-local-bg`);
+    assert.match(block, /--node-remote-bg:/, `${name} theme defines --node-remote-bg`);
+  }
+
+  assert.match(dashboardCss, /\.node-badge\s*\{[^}]*flex-shrink:\s*0;[^}]*white-space:\s*nowrap;[^}]*text-overflow:\s*ellipsis;/s);
+  assert.match(dashboardCss, /\.nav-sub-status\s*\{[^}]*flex-shrink:\s*0;[^}]*white-space:\s*nowrap;/s);
+  assert.match(dashboardCss, /\.nav-sub-title\s*\{[^}]*white-space:\s*nowrap;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/s);
 });

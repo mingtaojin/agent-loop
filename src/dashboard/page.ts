@@ -47,6 +47,7 @@ export const dashboardHtml = String.raw`<!doctype html>
         <span class="tb-slash" aria-hidden="true">/</span>
         <span class="tb-title" id="tb-title">Agent Loop</span>
         <span class="tb-badge" id="task-badge" hidden></span>
+        <span class="node-badge" id="tb-node-badge" hidden></span>
       </div>
       <div class="tb-right">
         <button type="button" class="tb-btn warn" id="tb-urgent-btn" hidden></button>
