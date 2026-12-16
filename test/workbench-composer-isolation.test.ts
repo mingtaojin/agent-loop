@@ -172,6 +172,7 @@ async function createMultiTargetHarness(options?: {
   deferMessagePosts?: boolean;
   messageResponder?: (url: string, body: Record<string, unknown>) => Promise<DeferredResponse> | DeferredResponse;
   snapshotMode?: 'normal' | 'not-modified-after-first';
+  decisions?: Record<string, unknown>[];
 }) {
   const elements = new Map<string, DomEl>();
   const getEl = (id: string) => {
@@ -191,8 +192,10 @@ async function createMultiTargetHarness(options?: {
   const posts: { url: string; body: Record<string, unknown> }[] = [];
   const pendingPosts: PendingPost[] = [];
 
+  const decisions = options?.decisions ?? [];
   const coord1 = makeActor({ id: 'coord-1', projectId: 'proj-1', role: 'coordinator', title: 'Alpha 协调者' });
   const coord2 = makeActor({ id: 'coord-2', projectId: 'proj-2', role: 'coordinator', title: 'Beta 协调者' });
+  coord2.openDecisions = decisions.filter(d => d.projectId === 'proj-2') as never[];
   const workerA = makeActor({ id: 'worker-a', projectId: 'proj-1', role: 'worker', title: '独立 Worker A', status: 'paused', executionStatus: 'interrupted', updatedAt: 1100 });
   const workerB = makeActor({ id: 'worker-b', projectId: 'proj-1', role: 'worker', title: '独立 Worker B', status: 'failed', executionStatus: 'failed', uncertainBarrierCount: 1, updatedAt: 1200 });
   const biz1Worker = makeActor({ id: 'worker-biz-1', projectId: 'proj-1', role: 'worker', title: '任务1执行者', status: 'idle', executionStatus: 'completed', formalCompletion: 'delivered', updatedAt: 1300 });
@@ -325,7 +328,7 @@ async function createMultiTargetHarness(options?: {
             businessTasks: [buildBiz('biz-1'), buildBiz('biz-2')],
             unassociatedWorkers: [workerA, workerB],
             tasks: allActors,
-            decisions: [],
+            decisions,
             diagnostics: [],
           }),
         };
@@ -344,7 +347,7 @@ async function createMultiTargetHarness(options?: {
             messages: [],
             inputs: [],
             events: [],
-            decisions: [],
+            decisions: decisions.filter(d => d.projectId === task.projectId),
             cursor: '1',
             history: { kind: 'ready' },
             pagination: { hasMore: false, nextCursor: null },
@@ -799,4 +802,45 @@ test('switching coordinator via project filter dropdown isolates drafts cleanly'
   assert.equal(wb.getEl('composer-input').value, 'proj-1 专属计划');
   assert.equal(wb.getEl('composer-send').disabled, false);
 });
+
+test('unchecking mirror-chk on target A does not leak into target B decision gate hint on view switch', async () => {
+  const wb = await createMultiTargetHarness({
+    decisions: [{
+      id: 'dec-beta-1',
+      projectId: 'proj-2',
+      businessTaskId: null,
+      status: 'open',
+      title: 'Beta 发布窗口确认',
+      summary: '选择发布时间窗口',
+      options: [{ id: 'now', label: '立即发布', recommended: true }],
+      createdAt: 1500,
+      updatedAt: 1500,
+    }],
+  });
+
+  // On initial proj-1 coordinator, uncheck mirror-chk
+  wb.getEl('mirror-chk').checked = false;
+  wb.getEl('mirror-chk').dispatch('change');
+
+  // Switch to clean proj-2 coordinator that has an open decision
+  await runInContext('selectCoordinator("proj-2")', wb.context);
+  await flushMicrotasks();
+
+  assert.equal(wb.getEl('mirror-chk').checked, true);
+  const decisionCard = wb.getEl('output').descendants().find(el => el.classList.contains('kind-decision'));
+  assert.ok(decisionCard);
+  const hint = decisionCard.descendants().find(el => el.classList.contains('gate-hint'));
+  assert.ok(hint);
+  assert.match(hint.textContent, /同步飞书群/);
+
+  // Refreshing keeps the accurate hint
+  await runInContext('refresh()', wb.context);
+  await flushMicrotasks();
+  const cardAfterRefresh = wb.getEl('output').descendants().find(el => el.classList.contains('kind-decision'));
+  assert.ok(cardAfterRefresh);
+  const hintAfterRefresh = cardAfterRefresh.descendants().find(el => el.classList.contains('gate-hint'));
+  assert.ok(hintAfterRefresh);
+  assert.match(hintAfterRefresh.textContent, /同步飞书群/);
+});
+
 

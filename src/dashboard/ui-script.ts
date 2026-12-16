@@ -2905,7 +2905,7 @@ function currentComposerOptions() {
   const mirrorChk = $('mirror-chk');
   const mirrorToFeishu = state
     ? state.mirrorToFeishu
-    : (mirrorChk ? Boolean(mirrorChk.checked) : true);
+    : ((target.draftKey && renderedComposerKey === target.draftKey && mirrorChk) ? Boolean(mirrorChk.checked) : true);
   return {
     mirrorToFeishu,
     interruptCurrentTurn: Boolean(state && state.interruptCurrentTurn),
