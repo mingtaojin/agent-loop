@@ -2315,3 +2315,185 @@ test('single-worker active business task inlines node badge without subrow and s
   assert.equal(getEl('tb-node-badge').textContent, 'neo');
   assert.equal(getEl('composer-target-pill').textContent, '直发 主执行者');
 });
+
+test('workbench sidebar and business view do not keep terminated failed predecessors in urgent/failed state after successor handoff', async () => {
+  const elements = new Map<string, DomEl>();
+  const getEl = (id: string): DomEl => {
+    let el = elements.get(id);
+    if (!el) {
+      el = new DomEl(id === 'mirror-chk' ? 'input' : 'div');
+      el.id = id;
+      if (id === 'mirror-chk') el.checked = true;
+      elements.set(id, el);
+    }
+    return el;
+  };
+  const docRoot = new DomEl('html');
+  const streams: FakeEventSource[] = [];
+
+  const coord = {
+    id: 'coord-1',
+    projectId: 'proj-1',
+    role: 'coordinator',
+    title: '项目协调者',
+    status: 'idle',
+    executionStatus: 'idle',
+    lifecycle: { kind: 'open' },
+    formalCompletion: 'open',
+    threadId: 'thr-c',
+    chatId: 'oc_c',
+    updatedAt: 1000,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    operational: deriveActorOperational({
+      role: 'coordinator', status: 'idle', executionStatus: 'idle', formalCompletion: 'open',
+      reason: null, requests: [], recovery: { attempts: 0, lastError: null }, chatId: 'oc_c',
+    }),
+  };
+  const terminatedPredecessor = {
+    id: 'e855f437-13b0-4377-a808-9c8b39b123bc',
+    projectId: 'proj-1',
+    role: 'worker',
+    title: 'Worker #1',
+    status: 'failed',
+    executionStatus: 'unknown',
+    lifecycle: { kind: 'completed', outcome: 'terminated', summary: '旧执行者失败，改派接力' },
+    formalCompletion: 'terminated',
+    reason: 'thread 操作结果不确定，需核对原资源后恢复，未重复创建',
+    recovery: { attempts: 0, lastError: null },
+    threadId: 'thr-w1',
+    threadBackend: 'codex',
+    threadNode: 'local',
+    chatId: null,
+    updatedAt: 1100,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    execution: { backend: 'codex', node: 'local', model: 'gpt-5', reasoningEffort: 'high' },
+    operational: deriveActorOperational({
+      role: 'worker', status: 'failed', executionStatus: 'unknown', formalCompletion: 'terminated',
+      reason: 'thread 操作结果不确定，需核对原资源后恢复，未重复创建', requests: [], recovery: { attempts: 0, lastError: null }, chatId: null,
+    }),
+  };
+  const deliveredSuccessor = {
+    id: '676e261c-d6ef-4f32-a9db-9d2ec3071fee',
+    projectId: 'proj-1',
+    role: 'worker',
+    title: 'Worker #2',
+    status: 'idle',
+    executionStatus: 'completed',
+    lifecycle: { kind: 'completed', outcome: 'delivered', summary: '已完成交付' },
+    formalCompletion: 'delivered',
+    reason: null,
+    recovery: { attempts: 0, lastError: null },
+    threadId: 'thr-w2',
+    threadBackend: 'codex',
+    threadNode: 'local',
+    chatId: null,
+    updatedAt: 1200,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    execution: { backend: 'codex', node: 'local', model: 'gpt-5', reasoningEffort: 'high' },
+    operational: deriveActorOperational({
+      role: 'worker', status: 'idle', executionStatus: 'completed', formalCompletion: 'delivered',
+      reason: null, requests: [], recovery: { attempts: 0, lastError: null }, chatId: null,
+    }),
+  };
+  const activeHandoffBiz = {
+    id: 'biz:7bfb4314',
+    projectId: 'proj-1',
+    title: '多执行者接力业务任务',
+    version: 1,
+    source: { kind: 'manual', text: '多执行者接力业务任务', createdAt: 900, senderId: 'owner' },
+    lifecycle: { kind: 'active', summary: 'active', at: 1000, authorTaskId: coord.id },
+    owner: { taskId: coord.id, title: coord.title },
+    project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
+    workers: [terminatedPredecessor, deliveredSuccessor],
+    openDecisions: [],
+    rollup: deriveBusinessRollup(
+      { kind: 'active', summary: 'active', at: 1000, authorTaskId: coord.id },
+      [terminatedPredecessor.operational, deliveredSuccessor.operational],
+    ),
+    updatedAt: 1200,
+  };
+
+  const context = createContext({
+    document: {
+      documentElement: docRoot,
+      getElementById: getEl,
+      createElement: (tag: string) => new DomEl(tag),
+      createDocumentFragment: () => new DomEl('fragment'),
+      querySelectorAll: () => new MockNodeList<DomEl>(),
+      addEventListener() {},
+      activeElement: null,
+    },
+    window: { addEventListener() {}, removeEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {}, innerWidth: 1440 },
+    EventSource: class extends FakeEventSource { constructor(url: string) { super(url, streams); } },
+    fetch: async (url: string) => {
+      if (url === '/api/snapshot') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            interactive: true, now: 2000, dataDir: '/data', runtime: null,
+            projects: [{ id: 'proj-1', name: 'OpenTest', directory: '/opentest', coordinatorTaskId: coord.id, members: [], tasks: [coord, terminatedPredecessor, deliveredSuccessor] }],
+            tasks: [coord, terminatedPredecessor, deliveredSuccessor],
+            businessTasks: [activeHandoffBiz],
+            unassociatedWorkers: [], decisions: [], diagnostics: [],
+          }),
+        };
+      }
+      if (url === '/api/business-tasks/biz%3A7bfb4314') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            businessTask: activeHandoffBiz,
+            coordinator: coord,
+            workers: [terminatedPredecessor, deliveredSuccessor],
+            decisions: [],
+            cursor: 'ep:1',
+            deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+            timeline: [],
+          }),
+        };
+      }
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          task: coord, threadId: 'thr-c', cursor: 'ep:1', history: { kind: 'available' },
+          timeline: [], inputs: [], outputs: [], messages: [], decisions: [], diagnostics: [],
+          deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+        }),
+      };
+    },
+  });
+
+  runInContext(dashboardScript, context);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  const sidebar = getEl('sidebar-list');
+  assert.equal(sidebar.descendants().find(el => el.id === 'nav-group-urgent'), undefined);
+  const idleGroup = sidebar.descendants().find(el => el.id === 'nav-group-idle');
+  assert.ok(idleGroup);
+  const bizRow = idleGroup.descendants().find(el => el.dataset.selectBusiness === 'biz:7bfb4314');
+  assert.ok(bizRow);
+  assert.equal(bizRow.descendants().find(el => el.classList.contains('nav-meta-right'))?.textContent, '待验收归档');
+
+  const sub1 = idleGroup.descendants().find(el => el.dataset.selectBusinessWorker === terminatedPredecessor.id);
+  const sub2 = idleGroup.descendants().find(el => el.dataset.selectBusinessWorker === deliveredSuccessor.id);
+  assert.ok(sub1 && sub2);
+  assert.equal(sub1.descendants().find(el => el.classList.contains('nav-sub-status'))?.textContent, '已终止');
+  assert.equal(sub1.descendants().find(el => el.classList.contains('nav-sub-status'))?.classList.contains('nav-flag-err'), false);
+  assert.equal(sub2.descendants().find(el => el.classList.contains('nav-sub-status'))?.textContent, '已交付');
+
+  bizRow.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  const gatesAll = getEl('output').descendants().filter(el => el.classList.contains('kind-barrier'));
+  assert.equal(gatesAll.length, 0, 'business aggregate view should not render failure recovery gate for terminated predecessor');
+
+  sub1.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const gatesSub1 = getEl('output').descendants().filter(el => el.classList.contains('kind-barrier'));
+  assert.equal(gatesSub1.length, 1, 'direct sub-worker view retains manual recovery gate when underlying status is failed');
+});

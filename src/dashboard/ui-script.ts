@@ -645,6 +645,15 @@ function businessSourceText(source) {
   return source.text || '';
 }
 
+function actorFormalCompletion(actor) {
+  return actor?.formalCompletion || (actor?.lifecycle?.kind === 'completed' ? actor.lifecycle.outcome : 'open');
+}
+
+function isFormallyCompletedActor(actor) {
+  const comp = actorFormalCompletion(actor);
+  return comp === 'delivered' || comp === 'terminated';
+}
+
 function fallbackActorOperational(actor) {
   if (actor && actor.operational) return actor.operational;
   const requests = actor?.pendingRequests || actor?.requests || [];
@@ -668,8 +677,10 @@ function fallbackActorOperational(actor) {
       guidance: { kind: 'decision', headline: '需人工拍板 · ' + (openDecisions[0].title || '待决策'), prompt: openDecisions[0].summary || '', destinations: [] },
     };
   }
+  const comp = actorFormalCompletion(actor);
+  const isCompleted = comp === 'delivered' || comp === 'terminated';
   const reason = (actor?.reason || '').trim();
-  if (actor?.status === 'paused' && reason) {
+  if (!isCompleted && actor?.status === 'paused' && reason) {
     return {
       status: 'attention',
       subLabel: '等待人工处理',
@@ -685,7 +696,7 @@ function fallbackActorOperational(actor) {
       guidance: { kind: 'uncertain_barrier', headline: '需人工介入 · 投递屏障阻塞', prompt: '存在未确认投递屏障', destinations: [] },
     };
   }
-  if (actor?.status === 'failed' || actor?.executionStatus === 'failed') {
+  if (!isCompleted && (actor?.status === 'failed' || actor?.executionStatus === 'failed')) {
     const attempts = actor?.recovery?.attempts || 0;
     const sub = attempts > 0 ? '已重试 ' + attempts + ' 次' : '执行异常';
     return {
@@ -698,8 +709,7 @@ function fallbackActorOperational(actor) {
   if (actor?.status === 'running' || actor?.executionStatus === 'running') {
     return { status: 'running', subLabel: '推进中', rank: 3, guidance: null };
   }
-  const comp = actor?.formalCompletion || (actor?.lifecycle?.kind === 'completed' ? actor.lifecycle.outcome : 'open');
-  if (comp === 'delivered' || comp === 'terminated') {
+  if (isCompleted) {
     return { status: 'completed', subLabel: comp === 'delivered' ? '已交付' : '已终止', rank: 1, guidance: null };
   }
   return { status: 'idle', subLabel: actor?.status === 'pending' ? '待启动' : '运行等待', rank: 2, guidance: null };
@@ -732,7 +742,8 @@ function actorUrgentCount(actor) {
   const pending = (actor.pendingRequests || []).filter(r => r.kind === 'approval' || r.kind === 'permissions').length;
   const decisions = (actor.openDecisions || []).filter(d => !d.status || d.status === 'open').length;
   const barrier = (actor.uncertainBarrierCount || 0) > 0 ? 1 : 0;
-  const failed = !barrier && (actor.status === 'failed' || (actor.status === 'paused' && pending === 0 && decisions === 0 && Boolean((actor.reason || '').trim()))) ? 1 : 0;
+  const isCompleted = isFormallyCompletedActor(actor);
+  const failed = !barrier && !isCompleted && (actor.status === 'failed' || (actor.status === 'paused' && pending === 0 && decisions === 0 && Boolean((actor.reason || '').trim()))) ? 1 : 0;
   return pending + decisions + barrier + failed;
 }
 
@@ -770,7 +781,8 @@ function countUniqueUrgentTotal() {
     const decisions = (actor.openDecisions || []).filter(d => !d.status || d.status === 'open');
     for (const d of decisions) seenDecisionIds.add(d.id);
     const barrier = (actor.uncertainBarrierCount || 0) > 0 ? 1 : 0;
-    const failed = !barrier && (actor.status === 'failed' || (actor.status === 'paused' && pending === 0 && decisions.length === 0 && Boolean((actor.reason || '').trim()))) ? 1 : 0;
+    const isCompleted = isFormallyCompletedActor(actor);
+    const failed = !barrier && !isCompleted && (actor.status === 'failed' || (actor.status === 'paused' && pending === 0 && decisions.length === 0 && Boolean((actor.reason || '').trim()))) ? 1 : 0;
     return pending + barrier + failed;
   };
 
@@ -1089,7 +1101,9 @@ function appendBusinessSubWorkers(parent, biz, byId) {
     const selected = activeView?.kind === 'business'
       && activeView.businessTaskId === biz.id
       && selectedScope === full.id;
-    const statusText = OP_STATUS[op.status]?.shortLabel || op.subLabel || '';
+    const statusText = (op.status === 'completed' && op.subLabel)
+      ? op.subLabel
+      : (OP_STATUS[op.status]?.shortLabel || op.subLabel || '');
     const statusClass = op.status === 'failed'
       ? 'nav-flag-err'
       : op.status === 'attention'
@@ -2254,10 +2268,11 @@ function buildApprovalGate(actor, req) {
   return sec;
 }
 
-function buildControlGate(actor) {
+function buildControlGate(actor, opts) {
   const hasBarrier = (actor.uncertainBarrierCount || 0) > 0;
-  const isFailed = actor.status === 'failed';
-  const isPaused = actor.status === 'paused';
+  const suppressCompleted = Boolean(opts?.suppressCompletedFailure) && isFormallyCompletedActor(actor);
+  const isFailed = !suppressCompleted && actor.status === 'failed';
+  const isPaused = !suppressCompleted && actor.status === 'paused';
   if (!hasBarrier && !isFailed && !isPaused) return null;
 
   const action = hasBarrier ? 'release_uncertain' : 'resume';
@@ -2974,7 +2989,7 @@ function renderStream(force) {
     }
 
     const bizOpenDecisions = openDecisionsForBusiness(biz);
-    const gateSig = gateActors.map(a => [a.id, a.status, a.uncertainBarrierCount || 0, (a.pendingRequests || []).map(r => r.id).join(',')]);
+    const gateSig = gateActors.map(a => [a.id, a.status, actorFormalCompletion(a), a.uncertainBarrierCount || 0, (a.pendingRequests || []).map(r => r.id).join(',')]);
     const decisionSig = bizOpenDecisions.map(d => d.id + ':' + d.updatedAt);
     const nextKey = JSON.stringify([
       'biz',
@@ -3047,7 +3062,7 @@ function renderStream(force) {
         gatesHost.append(buildApprovalGate(actor, req));
         renderedGateCount++;
       }
-      const ctrl = buildControlGate(actor);
+      const ctrl = buildControlGate(actor, { suppressCompletedFailure: selectedScope === 'all' });
       if (ctrl) {
         if (ctrl.dataset.gateKey) seenGateKeys.add(ctrl.dataset.gateKey);
         gatesHost.append(ctrl);
