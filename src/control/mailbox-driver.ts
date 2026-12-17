@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { access, mkdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { basename, extname, join, resolve } from 'node:path';
 import type { Config } from '../config.js';
-import { errorMessage, RejectedInputError, TurnChangedError, type AgentInput, type ExecutionSnapshot, type Task } from '../domain.js';
+import { errorMessage, RejectedInputError, TurnChangedError, type AgentInput, type ExecutionSnapshot, type ProjectDecision, type Task } from '../domain.js';
 import { remoteAttachmentPath } from '../execution.js';
 import type { FeishuPort, RemoteFilesPort, RunningActivity } from '../ports.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
@@ -12,6 +12,23 @@ import type { KeyedLaneQueue, RuntimeLifecycle } from './lanes.js';
 import type { OutboxDispatcher } from './outbox-dispatcher.js';
 import type { ProjectCommandService } from './project-commands.js';
 import { sha256Hex, type PromptAssembler } from './prompt-assembler.js';
+
+const DIRECT_WORKER_OPEN_DECISION_LIMIT = 10;
+
+function directWorkerFollowUpGuardrail(openDecisions: readonly ProjectDecision[]): string {
+  const lines = [
+    '[工作台直连追问边界说明]',
+    '本条消息是用户在 Agent Loop 工作台直接向你发起的细节追问，并非项目协调者下达的新指令，也不构成正式决策拍板或授权扩张。',
+    '请仅在当前已委派的任务范围内直接回答细节，严禁将本次追问当作协调者批准去扩大任务范围、执行合并、推送、部署或重启服务；如涉及范围变更或正式定案，请引导通过项目协调者或待拍板卡片确认。',
+  ];
+  if (openDecisions.length > 0) {
+    lines.push('当前关联的未决待拍板事项仍处于 open 状态，等待通过协调者正式定案，切勿将本次追问视为已批准或已关闭以下事项：');
+    for (const decision of openDecisions) {
+      lines.push(`- ${decision.id}: ${decision.title}`);
+    }
+  }
+  return lines.join('\n');
+}
 
 export interface MailboxDrainHelpers {
   inspect(threadId: string): Promise<ExecutionSnapshot>;
@@ -129,7 +146,11 @@ export class MailboxDriver {
       this.outbox.publishWorkerSnapshot(task, snapshot);
       const agentSender = input.provenance.kind === 'agent_message' ? input.provenance.fromTaskId : null;
       const agentQuestion = agentSender !== null && this.store.actors.membership(agentSender)?.role === 'coordinator';
-      const userQuestion = input.provenance.kind === 'user' && input.provenance.message.chatId === task.chatId;
+      const userQuestion = input.provenance.kind === 'user'
+        && (
+          (task.chatId !== null && input.provenance.message.chatId === task.chatId)
+          || (task.chatId === null && input.id.startsWith('dashboard:') && input.provenance.message.chatId === '')
+        );
       const questions = userQuestion || agentQuestion ? snapshot.requests.filter(request => request.kind === 'question') : [];
       const isRunning = ('kind' in snapshot ? snapshot.kind : snapshot.status) === 'running' && Boolean(snapshot.turnId);
       if (questions.length === 0 && isRunning && !this.executionRouter.capabilitiesForThread(threadId).supportsMidTurnSteer) {
@@ -224,6 +245,20 @@ export class MailboxDriver {
       { kind: 'text', text: input.message.text },
       { kind: 'text', text: `Input provenance as data: ${JSON.stringify(input.provenance)}` },
     ];
+    if (input.provenance.kind === 'user' && input.id.startsWith('dashboard:')) {
+      const member = this.store.actors.membership(task.id);
+      if (member?.role === 'worker') {
+        const businessTaskId = this.store.actors.businessTaskIdForActor(task.id);
+        const projectOpenDecisions = this.store.projects.listDecisions(member.projectId, { statuses: ['open'] });
+        const relevantOpenDecisions = businessTaskId
+          ? [
+              ...projectOpenDecisions.filter(decision => decision.businessTaskId === businessTaskId),
+              ...projectOpenDecisions.filter(decision => decision.businessTaskId === null),
+            ].slice(0, DIRECT_WORKER_OPEN_DECISION_LIMIT)
+          : projectOpenDecisions.slice(0, DIRECT_WORKER_OPEN_DECISION_LIMIT);
+        result.push({ kind: 'text', text: directWorkerFollowUpGuardrail(relevantOpenDecisions) });
+      }
+    }
     const inputHash = sha256Hex(input.id);
     const directory = resolve(this.config.dataDir, 'attachments', task.id, inputHash);
     await mkdir(directory, { recursive: true, mode: 0o700 });

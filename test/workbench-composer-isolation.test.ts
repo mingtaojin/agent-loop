@@ -123,6 +123,7 @@ function makeActor(input: {
   projectId: string;
   role: 'coordinator' | 'worker';
   title: string;
+  chatId?: string | null;
   status?: 'pending' | 'running' | 'idle' | 'paused' | 'failed';
   executionStatus?: 'unknown' | 'completed' | 'running' | 'idle' | 'failed' | 'unbound' | 'interrupted';
   formalCompletion?: 'open' | 'delivered' | 'terminated';
@@ -133,6 +134,9 @@ function makeActor(input: {
   const executionStatus = input.executionStatus ?? 'running';
   const formalCompletion = input.formalCompletion ?? 'open';
   const uncertainBarrierCount = input.uncertainBarrierCount ?? 0;
+  const chatId = input.chatId !== undefined
+    ? input.chatId
+    : (input.role === 'coordinator' ? ('oc_' + input.projectId) : null);
   return {
     id: input.id,
     projectId: input.projectId,
@@ -146,7 +150,7 @@ function makeActor(input: {
     formalCompletion,
     threadId: 'thr-' + input.id,
     turnId: 'turn-' + input.id,
-    chatId: input.role === 'coordinator' ? ('oc_' + input.projectId) : null,
+    chatId,
     updatedAt: input.updatedAt ?? 1000,
     pendingRequests: [],
     openDecisions: [],
@@ -162,7 +166,7 @@ function makeActor(input: {
       reason: null,
       requests: [],
       recovery: { attempts: 0, lastError: null },
-      chatId: input.role === 'coordinator' ? ('oc_' + input.projectId) : null,
+      chatId,
       uncertainBarrierCount,
     }),
   };
@@ -173,6 +177,7 @@ async function createMultiTargetHarness(options?: {
   messageResponder?: (url: string, body: Record<string, unknown>) => Promise<DeferredResponse> | DeferredResponse;
   snapshotMode?: 'normal' | 'not-modified-after-first';
   decisions?: Record<string, unknown>[];
+  biz1WorkerChatId?: string | null;
 }) {
   const elements = new Map<string, DomEl>();
   const getEl = (id: string) => {
@@ -198,7 +203,7 @@ async function createMultiTargetHarness(options?: {
   coord2.openDecisions = decisions.filter(d => d.projectId === 'proj-2') as never[];
   const workerA = makeActor({ id: 'worker-a', projectId: 'proj-1', role: 'worker', title: '独立 Worker A', status: 'paused', executionStatus: 'interrupted', updatedAt: 1100 });
   const workerB = makeActor({ id: 'worker-b', projectId: 'proj-1', role: 'worker', title: '独立 Worker B', status: 'failed', executionStatus: 'failed', uncertainBarrierCount: 1, updatedAt: 1200 });
-  const biz1Worker = makeActor({ id: 'worker-biz-1', projectId: 'proj-1', role: 'worker', title: '任务1执行者', status: 'idle', executionStatus: 'completed', formalCompletion: 'delivered', updatedAt: 1300 });
+  const biz1Worker = makeActor({ id: 'worker-biz-1', projectId: 'proj-1', role: 'worker', title: '任务1执行者', chatId: options?.biz1WorkerChatId ?? null, status: 'idle', executionStatus: 'completed', formalCompletion: 'delivered', updatedAt: 1300 });
   const biz2Worker = makeActor({ id: 'worker-biz-2', projectId: 'proj-2', role: 'worker', title: '任务2执行者', status: 'idle', executionStatus: 'completed', formalCompletion: 'delivered', updatedAt: 1400 });
 
   const biz1Lifecycle = { kind: 'active' as const, summary: 'Alpha feature', at: 900, authorTaskId: 'coord-1' };
@@ -297,6 +302,9 @@ async function createMultiTargetHarness(options?: {
         }
         if (url.endsWith('/lifecycle')) {
           return { ok: true, status: 200, json: async () => ({ ok: true, mirrored: Boolean(body.mirrorToFeishu) }) };
+        }
+        if (url.endsWith('/respond')) {
+          return { ok: true, status: 200, json: async () => ({ accepted: true, duplicate: false }) };
         }
       }
 
@@ -496,26 +504,26 @@ test('switching targets syncs textarea height, send button enabled state, compos
   wb.typeComposer('   \n  ');
   assert.equal(wb.getEl('composer-send').disabled, true);
 
-  // Multiline draft on worker-a expands height, enables send, sets interrupt + uncheck mirror
   await runInContext('selectTask("worker-a")', wb.context);
   await flushMicrotasks();
   wb.typeComposer('第一行\n第二行\n第三行\n第四行');
   assert.equal(wb.getEl('composer-input').style.height, '96px');
   assert.equal(wb.getEl('composer-send').disabled, false);
+  assert.equal(wb.getEl('mirror-chk').disabled, true);
+  assert.equal(wb.getEl('mirror-chk').checked, false);
 
   wb.getEl('interrupt-toggle').click();
-  wb.getEl('mirror-chk').checked = false;
-  wb.getEl('mirror-chk').dispatch('change');
   assert.equal(wb.getEl('interrupt-toggle').getAttribute('aria-pressed'), 'true');
 
-  // Trigger a send error on worker-a
   wb.getEl('composer-send').click();
   await flushMicrotasks();
+  assert.equal(wb.posts.at(-1)?.url, '/api/tasks/worker-a/messages');
+  assert.equal(wb.posts.at(-1)?.body.mirrorToFeishu, false);
+  assert.equal('businessTaskId' in (wb.posts.at(-1)?.body ?? {}), false);
   assert.equal(wb.getEl('composer-input').value, '第一行\n第二行\n第三行\n第四行');
   assert.equal(wb.getEl('composer-feedback').hidden, false);
   assert.match(wb.getEl('composer-feedback').textContent, /协调者通道暂时繁忙/);
 
-  // Switch to worker-b (clean target): height resets to auto, send disabled, options reset to defaults, error hidden
   await runInContext('selectTask("worker-b")', wb.context);
   await flushMicrotasks();
   assert.equal(wb.getEl('composer-input').value, '');
@@ -523,9 +531,25 @@ test('switching targets syncs textarea height, send button enabled state, compos
   assert.equal(wb.getEl('composer-send').disabled, true);
   assert.equal(wb.getEl('composer-feedback').hidden, true);
   assert.equal(wb.getEl('interrupt-toggle').getAttribute('aria-pressed'), 'false');
+  assert.equal(wb.getEl('mirror-chk').disabled, true);
+  assert.equal(wb.getEl('mirror-chk').checked, false);
+
+  await runInContext('selectCoordinator("proj-1")', wb.context);
+  await flushMicrotasks();
+  assert.equal(wb.getEl('mirror-chk').disabled, false);
+  assert.equal(wb.getEl('mirror-chk').checked, true);
+  wb.getEl('mirror-chk').checked = false;
+  wb.getEl('mirror-chk').dispatch('change');
+
+  await runInContext('selectCoordinator("proj-2")', wb.context);
+  await flushMicrotasks();
+  assert.equal(wb.getEl('mirror-chk').disabled, false);
   assert.equal(wb.getEl('mirror-chk').checked, true);
 
-  // Switch back to worker-a: height, send enabled, options, and error all restored
+  await runInContext('selectCoordinator("proj-1")', wb.context);
+  await flushMicrotasks();
+  assert.equal(wb.getEl('mirror-chk').checked, false);
+
   await runInContext('selectTask("worker-a")', wb.context);
   await flushMicrotasks();
   assert.equal(wb.getEl('composer-input').value, '第一行\n第二行\n第三行\n第四行');
@@ -534,6 +558,7 @@ test('switching targets syncs textarea height, send button enabled state, compos
   assert.equal(wb.getEl('composer-feedback').hidden, false);
   assert.match(wb.getEl('composer-feedback').textContent, /协调者通道暂时繁忙/);
   assert.equal(wb.getEl('interrupt-toggle').getAttribute('aria-pressed'), 'true');
+  assert.equal(wb.getEl('mirror-chk').disabled, true);
   assert.equal(wb.getEl('mirror-chk').checked, false);
 
   // Editing clears stale error feedback on worker-a
@@ -843,4 +868,132 @@ test('unchecking mirror-chk on target A does not leak into target B decision gat
   assert.match(hintAfterRefresh.textContent, /同步飞书群/);
 });
 
+test('switching between coordinator and worker scopes inside the same business task isolates drafts, height, options, errors, scroll position, and in-flight sends', async () => {
+  const wb = await createMultiTargetHarness({
+    deferMessagePosts: true,
+    biz1WorkerChatId: 'oc_worker_biz_1',
+  });
+
+  await runInContext('selectBusinessTask("biz-1", "all")', wb.context);
+  await flushMicrotasks();
+  wb.typeComposer('协调者总体方案补充\n第二行');
+  assert.equal(wb.getEl('composer-input').style.height, '48px');
+  assert.equal(wb.getEl('mirror-chk').disabled, false);
+  assert.equal(wb.getEl('mirror-chk').checked, true);
+
+  const workerTab = wb.getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'worker-biz-1');
+  assert.ok(workerTab);
+  workerTab.click();
+  assert.equal(wb.getEl('composer-input').value, '');
+  assert.equal(wb.getEl('composer-input').style.height, 'auto');
+  assert.equal(wb.getEl('composer-send').disabled, true);
+  assert.equal(wb.getEl('mirror-chk').disabled, false);
+  assert.equal(wb.getEl('mirror-chk').checked, true);
+
+  wb.typeComposer('追问 Worker #1 细节\n日志第2行\n日志第3行');
+  assert.equal(wb.getEl('composer-input').style.height, '72px');
+  wb.getEl('interrupt-toggle').click();
+  wb.getEl('mirror-chk').checked = false;
+  wb.getEl('mirror-chk').dispatch('change');
+  wb.getEl('composer-send').click();
+  await flushMicrotasks(2);
+
+  assert.equal(wb.pendingPosts.length, 1);
+  assert.equal(wb.pendingPosts[0]!.url, '/api/tasks/worker-biz-1/messages');
+  assert.deepEqual(wb.pendingPosts[0]!.body, {
+    text: '追问 Worker #1 细节\n日志第2行\n日志第3行',
+    mirrorToFeishu: false,
+    interruptCurrentTurn: true,
+  });
+  assert.equal(wb.getEl('composer-input').disabled, true);
+  assert.equal(wb.getEl('composer-send').textContent, '发送中…');
+
+  const coordTab = wb.getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'coordinator');
+  assert.ok(coordTab);
+  coordTab.click();
+  assert.equal(wb.getEl('composer-input').value, '协调者总体方案补充\n第二行');
+  assert.equal(wb.getEl('composer-input').style.height, '48px');
+  assert.equal(wb.getEl('composer-input').disabled, false);
+  assert.equal(wb.getEl('composer-send').textContent, '发送');
+  assert.equal(wb.getEl('interrupt-toggle').getAttribute('aria-pressed'), 'false');
+  assert.equal(wb.getEl('mirror-chk').checked, true);
+
+  wb.pendingPosts[0]!.resolve({
+    ok: false,
+    status: 409,
+    data: { error: '该 Worker 已暂停，请先恢复运行后再发送追问' },
+  });
+  await flushMicrotasks();
+  assert.equal(wb.getEl('composer-input').value, '协调者总体方案补充\n第二行');
+  assert.equal(wb.getEl('composer-feedback').hidden, true);
+
+  wb.getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'worker-biz-1')!.click();
+  assert.equal(wb.getEl('composer-input').value, '追问 Worker #1 细节\n日志第2行\n日志第3行');
+  assert.equal(wb.getEl('composer-input').style.height, '72px');
+  assert.equal(wb.getEl('interrupt-toggle').getAttribute('aria-pressed'), 'true');
+  assert.equal(wb.getEl('mirror-chk').checked, false);
+  assert.equal(wb.getEl('composer-feedback').hidden, false);
+  assert.match(wb.getEl('composer-feedback').textContent, /该 Worker 已暂停/);
+
+  wb.getEl('composer-send').click();
+  await flushMicrotasks(2);
+  assert.equal(wb.pendingPosts.length, 2);
+  wb.getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'coordinator')!.click();
+  const scroller = wb.getEl('stream-scroll');
+  scroller.scrollTop = 40;
+  scroller.dispatch('scroll');
+  wb.pendingPosts[1]!.resolve({
+    ok: true,
+    status: 200,
+    data: { accepted: true, duplicate: false, projectId: 'proj-1', taskId: 'worker-biz-1', businessTaskId: 'biz-1', inputId: 'w-1', status: 'pending', interrupted: true, mirrored: false },
+  });
+  await flushMicrotasks();
+  assert.equal(wb.getEl('composer-input').value, '协调者总体方案补充\n第二行');
+  assert.equal(scroller.scrollTop, 40);
+
+  wb.getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'worker-biz-1')!.click();
+  assert.equal(wb.getEl('composer-input').value, '');
+  assert.equal(wb.getEl('composer-input').style.height, 'auto');
+  assert.equal(wb.getEl('composer-feedback').hidden, true);
+});
+
+test('coordinator view composer options govern business-linked decision cards rendered on the coordinator page', async () => {
+  const wb = await createMultiTargetHarness({
+    decisions: [{
+      id: 'dec-beta-biz',
+      projectId: 'proj-2',
+      businessTaskId: 'biz-2',
+      status: 'open',
+      title: 'Beta 业务拍板',
+      summary: '在协调者总览页直接拍板',
+      options: [{ id: 'go', label: '批准推进', recommended: true }],
+      createdAt: 1600,
+      updatedAt: 1600,
+    }],
+  });
+
+  await runInContext('selectCoordinator("proj-2")', wb.context);
+  await flushMicrotasks();
+
+  wb.getEl('mirror-chk').checked = false;
+  wb.getEl('mirror-chk').dispatch('change');
+  wb.getEl('interrupt-toggle').click();
+
+  const card = wb.getEl('output').descendants().find(el => el.classList.contains('kind-decision'));
+  assert.ok(card);
+  const hint = card.descendants().find(el => el.classList.contains('gate-hint'));
+  assert.ok(hint);
+  assert.doesNotMatch(hint.textContent, /同步飞书群/);
+  assert.match(hint.textContent, /将打断当前回合/);
+
+  const confirmBtn = card.descendants().find(el => el.dataset.gateAction === 'resolve-decision');
+  assert.ok(confirmBtn);
+  confirmBtn.click();
+  await flushMicrotasks();
+  const post = wb.posts.at(-1);
+  assert.ok(post);
+  assert.equal(post.url, '/api/projects/proj-2/decisions/dec-beta-biz/respond');
+  assert.equal(post.body.mirrorToFeishu, false);
+  assert.equal(post.body.interruptCurrentTurn, true);
+});
 

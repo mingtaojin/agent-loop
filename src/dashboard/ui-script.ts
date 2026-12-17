@@ -1507,6 +1507,19 @@ function updateFollowUI() {
   }
 }
 
+function setBusinessScope(nextScope) {
+  const normalized = nextScope || 'all';
+  if (selectedScope === normalized) return;
+  selectedScope = normalized;
+  syncSidebarSelectionInPlace($('sidebar-list'));
+  renderTopbar(false);
+  renderScopeBar(true);
+  renderStream(true);
+  renderComposer();
+  refreshDecisionGateHints();
+  if (inspectorOpen) renderInspector();
+}
+
 function renderScopeBar(force) {
   const bar = $('scope-bar');
   const tabsEl = $('scope-tabs');
@@ -1575,13 +1588,7 @@ function renderScopeBar(force) {
           if (dotStatus) btn.append(node('span', 'dot ' + dotStatus + (dotStatus === 'running' ? ' pulse' : '')));
           btn.append(node('span', '', label));
           btn.addEventListener('click', () => {
-            if (selectedScope === scopeKey) return;
-            selectedScope = scopeKey;
-            syncSidebarSelectionInPlace($('sidebar-list'));
-            renderTopbar(false);
-            renderScopeBar(true);
-            renderStream(true);
-            if (inspectorOpen) renderInspector();
+            setBusinessScope(scopeKey);
           });
           frag.append(btn);
         };
@@ -1679,6 +1686,9 @@ function buildPromptBlock(item) {
   const head = node('div', 'prompt-head');
   const who = node('span', '');
   who.append(node('span', 'prompt-caret', '›'), node('span', '', '你'));
+  if (item.targetLabel) {
+    who.append(node('span', 'prompt-target', '→ ' + item.targetLabel));
+  }
   const chanLabel = item.channel === 'dashboard' ? '工作台' : item.channel === 'feishu' ? '飞书' : '输入';
   head.append(who, node('span', 'tnum', chanLabel + ' · ' + formatClock(item.createdAt)));
 
@@ -1935,10 +1945,10 @@ function pruneClosedDecisionDrafts(decisions) {
   }
 }
 
-function decisionHintText(interactive, busy) {
+function decisionHintText(interactive, busy, projectId, businessTaskId) {
   if (!interactive) return '只读模式 · 写操作已禁用';
   if (busy) return '正在提交拍板决定…';
-  const opts = currentComposerOptions();
+  const opts = coordinatorCommandOptions(projectId || null, businessTaskId || null);
   return '提交后自动回传协调者'
     + (opts.mirrorToFeishu ? ' · 同步飞书群' : '')
     + (opts.interruptCurrentTurn ? ' · 将打断当前回合' : '');
@@ -1950,10 +1960,12 @@ function refreshDecisionGateHints() {
   const interactive = isInteractive();
   for (const el of outputEl.querySelectorAll('.gate-block.kind-decision')) {
     const gateKey = el.dataset?.gateKey || '';
+    const projectId = el.dataset?.projectId || null;
+    const businessTaskId = el.dataset?.businessTaskId || null;
     const busy = inFlightActions.has(gateKey);
     const hints = typeof el.querySelectorAll === 'function' ? el.querySelectorAll('.gate-hint') : [];
     for (const hint of hints) {
-      hint.textContent = decisionHintText(interactive, busy);
+      hint.textContent = decisionHintText(interactive, busy, projectId, businessTaskId);
     }
   }
 }
@@ -1966,6 +1978,8 @@ function buildDecisionGate(decision, projectId) {
   const sec = node('section', 'gate-block kind-decision');
   sec.dataset.gateKey = gateKey;
   sec.dataset.decisionId = decision.id;
+  sec.dataset.projectId = projectId || '';
+  sec.dataset.businessTaskId = decision.businessTaskId || '';
 
   const head = node('div', 'gate-head');
   head.append(node('span', 'gate-label', '▲ 待你拍板 · ' + decision.title));
@@ -2115,7 +2129,7 @@ function buildDecisionGate(decision, projectId) {
   });
 
   actions.append(confirmBtn, dismissBtn);
-  const hint = node('span', 'gate-hint', decisionHintText(interactive, busy));
+  const hint = node('span', 'gate-hint', decisionHintText(interactive, busy, projectId, decision.businessTaskId || null));
   foot.append(actions, hint);
 
   sec.append(head, promptEl, optsWrap, noteInput, foot);
@@ -2426,7 +2440,7 @@ async function submitBusinessLifecycle(biz, lifecycle, gateKey, titleLabel) {
   renderStream(true);
   if (inspectorOpen) renderInspector();
   try {
-    const { mirrorToFeishu } = currentComposerOptions();
+    const { mirrorToFeishu } = coordinatorCommandOptions(biz.projectId || null, biz.id || null);
     const res = await postJson('/api/business-tasks/' + encodeURIComponent(biz.id) + '/lifecycle', {
       expectedVersion: biz.version,
       lifecycle,
@@ -2470,7 +2484,7 @@ async function submitDecisionResponse(projectId, decision, outcome, selectedOpti
   inFlightActions.add(gateKey);
   renderStream(true);
   try {
-    const { mirrorToFeishu, interruptCurrentTurn: interruptOn } = currentComposerOptions();
+    const { mirrorToFeishu, interruptCurrentTurn: interruptOn } = coordinatorCommandOptions(projectId, decision.businessTaskId || null);
     const payload = {
       outcome,
       mirrorToFeishu,
@@ -2549,24 +2563,26 @@ async function refreshActiveAfterWrite() {
   }
 }
 
+function matchesBusinessScope(entry, coordId) {
+  if (!entry || entry.kind === 'gate') return false;
+  if (selectedScope === 'all') return true;
+  if (selectedScope === 'coordinator') {
+    return entry.actorRole === 'coordinator'
+      || entry.actorId === coordId
+      || entry.kind === 'lifecycle'
+      || (entry.kind === 'user_input' && !entry.actorRole)
+      || (entry.kind === 'agent_message' && (entry.meta?.fromActorId === coordId || entry.meta?.toActorId === coordId));
+  }
+  return entry.actorId === selectedScope
+    || entry.meta?.fromActorId === selectedScope
+    || entry.meta?.toActorId === selectedScope;
+}
+
 function filteredBusinessEntries() {
   if (!activeView || activeView.kind !== 'business') return [];
   const biz = currentBusinessCard();
   const coordId = businessDetail?.coordinator?.id || biz?.owner?.taskId || null;
-  return businessTimeline.filter(entry => {
-    if (entry.kind === 'gate') return false;
-    if (selectedScope === 'all') return true;
-    if (selectedScope === 'coordinator') {
-      return entry.actorRole === 'coordinator'
-        || entry.actorId === coordId
-        || entry.kind === 'lifecycle'
-        || entry.kind === 'user_input'
-        || (entry.kind === 'agent_message' && (entry.meta?.fromActorId === coordId || entry.meta?.toActorId === coordId));
-    }
-    return entry.actorId === selectedScope
-      || entry.meta?.fromActorId === selectedScope
-      || entry.meta?.toActorId === selectedScope;
-  });
+  return businessTimeline.filter(entry => matchesBusinessScope(entry, coordId));
 }
 
 function rebuildActorEventIndex() {
@@ -2821,6 +2837,7 @@ function buildBusinessEntriesFragment(entries, workers, coord, byId) {
         text: entry.text,
         status: entry.meta?.status,
         disposition: entry.meta?.disposition,
+        targetLabel: entry.actorRole === 'worker' ? actorDisplayName(entry.actorId, entry.actorTitle, workers) : null,
       }));
     } else if (entry.kind === 'agent_message') {
       frag.append(buildCollabBlock({
@@ -3152,74 +3169,225 @@ function syncComposerHeight(input) {
   input.style.height = nextH + 'px';
 }
 
-function currentComposerOptions() {
+function coordinatorCardForProject(projectId) {
+  if (!projectId) return null;
+  const proj = projectById(projectId);
+  if (!proj?.coordinatorTaskId) return null;
+  return taskMap().get(proj.coordinatorTaskId)
+    || (actorDetail?.task?.id === proj.coordinatorTaskId ? actorDetail.task : null)
+    || null;
+}
+
+function hasCoordinatorFeishuGroup(projectId) {
+  const coordCard = coordinatorCardForProject(projectId);
+  if (!coordCard) return true;
+  if (coordCard.chatId === undefined) return true;
+  return Boolean(coordCard.chatId);
+}
+
+function coordinatorCommandOptions(projectId, businessTaskId) {
   const target = resolveComposerTarget();
-  const state = target.draftKey ? getComposerState(target.draftKey, false) : null;
+  const coordDraftKey = (target.mode === 'coordinator' && target.projectId === projectId && target.draftKey)
+    ? target.draftKey
+    : (businessTaskId
+      ? ('biz:' + businessTaskId)
+      : (projectId ? ('coord:' + projectId) : null));
+  const state = coordDraftKey ? getComposerState(coordDraftKey, false) : null;
   const mirrorChk = $('mirror-chk');
-  const mirrorToFeishu = state
-    ? state.mirrorToFeishu
-    : ((target.draftKey && renderedComposerKey === target.draftKey && mirrorChk) ? Boolean(mirrorChk.checked) : true);
+  const canMirror = projectId ? hasCoordinatorFeishuGroup(projectId) : true;
+  const isLiveCoordMatch = Boolean(
+    coordDraftKey
+    && renderedComposerKey === coordDraftKey
+    && target.mode === 'coordinator'
+    && target.canMirrorFeishu
+    && mirrorChk
+  );
+  const mirrorToFeishu = !canMirror
+    ? false
+    : state
+      ? state.mirrorToFeishu
+      : (isLiveCoordMatch ? Boolean(mirrorChk.checked) : true);
   return {
     mirrorToFeishu,
     interruptCurrentTurn: Boolean(state && state.interruptCurrentTurn),
   };
 }
 
+function buildWorkerComposerTarget(opts) {
+  const workerId = opts.workerId;
+  const workerCard = opts.workerCard || null;
+  const workerDisplayName = actorDisplayName(workerId, workerCard?.title, opts.contextWorkers);
+  const canMirrorFeishu = Boolean(workerCard && workerCard.chatId);
+  const status = workerCard?.status || '';
+  let statusNote = '';
+  let statusWarn = false;
+  if (status === 'paused') {
+    statusNote = '该 Worker 当前已暂停，请先在上方恢复运行后再发追问';
+    statusWarn = true;
+  } else if (status === 'failed') {
+    statusNote = '该 Worker 当前执行失败，请先在上方恢复运行后再发追问';
+    statusWarn = true;
+  }
+  const label = opts.hasOpenDecisions
+    ? '直连追问细节 · 不影响待拍板卡片（正式拍板请点上方卡片）'
+    : canMirrorFeishu
+      ? '直连追问细节 · 已绑独立任务群'
+      : '直连追问细节 · 仅工作台直连（不建飞书群）';
+  return {
+    mode: 'worker',
+    draftKey: 'actor:' + workerId,
+    projectId: opts.projectId || null,
+    taskId: workerId,
+    businessTaskId: opts.businessTaskId || null,
+    workerDisplayName,
+    canMirrorFeishu,
+    pillLabel: '直发 ' + workerDisplayName,
+    label,
+    statusNote,
+    statusWarn,
+    switchCoordAction: opts.switchCoordAction || null,
+  };
+}
+
+function buildCoordinatorComposerTarget(opts) {
+  const canMirrorFeishu = opts.projectId ? hasCoordinatorFeishuGroup(opts.projectId) : true;
+  return {
+    mode: 'coordinator',
+    draftKey: opts.draftKey,
+    projectId: opts.projectId || null,
+    taskId: null,
+    businessTaskId: opts.businessTaskId || null,
+    workerDisplayName: '',
+    canMirrorFeishu,
+    pillLabel: '发给项目协调者',
+    label: opts.label,
+    statusNote: '',
+    statusWarn: false,
+    switchCoordAction: null,
+  };
+}
+
 function resolveComposerTarget() {
-  if (!snapshot) return { draftKey: null, projectId: null, businessTaskId: null, label: '等待连接工作台…' };
+  if (!snapshot) {
+    return {
+      mode: 'none',
+      draftKey: null,
+      projectId: null,
+      taskId: null,
+      businessTaskId: null,
+      workerDisplayName: '',
+      canMirrorFeishu: false,
+      pillLabel: '未连接',
+      label: '等待连接工作台…',
+      statusNote: '',
+      statusWarn: false,
+      switchCoordAction: null,
+    };
+  }
   if (activeView?.kind === 'business') {
-    const draftKey = 'biz:' + activeView.businessTaskId;
     const biz = currentBusinessCard();
+    const byId = taskMap();
+    const contextWorkers = (businessDetail?.workers || biz?.workers || []).map(w => resolveFullWorkerCard(w, byId));
+    if (selectedScope && selectedScope !== 'all' && selectedScope !== 'coordinator') {
+      const workerId = selectedScope;
+      const rawWorker = contextWorkers.find(w => w.id === workerId) || byId.get(workerId) || null;
+      const workerCard = rawWorker ? resolveFullWorkerCard(rawWorker, byId) : null;
+      const pid = workerCard?.projectId || biz?.projectId || null;
+      const hasOpenDecisions = biz ? openDecisionsForBusiness(biz).length > 0 : false;
+      return buildWorkerComposerTarget({
+        workerId,
+        workerCard,
+        projectId: pid,
+        businessTaskId: biz?.id || activeView.businessTaskId,
+        contextWorkers,
+        hasOpenDecisions,
+        switchCoordAction: { kind: 'scope', label: '切回发给协调者' },
+      });
+    }
+    const draftKey = 'biz:' + activeView.businessTaskId;
     if (biz) {
-      return {
+      return buildCoordinatorComposerTarget({
         draftKey,
         projectId: biz.projectId,
         businessTaskId: biz.id,
         label: '附带当前业务任务上下文 -> 项目协调者 (' + businessShortCode(biz) + ')',
-      };
+      });
     }
-    return { draftKey, projectId: null, businessTaskId: activeView.businessTaskId, label: '正在加载业务任务上下文…' };
+    return buildCoordinatorComposerTarget({
+      draftKey,
+      projectId: null,
+      businessTaskId: activeView.businessTaskId,
+      label: '正在加载业务任务上下文…',
+    });
   }
   if (activeView?.kind === 'coordinator') {
     const draftKey = 'coord:' + activeView.projectId;
     const proj = projectById(activeView.projectId);
     if (proj) {
-      return {
+      return buildCoordinatorComposerTarget({
         draftKey,
         projectId: proj.id,
         businessTaskId: null,
         label: '直连项目协调者（全局 · ' + proj.name + '）',
-      };
+      });
     }
-    return { draftKey, projectId: null, businessTaskId: null, label: '正在加载项目协调者…' };
+    return buildCoordinatorComposerTarget({
+      draftKey,
+      projectId: null,
+      businessTaskId: null,
+      label: '正在加载项目协调者…',
+    });
   }
   if (activeView?.kind === 'task') {
-    const draftKey = 'actor:' + activeView.taskId;
     const actor = currentActorCard();
-    const biz = actor ? businessForWorker(actor.id) : null;
-    const pid = actor?.projectId || projectFilter || projectsList()[0]?.id || null;
-    if (pid) {
-      return {
-        draftKey,
+    const byId = taskMap();
+    if (actor && actor.role === 'coordinator') {
+      const pid = actor.projectId || projectFilter || projectsList()[0]?.id || null;
+      return buildCoordinatorComposerTarget({
+        draftKey: pid ? ('coord:' + pid) : ('actor:' + activeView.taskId),
         projectId: pid,
-        businessTaskId: biz?.id || null,
-        label: biz
-          ? ('附带业务任务上下文 -> 项目协调者 (' + businessShortCode(biz) + ')')
-          : ('直连项目协调者（全局 · ' + projectName(pid) + '）'),
-      };
+        businessTaskId: null,
+        label: pid ? ('直连项目协调者（全局 · ' + projectName(pid) + '）') : '尚未初始化项目',
+      });
     }
-    return { draftKey, projectId: null, businessTaskId: null, label: '尚未初始化项目' };
+    const workerCard = actor ? resolveFullWorkerCard(actor, byId) : null;
+    const biz = businessForWorker(activeView.taskId);
+    const contextWorkers = biz?.workers ? biz.workers.map(w => resolveFullWorkerCard(w, byId)) : null;
+    const pid = workerCard?.projectId || biz?.projectId || null;
+    const hasOpenDecisions = biz ? openDecisionsForBusiness(biz).length > 0 : false;
+    return buildWorkerComposerTarget({
+      workerId: activeView.taskId,
+      workerCard,
+      projectId: pid,
+      businessTaskId: biz?.id || null,
+      contextWorkers,
+      hasOpenDecisions,
+      switchCoordAction: pid ? { kind: 'coordinator', projectId: pid, label: '切到项目协调者' } : null,
+    });
   }
   const fallbackProj = (projectFilter ? projectById(projectFilter) : null) || projectsList()[0] || null;
   if (fallbackProj) {
-    return {
+    return buildCoordinatorComposerTarget({
       draftKey: 'coord:' + fallbackProj.id,
       projectId: fallbackProj.id,
       businessTaskId: null,
       label: '直连项目协调者（全局 · ' + fallbackProj.name + '）',
-    };
+    });
   }
-  return { draftKey: null, projectId: null, businessTaskId: null, label: '尚未初始化项目' };
+  return {
+    mode: 'none',
+    draftKey: null,
+    projectId: null,
+    taskId: null,
+    businessTaskId: null,
+    workerDisplayName: '',
+    canMirrorFeishu: false,
+    pillLabel: '未连接',
+    label: '尚未初始化项目',
+    statusNote: '',
+    statusWarn: false,
+    switchCoordAction: null,
+  };
 }
 
 function renderComposer() {
@@ -3230,6 +3398,11 @@ function renderComposer() {
   const feedback = $('composer-feedback');
   const interruptBtn = $('interrupt-toggle');
   const mirrorChk = $('mirror-chk');
+  const mirrorWrap = $('mirror-opt-wrap');
+  const mirrorLabel = $('mirror-chk-label');
+  const targetPill = $('composer-target-pill');
+  const switchBtn = $('composer-switch-coord');
+  const statusNoteEl = $('composer-status-note');
 
   const target = resolveComposerTarget();
   const nextKey = target.draftKey;
@@ -3251,9 +3424,6 @@ function renderComposer() {
       input.value = nextState ? nextState.text : '';
       syncComposerHeight(input);
     }
-    if (mirrorChk) {
-      mirrorChk.checked = nextState ? nextState.mirrorToFeishu : true;
-    }
   } else if (nextKey && input) {
     const curState = getComposerState(nextKey, false);
     if (!curState?.sending) {
@@ -3271,25 +3441,59 @@ function renderComposer() {
   const errorText = state ? state.error : '';
   const interruptOn = Boolean(state && state.interruptCurrentTurn);
   const mirrorChecked = state ? state.mirrorToFeishu : true;
-  const canEdit = isInteractive() && Boolean(target.projectId) && !isSending;
+  const canRoute = target.mode === 'worker'
+    ? Boolean(target.taskId && target.projectId)
+    : (target.mode === 'coordinator' && Boolean(target.projectId));
+  const canEdit = isInteractive() && canRoute && !isSending;
   const canSend = canEdit && Boolean(currentText.trim());
 
-  if (hint) hint.textContent = target.label;
+  if (targetPill) {
+    targetPill.textContent = target.pillLabel;
+    targetPill.title = target.pillLabel;
+    setClass(targetPill, 'mode-worker', target.mode === 'worker');
+    setClass(targetPill, 'mode-coordinator', target.mode !== 'worker');
+  }
+  if (switchBtn) {
+    switchBtn.hidden = !target.switchCoordAction;
+    if (target.switchCoordAction) {
+      switchBtn.textContent = target.switchCoordAction.label;
+    }
+  }
+  if (hint) {
+    hint.textContent = target.label;
+    hint.title = target.label;
+  }
+  if (statusNoteEl) {
+    statusNoteEl.textContent = target.statusNote || '';
+    statusNoteEl.title = target.statusNote || '';
+    setClass(statusNoteEl, 'is-warn', Boolean(target.statusWarn));
+  }
   if (input) {
     input.disabled = !canEdit;
     input.placeholder = !isInteractive()
       ? '只读模式 · 无法从工作台发送指令'
-      : !target.projectId
+      : !canRoute
         ? '尚未初始化项目'
-        : target.businessTaskId
-          ? '针对当前业务任务向协调者补充说明或调整方向…（Enter 发送）'
-          : '向项目协调者发指令、提新需求或查进度…（Enter 发送，⌘K 命令面板）';
+        : target.mode === 'worker'
+          ? ('向 ' + target.workerDisplayName + ' 追问细节或补充上下文…（Enter 发送，不影响协调者决策）')
+          : target.businessTaskId
+            ? '针对当前业务任务向协调者补充说明或调整方向…（Enter 发送）'
+            : '向项目协调者发指令、提新需求或查进度…（Enter 发送，⌘K 命令面板）';
   }
   if (sendBtn) {
     sendBtn.disabled = !canSend;
     sendBtn.textContent = isSending ? '发送中…' : '发送';
+    const sendTitle = target.mode === 'worker'
+      ? ('直发给 ' + target.workerDisplayName)
+      : '发送给项目协调者';
+    sendBtn.title = sendTitle;
+    if (typeof sendBtn.setAttribute === 'function') {
+      sendBtn.setAttribute('aria-label', sendTitle);
+    }
   }
   if (box) {
+    setClass(box, 'mode-worker', target.mode === 'worker');
+    setClass(box, 'mode-coordinator', target.mode === 'coordinator');
     setClass(box, 'has-error', Boolean(errorText));
   }
   if (feedback) {
@@ -3298,8 +3502,33 @@ function renderComposer() {
     setClass(feedback, 'is-error', Boolean(errorText));
   }
   if (mirrorChk) {
-    mirrorChk.disabled = !canEdit;
-    mirrorChk.checked = mirrorChecked;
+    if (!target.canMirrorFeishu) {
+      mirrorChk.disabled = true;
+      mirrorChk.checked = false;
+      setClass(mirrorWrap, 'is-disabled', true);
+      if (mirrorLabel) {
+        mirrorLabel.textContent = target.mode === 'worker'
+          ? '该 Worker 未建飞书群 · 仅工作台直连'
+          : '未绑定飞书群 · 仅工作台直连';
+      }
+      if (mirrorWrap) {
+        mirrorWrap.title = target.mode === 'worker'
+          ? '该 Worker 未绑定独立飞书任务群，直连追问不会误发到协调者项目群'
+          : '当前目标未绑定飞书群，仅通过工作台直连';
+      }
+    } else {
+      mirrorChk.disabled = !canEdit;
+      mirrorChk.checked = mirrorChecked;
+      setClass(mirrorWrap, 'is-disabled', !canEdit);
+      if (mirrorLabel) {
+        mirrorLabel.textContent = target.mode === 'worker' ? '同步到该 Worker 任务群' : '同步飞书群';
+      }
+      if (mirrorWrap) {
+        mirrorWrap.title = target.mode === 'worker'
+          ? '勾选后将追问同步到该 Worker 自己的飞书任务群（不发往协调者项目群）'
+          : '勾选后将消息同步到项目协调群';
+      }
+    }
   }
   if (interruptBtn) {
     interruptBtn.disabled = !canEdit;
@@ -3315,7 +3544,10 @@ async function submitComposer() {
   const input = $('composer-input');
   const target = resolveComposerTarget();
   const draftKey = target.draftKey;
-  if (!isInteractive() || !target.projectId || !draftKey || !input) return;
+  const canRoute = target.mode === 'worker'
+    ? Boolean(target.taskId && target.projectId)
+    : (target.mode === 'coordinator' && Boolean(target.projectId));
+  if (!isInteractive() || !canRoute || !draftKey || !input) return;
 
   const state = getComposerState(draftKey, true);
   if (state.sending) return;
@@ -3326,24 +3558,46 @@ async function submitComposer() {
   if (!text) return;
 
   const mirrorChk = $('mirror-chk');
-  const mirrorToFeishu = (renderedComposerKey === draftKey && mirrorChk)
-    ? Boolean(mirrorChk.checked)
-    : state.mirrorToFeishu;
-  state.mirrorToFeishu = mirrorToFeishu;
+  let mirrorToFeishu = false;
+  if (target.canMirrorFeishu) {
+    mirrorToFeishu = (renderedComposerKey === draftKey && mirrorChk)
+      ? Boolean(mirrorChk.checked)
+      : state.mirrorToFeishu;
+    state.mirrorToFeishu = mirrorToFeishu;
+  }
   const interruptOn = Boolean(state.interruptCurrentTurn);
   const submittedViewCacheKey = currentViewCacheKey();
+  const submittedScope = activeView?.kind === 'business' ? selectedScope : null;
+  const isWorkerTarget = target.mode === 'worker';
+  const affectedKeys = new Set();
+  if (submittedViewCacheKey) affectedKeys.add(submittedViewCacheKey);
+  if (isWorkerTarget && target.taskId) {
+    affectedKeys.add('actor:' + target.taskId);
+    const linkedBizId = target.businessTaskId || businessForWorker(target.taskId)?.id || null;
+    if (linkedBizId) affectedKeys.add('biz:' + linkedBizId);
+  } else if (!isWorkerTarget) {
+    if (target.businessTaskId) affectedKeys.add('biz:' + target.businessTaskId);
+    const coordTaskId = projectById(target.projectId)?.coordinatorTaskId || null;
+    if (coordTaskId) affectedKeys.add('actor:' + coordTaskId);
+  }
+  const endpoint = isWorkerTarget
+    ? ('/api/tasks/' + encodeURIComponent(target.taskId) + '/messages')
+    : ('/api/projects/' + encodeURIComponent(target.projectId) + '/messages');
+  const idempotencyPrefix = isWorkerTarget ? 'wmsg' : 'msg';
   const payload = {
     text,
     mirrorToFeishu,
     interruptCurrentTurn: interruptOn,
   };
-  if (target.businessTaskId) payload.businessTaskId = target.businessTaskId;
+  if (!isWorkerTarget && target.businessTaskId) {
+    payload.businessTaskId = target.businessTaskId;
+  }
 
   state.sending = true;
   state.error = '';
   renderComposer();
   try {
-    const res = await postJson('/api/projects/' + encodeURIComponent(target.projectId) + '/messages', payload, 'msg');
+    const res = await postJson(endpoint, payload, idempotencyPrefix);
     if (res.ok) {
       state.text = '';
       state.error = '';
@@ -3358,15 +3612,35 @@ async function submitComposer() {
 
       const interrupted = Boolean(res.data?.interrupted);
       const mirrored = Boolean(res.data?.mirrored);
-      const toastMsg = interrupted
-        ? (mirrored ? '已打断当前回合并同步至飞书群' : '已打断当前回合并发送')
-        : (mirrored ? '已发送给协调者并同步至飞书群' : '已发送给协调者');
+      let toastMsg;
+      if (isWorkerTarget) {
+        toastMsg = interrupted
+          ? (mirrored
+              ? ('已打断当前回合并直发给 ' + target.workerDisplayName + '（已同步任务群）')
+              : ('已打断当前回合并直发给 ' + target.workerDisplayName))
+          : (mirrored
+              ? ('已直发给 ' + target.workerDisplayName + ' 并同步至任务群')
+              : ('已直发给 ' + target.workerDisplayName));
+      } else {
+        toastMsg = interrupted
+          ? (mirrored ? '已打断当前回合并同步至飞书群' : '已打断当前回合并发送')
+          : (mirrored ? '已发送给协调者并同步至飞书群' : '已发送给协调者');
+      }
       showToast(stillOnTarget ? toastMsg : ('后台发送完成 · ' + toastMsg));
 
-      invalidateViewCache(submittedViewCacheKey);
-      if (currentViewCacheKey() === submittedViewCacheKey) {
+      for (const key of affectedKeys) {
+        invalidateViewCache(key);
+      }
+      const curKey = currentViewCacheKey();
+      const sameViewAndScope = curKey === submittedViewCacheKey
+        && (activeView?.kind !== 'business' || selectedScope === submittedScope);
+      if (curKey && affectedKeys.has(curKey)) {
         await refreshActiveAfterWrite();
-        if (currentViewCacheKey() === submittedViewCacheKey) {
+        if (
+          sameViewAndScope
+          && currentViewCacheKey() === submittedViewCacheKey
+          && (activeView?.kind !== 'business' || selectedScope === submittedScope)
+        ) {
           scrollStreamToBottom(false);
         }
       } else {
@@ -4381,18 +4655,7 @@ async function loadOlderHistory() {
           const workers = businessDetail?.workers || (biz?.workers || []).map(w => byId.get(w.id) || w);
           const coord = businessDetail?.coordinator || (biz?.owner?.taskId ? byId.get(biz.owner.taskId) : null);
           const coordId = coord?.id || biz?.owner?.taskId || null;
-          const filteredOlder = olderEntries.filter(entry => {
-            if (entry.kind === 'gate') return false;
-            if (selectedScope === 'all') return true;
-            if (selectedScope === 'coordinator') {
-              return entry.actorRole === 'coordinator'
-                || entry.actorId === coordId
-                || entry.kind === 'lifecycle'
-                || entry.kind === 'user_input'
-                || (entry.kind === 'agent_message' && (entry.meta?.fromActorId === coordId || entry.meta?.toActorId === coordId));
-            }
-            return entry.actorId === selectedScope || entry.meta?.fromActorId === selectedScope || entry.meta?.toActorId === selectedScope;
-          });
+          const filteredOlder = olderEntries.filter(entry => matchesBusinessScope(entry, coordId));
           if (filteredOlder.length > 0) {
             itemsHost.prepend(buildBusinessEntriesFragment(filteredOlder, workers, coord, byId));
             if (scroller) {
@@ -4595,6 +4858,7 @@ async function fetchActorDetail(taskId, token, backgroundOnly, preserveLoadedHis
   renderScopeBar(false);
   renderStream(dataChanged && !backgroundOnly);
   if (backgroundOnly && dataChanged) renderStream(false);
+  renderComposer();
   if (inspectorOpen) renderInspector();
   saveCurrentViewToCache();
   return true;
@@ -5008,14 +5272,7 @@ async function selectCoordinator(projectId) {
 async function selectBusinessTask(businessTaskId, initialScope = 'all') {
   const nextScope = initialScope || 'all';
   if (activeView?.kind === 'business' && activeView.businessTaskId === businessTaskId) {
-    if (selectedScope !== nextScope) {
-      selectedScope = nextScope;
-      syncSidebarSelectionInPlace($('sidebar-list'));
-      renderTopbar(false);
-      renderScopeBar(true);
-      renderStream(true);
-      if (inspectorOpen) renderInspector();
-    }
+    setBusinessScope(nextScope);
     return;
   }
   saveCurrentViewToCache();
@@ -5250,7 +5507,7 @@ function bindEvents() {
   if (mirrorChk) {
     mirrorChk.addEventListener('change', () => {
       const target = resolveComposerTarget();
-      if (target.draftKey) {
+      if (target.draftKey && target.canMirrorFeishu) {
         const state = getComposerState(target.draftKey, true);
         if (!state.sending) {
           state.mirrorToFeishu = Boolean(mirrorChk.checked);
@@ -5258,6 +5515,21 @@ function bindEvents() {
         }
       }
       refreshDecisionGateHints();
+    });
+  }
+
+  const switchCoordBtn = $('composer-switch-coord');
+  if (switchCoordBtn) {
+    switchCoordBtn.addEventListener('click', () => {
+      const target = resolveComposerTarget();
+      if (!target.switchCoordAction) return;
+      if (target.switchCoordAction.kind === 'scope') {
+        setBusinessScope('coordinator');
+        const input = $('composer-input');
+        if (input && typeof input.focus === 'function') input.focus();
+      } else if (target.switchCoordAction.kind === 'coordinator' && target.switchCoordAction.projectId) {
+        void selectCoordinator(target.switchCoordAction.projectId);
+      }
     });
   }
 

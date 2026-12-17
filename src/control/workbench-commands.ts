@@ -27,6 +27,8 @@ import {
   type WorkbenchRespondDecisionResult,
   type WorkbenchSendMessageInput,
   type WorkbenchSendMessageResult,
+  type WorkbenchSendWorkerMessageInput,
+  type WorkbenchSendWorkerMessageResult,
 } from '../dashboard/commands.js';
 import type { InterruptManager } from './interrupt-manager.js';
 import type { ActorWakeup, KeyedLaneQueue, RuntimeLifecycle } from './lanes.js';
@@ -390,6 +392,121 @@ export class WorkbenchCommandService implements WorkbenchCommands {
     return result;
   }
 
+  async sendWorkerMessage(input: WorkbenchSendWorkerMessageInput): Promise<WorkbenchSendWorkerMessageResult> {
+    if (this.lifecycle.isStopping()) {
+      throw new WorkbenchCommandError(503, '控制平面正在停止');
+    }
+    if (input.text.trim().length === 0) {
+      throw new WorkbenchCommandError(400, '消息内容不能为空');
+    }
+    if (input.text.length > MAX_MESSAGE_TEXT_LENGTH) {
+      throw new WorkbenchCommandError(400, '消息内容超出长度限制');
+    }
+
+    const initialTask = this.store.actors.findTask(input.taskId);
+    if (!initialTask) {
+      throw new WorkbenchCommandError(404, '任务不存在');
+    }
+    const membership = this.store.actors.membership(input.taskId);
+    if (!membership) {
+      throw new WorkbenchCommandError(404, '任务未关联到任何项目');
+    }
+    const enabled = this.config.projects.some(p => p.id === membership.projectId);
+    const routing = this.store.projects.routing(membership.projectId);
+    if (!enabled || !routing) {
+      throw new WorkbenchCommandError(404, '项目不存在或未启用');
+    }
+    if (membership.role !== 'worker') {
+      throw new WorkbenchCommandError(400, '目标任务不是 Worker，请使用项目协调者消息通道');
+    }
+
+    const inputId = 'dashboard:' + input.idempotencyKey;
+    let shouldAdvance = false;
+    const result = await this.lanes.run(input.taskId, async (): Promise<WorkbenchSendWorkerMessageResult> => {
+      if (this.lifecycle.isStopping()) {
+        throw new WorkbenchCommandError(503, '控制平面正在停止');
+      }
+      const worker = this.store.actors.task(input.taskId);
+      const businessTaskId = this.store.actors.businessTaskIdForActor(input.taskId);
+
+      const existing = this.store.mailbox.input(input.taskId, inputId);
+      if (existing) {
+        if (existing.message.text !== input.text) {
+          throw new WorkbenchCommandError(409, 'Idempotency-Key 已被不同消息内容占用');
+        }
+        return {
+          accepted: true,
+          duplicate: true,
+          projectId: membership.projectId,
+          taskId: input.taskId,
+          businessTaskId,
+          inputId,
+          status: existing.status,
+          interrupted: false,
+          mirrored: false,
+        };
+      }
+
+      if (worker.status === 'paused') {
+        throw new WorkbenchCommandError(409, '该 Worker 已暂停，请先恢复运行后再发送追问');
+      }
+      if (worker.status === 'failed') {
+        throw new WorkbenchCommandError(409, '该 Worker 当前处于执行失败状态，请先恢复运行后再发送追问');
+      }
+
+      const inserted = this.store.mailbox.receive(input.taskId, {
+        id: inputId,
+        chatId: worker.chatId ?? '',
+        senderId: this.config.feishu.userOpenId,
+        chatType: 'group',
+        text: input.text,
+        attachments: [],
+        createdAt: Date.now(),
+      }, 'user');
+
+      const savedInput = this.store.mailbox.input(input.taskId, inputId);
+      if (!savedInput) {
+        if (!inserted) {
+          throw new WorkbenchCommandError(409, 'Idempotency-Key 已被其他会话占用');
+        }
+        throw new WorkbenchCommandError(503, '消息入队失败');
+      }
+
+      let mirrored = false;
+      if (input.mirrorToFeishu && worker.chatId) {
+        this.store.outbox.enqueue(
+          input.taskId,
+          `[工作台 -> Worker]\n${input.text}`,
+          'dashboard-mirror:' + input.idempotencyKey,
+        );
+        mirrored = true;
+      }
+
+      const interrupted = input.interruptCurrentTurn
+        ? await this.interruptActiveTurn(input.taskId, worker)
+        : false;
+
+      shouldAdvance = true;
+      return {
+        accepted: true,
+        duplicate: false,
+        projectId: membership.projectId,
+        taskId: input.taskId,
+        businessTaskId,
+        inputId,
+        status: savedInput.status,
+        interrupted,
+        mirrored,
+      };
+    });
+
+    if (shouldAdvance && (this.lifecycle.isRunning() || !this.lifecycle.isStarted())) {
+      void this.wakeup.advance(input.taskId).catch(error => this.reportProblem(input.taskId, error));
+    }
+
+    return result;
+  }
+
   async respondDecision(input: WorkbenchRespondDecisionInput): Promise<WorkbenchRespondDecisionResult> {
     if (this.lifecycle.isStopping()) {
       throw new WorkbenchCommandError(503, '控制平面正在停止');
@@ -538,36 +655,36 @@ export class WorkbenchCommandService implements WorkbenchCommands {
     return result;
   }
 
-  private async interruptActiveTurn(coordinatorTaskId: string, coordinator: Task): Promise<boolean> {
+  private async interruptActiveTurn(taskId: string, task: Task): Promise<boolean> {
     if (
-      !coordinator.threadId
-      || coordinator.status === 'paused'
-      || (coordinator.executionStatus !== 'running' && coordinator.status !== 'running')
+      !task.threadId
+      || task.status === 'paused'
+      || (task.executionStatus !== 'running' && task.status !== 'running')
     ) {
       return false;
     }
     try {
-      const obs = await this.reconciler.observation(coordinator);
+      const obs = await this.reconciler.observation(task);
       const obsStatus = 'kind' in obs ? obs.kind : obs.status;
       if (obsStatus !== 'running' || !obs.turnId) {
         return false;
       }
       try {
-        await this.executionRouter.interrupt({ threadId: coordinator.threadId, turnId: obs.turnId });
+        await this.executionRouter.interrupt({ threadId: task.threadId, turnId: obs.turnId });
         return true;
       } catch (error) {
         if (error instanceof TurnChangedError) {
           return false;
         }
-        const after = await this.reconciler.inspect(coordinator.threadId).catch(() => null);
+        const after = await this.reconciler.inspect(task.threadId).catch(() => null);
         if (after && after.status !== 'running') {
           return false;
         }
-        this.reportProblem(`workbench-interrupt:${coordinatorTaskId}`, error);
+        this.reportProblem(`workbench-interrupt:${taskId}`, error);
         return false;
       }
     } catch (error) {
-      this.reportProblem(`workbench-interrupt:${coordinatorTaskId}`, error);
+      this.reportProblem(`workbench-interrupt:${taskId}`, error);
       return false;
     }
   }

@@ -1579,8 +1579,32 @@ export class ProjectDashboardReader {
       }
 
       const isActiveWorker = workerTask.status === 'running' || workerTask.executionStatus === 'running';
+      const hasExecutedTurn = workerTask.turnId !== null
+        || workerTask.lastHandledTurnId !== null
+        || workerTask.executionStatus === 'completed'
+        || workerTask.executionStatus === 'interrupted';
+      const ownsCanonical = this.execution.ownsCanonicalHistory(workerTask.threadBackend ?? undefined);
+      const latestTurnId = workerTask.lastHandledTurnId ?? workerTask.turnId;
+      const liveForThread = workerTask.threadId ? this.execution.current(workerId, workerTask.threadId) : [];
+      const hasLiveLatestTurn = latestTurnId !== null && liveForThread.some(event => event.turnId === latestTurnId);
+      const needsCanonicalRead = Boolean(
+        workerTask.threadId
+        && (
+          isActiveWorker
+          || (
+            business.lifecycle.kind === 'active'
+            && workerTask.status !== 'paused'
+            && workerTask.status !== 'failed'
+            && hasExecutedTurn
+            && !this.store.actors.isCompleted(workerId)
+            && !hasLiveLatestTurn
+            && !this.store.actors.hasExecutionEvents(workerId, workerTask.threadId)
+            && ownsCanonical
+          )
+        ),
+      );
       let visibleEntries: VisibleExecution[];
-      if (isActiveWorker && workerTask.threadId) {
+      if (needsCanonicalRead && workerTask.threadId) {
         const obs = await this.execution.read(workerId, workerTask.threadId, {
           backend: workerTask.threadBackend ?? undefined,
           node: workerTask.threadNode ?? undefined,

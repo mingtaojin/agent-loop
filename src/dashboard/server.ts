@@ -83,6 +83,13 @@ const sendMessageBodySchema = z.strictObject({
   interruptCurrentTurn: z.boolean().default(false),
 });
 
+const sendWorkerMessageBodySchema = z.strictObject({
+  text: z.string().max(131_072).refine(value => value.trim().length > 0, '消息内容不能为空'),
+  idempotencyKey: idempotencyKeySchema.optional(),
+  mirrorToFeishu: z.boolean().default(false),
+  interruptCurrentTurn: z.boolean().default(false),
+});
+
 const respondDecisionBodySchema = z.strictObject({
   outcome: z.enum(['resolved', 'dismissed']).default('resolved'),
   selectedOptionId: idSchema.optional(),
@@ -303,6 +310,21 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
             action: body.action,
             ...(body.reason !== undefined ? { reason: body.reason } : {}),
             idempotencyKey,
+          });
+          invalidateReadCaches();
+          json(response, 200, result); return;
+        }
+        const workerMessageMatch = /^\/api\/tasks\/([^/]+)\/messages$/.exec(url.pathname);
+        if (workerMessageMatch?.[1]) {
+          const taskId = decodeRouteParam(workerMessageMatch[1]);
+          const body = sendWorkerMessageBodySchema.parse(await readJsonObjectBody(request));
+          const idempotencyKey = resolveIdempotencyKey(request, body.idempotencyKey);
+          const result = await options.commands.sendWorkerMessage({
+            taskId,
+            text: body.text,
+            idempotencyKey,
+            mirrorToFeishu: body.mirrorToFeishu,
+            interruptCurrentTurn: body.interruptCurrentTurn,
           });
           invalidateReadCaches();
           json(response, 200, result); return;

@@ -103,6 +103,12 @@ async function createWorkbenchHarness(options?: {
   withoutApproval?: boolean;
   coordMessages?: Record<string, unknown>[];
   decisions?: Record<string, unknown>[];
+  worker1ChatId?: string | null;
+  worker2ChatId?: string | null;
+  standaloneWorker?: Record<string, unknown>;
+  extraTimelineEntries?: Record<string, unknown>[];
+  workerMessageStatus?: number;
+  workerMessageError?: string;
 }) {
   const interactive = options?.interactive ?? true;
   const elements = new Map<string, DomEl>();
@@ -173,7 +179,7 @@ async function createWorkbenchHarness(options?: {
     formalCompletion: options?.readyForArchive ? 'delivered' : 'open',
     threadId: 'thr-w1',
     turnId: 'turn-w1',
-    chatId: null,
+    chatId: options?.worker1ChatId ?? null,
     updatedAt: 1100,
     pendingRequests: noApproval ? [] : [{
       id: 'req-perm-77',
@@ -196,7 +202,7 @@ async function createWorkbenchHarness(options?: {
       reason: null,
       requests: noApproval ? [] : [{ kind: 'permissions', prompt: 'Allow restarting QA USB device' }],
       recovery: { attempts: 0, lastError: null },
-      chatId: null,
+      chatId: options?.worker1ChatId ?? null,
       uncertainBarrierCount: options?.withBarrier ? 2 : 0,
     }),
   };
@@ -214,7 +220,7 @@ async function createWorkbenchHarness(options?: {
     formalCompletion: options?.readyForArchive ? 'delivered' : 'open',
     threadId: 'thr-w2',
     turnId: 'turn-w2',
-    chatId: null,
+    chatId: options?.worker2ChatId ?? null,
     updatedAt: 1050,
     pendingRequests: [],
     uncertainBarrierCount: 0,
@@ -229,7 +235,7 @@ async function createWorkbenchHarness(options?: {
       reason: null,
       requests: [],
       recovery: { attempts: 0, lastError: null },
-      chatId: null,
+      chatId: options?.worker2ChatId ?? null,
     }),
   };
 
@@ -264,6 +270,7 @@ async function createWorkbenchHarness(options?: {
     { id: 'exec:worker-1:thr-w1:t1', kind: 'execution', actorId: 'worker-1', actorTitle: '后端修复', actorRole: 'worker', type: 'TOOL_CALL', eventKind: 'tool_end', label: '命令 · completed', text: 'mvn test -Dtest=Rt60Test', turnId: 'turn-w1', createdAt: 950, seq: 3 },
     { id: 'exec:worker-1:thr-w1:n1', kind: 'execution', actorId: 'worker-1', actorTitle: '后端修复', actorRole: 'worker', type: 'NARRATIVE', eventKind: 'agent_message', label: 'Agent', text: '后端已锁定 `WaitingTrigger` 泄漏路径。', turnId: 'turn-w1', createdAt: 960, seq: 4 },
     { id: 'exec:worker-2:thr-w2:n2', kind: 'execution', actorId: 'worker-2', actorTitle: '回归单测', actorRole: 'worker', type: 'NARRATIVE', eventKind: 'agent_message', label: 'Agent', text: '单测夹具已补齐 180ms 断连场景。', turnId: 'turn-w2', createdAt: 970, seq: 5 },
+    ...(options?.extraTimelineEntries ?? []),
   ];
 
   const deliveryAudit = {
@@ -326,6 +333,28 @@ async function createWorkbenchHarness(options?: {
           return { ok: true, status: 200, json: async () => ({ ok: true, businessTask: buildBiz(), mirrored: Boolean(body.mirrorToFeishu) }) };
         }
         if (url.endsWith('/messages')) {
+          if (url.startsWith('/api/tasks/')) {
+            const taskId = decodeURIComponent(url.slice('/api/tasks/'.length).replace(/\/messages$/, ''));
+            const status = options?.workerMessageStatus ?? 200;
+            if (status !== 200) {
+              return { ok: false, status, json: async () => ({ error: options?.workerMessageError ?? '该 Worker 已暂停，请先恢复运行后再发送追问' }) };
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                accepted: true,
+                duplicate: false,
+                projectId: 'proj-1',
+                taskId,
+                businessTaskId: taskId === 'worker-1' || taskId === 'worker-2' ? 'biz-rt60' : null,
+                inputId: 'dashboard:w1',
+                status: 'pending',
+                interrupted: Boolean(body.interruptCurrentTurn),
+                mirrored: Boolean(body.mirrorToFeishu),
+              }),
+            };
+          }
           return { ok: true, status: 200, json: async () => ({ accepted: true, duplicate: false, projectId: 'proj-1', coordinatorTaskId: 'coord-1', businessTaskId: body.businessTaskId ?? null, inputId: 'dashboard:1', status: 'pending', interrupted: Boolean(body.interruptCurrentTurn), mirrored: Boolean(body.mirrorToFeishu) }) };
         }
         if (url.includes('/decisions/') && url.endsWith('/respond')) {
@@ -360,6 +389,8 @@ async function createWorkbenchHarness(options?: {
       }
       if (url === '/api/snapshot') {
         const latestCoord = buildCoord();
+        const extraTasks = options?.standaloneWorker ? [options.standaloneWorker] : [];
+        const allTasks = [latestCoord, w1, w2, ...extraTasks];
         return {
           ok: true,
           status: 200,
@@ -368,10 +399,10 @@ async function createWorkbenchHarness(options?: {
             now: 2000,
             dataDir: '/data/opentest',
             runtime: { pid: 4242, status: 'running', lastSeenAt: 1900, intervalMs: 1000 },
-            projects: [{ id: 'proj-1', name: 'OpenTest', directory: '/opentest', coordinatorTaskId: 'coord-1', members: [], tasks: [latestCoord, w1, w2] }],
-            tasks: [latestCoord, w1, w2],
+            projects: [{ id: 'proj-1', name: 'OpenTest', directory: '/opentest', coordinatorTaskId: 'coord-1', members: [], tasks: allTasks }],
+            tasks: allTasks,
             businessTasks: [buildBiz()],
-            unassociatedWorkers: [],
+            unassociatedWorkers: extraTasks,
             decisions: openDecisions(),
             diagnostics: [],
           }),
@@ -392,15 +423,20 @@ async function createWorkbenchHarness(options?: {
           }),
         };
       }
+      const taskId = url.startsWith('/api/tasks/')
+        ? decodeURIComponent(url.split('?')[0]!.slice('/api/tasks/'.length))
+        : 'coord-1';
+      const allKnown = [buildCoord(), w1, w2, ...(options?.standaloneWorker ? [options.standaloneWorker] : [])];
+      const matchedTask = allKnown.find(t => (t as { id?: string }).id === taskId) ?? buildCoord();
       return {
         ok: true,
         status: 200,
         json: async () => ({
-          task: buildCoord(),
-          threadId: 'thr-coord',
+          task: matchedTask,
+          threadId: (matchedTask as { threadId?: string | null }).threadId ?? 'thr-coord',
           cursor: 'ep:10',
           history: { kind: 'available' },
-          timeline: [{ id: 'ev-c1', seq: 1, taskId: 'coord-1', threadId: 'thr-coord', turnId: 'turn-c1', type: 'NARRATIVE', kind: 'agent_message', label: 'Agent', text: '协调者已就绪。', createdAt: 910 }],
+          timeline: [{ id: 'ev-c1', seq: 1, taskId: (matchedTask as { id?: string }).id ?? 'coord-1', threadId: (matchedTask as { threadId?: string | null }).threadId ?? 'thr-coord', turnId: 'turn-c1', type: 'NARRATIVE', kind: 'agent_message', label: 'Agent', text: '协调者已就绪。', createdAt: 910 }],
           inputs: [],
           outputs: [],
           messages: options?.coordMessages ?? [],
@@ -1762,6 +1798,289 @@ test('sidebar, topbar, scope bar, and inspector display consistent worker execut
   assert.match(getEl('ins-body').innerText, /运行节点\n本机 \(local\) · 计划节点/);
 });
 
+test('direct worker chat switches target from sidebar sub-worker and scope tab, supports one-click switch back to coordinator, and works for standalone workers', async () => {
+  const soloWorker = {
+    id: 'worker-solo',
+    projectId: 'proj-1',
+    role: 'worker',
+    title: '独立诊断',
+    status: 'running',
+    executionStatus: 'running',
+    lifecycle: { kind: 'open' },
+    formalCompletion: 'open',
+    threadId: 'thr-solo',
+    turnId: 'turn-solo',
+    chatId: null,
+    updatedAt: 1090,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    filteredOutboxCount: 0,
+    failedInputCount: 0,
+    execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    operational: deriveActorOperational({
+      role: 'worker',
+      status: 'running',
+      executionStatus: 'running',
+      formalCompletion: 'open',
+      reason: null,
+      requests: [],
+      recovery: { attempts: 0, lastError: null },
+      chatId: null,
+    }),
+  };
+
+  const wb = await createWorkbenchHarness({ standaloneWorker: soloWorker });
+
+  const subWorkerRow = wb.getEl('sidebar-list').descendants().find(el => el.dataset.selectBusinessWorker === 'worker-2');
+  assert.ok(subWorkerRow);
+  subWorkerRow.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  assert.equal(wb.getEl('composer-target-pill').textContent, '直发 回归单测');
+  assert.equal(wb.getEl('composer-target-pill').title, '直发 回归单测');
+  assert.equal(wb.getEl('composer-target-pill').classList.contains('mode-worker'), true);
+  assert.equal(wb.getEl('composer-box').classList.contains('mode-worker'), true);
+  assert.match(wb.getEl('composer-input').placeholder, /向 回归单测 追问细节/);
+  assert.equal(wb.getEl('composer-switch-coord').hidden, false);
+  assert.equal(wb.getEl('composer-switch-coord').textContent, '切回发给协调者');
+
+  wb.getEl('composer-input').value = '单测夹具里 180ms 阈值是怎么确定的？';
+  wb.getEl('composer-input').dispatch('input');
+  wb.getEl('composer-send').click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  const workerPost = wb.posts.at(-1);
+  assert.ok(workerPost);
+  assert.equal(workerPost.url, '/api/tasks/worker-2/messages');
+  assert.match(workerPost.headers['Idempotency-Key'] ?? '', /^wmsg-/);
+  assert.deepEqual(workerPost.body, {
+    text: '单测夹具里 180ms 阈值是怎么确定的？',
+    mirrorToFeishu: false,
+    interruptCurrentTurn: false,
+  });
+  assert.equal('businessTaskId' in workerPost.body, false);
+  assert.match(wb.getEl('toast').textContent, /已直发给 回归单测/);
+
+  wb.getEl('composer-switch-coord').click();
+  assert.equal(wb.getEl('composer-target-pill').textContent, '发给项目协调者');
+  assert.equal(wb.getEl('composer-target-pill').classList.contains('mode-coordinator'), true);
+  assert.equal(wb.getEl('composer-box').classList.contains('mode-worker'), false);
+  assert.equal(wb.getEl('composer-switch-coord').hidden, true);
+
+  wb.getEl('composer-input').value = '调整总体验收顺序';
+  wb.getEl('composer-input').dispatch('input');
+  wb.getEl('composer-send').click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  const coordPost = wb.posts.at(-1);
+  assert.ok(coordPost);
+  assert.equal(coordPost.url, '/api/projects/proj-1/messages');
+  assert.match(coordPost.headers['Idempotency-Key'] ?? '', /^msg-/);
+  assert.equal(coordPost.body.businessTaskId, 'biz-rt60');
+  assert.equal(coordPost.body.mirrorToFeishu, true);
+
+  const w2Tab = wb.getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'worker-2');
+  assert.ok(w2Tab);
+  w2Tab.click();
+  assert.equal(wb.getEl('composer-target-pill').textContent, '直发 回归单测');
+  assert.equal(wb.getEl('composer-switch-coord').hidden, false);
+
+  const soloRow = wb.getEl('sidebar-list').descendants().find(el => el.dataset.selectActor === 'worker-solo');
+  assert.ok(soloRow);
+  soloRow.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  assert.equal(wb.getEl('composer-target-pill').textContent, '直发 独立诊断');
+  assert.equal(wb.getEl('composer-switch-coord').hidden, false);
+  assert.equal(wb.getEl('composer-switch-coord').textContent, '切到项目协调者');
+
+  wb.getEl('composer-input').value = '把采样日志再贴一段';
+  wb.getEl('composer-input').dispatch('input');
+  wb.getEl('composer-send').click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(wb.posts.at(-1)?.url, '/api/tasks/worker-solo/messages');
+  assert.equal('businessTaskId' in (wb.posts.at(-1)?.body ?? {}), false);
+
+  wb.getEl('composer-switch-coord').click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(wb.getEl('composer-target-pill').textContent, '发给项目协调者');
+  assert.equal(wb.getEl('composer-switch-coord').hidden, true);
+});
+
+test('group-less worker disables mirror-chk without corrupting open decision card options, and surfaces paused status note & 409 error', async () => {
+  const wb = await createWorkbenchHarness({
+    workerMessageStatus: 409,
+    workerMessageError: '该 Worker 已暂停，请先恢复运行后再发送追问',
+    decisions: [{
+      id: 'dec-rt60-1',
+      projectId: 'proj-1',
+      businessTaskId: 'biz-rt60',
+      status: 'open',
+      title: 'USB 断连重试策略拍板',
+      summary: '选择短断连重试方案',
+      options: [
+        { id: 'opt-fast', label: '立即指数退避重连', recommended: true },
+        { id: 'opt-manual', label: '等待人工介入' },
+      ],
+      createdAt: 1500,
+      updatedAt: 1500,
+    }],
+  });
+
+  const subW1 = wb.getEl('sidebar-list').descendants().find(el => el.dataset.selectBusinessWorker === 'worker-1');
+  assert.ok(subW1);
+  subW1.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  assert.equal(wb.getEl('mirror-chk').disabled, true);
+  assert.equal(wb.getEl('mirror-chk').checked, false);
+  assert.equal(wb.getEl('mirror-opt-wrap').classList.contains('is-disabled'), true);
+  assert.match(wb.getEl('mirror-chk-label').textContent, /未建飞书群 · 仅工作台直连/);
+  assert.match(wb.getEl('composer-scope-hint').textContent, /不影响待拍板卡片/);
+  assert.match(wb.getEl('composer-status-note').textContent, /当前已暂停/);
+  assert.equal(wb.getEl('composer-status-note').classList.contains('is-warn'), true);
+
+  wb.getEl('interrupt-toggle').click();
+  assert.equal(wb.getEl('interrupt-toggle').getAttribute('aria-pressed'), 'true');
+
+  const decisionCard = wb.getEl('output').descendants().find(el => el.classList.contains('kind-decision'));
+  assert.ok(decisionCard);
+  const gateHint = decisionCard.descendants().find(el => el.classList.contains('gate-hint'));
+  assert.ok(gateHint);
+  assert.match(gateHint.textContent, /同步飞书群/);
+  assert.doesNotMatch(gateHint.textContent, /打断当前回合/);
+
+  wb.getEl('composer-input').value = '追问暂停前状态';
+  wb.getEl('composer-input').dispatch('input');
+  wb.getEl('composer-send').click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(wb.posts.at(-1)?.url, '/api/tasks/worker-1/messages');
+  assert.equal(wb.posts.at(-1)?.body.mirrorToFeishu, false);
+  assert.equal(wb.getEl('composer-feedback').hidden, false);
+  assert.match(wb.getEl('composer-feedback').textContent, /该 Worker 已暂停/);
+  assert.equal(wb.getEl('composer-input').value, '追问暂停前状态');
+
+  const confirmBtn = decisionCard.descendants().find(el => el.dataset.gateAction === 'resolve-decision');
+  assert.ok(confirmBtn);
+  confirmBtn.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const decisionPost = wb.posts.at(-1);
+  assert.ok(decisionPost);
+  assert.equal(decisionPost.url, '/api/projects/proj-1/decisions/dec-rt60-1/respond');
+  assert.equal(decisionPost.body.mirrorToFeishu, true);
+  assert.equal(decisionPost.body.interruptCurrentTurn, false);
+});
+
+test('worker with independent Feishu task group enables mirror-chk and honors toggle on direct messages', async () => {
+  const wb = await createWorkbenchHarness({ worker2ChatId: 'oc_worker_group' });
+
+  const subW2 = wb.getEl('sidebar-list').descendants().find(el => el.dataset.selectBusinessWorker === 'worker-2');
+  assert.ok(subW2);
+  subW2.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  assert.equal(wb.getEl('mirror-chk').disabled, false);
+  assert.equal(wb.getEl('mirror-chk').checked, true);
+  assert.equal(wb.getEl('mirror-opt-wrap').classList.contains('is-disabled'), false);
+  assert.equal(wb.getEl('mirror-chk-label').textContent, '同步到该 Worker 任务群');
+  assert.match(wb.getEl('composer-scope-hint').textContent, /已绑独立任务群/);
+
+  wb.getEl('composer-input').value = '同步群内说明';
+  wb.getEl('composer-input').dispatch('input');
+  wb.getEl('composer-send').click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(wb.posts.at(-1)?.url, '/api/tasks/worker-2/messages');
+  assert.equal(wb.posts.at(-1)?.body.mirrorToFeishu, true);
+  assert.match(wb.getEl('toast').textContent, /已直发给 回归单测 并同步至任务群/);
+
+  wb.getEl('mirror-chk').checked = false;
+  wb.getEl('mirror-chk').dispatch('change');
+  wb.getEl('composer-input').value = '仅工作台私下确认';
+  wb.getEl('composer-input').dispatch('input');
+  wb.getEl('composer-send').click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(wb.posts.at(-1)?.url, '/api/tasks/worker-2/messages');
+  assert.equal(wb.posts.at(-1)?.body.mirrorToFeishu, false);
+});
+
+test('business timeline filters worker-targeted user_input out of coordinator tab and displays target tag in aggregated stream', async () => {
+  const wb = await createWorkbenchHarness({
+    extraTimelineEntries: [
+      {
+        id: 'input:legacy-1',
+        kind: 'user_input',
+        actorId: '',
+        actorTitle: '',
+        actorRole: '',
+        type: 'INPUT',
+        eventKind: 'user',
+        label: '历史输入',
+        text: '早期未标角色的补充',
+        turnId: null,
+        createdAt: 925,
+        seq: 2.5,
+        meta: { channel: 'feishu', status: 'delivered', disposition: 'delivered' },
+      },
+      {
+        id: 'input:w2-1',
+        kind: 'user_input',
+        actorId: 'worker-2',
+        actorTitle: '回归单测',
+        actorRole: 'worker',
+        type: 'INPUT',
+        eventKind: 'user',
+        label: '工作台输入',
+        text: '请补充 180ms 边界用例',
+        turnId: null,
+        createdAt: 965,
+        seq: 4.5,
+        meta: { channel: 'dashboard', status: 'delivered', disposition: 'delivered' },
+      },
+    ],
+  });
+
+  const bizRow = wb.getEl('sidebar-list').descendants().find(el => el.dataset.selectBusiness === 'biz-rt60');
+  assert.ok(bizRow);
+  bizRow.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  const allText = wb.getEl('output').innerText;
+  assert.match(allText, /优先排查 0.2s 断连/);
+  assert.match(allText, /早期未标角色的补充/);
+  assert.match(allText, /请补充 180ms 边界用例/);
+  const promptTargets = wb.getEl('output').descendants().filter(el => el.classList.contains('prompt-target'));
+  assert.equal(promptTargets.length, 1);
+  assert.equal(promptTargets[0]!.textContent, '→ 回归单测');
+
+  const coordTab = wb.getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'coordinator');
+  assert.ok(coordTab);
+  coordTab.click();
+  const coordText = wb.getEl('output').innerText;
+  assert.match(coordText, /优先排查 0.2s 断连/);
+  assert.match(coordText, /早期未标角色的补充/);
+  assert.doesNotMatch(coordText, /请补充 180ms 边界用例/);
+
+  const w2Tab = wb.getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'worker-2');
+  assert.ok(w2Tab);
+  w2Tab.click();
+  const w2Text = wb.getEl('output').innerText;
+  assert.match(w2Text, /请补充 180ms 边界用例/);
+  assert.doesNotMatch(w2Text, /优先排查 0.2s 断连/);
+});
+
 test('dashboard assets enforce CSP hygiene, three-theme node badge tokens, and anti-wrap sidebar CSS rules', () => {
   for (const asset of [dashboardHtml, dashboardScript]) {
     assert.doesNotMatch(asset, /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/);
@@ -1774,9 +2093,17 @@ test('dashboard assets enforce CSP hygiene, three-theme node badge tokens, and a
   for (const [name, block] of [['dark', darkBlock], ['graphite', graphiteBlock], ['light', lightBlock]] as const) {
     assert.match(block, /--node-local-bg:/, `${name} theme defines --node-local-bg`);
     assert.match(block, /--node-remote-bg:/, `${name} theme defines --node-remote-bg`);
+    assert.match(block, /--target-coord-bg:/, `${name} theme defines --target-coord-bg`);
+    assert.match(block, /--target-coord-border:/, `${name} theme defines --target-coord-border`);
+    assert.match(block, /--target-coord-fg:/, `${name} theme defines --target-coord-fg`);
+    assert.match(block, /--target-worker-bg:/, `${name} theme defines --target-worker-bg`);
+    assert.match(block, /--target-worker-border:/, `${name} theme defines --target-worker-border`);
+    assert.match(block, /--target-worker-fg:/, `${name} theme defines --target-worker-fg`);
   }
 
   assert.match(dashboardCss, /\.node-badge\s*\{[^}]*flex-shrink:\s*0;[^}]*white-space:\s*nowrap;[^}]*text-overflow:\s*ellipsis;/s);
   assert.match(dashboardCss, /\.nav-sub-status\s*\{[^}]*flex-shrink:\s*0;[^}]*white-space:\s*nowrap;/s);
   assert.match(dashboardCss, /\.nav-sub-title\s*\{[^}]*white-space:\s*nowrap;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/s);
+  assert.match(dashboardCss, /\.composer-target-pill\s*\{[^}]*white-space:\s*nowrap;[^}]*flex-shrink:\s*0;/s);
+  assert.match(dashboardCss, /\.composer-box\.mode-worker\.has-error:focus-within\s*\{[^}]*border-color:\s*var\(--sig-err\);/s);
 });
