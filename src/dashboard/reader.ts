@@ -223,6 +223,7 @@ export interface BusinessWorkerRow {
   formalCompletion: 'open' | 'delivered' | 'terminated';
   summary: { kind: DashboardWorkSummary['kind']; source: string; text: string; at: number | null };
   updatedAt: number;
+  threadNode?: string | null;
   execution: DashboardExecutionIdentity | null;
   operational: ActorOperationalView;
 }
@@ -266,7 +267,7 @@ function businessWorker(task: ProjectTaskCard): BusinessWorkerRow {
   return {
     id: task.id, title: compactText(task.title), role: 'worker', status: task.status, executionStatus: task.executionStatus,
     formalCompletion: task.lifecycle.kind === 'completed' ? task.lifecycle.outcome : 'open', summary, updatedAt: task.updatedAt,
-    execution: task.execution, operational: task.operational,
+    threadNode: task.threadNode, execution: task.execution, operational: task.operational,
   };
 }
 

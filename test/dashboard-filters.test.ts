@@ -180,6 +180,7 @@ function workerRowFromCard(card: ProjectTaskCard): BusinessWorkerRow {
     formalCompletion: card.lifecycle.kind === 'completed' ? card.lifecycle.outcome : 'open',
     summary,
     updatedAt: card.updatedAt,
+    threadNode: card.threadNode,
     execution: card.execution,
     operational: card.operational,
   };

@@ -438,16 +438,102 @@ function isInteractive() {
   return Boolean(snapshot && snapshot.interactive === true);
 }
 
-function executionRouteLabel(execution) {
-  if (!execution) return '';
-  return execution.node && execution.node !== 'local' ? execution.backend + '@' + execution.node : execution.backend;
+function resolveWorkerNodeInfo(actor) {
+  if (!actor) return null;
+  if (actor.role === 'coordinator' || (actor.id && projectsList().some(p => p.coordinatorTaskId === actor.id))) {
+    return null;
+  }
+  const rawThread = typeof actor.threadNode === 'string' ? actor.threadNode.trim() : '';
+  const rawExec = typeof actor.execution?.node === 'string' ? actor.execution.node.trim() : '';
+  let rawNode = 'local';
+  let source = 'default';
+  let sourceLabel = '默认本机';
+  if (rawThread) {
+    rawNode = rawThread;
+    source = 'thread';
+    sourceLabel = '实际会话';
+  } else if (rawExec) {
+    rawNode = rawExec;
+    source = 'execution';
+    sourceLabel = '计划节点';
+  }
+  const normalizedNode = rawNode.toLowerCase() === 'local' ? 'local' : rawNode;
+  const isRemote = normalizedNode !== 'local';
+  const label = isRemote ? normalizedNode : '本机';
+  const hostLabel = isRemote ? '远端主机' : '本机';
+  const backend = actor.threadBackend || actor.execution?.backend || '';
+  const summary = isRemote
+    ? (normalizedNode + ' (远端主机) · ' + sourceLabel)
+    : ('本机 (local) · ' + sourceLabel);
+  const tooltip = '运行节点：' + summary + (backend ? ' · ' + backend : '');
+  return {
+    node: normalizedNode,
+    isRemote,
+    label,
+    source,
+    sourceLabel,
+    hostLabel,
+    backend,
+    summary,
+    tooltip,
+  };
 }
 
-function executionIdentityText(execution) {
-  if (!execution) return '';
-  const route = executionRouteLabel(execution);
-  const effort = execution.reasoningEffort ? ' (' + execution.reasoningEffort + ')' : '';
-  return route + ' · ' + execution.model + effort;
+function buildNodeBadge(nodeInfo, extraClass) {
+  const cls = 'node-badge '
+    + (nodeInfo.isRemote ? 'node-badge-remote' : 'node-badge-local')
+    + (extraClass ? ' ' + extraClass : '');
+  const el = node('span', cls, nodeInfo.label);
+  el.title = nodeInfo.tooltip;
+  el.dataset.node = nodeInfo.node;
+  el.dataset.nodeKind = nodeInfo.isRemote ? 'remote' : 'local';
+  el.dataset.nodeSource = nodeInfo.source;
+  if (typeof el.setAttribute === 'function') {
+    el.setAttribute('aria-label', nodeInfo.tooltip);
+  }
+  return el;
+}
+
+function resolveFullWorkerCard(worker, byId) {
+  if (!worker) return null;
+  const full = byId && worker.id ? byId.get(worker.id) : null;
+  if (!full) return worker;
+  const fullHasThreadNode = typeof full.threadNode === 'string' && full.threadNode.trim().length > 0;
+  const workerHasThreadNode = typeof worker.threadNode === 'string' && worker.threadNode.trim().length > 0;
+  const needThreadFallback = !fullHasThreadNode && workerHasThreadNode;
+  const needExecFallback = !full.execution && Boolean(worker.execution);
+  if (!needThreadFallback && !needExecFallback) return full;
+  return {
+    ...full,
+    ...(needThreadFallback ? { threadNode: worker.threadNode } : {}),
+    ...(needExecFallback ? { execution: worker.execution } : {}),
+  };
+}
+
+function actorExecutionRouteLabel(actor) {
+  if (!actor) return '';
+  const backend = actor.execution?.backend || actor.threadBackend || '';
+  if (!backend) return '';
+  const nodeInfo = resolveWorkerNodeInfo(actor);
+  let effectiveNode = nodeInfo ? nodeInfo.node : '';
+  if (!effectiveNode) {
+    const rawThread = typeof actor.threadNode === 'string' ? actor.threadNode.trim() : '';
+    const rawExec = typeof actor.execution?.node === 'string' ? actor.execution.node.trim() : '';
+    const raw = rawThread || rawExec || 'local';
+    effectiveNode = raw.toLowerCase() === 'local' ? 'local' : raw;
+  }
+  return effectiveNode && effectiveNode !== 'local' ? backend + '@' + effectiveNode : backend;
+}
+
+function actorExecutionIdentityText(actor) {
+  if (!actor) return '';
+  const route = actorExecutionRouteLabel(actor);
+  if (!route) return '';
+  if (actor.execution) {
+    const effort = actor.execution.reasoningEffort ? ' (' + actor.execution.reasoningEffort + ')' : '';
+    return route + ' · ' + actor.execution.model + effort;
+  }
+  return route;
 }
 
 function businessShortCode(biz) {
@@ -749,9 +835,9 @@ function computeSnapshotTargetSignature() {
     if (!biz) return null;
     const coord = byId.get(biz.owner?.taskId);
     const workerSigs = (biz.workers || []).map(row => {
-      const full = byId.get(row.id) || row;
+      const full = resolveFullWorkerCard(row, byId);
       const reqIds = (full.pendingRequests || []).map(r => r.id).join(',');
-      return [row.id, full.status, full.executionStatus, full.formalCompletion || full.lifecycle?.kind || '', reqIds, full.uncertainBarrierCount || 0, full.updatedAt || 0].join(':');
+      return [row.id, full.status, full.executionStatus, full.formalCompletion || full.lifecycle?.kind || '', reqIds, full.uncertainBarrierCount || 0, full.threadNode || '', full.execution?.node || '', full.updatedAt || 0].join(':');
     });
     const coordReqs = (coord?.pendingRequests || []).map(r => r.id).join(',');
     const bizDecisions = (biz.openDecisions || []).map(d => d.id + ':' + d.updatedAt).join(',');
@@ -764,7 +850,7 @@ function computeSnapshotTargetSignature() {
   const projDecisionSig = activeView.kind === 'coordinator'
     ? (snapshot.decisions || []).filter(d => d.projectId === activeView.projectId).map(d => d.id + ':' + d.updatedAt).join(',')
     : '';
-  return JSON.stringify([actor.id, actor.threadId || '', actor.status, actor.executionStatus, reqIds, decisionSig, projDecisionSig, actor.uncertainBarrierCount || 0, actor.updatedAt || 0]);
+  return JSON.stringify([actor.id, actor.threadId || '', actor.threadNode || '', actor.execution?.node || '', actor.status, actor.executionStatus, reqIds, decisionSig, projDecisionSig, actor.uncertainBarrierCount || 0, actor.updatedAt || 0]);
 }
 
 function renderNotice() {
@@ -881,7 +967,13 @@ function syncProjectFilterOptions() {
 }
 
 function buildSidebarNavRow(options) {
-  const btn = node('button', 'nav-row' + (options.coord ? ' coord-entry' : '') + (options.selected ? ' selected' : ''));
+  const btn = node(
+    'button',
+    'nav-row'
+      + (options.coord ? ' coord-entry' : '')
+      + (options.selected ? ' selected' : '')
+      + (options.selectedParent ? ' selected-parent' : ''),
+  );
   btn.type = 'button';
   if (options.dataKey && options.dataVal) btn.dataset[options.dataKey] = options.dataVal;
   if (options.actorId) btn.dataset.selectActor = options.actorId;
@@ -893,6 +985,7 @@ function buildSidebarNavRow(options) {
   const title = node('span', 'nav-title', options.title);
   title.title = options.title;
   top.append(dot, title);
+  if (options.nodeInfo) top.append(buildNodeBadge(options.nodeInfo));
 
   const meta = node('div', 'nav-meta');
   meta.append(node('span', 'nav-meta-left', options.metaLeft || ''));
@@ -905,8 +998,68 @@ function buildSidebarNavRow(options) {
   return btn;
 }
 
+function buildSidebarSubWorkerRow(options) {
+  const btn = node('button', 'nav-subrow' + (options.selected ? ' selected' : ''));
+  btn.type = 'button';
+  btn.dataset.selectBusinessWorker = options.workerId;
+  btn.dataset.workerBusinessId = options.businessId;
+  btn.dataset.projectId = options.projectId || '';
+
+  const dot = node('span', 'dot ' + options.dot + (options.dot === 'running' ? ' pulse' : ''));
+  const titleEl = node('span', 'nav-sub-title', options.title);
+  titleEl.title = options.fullTitle || options.title;
+  btn.append(dot, titleEl);
+  if (options.nodeInfo) btn.append(buildNodeBadge(options.nodeInfo, 'node-badge-sub'));
+
+  const statusCls = options.statusClass ? ('nav-sub-status ' + options.statusClass) : 'nav-sub-status';
+  const statusEl = node('span', statusCls, options.statusText || '');
+  statusEl.title = options.statusTitle || options.statusText || '';
+  btn.append(statusEl);
+
+  btn.addEventListener('click', options.onClick);
+  return btn;
+}
+
+function appendBusinessSubWorkers(parent, biz, byId) {
+  const bizWorkers = biz.workers || [];
+  if (!bizWorkers.length) return;
+  const sublist = node('div', 'nav-sublist');
+  sublist.dataset.businessWorkersFor = biz.id;
+  for (const w of bizWorkers) {
+    const full = resolveFullWorkerCard(w, byId);
+    const op = fallbackActorOperational(full);
+    const nodeInfo = resolveWorkerNodeInfo(full);
+    const selected = activeView?.kind === 'business'
+      && activeView.businessTaskId === biz.id
+      && selectedScope === full.id;
+    const statusText = OP_STATUS[op.status]?.shortLabel || op.subLabel || '';
+    const statusClass = op.status === 'failed'
+      ? 'nav-flag-err'
+      : op.status === 'attention'
+        ? 'nav-flag-warn'
+        : op.status === 'running'
+          ? 'nav-flag-ok'
+          : '';
+    sublist.append(buildSidebarSubWorkerRow({
+      selected,
+      workerId: full.id,
+      businessId: biz.id,
+      projectId: biz.projectId || '',
+      dot: op.status,
+      title: actorDisplayName(full.id, full.title, bizWorkers),
+      fullTitle: full.title || full.id,
+      nodeInfo,
+      statusText,
+      statusTitle: op.subLabel || statusText,
+      statusClass,
+      onClick: () => { void selectBusinessTask(biz.id, full.id); },
+    }));
+  }
+  parent.append(sublist);
+}
+
 function standaloneWorkerMetaLeft(worker) {
-  const route = worker.execution ? executionRouteLabel(worker.execution) : (worker.sourceLabel || 'worker');
+  const route = actorExecutionRouteLabel(worker) || (worker.sourceLabel || 'worker');
   const issueMatch = /#(\d+)/.exec(String(worker.title || ''));
   return issueMatch ? ('#' + issueMatch[1] + ' · ' + route) : route;
 }
@@ -914,7 +1067,12 @@ function standaloneWorkerMetaLeft(worker) {
 function activeSidebarKey() {
   if (!activeView) return '';
   if (activeView.kind === 'coordinator') return 'coord:' + activeView.projectId;
-  if (activeView.kind === 'business') return 'biz:' + activeView.businessTaskId;
+  if (activeView.kind === 'business') {
+    if (selectedScope && selectedScope !== 'all' && selectedScope !== 'coordinator') {
+      return 'biz-worker:' + activeView.businessTaskId + ':' + selectedScope;
+    }
+    return 'biz:' + activeView.businessTaskId;
+  }
   return 'actor:' + activeView.taskId;
 }
 
@@ -923,6 +1081,9 @@ function syncSidebarSelectionInPlace(container) {
   if (sidebarSelectedKey === nextSel) return;
   sidebarSelectedKey = nextSel;
   if (!container || typeof container.querySelectorAll !== 'function') return;
+  const selectedParentBizId = nextSel.startsWith('biz-worker:') && activeView?.kind === 'business'
+    ? activeView.businessTaskId
+    : '';
   const rows = container.querySelectorAll('.nav-row');
   for (const row of rows) {
     let rowKey = '';
@@ -930,6 +1091,14 @@ function syncSidebarSelectionInPlace(container) {
     else if (row.dataset?.selectBusiness) rowKey = 'biz:' + row.dataset.selectBusiness;
     else if (row.dataset?.selectActor) rowKey = 'actor:' + row.dataset.selectActor;
     setClass(row, 'selected', rowKey === nextSel);
+    setClass(row, 'selected-parent', Boolean(selectedParentBizId && row.dataset?.selectBusiness === selectedParentBizId));
+  }
+  const subRows = container.querySelectorAll('.nav-subrow');
+  for (const sub of subRows) {
+    const subKey = sub.dataset?.workerBusinessId && sub.dataset?.selectBusinessWorker
+      ? ('biz-worker:' + sub.dataset.workerBusinessId + ':' + sub.dataset.selectBusinessWorker)
+      : '';
+    setClass(sub, 'selected', subKey === nextSel);
   }
 }
 
@@ -991,10 +1160,17 @@ function renderSidebar(force) {
     }),
     [urgentBiz, runningBiz, idleBiz, archivedBiz].map(list => list.map(({ biz, rollup }) => [
       biz.id, biz.title, biz.version, rollup.status, rollup.subLabel, (biz.workers || []).length, businessUrgentCount(biz, byId), (biz.openDecisions || []).length,
+      (biz.workers || []).map(w => {
+        const full = resolveFullWorkerCard(w, byId);
+        const op = fallbackActorOperational(full);
+        const ni = resolveWorkerNodeInfo(full);
+        return [full.id, full.title, op.status, op.subLabel, ni?.node || '', ni?.source || ''];
+      }),
     ])),
     unassoc.map(w => {
       const op = fallbackActorOperational(w);
-      return [w.id, w.title, op.status, op.subLabel, actorUrgentCount(w)];
+      const ni = resolveWorkerNodeInfo(w);
+      return [w.id, w.title, op.status, op.subLabel, actorUrgentCount(w), ni?.node || '', ni?.source || ''];
     }),
   ]);
 
@@ -1040,7 +1216,9 @@ function renderSidebar(force) {
     head.append(node('span', '', titleText), node('span', 'mono tnum', items.length));
     section.append(head);
     for (const { biz, rollup } of items) {
-      const selected = activeView?.kind === 'business' && activeView.businessTaskId === biz.id;
+      const isBizActive = activeView?.kind === 'business' && activeView.businessTaskId === biz.id;
+      const isSubSelected = isBizActive && Boolean(selectedScope && selectedScope !== 'all' && selectedScope !== 'coordinator');
+      const selected = isBizActive && !isSubSelected;
       const urgent = businessUrgentCount(biz, byId);
       const bizDecisionCount = (biz.openDecisions || []).filter(d => !d.status || d.status === 'open').length;
       const runningWorkers = (biz.workers || []).filter(w => fallbackActorOperational(byId.get(w.id) || w).status === 'running').length;
@@ -1063,6 +1241,7 @@ function renderSidebar(force) {
       }
       section.append(buildSidebarNavRow({
         selected,
+        selectedParent: isSubSelected,
         businessId: biz.id,
         projectId: biz.projectId,
         dot: rollup.status,
@@ -1072,6 +1251,7 @@ function renderSidebar(force) {
         metaRightClass: rightClass,
         onClick: () => { void selectBusinessTask(biz.id); },
       }));
+      appendBusinessSubWorkers(section, biz, byId);
     }
     frag.append(section);
   };
@@ -1095,6 +1275,7 @@ function renderSidebar(force) {
         projectId: worker.projectId || '',
         dot: op.status,
         title: worker.title || worker.id,
+        nodeInfo: resolveWorkerNodeInfo(worker),
         metaLeft: standaloneWorkerMetaLeft(worker),
         metaRight: op.subLabel,
         metaRightClass: op.status === 'failed' ? 'nav-flag-err' : op.status === 'attention' ? 'nav-flag-warn' : op.status === 'running' ? 'nav-flag-ok' : '',
@@ -1144,9 +1325,12 @@ function renderSidebar(force) {
       for (const entry of visibleArchived) {
         if (entry.kind === 'business') {
           const { biz, rollup } = entry;
-          const selected = activeView?.kind === 'business' && activeView.businessTaskId === biz.id;
+          const isBizActive = activeView?.kind === 'business' && activeView.businessTaskId === biz.id;
+          const isSubSelected = isBizActive && Boolean(selectedScope && selectedScope !== 'all' && selectedScope !== 'coordinator');
+          const selected = isBizActive && !isSubSelected;
           archGroup.append(buildSidebarNavRow({
             selected,
+            selectedParent: isSubSelected,
             businessId: biz.id,
             projectId: biz.projectId,
             dot: 'completed',
@@ -1155,6 +1339,7 @@ function renderSidebar(force) {
             metaRight: rollup.subLabel || '已归档',
             onClick: () => { void selectBusinessTask(biz.id); },
           }));
+          appendBusinessSubWorkers(archGroup, biz, byId);
         } else {
           const { worker, op } = entry;
           const selected = activeView?.kind === 'task' && activeView.taskId === worker.id;
@@ -1164,6 +1349,7 @@ function renderSidebar(force) {
             projectId: worker.projectId || '',
             dot: 'completed',
             title: worker.title || worker.id,
+            nodeInfo: resolveWorkerNodeInfo(worker),
             metaLeft: standaloneWorkerMetaLeft(worker),
             metaRight: op.subLabel || '已归档',
             onClick: () => { void selectTask(worker.id); },
@@ -1200,6 +1386,7 @@ function renderTopbar(force) {
   const codeEl = $('tb-code');
   const titleEl = $('tb-title');
   const badgeEl = $('task-badge');
+  const nodeBadgeEl = $('tb-node-badge');
   const urgentBtn = $('tb-urgent-btn');
   const toolsBtn = $('tb-tools-btn');
 
@@ -1207,6 +1394,7 @@ function renderTopbar(force) {
   let titleText = 'Agent Loop';
   let badgeText = '';
   let badgeStatus = '';
+  let nodeInfo = null;
 
   if (activeView?.kind === 'coordinator') {
     const project = projectById(activeView.projectId);
@@ -1224,6 +1412,12 @@ function renderTopbar(force) {
       titleText = biz.title;
       badgeText = rollup.subLabel + (snapshotStale ? ' · 最后已知' : '');
       badgeStatus = rollup.status;
+      if (selectedScope && selectedScope !== 'all' && selectedScope !== 'coordinator') {
+        const byId = taskMap();
+        const rawWorkers = businessDetail?.workers || biz.workers || [];
+        const target = rawWorkers.find(w => w.id === selectedScope) || byId.get(selectedScope) || null;
+        nodeInfo = resolveWorkerNodeInfo(resolveFullWorkerCard(target, byId));
+      }
     }
   } else if (activeView?.kind === 'task') {
     const actor = currentActorCard();
@@ -1233,12 +1427,21 @@ function renderTopbar(force) {
       titleText = actor.title || actor.id;
       badgeText = op.subLabel + (snapshotStale ? ' · 最后已知' : '');
       badgeStatus = op.status;
+      nodeInfo = resolveWorkerNodeInfo(actor);
     }
   }
 
   const urgentTotal = countUniqueUrgentTotal();
 
-  const nextKey = JSON.stringify([codeText, titleText, badgeText, badgeStatus, urgentTotal, expandAllTools]);
+  const nextKey = JSON.stringify([
+    codeText,
+    titleText,
+    badgeText,
+    badgeStatus,
+    nodeInfo ? [nodeInfo.node, nodeInfo.source, nodeInfo.tooltip] : null,
+    urgentTotal,
+    expandAllTools,
+  ]);
   if (!force && nextKey === topbarRenderKey) return;
   topbarRenderKey = nextKey;
 
@@ -1248,6 +1451,31 @@ function renderTopbar(force) {
     badgeEl.hidden = !badgeText;
     badgeEl.textContent = badgeText;
     badgeEl.className = 'tb-badge' + (badgeStatus ? ' ' + badgeStatus : '');
+  }
+  if (nodeBadgeEl) {
+    if (nodeInfo) {
+      nodeBadgeEl.hidden = false;
+      nodeBadgeEl.className = 'node-badge ' + (nodeInfo.isRemote ? 'node-badge-remote' : 'node-badge-local');
+      nodeBadgeEl.textContent = nodeInfo.label;
+      nodeBadgeEl.title = nodeInfo.tooltip;
+      nodeBadgeEl.dataset.node = nodeInfo.node;
+      nodeBadgeEl.dataset.nodeKind = nodeInfo.isRemote ? 'remote' : 'local';
+      nodeBadgeEl.dataset.nodeSource = nodeInfo.source;
+      if (typeof nodeBadgeEl.setAttribute === 'function') {
+        nodeBadgeEl.setAttribute('aria-label', nodeInfo.tooltip);
+      }
+    } else {
+      nodeBadgeEl.hidden = true;
+      nodeBadgeEl.className = 'node-badge';
+      nodeBadgeEl.textContent = '';
+      nodeBadgeEl.title = '';
+      delete nodeBadgeEl.dataset.node;
+      delete nodeBadgeEl.dataset.nodeKind;
+      delete nodeBadgeEl.dataset.nodeSource;
+      if (typeof nodeBadgeEl.removeAttribute === 'function') {
+        nodeBadgeEl.removeAttribute('aria-label');
+      }
+    }
   }
   if (urgentBtn) {
     urgentBtn.hidden = urgentTotal === 0;
@@ -1296,63 +1524,84 @@ function renderScopeBar(force) {
 
   bar.hidden = false;
   if (activeView.kind === 'business') {
+    const byId = taskMap();
     const biz = currentBusinessCard();
-    const workers = businessDetail?.workers || (biz?.workers || []).map(w => taskMap().get(w.id) || w);
-    const coord = businessDetail?.coordinator || (biz?.owner?.taskId ? taskMap().get(biz.owner.taskId) : null);
+    const workers = (businessDetail?.workers || biz?.workers || []).map(w => resolveFullWorkerCard(w, byId));
+    const coord = businessDetail?.coordinator || (biz?.owner?.taskId ? byId.get(biz.owner.taskId) : null);
 
     let identityText = '';
+    let identityTooltip = '';
     if (selectedScope !== 'all' && selectedScope !== 'coordinator') {
-      const w = workers.find(item => item.id === selectedScope);
-      if (w?.execution) identityText = executionIdentityText(w.execution);
-    } else if (coord?.execution) {
-      identityText = executionIdentityText(coord.execution);
+      const w = workers.find(item => item.id === selectedScope) || byId.get(selectedScope);
+      if (w) {
+        identityText = actorExecutionIdentityText(w);
+        const ni = resolveWorkerNodeInfo(w);
+        identityTooltip = ni ? ni.tooltip : '';
+      }
+    } else if (coord) {
+      identityText = actorExecutionIdentityText(coord);
     } else if (biz) {
+      identityText = 'v' + biz.version + ' · ' + workers.length + ' workers';
+    }
+    if (!identityText && biz && (selectedScope === 'all' || selectedScope === 'coordinator')) {
       identityText = 'v' + biz.version + ' · ' + workers.length + ' workers';
     }
 
     const filteredCount = filteredBusinessEntries().length;
-    if (identityEl) identityEl.textContent = identityText;
+    if (identityEl) {
+      identityEl.textContent = identityText;
+      identityEl.title = identityTooltip;
+    }
     if (countEl) countEl.textContent = filteredCount + ' 条事件';
 
     const nextKey = JSON.stringify([
       'biz',
       biz?.id,
       selectedScope,
-      workers.map(w => [w.id, w.title, fallbackActorOperational(w).status]),
+      workers.map(w => {
+        const ni = resolveWorkerNodeInfo(w);
+        return [w.id, w.title, fallbackActorOperational(w).status, ni?.node || '', ni?.source || ''];
+      }),
     ]);
     if (force || nextKey !== scopeRenderKey) {
       scopeRenderKey = nextKey;
       if (tabsEl) {
         const frag = document.createDocumentFragment();
-        const addTab = (scopeKey, label, dotStatus) => {
+        const addTab = (scopeKey, label, dotStatus, titleText) => {
           const btn = node('button', 'scope-tab' + (selectedScope === scopeKey ? ' active' : ''));
           btn.type = 'button';
           btn.dataset.scope = scopeKey;
+          if (titleText) btn.title = titleText;
           if (dotStatus) btn.append(node('span', 'dot ' + dotStatus + (dotStatus === 'running' ? ' pulse' : '')));
           btn.append(node('span', '', label));
           btn.addEventListener('click', () => {
             if (selectedScope === scopeKey) return;
             selectedScope = scopeKey;
+            syncSidebarSelectionInPlace($('sidebar-list'));
+            renderTopbar(false);
             renderScopeBar(true);
             renderStream(true);
             if (inspectorOpen) renderInspector();
           });
           frag.append(btn);
         };
-        addTab('all', '全部动态', null);
-        addTab('coordinator', '协调者', coord ? fallbackActorOperational(coord).status : null);
+        addTab('all', '全部动态', null, '');
+        addTab('coordinator', '协调者', coord ? fallbackActorOperational(coord).status : null, '');
         for (const w of workers) {
-          addTab(w.id, actorDisplayName(w.id, w.title, workers), fallbackActorOperational(w).status);
+          const ni = resolveWorkerNodeInfo(w);
+          addTab(w.id, actorDisplayName(w.id, w.title, workers), fallbackActorOperational(w).status, ni ? ni.tooltip : '');
         }
         tabsEl.replaceChildren(frag);
       }
     }
   } else {
     const actor = currentActorCard();
-    const identityText = actor?.execution
-      ? executionIdentityText(actor.execution)
-      : (actor?.threadBackend ? (actor.threadNode && actor.threadNode !== 'local' ? actor.threadBackend + '@' + actor.threadNode : actor.threadBackend) : '');
-    if (identityEl) identityEl.textContent = identityText;
+    const identityText = actorExecutionIdentityText(actor);
+    const nodeInfo = resolveWorkerNodeInfo(actor);
+    if (identityEl) {
+      identityEl.textContent = identityText;
+      identityEl.title = nodeInfo ? nodeInfo.tooltip : '';
+    }
     if (countEl) countEl.textContent = actorEvents.length + ' 条事件';
 
     const nextKey = JSON.stringify(['actor', activeView.kind, actor?.id || '']);
@@ -2482,7 +2731,7 @@ function buildActorItemsFragment(merged, actor) {
       currentTurn = null;
     }
   };
-  const actorModel = actor?.execution ? executionIdentityText(actor.execution) : '';
+  const actorModel = actorExecutionIdentityText(actor);
   const actorLive = Boolean(actor && (actor.status === 'running' || actor.executionStatus === 'running'));
   const defaultActorTitle = actorDisplayName(actor?.id || '', actor?.title);
 
@@ -2526,10 +2775,14 @@ function buildBusinessEntriesFragment(entries, workers, coord, byId) {
   };
 
   const actorModelMap = new Map();
-  if (coord?.execution) actorModelMap.set(coord.id, executionIdentityText(coord.execution));
+  if (coord) {
+    const coordIdText = actorExecutionIdentityText(coord);
+    if (coordIdText) actorModelMap.set(coord.id, coordIdText);
+  }
   for (const w of workers) {
-    const full = byId.get(w.id) || w;
-    if (full.execution) actorModelMap.set(full.id, executionIdentityText(full.execution));
+    const full = resolveFullWorkerCard(w, byId);
+    const wIdText = actorExecutionIdentityText(full);
+    if (wIdText) actorModelMap.set(full.id, wIdText);
   }
 
   for (const entry of entries) {
@@ -3215,27 +3468,32 @@ function renderInspector() {
       ...(srcUrl ? [['外部来源', srcUrl, srcUrl]] : []),
     ]));
     for (const w of businessDetail?.workers || biz.workers || []) {
-      const full = byId.get(w.id) || w;
+      const full = resolveFullWorkerCard(w, byId);
+      const nodeInfo = resolveWorkerNodeInfo(full);
       const comp = full.formalCompletion || (full.lifecycle?.kind === 'completed' ? full.lifecycle.outcome : 'open');
       stateSec.append(buildMetaDl([
         ['Worker', (full.title || full.id) + ' (' + full.id + ')'],
-        ['执行身份', full.execution ? executionIdentityText(full.execution) : '—'],
+        ...(nodeInfo ? [['运行节点', nodeInfo.summary]] : []),
+        ['执行身份', actorExecutionIdentityText(full) || '—'],
         ['底层三态', (full.status || '—') + ' / ' + (full.executionStatus || '—') + ' / ' + comp],
         ['Thread', full.threadId || '—'],
       ]));
     }
   } else if (focusActor) {
-    const comp = focusActor.formalCompletion || (focusActor.lifecycle?.kind === 'completed' ? focusActor.lifecycle.outcome : 'open');
-    const srcUrl = safeHttpUrl(focusActor.sourceUrl);
+    const fullFocus = resolveFullWorkerCard(focusActor, byId) || focusActor;
+    const nodeInfo = resolveWorkerNodeInfo(fullFocus);
+    const comp = fullFocus.formalCompletion || (fullFocus.lifecycle?.kind === 'completed' ? fullFocus.lifecycle.outcome : 'open');
+    const srcUrl = safeHttpUrl(fullFocus.sourceUrl);
     stateSec.append(buildMetaDl([
-      ['Actor ID', focusActor.id],
-      ['任务状态', RAW_TASK_LABELS[focusActor.status] || focusActor.status || '—'],
-      ['执行状态', RAW_EXEC_LABELS[focusActor.executionStatus] || focusActor.executionStatus || '—'],
+      ['Actor ID', fullFocus.id],
+      ['任务状态', RAW_TASK_LABELS[fullFocus.status] || fullFocus.status || '—'],
+      ['执行状态', RAW_EXEC_LABELS[fullFocus.executionStatus] || fullFocus.executionStatus || '—'],
       ['正式完工', RAW_COMP_LABELS[comp] || comp],
-      ['执行身份', focusActor.execution ? executionIdentityText(focusActor.execution) : '—'],
-      ['Thread ID', focusActor.threadId || '—'],
-      ['Turn ID', focusActor.turnId || '—'],
-      ['飞书群 ID', focusActor.chatId || '无专属群'],
+      ...(nodeInfo ? [['运行节点', nodeInfo.summary]] : []),
+      ['执行身份', actorExecutionIdentityText(fullFocus) || '—'],
+      ['Thread ID', fullFocus.threadId || '—'],
+      ['Turn ID', fullFocus.turnId || '—'],
+      ['飞书群 ID', fullFocus.chatId || '无专属群'],
       ...(srcUrl ? [['外部来源', srcUrl, srcUrl]] : []),
     ]));
   } else {
@@ -3440,9 +3698,11 @@ function buildBaseCommands() {
   for (const biz of businessTasksList()) {
     const rollup = businessRollup(biz);
     const workerKeys = (biz.workers || []).map(w => {
-      const full = byId.get(w.id) || w;
+      const full = resolveFullWorkerCard(w, byId);
       const ex = full.execution;
-      return [full.id, full.title, ex?.backend, ex?.node, ex ? executionRouteLabel(ex) : '', ex?.model].filter(Boolean).join(' ');
+      const ni = resolveWorkerNodeInfo(full);
+      const route = actorExecutionRouteLabel(full);
+      return [full.id, full.title, ex?.backend || full.threadBackend, ex?.node, full.threadNode, ni?.node, ni?.label, route, ex?.model].filter(Boolean).join(' ');
     }).join(' ');
     cmds.push({
       group: '业务任务',
@@ -3455,11 +3715,13 @@ function buildBaseCommands() {
   for (const worker of unassociatedWorkersList()) {
     const op = fallbackActorOperational(worker);
     const ex = worker.execution;
+    const ni = resolveWorkerNodeInfo(worker);
+    const route = actorExecutionRouteLabel(worker);
     cmds.push({
       group: '独立执行者',
       title: worker.title || worker.id,
-      sub: ex ? executionRouteLabel(ex) : op.subLabel,
-      keywords: [worker.id, projectName(worker.projectId), ex?.backend, ex?.node, ex ? executionRouteLabel(ex) : '', ex?.model].filter(Boolean).join(' '),
+      sub: route || op.subLabel,
+      keywords: [worker.id, projectName(worker.projectId), ex?.backend || worker.threadBackend, ex?.node, worker.threadNode, ni?.node, ni?.label, route, ex?.model].filter(Boolean).join(' '),
       run: () => { void selectTask(worker.id); },
     });
   }
@@ -3841,7 +4103,7 @@ function tryPatchActorEventInPlace(ev) {
       itemsHost.append(buildTurnBlock({
         actorId,
         actorTitle: actorDisplayName(actorId, actor?.title),
-        model: actor?.execution ? executionIdentityText(actor.execution) : '',
+        model: actorExecutionIdentityText(actor),
         turnId: ev.turnId || null,
         createdAt: ev.createdAt,
         isLive: actorLive,
@@ -3865,7 +4127,7 @@ function tryPatchActorEventInPlace(ev) {
   itemsHost.append(buildTurnBlock({
     actorId,
     actorTitle: actorDisplayName(actorId, actor?.title),
-    model: actor?.execution ? executionIdentityText(actor.execution) : '',
+    model: actorExecutionIdentityText(actor),
     turnId: ev.turnId || null,
     createdAt: ev.createdAt,
     isLive: actorLive,
@@ -3911,7 +4173,7 @@ function tryPatchBusinessEntryInPlace(entry) {
       itemsHost.append(buildTurnBlock({
         actorId: entry.actorId,
         actorTitle: actorDisplayName(entry.actorId, entry.actorTitle, workers),
-        model: card?.execution ? executionIdentityText(card.execution) : '',
+        model: actorExecutionIdentityText(card),
         turnId: entry.turnId || null,
         createdAt: entry.createdAt,
         isLive,
@@ -3935,7 +4197,7 @@ function tryPatchBusinessEntryInPlace(entry) {
   itemsHost.append(buildTurnBlock({
     actorId: entry.actorId,
     actorTitle: actorDisplayName(entry.actorId, entry.actorTitle, workers),
-    model: card?.execution ? executionIdentityText(card.execution) : '',
+    model: actorExecutionIdentityText(card),
     turnId: entry.turnId || null,
     createdAt: entry.createdAt,
     isLive,
@@ -4642,7 +4904,7 @@ function openBusinessEventStream(businessTaskId, token) {
   });
 }
 
-async function connectBusiness(businessTaskId, recovering) {
+async function connectBusiness(businessTaskId, recovering, initialScope) {
   const token = ++activeRequestToken;
   closeActiveStream();
   abortDetailRequests();
@@ -4664,7 +4926,7 @@ async function connectBusiness(businessTaskId, recovering) {
     historyError = '';
     followingBottom = cached.followingBottom;
     unreadCount = 0;
-    selectedScope = 'all';
+    selectedScope = initialScope || 'all';
     openToolKeys.clear();
     for (const k of cached.openToolKeys) openToolKeys.add(k);
     closedToolKeys.clear();
@@ -4705,7 +4967,7 @@ async function connectBusiness(businessTaskId, recovering) {
   if (!recovering) {
     resetViewStateForSwitch();
     detailLoading = true;
-    selectedScope = 'all';
+    selectedScope = initialScope || 'all';
   }
 
   renderSidebar(false);
@@ -4743,13 +5005,24 @@ async function selectCoordinator(projectId) {
   await connectActor(project.coordinatorTaskId, false);
 }
 
-async function selectBusinessTask(businessTaskId) {
-  if (activeView?.kind === 'business' && activeView.businessTaskId === businessTaskId) return;
+async function selectBusinessTask(businessTaskId, initialScope = 'all') {
+  const nextScope = initialScope || 'all';
+  if (activeView?.kind === 'business' && activeView.businessTaskId === businessTaskId) {
+    if (selectedScope !== nextScope) {
+      selectedScope = nextScope;
+      syncSidebarSelectionInPlace($('sidebar-list'));
+      renderTopbar(false);
+      renderScopeBar(true);
+      renderStream(true);
+      if (inspectorOpen) renderInspector();
+    }
+    return;
+  }
   saveCurrentViewToCache();
   hasInitializedView = true;
   activeView = { kind: 'business', businessTaskId };
-  selectedScope = 'all';
-  await connectBusiness(businessTaskId, false);
+  selectedScope = nextScope;
+  await connectBusiness(businessTaskId, false, nextScope);
 }
 
 async function selectTask(taskId, recovering = false) {
