@@ -109,6 +109,7 @@ async function createWorkbenchHarness(options?: {
   extraTimelineEntries?: Record<string, unknown>[];
   workerMessageStatus?: number;
   workerMessageError?: string;
+  initialStorage?: Record<string, string>;
 }) {
   const interactive = options?.interactive ?? true;
   const elements = new Map<string, DomEl>();
@@ -124,7 +125,8 @@ async function createWorkbenchHarness(options?: {
   };
   const docRoot = new DomEl('html');
   const docListeners = new Map<string, ((event: unknown) => void)[]>();
-  const storage = new Map<string, string>();
+  const winListeners = new Map<string, ((event: unknown) => void)[]>();
+  const storage = new Map<string, string>(Object.entries(options?.initialStorage ?? {}));
   const streams: FakeEventSource[] = [];
   const posts: RecordedPost[] = [];
   const decisionsState: Record<string, unknown>[] = (options?.decisions ?? []).map(d => ({ ...d }));
@@ -303,7 +305,18 @@ async function createWorkbenchHarness(options?: {
       },
       activeElement: null,
     },
-    window: { addEventListener() {}, removeEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {}, innerWidth: 1440 },
+    window: {
+      addEventListener: (name: string, fn: (event: unknown) => void) => {
+        const list = winListeners.get(name) ?? [];
+        list.push(fn);
+        winListeners.set(name, list);
+      },
+      removeEventListener() {},
+      setInterval() {},
+      setTimeout() {},
+      clearTimeout() {},
+      innerWidth: 1440,
+    },
     EventSource: class extends FakeEventSource {
       constructor(url: string) { super(url, streams); }
     },
@@ -461,6 +474,9 @@ async function createWorkbenchHarness(options?: {
     getEl,
     dispatchDocKey(event: Record<string, unknown>) {
       for (const fn of docListeners.get('keydown') ?? []) fn(event);
+    },
+    dispatchWindow(name: string, event: Record<string, unknown> = {}) {
+      for (const fn of winListeners.get(name) ?? []) fn(event);
     },
   };
 }
@@ -1729,10 +1745,13 @@ test('sidebar, topbar, scope bar, and inspector display consistent worker execut
   assert.equal(defaultLocalBadge?.dataset.nodeSource, 'default');
 
   const archivedSubWorker = archGroup.descendants().find(el => el.dataset.selectBusinessWorker === 'worker-arch-sub');
-  const archSubBadge = archivedSubWorker?.descendants().find(el => el.classList.contains('node-badge'));
-  assert.equal(archSubBadge?.textContent, 'win-qa');
-  assert.equal(archSubBadge?.classList.contains('node-badge-remote'), true);
-  assert.equal(archSubBadge?.dataset.nodeSource, 'thread');
+  assert.equal(archivedSubWorker, undefined, 'single-worker archived business task omits redundant worker subrow');
+  const archivedBizRow = archGroup.descendants().find(el => el.dataset.selectBusiness === 'biz-arch-nodes');
+  assert.ok(archivedBizRow);
+  const archBizBadge = archivedBizRow.descendants().find(el => el.classList.contains('node-badge'));
+  assert.equal(archBizBadge?.textContent, 'win-qa');
+  assert.equal(archBizBadge?.classList.contains('node-badge-remote'), true);
+  assert.equal(archBizBadge?.dataset.nodeSource, 'thread');
 
   const subNeoLive = getEl('sidebar-list').descendants().find(el => el.dataset.selectBusinessWorker === 'worker-thread-neo')!;
   subNeoLive.click();
@@ -2106,4 +2125,193 @@ test('dashboard assets enforce CSP hygiene, three-theme node badge tokens, and a
   assert.match(dashboardCss, /\.nav-sub-title\s*\{[^}]*white-space:\s*nowrap;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/s);
   assert.match(dashboardCss, /\.composer-target-pill\s*\{[^}]*white-space:\s*nowrap;[^}]*flex-shrink:\s*0;/s);
   assert.match(dashboardCss, /\.composer-box\.mode-worker\.has-error:focus-within\s*\{[^}]*border-color:\s*var\(--sig-err\);/s);
+
+  assert.match(dashboardHtml, /id="sb-resizer"/);
+  assert.match(dashboardCss, /--sb-width:\s*380px;/);
+  assert.match(dashboardCss, /--stream-pad-x:\s*32px;/);
+  assert.match(dashboardCss, /--measure:\s*100%;/);
+  const bodyFontPx = Number(dashboardCss.match(/body\s*\{[^}]*font-size:\s*(\d+(?:\.\d+)?)px;/s)?.[1] ?? 0);
+  assert.ok(bodyFontPx >= 16, `expected readable body font-size >= 16px, got ${bodyFontPx}px`);
+});
+
+test('sidebar resizer drags smoothly, clamps bounds, persists width to localStorage, restores on reload, and resets on double-click', async () => {
+  const wb = await createWorkbenchHarness();
+  assert.equal(wb.docRoot.style['--sb-width'], '380px');
+
+  const resizer = wb.getEl('sb-resizer');
+  resizer.dispatch('mousedown', { button: 0, preventDefault() {} });
+  assert.equal(resizer.classList.contains('dragging'), true);
+  assert.equal(wb.getEl('shell').classList.contains('resizing'), true);
+
+  wb.dispatchWindow('mousemove', { clientX: 442 });
+  assert.equal(wb.docRoot.style['--sb-width'], '442px');
+  wb.dispatchWindow('mouseup', {});
+  assert.equal(resizer.classList.contains('dragging'), false);
+  assert.equal(wb.getEl('shell').classList.contains('resizing'), false);
+  assert.equal(wb.storage.get('agent-loop-workbench-sidebar-width'), '442');
+
+  resizer.dispatch('mousedown', { button: 0, preventDefault() {} });
+  wb.dispatchWindow('mousemove', { clientX: 999 });
+  assert.equal(wb.docRoot.style['--sb-width'], '560px');
+  wb.dispatchWindow('mousemove', { clientX: 120 });
+  assert.equal(wb.docRoot.style['--sb-width'], '260px');
+  wb.dispatchWindow('mouseup', {});
+  assert.equal(wb.storage.get('agent-loop-workbench-sidebar-width'), '260');
+
+  resizer.dispatch('dblclick', {});
+  assert.equal(wb.docRoot.style['--sb-width'], '380px');
+  assert.equal(wb.storage.get('agent-loop-workbench-sidebar-width'), '380');
+
+  const wbRestored = await createWorkbenchHarness({
+    initialStorage: { 'agent-loop-workbench-sidebar-width': '430' },
+  });
+  assert.equal(wbRestored.docRoot.style['--sb-width'], '430px');
+});
+
+test('single-worker active business task inlines node badge without subrow and stays highlighted when scoping to its sole worker', async () => {
+  const elements = new Map<string, DomEl>();
+  const getEl = (id: string) => {
+    let el = elements.get(id);
+    if (!el) {
+      el = new DomEl(id === 'mirror-chk' ? 'input' : 'div');
+      el.id = id;
+      if (id === 'mirror-chk') el.checked = true;
+      elements.set(id, el);
+    }
+    return el;
+  };
+  const docRoot = new DomEl('html');
+  const streams: FakeEventSource[] = [];
+  const coord = {
+    id: 'coord-solo',
+    projectId: 'proj-1',
+    role: 'coordinator',
+    title: '项目协调者',
+    status: 'idle',
+    executionStatus: 'idle',
+    threadId: 'thr-c',
+    turnId: null,
+    chatId: 'oc_c',
+    updatedAt: 1000,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    operational: deriveActorOperational({
+      role: 'coordinator', status: 'idle', executionStatus: 'idle', formalCompletion: 'open',
+      reason: null, requests: [], recovery: { attempts: 0, lastError: null }, chatId: 'oc_c',
+    }),
+  };
+  const soleWorker = {
+    id: 'worker-sole-1',
+    projectId: 'proj-1',
+    role: 'worker',
+    title: '主执行者',
+    status: 'running',
+    executionStatus: 'running',
+    lifecycle: { kind: 'open' },
+    formalCompletion: 'open',
+    threadId: 'thr-sole',
+    threadBackend: 'agy',
+    threadNode: 'neo',
+    turnId: 'turn-sole',
+    chatId: null,
+    updatedAt: 1200,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    execution: { backend: 'agy', node: 'neo', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    operational: deriveActorOperational({
+      role: 'worker', status: 'running', executionStatus: 'running', formalCompletion: 'open',
+      reason: null, requests: [], recovery: { attempts: 0, lastError: null }, chatId: null,
+    }),
+  };
+  const soleBiz = {
+    id: 'biz-sole',
+    projectId: 'proj-1',
+    title: '[Bug] FFT 指数窗输出异常',
+    version: 1,
+    source: { kind: 'issue', repository: 'org/opentest', number: 1226, title: 'FFT 异常', url: 'https://github.com/org/opentest/issues/1226' },
+    lifecycle: { kind: 'active', summary: 'running', at: 1000, authorTaskId: coord.id },
+    owner: { taskId: coord.id, title: coord.title },
+    project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
+    workers: [soleWorker],
+    openDecisions: [],
+    rollup: deriveBusinessRollup({ kind: 'active', summary: 'running', at: 1000, authorTaskId: coord.id }, [soleWorker.operational]),
+    updatedAt: 1200,
+  };
+
+  const context = createContext({
+    document: {
+      documentElement: docRoot,
+      getElementById: getEl,
+      createElement: (tag: string) => new DomEl(tag),
+      createDocumentFragment: () => new DomEl('fragment'),
+      querySelectorAll: () => new MockNodeList<DomEl>(),
+      addEventListener() {},
+      activeElement: null,
+    },
+    window: { addEventListener() {}, removeEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {}, innerWidth: 1440 },
+    EventSource: class extends FakeEventSource { constructor(url: string) { super(url, streams); } },
+    fetch: async (url: string) => {
+      if (url === '/api/snapshot') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            interactive: true, now: 2000, dataDir: '/data', runtime: null,
+            projects: [{ id: 'proj-1', name: 'OpenTest', directory: '/opentest', coordinatorTaskId: coord.id, members: [], tasks: [coord, soleWorker] }],
+            tasks: [coord, soleWorker], businessTasks: [soleBiz], unassociatedWorkers: [], decisions: [], diagnostics: [],
+          }),
+        };
+      }
+      if (url === '/api/business-tasks/biz-sole') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            businessTask: soleBiz, coordinator: coord, workers: [soleWorker], decisions: [], cursor: 'ep:1',
+            deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+            timeline: [
+              { id: 'exec:sole:1', kind: 'execution', actorId: soleWorker.id, actorTitle: soleWorker.title, actorRole: 'worker', type: 'NARRATIVE', eventKind: 'agent_message', label: 'Agent', text: '正在排查指数窗系数', turnId: 'turn-sole', createdAt: 1190, seq: 1 },
+            ],
+          }),
+        };
+      }
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          task: coord, threadId: 'thr-c', cursor: 'ep:1', history: { kind: 'available' },
+          timeline: [], inputs: [], outputs: [], messages: [], decisions: [], diagnostics: [],
+          deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+        }),
+      };
+    },
+  });
+
+  runInContext(dashboardScript, context);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  const sidebar = getEl('sidebar-list');
+  const bizRow = sidebar.descendants().find(el => el.dataset.selectBusiness === 'biz-sole');
+  assert.ok(bizRow);
+  assert.equal(sidebar.descendants().find(el => el.dataset.businessWorkersFor === 'biz-sole'), undefined);
+  assert.equal(sidebar.descendants().find(el => el.dataset.selectBusinessWorker === 'worker-sole-1'), undefined);
+
+  const inlineBadge = bizRow.descendants().find(el => el.classList.contains('node-badge'));
+  assert.equal(inlineBadge?.textContent, 'neo');
+  assert.equal(inlineBadge?.classList.contains('node-badge-remote'), true);
+  assert.equal(bizRow.descendants().find(el => el.classList.contains('nav-meta-left'))?.textContent, '#1226');
+  assert.equal(bizRow.descendants().find(el => el.classList.contains('nav-meta-right'))?.textContent, '推进中');
+
+  bizRow.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(bizRow.classList.contains('selected'), true);
+
+  const soleWorkerTab = getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'worker-sole-1');
+  assert.ok(soleWorkerTab);
+  soleWorkerTab.click();
+
+  assert.equal(bizRow.classList.contains('selected'), true);
+  assert.equal(bizRow.classList.contains('selected-parent'), false);
+  assert.equal(getEl('tb-node-badge').hidden, false);
+  assert.equal(getEl('tb-node-badge').textContent, 'neo');
+  assert.equal(getEl('composer-target-pill').textContent, '直发 主执行者');
 });

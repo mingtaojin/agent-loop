@@ -4,6 +4,10 @@ export const dashboardScript = String.raw`
 const $ = id => document.getElementById(id);
 
 const THEME_STORAGE_KEY = 'agent-loop-workbench-theme';
+const SIDEBAR_WIDTH_STORAGE_KEY = 'agent-loop-workbench-sidebar-width';
+const SIDEBAR_DEFAULT_WIDTH = 380;
+const SIDEBAR_MIN_WIDTH = 260;
+const SIDEBAR_MAX_WIDTH = 560;
 const MAX_STREAM_EVENTS = 500;
 const MAX_HISTORY_EVENTS = 4000;
 const ACTOR_PAGE_LIMIT = 80;
@@ -356,6 +360,47 @@ function setTheme(next) {
 function toggleTheme() {
   const nextIndex = (THEME_ORDER.indexOf(theme) + 1) % THEME_ORDER.length;
   setTheme(THEME_ORDER[nextIndex]);
+}
+
+let sidebarWidth = SIDEBAR_DEFAULT_WIDTH;
+
+function clampSidebarWidth(raw) {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return SIDEBAR_DEFAULT_WIDTH;
+  const viewportCap = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+    ? Math.max(SIDEBAR_MIN_WIDTH, window.innerWidth - 360)
+    : SIDEBAR_MAX_WIDTH;
+  const maxWidth = Math.min(SIDEBAR_MAX_WIDTH, viewportCap);
+  return Math.max(SIDEBAR_MIN_WIDTH, Math.min(maxWidth, Math.round(num)));
+}
+
+function applySidebarWidth(px, persist) {
+  sidebarWidth = clampSidebarWidth(px);
+  const root = document.documentElement;
+  if (root && root.style) {
+    if (typeof root.style.setProperty === 'function') {
+      root.style.setProperty('--sb-width', sidebarWidth + 'px');
+    } else {
+      root.style['--sb-width'] = sidebarWidth + 'px';
+    }
+  }
+  if (persist) {
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.setItem === 'function') {
+        localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(sidebarWidth));
+      }
+    } catch {}
+  }
+}
+
+function initSidebarWidth() {
+  let saved = null;
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.getItem === 'function') {
+      saved = localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY);
+    }
+  } catch {}
+  applySidebarWidth(saved !== null && saved !== '' ? Number(saved) : SIDEBAR_DEFAULT_WIDTH, false);
 }
 
 function rebuildSnapshotIndex() {
@@ -1020,9 +1065,21 @@ function buildSidebarSubWorkerRow(options) {
   return btn;
 }
 
+function resolveSingleBusinessWorkerNodeInfo(biz, byId) {
+  const bizWorkers = biz?.workers || [];
+  if (bizWorkers.length !== 1) return null;
+  const full = resolveFullWorkerCard(bizWorkers[0], byId);
+  return resolveWorkerNodeInfo(full);
+}
+
+function businessSidebarMetaLeft(biz) {
+  const count = (biz?.workers || []).length;
+  return count > 1 ? (businessShortCode(biz) + ' · ' + count + 'w') : businessShortCode(biz);
+}
+
 function appendBusinessSubWorkers(parent, biz, byId) {
   const bizWorkers = biz.workers || [];
-  if (!bizWorkers.length) return;
+  if (bizWorkers.length <= 1) return;
   const sublist = node('div', 'nav-sublist');
   sublist.dataset.businessWorkersFor = biz.id;
   for (const w of bizWorkers) {
@@ -1084,21 +1141,25 @@ function syncSidebarSelectionInPlace(container) {
   const selectedParentBizId = nextSel.startsWith('biz-worker:') && activeView?.kind === 'business'
     ? activeView.businessTaskId
     : '';
+  const subRows = container.querySelectorAll('.nav-subrow');
+  let matchedSubRow = false;
+  for (const sub of subRows) {
+    const subKey = sub.dataset?.workerBusinessId && sub.dataset?.selectBusinessWorker
+      ? ('biz-worker:' + sub.dataset.workerBusinessId + ':' + sub.dataset.selectBusinessWorker)
+      : '';
+    const isHit = subKey === nextSel;
+    if (isHit) matchedSubRow = true;
+    setClass(sub, 'selected', isHit);
+  }
   const rows = container.querySelectorAll('.nav-row');
   for (const row of rows) {
     let rowKey = '';
     if (row.dataset?.selectCoordinator) rowKey = 'coord:' + row.dataset.selectCoordinator;
     else if (row.dataset?.selectBusiness) rowKey = 'biz:' + row.dataset.selectBusiness;
     else if (row.dataset?.selectActor) rowKey = 'actor:' + row.dataset.selectActor;
-    setClass(row, 'selected', rowKey === nextSel);
-    setClass(row, 'selected-parent', Boolean(selectedParentBizId && row.dataset?.selectBusiness === selectedParentBizId));
-  }
-  const subRows = container.querySelectorAll('.nav-subrow');
-  for (const sub of subRows) {
-    const subKey = sub.dataset?.workerBusinessId && sub.dataset?.selectBusinessWorker
-      ? ('biz-worker:' + sub.dataset.workerBusinessId + ':' + sub.dataset.selectBusinessWorker)
-      : '';
-    setClass(sub, 'selected', subKey === nextSel);
+    const isSingleWorkerBizSelected = Boolean(!matchedSubRow && selectedParentBizId && row.dataset?.selectBusiness === selectedParentBizId);
+    setClass(row, 'selected', rowKey === nextSel || isSingleWorkerBizSelected);
+    setClass(row, 'selected-parent', Boolean(matchedSubRow && selectedParentBizId && row.dataset?.selectBusiness === selectedParentBizId));
   }
 }
 
@@ -1216,12 +1277,14 @@ function renderSidebar(force) {
     head.append(node('span', '', titleText), node('span', 'mono tnum', items.length));
     section.append(head);
     for (const { biz, rollup } of items) {
+      const bizWorkers = biz.workers || [];
+      const hasMultipleWorkers = bizWorkers.length > 1;
       const isBizActive = activeView?.kind === 'business' && activeView.businessTaskId === biz.id;
-      const isSubSelected = isBizActive && Boolean(selectedScope && selectedScope !== 'all' && selectedScope !== 'coordinator');
+      const isSubSelected = hasMultipleWorkers && isBizActive && Boolean(selectedScope && selectedScope !== 'all' && selectedScope !== 'coordinator');
       const selected = isBizActive && !isSubSelected;
       const urgent = businessUrgentCount(biz, byId);
       const bizDecisionCount = (biz.openDecisions || []).filter(d => !d.status || d.status === 'open').length;
-      const runningWorkers = (biz.workers || []).filter(w => fallbackActorOperational(byId.get(w.id) || w).status === 'running').length;
+      const runningWorkers = bizWorkers.filter(w => fallbackActorOperational(byId.get(w.id) || w).status === 'running').length;
       let rightText = rollup.subLabel || relativeTime(biz.updatedAt);
       let rightClass = '';
       if (rollup.status === 'failed') {
@@ -1233,7 +1296,7 @@ function renderSidebar(force) {
           : urgent + ' 待处理';
         rightClass = 'nav-flag-warn';
       } else if (rollup.status === 'running') {
-        rightText = (runningWorkers || 1) + ' 运行中';
+        rightText = hasMultipleWorkers ? ((runningWorkers || 1) + ' 运行中') : '推进中';
         rightClass = 'nav-flag-ok';
       } else if (rollup.subLabel === '待验收归档') {
         rightText = '待验收归档';
@@ -1246,7 +1309,8 @@ function renderSidebar(force) {
         projectId: biz.projectId,
         dot: rollup.status,
         title: biz.title,
-        metaLeft: businessShortCode(biz) + ' · ' + (biz.workers || []).length + 'w',
+        nodeInfo: resolveSingleBusinessWorkerNodeInfo(biz, byId),
+        metaLeft: businessSidebarMetaLeft(biz),
         metaRight: rightText,
         metaRightClass: rightClass,
         onClick: () => { void selectBusinessTask(biz.id); },
@@ -1325,8 +1389,9 @@ function renderSidebar(force) {
       for (const entry of visibleArchived) {
         if (entry.kind === 'business') {
           const { biz, rollup } = entry;
+          const hasMultipleWorkers = (biz.workers || []).length > 1;
           const isBizActive = activeView?.kind === 'business' && activeView.businessTaskId === biz.id;
-          const isSubSelected = isBizActive && Boolean(selectedScope && selectedScope !== 'all' && selectedScope !== 'coordinator');
+          const isSubSelected = hasMultipleWorkers && isBizActive && Boolean(selectedScope && selectedScope !== 'all' && selectedScope !== 'coordinator');
           const selected = isBizActive && !isSubSelected;
           archGroup.append(buildSidebarNavRow({
             selected,
@@ -1335,7 +1400,8 @@ function renderSidebar(force) {
             projectId: biz.projectId,
             dot: 'completed',
             title: biz.title,
-            metaLeft: businessShortCode(biz) + ' · ' + (biz.workers || []).length + 'w',
+            nodeInfo: resolveSingleBusinessWorkerNodeInfo(biz, byId),
+            metaLeft: businessSidebarMetaLeft(biz),
             metaRight: rollup.subLabel || '已归档',
             onClick: () => { void selectBusinessTask(biz.id); },
           }));
@@ -5429,6 +5495,36 @@ function bindEvents() {
   const toggleSbBtn = $('toggle-sb-btn');
   if (toggleSbBtn) toggleSbBtn.addEventListener('click', toggleSidebar);
 
+  const sbResizer = $('sb-resizer');
+  if (sbResizer) {
+    let draggingSidebar = false;
+    sbResizer.addEventListener('mousedown', event => {
+      if (event && typeof event.button === 'number' && event.button !== 0) return;
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      draggingSidebar = true;
+      setClass(sbResizer, 'dragging', true);
+      setClass($('shell'), 'resizing', true);
+    });
+    sbResizer.addEventListener('dblclick', () => {
+      applySidebarWidth(SIDEBAR_DEFAULT_WIDTH, true);
+      showToast('左侧栏宽度已重置');
+    });
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('mousemove', event => {
+        if (!draggingSidebar) return;
+        const x = event && typeof event.clientX === 'number' ? event.clientX : sidebarWidth;
+        applySidebarWidth(x, false);
+      });
+      window.addEventListener('mouseup', () => {
+        if (!draggingSidebar) return;
+        draggingSidebar = false;
+        setClass(sbResizer, 'dragging', false);
+        setClass($('shell'), 'resizing', false);
+        applySidebarWidth(sidebarWidth, true);
+      });
+    }
+  }
+
   const urgentBtn = $('tb-urgent-btn');
   if (urgentBtn) urgentBtn.addEventListener('click', jumpNextUrgentGate);
 
@@ -5621,6 +5717,7 @@ function bindEvents() {
 }
 
 initTheme();
+initSidebarWidth();
 renderCmdk();
 renderInspector();
 bindEvents();

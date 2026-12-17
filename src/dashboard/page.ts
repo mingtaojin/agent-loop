@@ -37,6 +37,7 @@ export const dashboardHtml = String.raw`<!doctype html>
       </span>
       <span class="mode-badge readonly" id="mode-badge">只读模式</span>
     </footer>
+    <div class="sb-resizer" id="sb-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整左侧栏宽度" title="拖动调整左侧栏宽度（双击重置）"></div>
   </aside>
 
   <main class="main" id="main-stage">
