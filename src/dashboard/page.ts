@@ -80,8 +80,15 @@ export const dashboardHtml = String.raw`<!doctype html>
       <span class="jump-count" id="jump-count" hidden></span>
     </button>
 
-    <section class="composer-area" aria-label="协调者指令输入">
+    <section class="composer-area" aria-label="消息与指令输入">
       <div class="composer-col">
+        <div class="composer-target-bar" id="composer-target-bar">
+          <div class="composer-target-left">
+            <span class="composer-target-pill mode-coordinator" id="composer-target-pill">发给项目协调者</span>
+            <span class="composer-scope-hint" id="composer-scope-hint">等待连接工作台…</span>
+          </div>
+          <button type="button" class="composer-switch-btn" id="composer-switch-coord" hidden>切回发给协调者</button>
+        </div>
         <div class="composer-box" id="composer-box">
           <span class="composer-prompt-glyph" aria-hidden="true">›</span>
           <textarea class="composer-input" id="composer-input" rows="1" placeholder="向项目协调者发指令、追问或调整方向…"></textarea>
@@ -89,13 +96,13 @@ export const dashboardHtml = String.raw`<!doctype html>
         </div>
         <div class="composer-feedback" id="composer-feedback" role="alert" hidden></div>
         <div class="composer-meta">
-          <span id="composer-scope-hint">等待连接工作台…</span>
+          <span class="composer-meta-note" id="composer-status-note"></span>
           <div class="composer-opts">
-            <label class="opt-toggle">
+            <label class="opt-toggle" id="mirror-opt-wrap">
               <input type="checkbox" id="mirror-chk" checked>
-              <span>同步飞书群</span>
+              <span id="mirror-chk-label">同步飞书群</span>
             </label>
-            <button type="button" class="mode-cycle" id="interrupt-toggle" aria-pressed="false" title="切换协调者忙碌时的发送策略">忙碌: 排队</button>
+            <button type="button" class="mode-cycle" id="interrupt-toggle" aria-pressed="false" title="切换忙碌时的发送策略">忙碌: 排队</button>
           </div>
         </div>
       </div>
