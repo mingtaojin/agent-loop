@@ -1580,10 +1580,19 @@ function renderScopeBar(force) {
         const ni = resolveWorkerNodeInfo(w);
         identityTooltip = ni ? ni.tooltip : '';
       }
+    } else if (selectedScope === 'coordinator') {
+      if (coord) {
+        identityText = actorExecutionIdentityText(coord);
+      }
+    } else if (workers.length === 1) {
+      const sole = workers[0];
+      identityText = actorExecutionIdentityText(sole);
+      const ni = resolveWorkerNodeInfo(sole);
+      identityTooltip = ni ? ni.tooltip : '';
+    } else if (workers.length > 1 && biz) {
+      identityText = 'v' + biz.version + ' · ' + workers.length + ' workers';
     } else if (coord) {
       identityText = actorExecutionIdentityText(coord);
-    } else if (biz) {
-      identityText = 'v' + biz.version + ' · ' + workers.length + ' workers';
     }
     if (!identityText && biz && (selectedScope === 'all' || selectedScope === 'coordinator')) {
       identityText = 'v' + biz.version + ' · ' + workers.length + ' workers';
@@ -2605,8 +2614,25 @@ async function refreshActiveAfterWrite() {
   }
 }
 
+function isCoordinatorActorId(actorId, coordId) {
+  if (!actorId) return false;
+  if (coordId && actorId === coordId) return true;
+  const card = taskMap().get(actorId);
+  if (card && card.role === 'coordinator') return true;
+  return projectsList().some(p => p.coordinatorTaskId === actorId);
+}
+
+function isCoordinatorExecutionEntry(entry, coordId) {
+  return Boolean(
+    entry
+    && entry.kind === 'execution'
+    && (entry.actorRole === 'coordinator' || isCoordinatorActorId(entry.actorId, coordId)),
+  );
+}
+
 function matchesBusinessScope(entry, coordId) {
   if (!entry || entry.kind === 'gate') return false;
+  if (isCoordinatorExecutionEntry(entry, coordId)) return false;
   if (selectedScope === 'all') return true;
   if (selectedScope === 'coordinator') {
     return entry.actorRole === 'coordinator'
@@ -4456,10 +4482,7 @@ function tryPatchBusinessEntryInPlace(entry) {
   const biz = currentBusinessCard();
   if (!biz) return false;
   const coordId = businessDetail?.coordinator?.id || biz.owner?.taskId || null;
-  const visibleInScope = selectedScope === 'all'
-    || (selectedScope === 'coordinator' && (entry.actorRole === 'coordinator' || entry.actorId === coordId))
-    || selectedScope === entry.actorId;
-  if (!visibleInScope) return true;
+  if (!matchesBusinessScope(entry, coordId)) return true;
 
   const byId = taskMap();
   const card = byId.get(entry.actorId);
@@ -4605,24 +4628,33 @@ function mergeActorLiveEvent(rawEvent) {
 }
 
 function mergeBusinessLiveEvent(rawEvent) {
-  if (!rawEvent || rawEvent.kind === 'tool_output') return;
+  if (!rawEvent || !rawEvent.taskId || rawEvent.kind === 'tool_output') return;
   if (!activeView || activeView.kind !== 'business') return;
   const biz = currentBusinessCard();
   if (!biz) return;
   const byId = taskMap();
   const coordId = businessDetail?.coordinator?.id || biz.owner?.taskId || null;
-  const isCoord = rawEvent.taskId === coordId;
-  const workerCard = (businessDetail?.workers || []).find(w => w.id === rawEvent.taskId) || byId.get(rawEvent.taskId);
-  const actorTitle = isCoord
-    ? (businessDetail?.coordinator?.title || biz.owner?.title || '项目协调者')
-    : (workerCard?.title || rawEvent.taskId);
+  if (isCoordinatorActorId(rawEvent.taskId, coordId)) return;
+  const detailWorkers = businessDetail?.businessTask?.id === biz.id ? (businessDetail.workers || []) : [];
+  const knownBizWorkerIds = new Set([
+    ...detailWorkers.map(w => w.id),
+    ...(biz.workers || []).map(w => w.id),
+  ]);
+  const snapshotCard = byId.get(rawEvent.taskId);
+  if (!knownBizWorkerIds.has(rawEvent.taskId)) {
+    const belongsToOtherBiz = (snapshotCard?.businessTaskId && snapshotCard.businessTaskId !== biz.id)
+      || businessTasksList().some(other => other.id !== biz.id && (other.workers || []).some(w => w.id === rawEvent.taskId));
+    if (belongsToOtherBiz) return;
+  }
+  const workerCard = detailWorkers.find(w => w.id === rawEvent.taskId) || snapshotCard;
+  const actorTitle = workerCard?.title || rawEvent.taskId;
   const entryId = 'exec:' + rawEvent.taskId + ':' + rawEvent.threadId + ':' + rawEvent.key;
   const nextEntry = {
     id: entryId,
     kind: 'execution',
     actorId: rawEvent.taskId,
     actorTitle,
-    actorRole: isCoord ? 'coordinator' : 'worker',
+    actorRole: 'worker',
     type: inferEventType(rawEvent),
     eventKind: rawEvent.kind || 'agent_message',
     label: rawEvent.label || 'Agent',
@@ -4637,10 +4669,7 @@ function mergeBusinessLiveEvent(rawEvent) {
   if (existingIdx === undefined) {
     businessTimelineIndexById.set(entryId, businessTimeline.length);
     businessTimeline.push(nextEntry);
-    const matchesScope = selectedScope === 'all'
-      || (selectedScope === 'coordinator' && isCoord)
-      || selectedScope === rawEvent.taskId;
-    if (!followingBottom && matchesScope) unreadCount++;
+    if (!followingBottom && matchesBusinessScope(nextEntry, coordId)) unreadCount++;
   } else {
     businessTimeline[existingIdx] = nextEntry;
   }
@@ -4674,8 +4703,12 @@ async function loadOlderHistory() {
       const page = await response.json();
       if (token !== activeRequestToken || activeView?.kind !== 'business' || activeView.businessTaskId !== viewSnap.businessTaskId) return;
 
+      const biz = currentBusinessCard();
+      const coord = businessDetail?.coordinator || (biz?.owner?.taskId ? taskMap().get(biz.owner.taskId) : null);
+      const coordId = coord?.id || biz?.owner?.taskId || null;
       const existingIds = new Set(businessTimeline.map(item => item.id));
-      const olderEntries = (Array.isArray(page.timeline) ? page.timeline : []).filter(item => item && !existingIds.has(item.id));
+      const olderEntries = (Array.isArray(page.timeline) ? page.timeline : [])
+        .filter(item => item && !existingIds.has(item.id) && !isCoordinatorExecutionEntry(item, coordId));
       historyHasMore = Boolean(page.pageInfo?.hasMore);
       historyNextCursor = page.pageInfo?.nextCursor || null;
       loadedHistoryPages++;
@@ -4693,10 +4726,7 @@ async function loadOlderHistory() {
             ? anchorEl.getBoundingClientRect().top
             : null;
           const byId = taskMap();
-          const biz = currentBusinessCard();
           const workers = businessDetail?.workers || (biz?.workers || []).map(w => byId.get(w.id) || w);
-          const coord = businessDetail?.coordinator || (biz?.owner?.taskId ? byId.get(biz.owner.taskId) : null);
-          const coordId = coord?.id || biz?.owner?.taskId || null;
           const filteredOlder = olderEntries.filter(entry => matchesBusinessScope(entry, coordId));
           if (filteredOlder.length > 0) {
             itemsHost.prepend(buildBusinessEntriesFragment(filteredOlder, workers, coord, byId));
@@ -5107,10 +5137,13 @@ async function fetchBusinessDetail(businessTaskId, token, backgroundOnly, preser
 
   businessDetail = nextDetail;
   pruneClosedDecisionDrafts(nextDetail.decisions);
-  const incoming = Array.isArray(nextDetail.timeline) ? nextDetail.timeline : [];
+  const coordId = nextDetail.coordinator?.id || nextDetail.businessTask?.owner?.taskId || null;
+  const incoming = (Array.isArray(nextDetail.timeline) ? nextDetail.timeline : [])
+    .filter(entry => !isCoordinatorExecutionEntry(entry, coordId));
   const keepHistory = Boolean((backgroundOnly || preserveLoadedHistory) && businessTimeline.length > 0);
   if (keepHistory) {
-    businessTimeline = mergeNormalizedEventsById(businessTimeline, incoming, loadedHistoryPages > 0 ? MAX_HISTORY_EVENTS : MAX_STREAM_EVENTS);
+    const sanitizedExisting = businessTimeline.filter(entry => !isCoordinatorExecutionEntry(entry, coordId));
+    businessTimeline = mergeNormalizedEventsById(sanitizedExisting, incoming, loadedHistoryPages > 0 ? MAX_HISTORY_EVENTS : MAX_STREAM_EVENTS);
   } else {
     businessTimeline = incoming.slice(-MAX_STREAM_EVENTS);
     if (nextDetail.pageInfo) {
