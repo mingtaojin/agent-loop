@@ -330,10 +330,6 @@ a:hover { text-decoration: underline; }
   border-color: var(--border-subtle);
   box-shadow: inset 3px 0 0 var(--sig-info);
 }
-.nav-row.selected-parent {
-  background: var(--bg-hover);
-  border-color: var(--border-hairline);
-}
 .nav-row-top {
   display: flex;
   align-items: flex-start;
@@ -363,7 +359,6 @@ a:hover { text-decoration: underline; }
   text-overflow: ellipsis;
 }
 .nav-row.selected .nav-title,
-.nav-row.selected-parent .nav-title,
 .nav-row:hover .nav-title,
 .nav-row.coord-entry .nav-title {
   color: var(--fg-primary);
@@ -404,51 +399,6 @@ a:hover { text-decoration: underline; }
   padding: 0 5px;
   max-width: 82px;
 }
-
-.nav-sublist {
-  margin: 2px 0 6px 15px;
-  padding-left: 10px;
-  border-left: 1px solid var(--border-hairline);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.nav-subrow {
-  display: flex;
-  align-items: center;
-  flex-wrap: nowrap;
-  gap: 6px;
-  width: 100%;
-  text-align: left;
-  padding: 6px 9px;
-  border-radius: 6px;
-  color: var(--fg-secondary);
-  transition: background 0.1s ease, color 0.1s ease;
-  contain: layout style;
-}
-.nav-subrow:hover { background: var(--bg-hover); color: var(--fg-primary); }
-.nav-subrow.selected { background: var(--bg-active); color: var(--fg-primary); }
-.nav-sub-title {
-  flex: 1;
-  min-width: 0;
-  font-size: 14px;
-  color: inherit;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.nav-subrow.selected .nav-sub-title { font-weight: 500; }
-.nav-sub-status {
-  font-family: var(--mono);
-  font-size: 12.5px;
-  color: var(--fg-muted);
-  flex-shrink: 0;
-  white-space: nowrap;
-}
-.nav-sub-status.nav-flag-warn { color: var(--sig-warn); font-weight: 500; }
-.nav-sub-status.nav-flag-err { color: var(--sig-err); font-weight: 500; }
-.nav-sub-status.nav-flag-ok { color: var(--sig-ok); }
-.nav-sub-status.nav-flag-info { color: var(--sig-info); }
 
 .nav-meta {
   padding-left: 16px;
@@ -684,6 +634,13 @@ a:hover { text-decoration: underline; }
   background: var(--bg-active);
   color: var(--fg-primary);
   font-weight: 500;
+}
+.scope-tab-meta {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--fg-muted);
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .scope-right {
   display: inline-flex;

@@ -1693,35 +1693,16 @@ test('sidebar, topbar, scope bar, and inspector display consistent worker execut
   assert.equal(coordRow.descendants().find(el => el.classList.contains('node-badge')), undefined);
   assert.equal(getEl('tb-node-badge').hidden, true);
 
-  const subNeo = sidebar.descendants().find(el => el.dataset.selectBusinessWorker === 'worker-thread-neo');
-  const subMac = sidebar.descendants().find(el => el.dataset.selectBusinessWorker === 'worker-exec-mac');
-  const subLocal = sidebar.descendants().find(el => el.dataset.selectBusinessWorker === 'worker-thread-local');
-  assert.ok(subNeo && subMac && subLocal);
-  assert.equal(subNeo.dataset.selectBusiness, undefined);
-  assert.equal(subNeo.dataset.selectActor, undefined);
-
-  const neoBadge = subNeo.descendants().find(el => el.classList.contains('node-badge'));
-  assert.equal(neoBadge?.textContent, 'neo');
-  assert.equal(neoBadge?.classList.contains('node-badge-remote'), true);
-  assert.equal(neoBadge?.dataset.node, 'neo');
-  assert.equal(neoBadge?.dataset.nodeKind, 'remote');
-  assert.equal(neoBadge?.dataset.nodeSource, 'thread');
-  assert.match(neoBadge?.title ?? '', /运行节点：neo \(远端主机\) · 实际会话 · agy/);
-
-  const macBadge = subMac.descendants().find(el => el.classList.contains('node-badge'));
-  assert.equal(macBadge?.textContent, 'mac-studio-02');
-  assert.equal(macBadge?.classList.contains('node-badge-remote'), true);
-  assert.equal(macBadge?.dataset.node, 'mac-studio-02');
-  assert.equal(macBadge?.dataset.nodeSource, 'execution');
-  assert.match(macBadge?.title ?? '', /mac-studio-02 \(远端主机\) · 计划节点 · codex/);
-
-  const localThreadBadge = subLocal.descendants().find(el => el.classList.contains('node-badge'));
-  assert.equal(localThreadBadge?.textContent, '本机');
-  assert.equal(localThreadBadge?.classList.contains('node-badge-local'), true);
-  assert.equal(localThreadBadge?.dataset.node, 'local');
-  assert.equal(localThreadBadge?.dataset.nodeKind, 'local');
-  assert.equal(localThreadBadge?.dataset.nodeSource, 'thread');
-  assert.match(localThreadBadge?.title ?? '', /本机 \(local\) · 实际会话/);
+  assert.equal(sidebar.descendants().find(el => el.dataset.selectBusinessWorker), undefined, 'sidebar should render tasks only without worker subrows');
+  const activeBizRow = sidebar.descendants().find(el => el.dataset.selectBusiness === 'biz-nodes');
+  assert.ok(activeBizRow);
+  const primaryBadge = activeBizRow.descendants().find(el => el.classList.contains('node-badge'));
+  assert.equal(primaryBadge?.textContent, 'neo');
+  assert.equal(primaryBadge?.classList.contains('node-badge-remote'), true);
+  assert.equal(primaryBadge?.dataset.node, 'neo');
+  assert.equal(primaryBadge?.dataset.nodeKind, 'remote');
+  assert.equal(primaryBadge?.dataset.nodeSource, 'thread');
+  assert.match(primaryBadge?.title ?? '', /运行节点：neo \(远端主机\) · 实际会话 · agy/);
 
   const activeStandaloneRow = sidebar.descendants().find(el => el.dataset.selectActor === 'worker-exec-local');
   assert.ok(activeStandaloneRow);
@@ -1745,7 +1726,7 @@ test('sidebar, topbar, scope bar, and inspector display consistent worker execut
   assert.equal(defaultLocalBadge?.dataset.nodeSource, 'default');
 
   const archivedSubWorker = archGroup.descendants().find(el => el.dataset.selectBusinessWorker === 'worker-arch-sub');
-  assert.equal(archivedSubWorker, undefined, 'single-worker archived business task omits redundant worker subrow');
+  assert.equal(archivedSubWorker, undefined, 'archived business task omits worker subrow');
   const archivedBizRow = archGroup.descendants().find(el => el.dataset.selectBusiness === 'biz-arch-nodes');
   assert.ok(archivedBizRow);
   const archBizBadge = archivedBizRow.descendants().find(el => el.classList.contains('node-badge'));
@@ -1753,15 +1734,43 @@ test('sidebar, topbar, scope bar, and inspector display consistent worker execut
   assert.equal(archBizBadge?.classList.contains('node-badge-remote'), true);
   assert.equal(archBizBadge?.dataset.nodeSource, 'thread');
 
-  const subNeoLive = getEl('sidebar-list').descendants().find(el => el.dataset.selectBusinessWorker === 'worker-thread-neo')!;
-  subNeoLive.click();
+  const activeBizRowLive = getEl('sidebar-list').descendants().find(el => el.dataset.selectBusiness === 'biz-nodes')!;
+  activeBizRowLive.click();
   await new Promise<void>(resolve => setImmediate(resolve));
   await new Promise<void>(resolve => setImmediate(resolve));
 
+  const neoScopeTab = getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'worker-thread-neo')!;
+  const macScopeTab = getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'worker-exec-mac')!;
+  const localScopeTab = getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'worker-thread-local')!;
+  assert.ok(neoScopeTab && macScopeTab && localScopeTab);
+
+  const neoTabBadge = neoScopeTab.descendants().find(el => el.classList.contains('node-badge'));
+  assert.equal(neoTabBadge?.textContent, 'neo');
+  assert.equal(neoTabBadge?.classList.contains('node-badge-remote'), true);
+  assert.equal(neoTabBadge?.dataset.node, 'neo');
+  assert.equal(neoTabBadge?.dataset.nodeSource, 'thread');
+  assert.match(neoTabBadge?.title ?? '', /运行节点：neo \(远端主机\) · 实际会话 · agy/);
+
+  const macTabBadge = macScopeTab.descendants().find(el => el.classList.contains('node-badge'));
+  assert.equal(macTabBadge?.textContent, 'mac-studio-02');
+  assert.equal(macTabBadge?.classList.contains('node-badge-remote'), true);
+  assert.equal(macTabBadge?.dataset.node, 'mac-studio-02');
+  assert.equal(macTabBadge?.dataset.nodeSource, 'execution');
+  assert.match(macTabBadge?.title ?? '', /mac-studio-02 \(远端主机\) · 计划节点 · codex/);
+
+  const localTabBadge = localScopeTab.descendants().find(el => el.classList.contains('node-badge'));
+  assert.equal(localTabBadge?.textContent, '本机');
+  assert.equal(localTabBadge?.classList.contains('node-badge-local'), true);
+  assert.equal(localTabBadge?.dataset.node, 'local');
+  assert.equal(localTabBadge?.dataset.nodeSource, 'thread');
+  assert.match(localTabBadge?.title ?? '', /本机 \(local\) · 实际会话/);
+
+  neoScopeTab.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+
   const parentBizRow = getEl('sidebar-list').descendants().find(el => el.dataset.selectBusiness === 'biz-nodes');
-  assert.equal(parentBizRow?.classList.contains('selected-parent'), true);
-  assert.equal(parentBizRow?.classList.contains('selected'), false);
-  assert.equal(subNeoLive.classList.contains('selected'), true);
+  assert.equal(parentBizRow?.classList.contains('selected'), true);
+  assert.equal(parentBizRow?.classList.contains('selected-parent'), false);
 
   const tbBadge = getEl('tb-node-badge');
   assert.equal(tbBadge.hidden, false);
@@ -1773,9 +1782,8 @@ test('sidebar, topbar, scope bar, and inspector display consistent worker execut
 
   assert.equal(getEl('scope-identity').textContent, 'agy@neo · gemini-4-neon (high)');
   assert.match(getEl('scope-identity').title, /neo \(远端主机\) · 实际会话/);
-  const neoScopeTab = getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'worker-thread-neo');
-  assert.equal(neoScopeTab?.textContent, '远端热修');
-  assert.match(neoScopeTab?.title ?? '', /neo \(远端主机\) · 实际会话/);
+  assert.equal(neoScopeTab.descendants().find(el => el.classList.contains('scope-tab-label'))?.textContent, '远端热修');
+  assert.match(neoScopeTab.title ?? '', /neo \(远端主机\) · 实际会话/);
 
   getEl('tb-inspect-btn').click();
   assert.match(getEl('ins-body').innerText, /运行节点\nneo \(远端主机\) · 实际会话/);
@@ -1783,14 +1791,12 @@ test('sidebar, topbar, scope bar, and inspector display consistent worker execut
 
   const fetchCountBeforeInPlace = fetchedUrls.length;
   const sidebarChildrenBefore = Array.from(getEl('sidebar-list').childNodes);
-  const subMacLive = getEl('sidebar-list').descendants().find(el => el.dataset.selectBusinessWorker === 'worker-exec-mac')!;
-  subMacLive.click();
+  getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'worker-exec-mac')!.click();
   await new Promise<void>(resolve => setImmediate(resolve));
 
   assert.equal(fetchedUrls.length, fetchCountBeforeInPlace, 'switching sibling worker scope in place avoids extra network fetches');
   assert.deepEqual(Array.from(getEl('sidebar-list').childNodes), sidebarChildrenBefore, 'switching sibling worker updates selection in place without rebuilding sidebar DOM');
-  assert.equal(subNeoLive.classList.contains('selected'), false);
-  assert.equal(subMacLive.classList.contains('selected'), true);
+  assert.equal(parentBizRow?.classList.contains('selected'), true);
   assert.equal(tbBadge.textContent, 'mac-studio-02');
   assert.equal(tbBadge.dataset.nodeSource, 'execution');
   assert.match(getEl('ins-body').innerText, /运行节点\nmac-studio-02 \(远端主机\) · 计划节点/);
@@ -1802,8 +1808,6 @@ test('sidebar, topbar, scope bar, and inspector display consistent worker execut
   allTab.click();
   assert.equal(tbBadge.hidden, true);
   assert.equal(parentBizRow?.classList.contains('selected'), true);
-  assert.equal(parentBizRow?.classList.contains('selected-parent'), false);
-  assert.equal(subMacLive.classList.contains('selected'), false);
   assert.match(getEl('ins-body').innerText, /本机 \(local\) · 实际会话/);
 
   const standaloneLive = getEl('sidebar-list').descendants().find(el => el.dataset.selectActor === 'worker-exec-local')!;
@@ -1850,10 +1854,15 @@ test('direct worker chat switches target from sidebar sub-worker and scope tab, 
 
   const wb = await createWorkbenchHarness({ standaloneWorker: soloWorker });
 
-  const subWorkerRow = wb.getEl('sidebar-list').descendants().find(el => el.dataset.selectBusinessWorker === 'worker-2');
-  assert.ok(subWorkerRow);
-  subWorkerRow.click();
+  assert.equal(wb.getEl('sidebar-list').descendants().find(el => el.dataset.selectBusinessWorker), undefined);
+  const bizRow = wb.getEl('sidebar-list').descendants().find(el => el.dataset.selectBusiness === 'biz-rt60');
+  assert.ok(bizRow);
+  bizRow.click();
   await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const w2ScopeTab = wb.getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'worker-2');
+  assert.ok(w2ScopeTab);
+  w2ScopeTab.click();
   await new Promise<void>(resolve => setImmediate(resolve));
 
   assert.equal(wb.getEl('composer-target-pill').textContent, '直发 回归单测');
@@ -1952,10 +1961,14 @@ test('group-less worker disables mirror-chk without corrupting open decision car
     }],
   });
 
-  const subW1 = wb.getEl('sidebar-list').descendants().find(el => el.dataset.selectBusinessWorker === 'worker-1');
-  assert.ok(subW1);
-  subW1.click();
+  const bizRow1 = wb.getEl('sidebar-list').descendants().find(el => el.dataset.selectBusiness === 'biz-rt60');
+  assert.ok(bizRow1);
+  bizRow1.click();
   await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const w1Tab = wb.getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'worker-1');
+  assert.ok(w1Tab);
+  w1Tab.click();
   await new Promise<void>(resolve => setImmediate(resolve));
 
   assert.equal(wb.getEl('mirror-chk').disabled, true);
@@ -2002,10 +2015,14 @@ test('group-less worker disables mirror-chk without corrupting open decision car
 test('worker with independent Feishu task group enables mirror-chk and honors toggle on direct messages', async () => {
   const wb = await createWorkbenchHarness({ worker2ChatId: 'oc_worker_group' });
 
-  const subW2 = wb.getEl('sidebar-list').descendants().find(el => el.dataset.selectBusinessWorker === 'worker-2');
-  assert.ok(subW2);
-  subW2.click();
+  const bizRow2 = wb.getEl('sidebar-list').descendants().find(el => el.dataset.selectBusiness === 'biz-rt60');
+  assert.ok(bizRow2);
+  bizRow2.click();
   await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const w2Tab = wb.getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'worker-2');
+  assert.ok(w2Tab);
+  w2Tab.click();
   await new Promise<void>(resolve => setImmediate(resolve));
 
   assert.equal(wb.getEl('mirror-chk').disabled, false);
@@ -2121,8 +2138,7 @@ test('dashboard assets enforce CSP hygiene, three-theme node badge tokens, and a
   }
 
   assert.match(dashboardCss, /\.node-badge\s*\{[^}]*flex-shrink:\s*0;[^}]*white-space:\s*nowrap;[^}]*text-overflow:\s*ellipsis;/s);
-  assert.match(dashboardCss, /\.nav-sub-status\s*\{[^}]*flex-shrink:\s*0;[^}]*white-space:\s*nowrap;/s);
-  assert.match(dashboardCss, /\.nav-sub-title\s*\{[^}]*white-space:\s*nowrap;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/s);
+  assert.match(dashboardCss, /\.scope-tab-meta\s*\{[^}]*flex-shrink:\s*0;[^}]*white-space:\s*nowrap;/s);
   assert.match(dashboardCss, /\.composer-target-pill\s*\{[^}]*white-space:\s*nowrap;[^}]*flex-shrink:\s*0;/s);
   assert.match(dashboardCss, /\.composer-box\.mode-worker\.has-error:focus-within\s*\{[^}]*border-color:\s*var\(--sig-err\);/s);
 
@@ -2478,21 +2494,24 @@ test('workbench sidebar and business view do not keep terminated failed predeces
   assert.ok(bizRow);
   assert.equal(bizRow.descendants().find(el => el.classList.contains('nav-meta-right'))?.textContent, '待验收归档');
 
-  const sub1 = idleGroup.descendants().find(el => el.dataset.selectBusinessWorker === terminatedPredecessor.id);
-  const sub2 = idleGroup.descendants().find(el => el.dataset.selectBusinessWorker === deliveredSuccessor.id);
-  assert.ok(sub1 && sub2);
-  assert.equal(sub1.descendants().find(el => el.classList.contains('nav-sub-status'))?.textContent, '已终止');
-  assert.equal(sub1.descendants().find(el => el.classList.contains('nav-sub-status'))?.classList.contains('nav-flag-err'), false);
-  assert.equal(sub2.descendants().find(el => el.classList.contains('nav-sub-status'))?.textContent, '已交付');
+  assert.equal(idleGroup.descendants().find(el => el.dataset.selectBusinessWorker), undefined, 'sidebar hides worker subrows for multi-worker handoff tasks');
+  const bizNodeBadge = bizRow.descendants().find(el => el.classList.contains('node-badge'));
+  assert.equal(bizNodeBadge?.textContent, '本机');
 
   bizRow.click();
   await new Promise<void>(resolve => setImmediate(resolve));
   await new Promise<void>(resolve => setImmediate(resolve));
 
+  const tab1 = getEl('scope-tabs').descendants().find(el => el.dataset.scope === terminatedPredecessor.id);
+  const tab2 = getEl('scope-tabs').descendants().find(el => el.dataset.scope === deliveredSuccessor.id);
+  assert.ok(tab1 && tab2);
+  assert.equal(tab1.descendants().find(el => el.classList.contains('scope-tab-meta'))?.textContent, '已终止');
+  assert.equal(tab2.descendants().find(el => el.classList.contains('scope-tab-meta'))?.textContent, '已交付');
+
   const gatesAll = getEl('output').descendants().filter(el => el.classList.contains('kind-barrier'));
   assert.equal(gatesAll.length, 0, 'business aggregate view should not render failure recovery gate for terminated predecessor');
 
-  sub1.click();
+  tab1.click();
   await new Promise<void>(resolve => setImmediate(resolve));
   const gatesSub1 = getEl('output').descendants().filter(el => el.classList.contains('kind-barrier'));
   assert.equal(gatesSub1.length, 1, 'direct sub-worker view retains manual recovery gate when underlying status is failed');
