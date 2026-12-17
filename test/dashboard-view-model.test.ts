@@ -223,6 +223,58 @@ test('deriveBusinessRollup enforces active urgency precedence, zero-worker idle,
   assert.equal(terminated.note, 'Cancelled');
 });
 
+test('deriveActorOperational and deriveBusinessRollup treat formally terminated failed Workers as completed instead of blocking handoff rollups', () => {
+  const active: BusinessTask['lifecycle'] = { kind: 'active', summary: 'In progress', at: 100, authorTaskId: 'coord' };
+
+  const terminatedFailed = deriveActorOperational(actorInput({
+    status: 'failed',
+    executionStatus: 'unknown',
+    formalCompletion: 'terminated',
+    reason: 'thread 操作结果不确定，需核对原资源后恢复，未重复创建',
+    recovery: { attempts: 2, lastError: 'RPC failed' },
+  }));
+  assert.equal(terminatedFailed.status, 'completed');
+  assert.equal(terminatedFailed.subLabel, '已终止');
+  assert.equal(terminatedFailed.rank, 1);
+  assert.equal(terminatedFailed.guidance, null);
+
+  const terminatedPaused = deriveActorOperational(actorInput({
+    status: 'paused',
+    executionStatus: 'interrupted',
+    formalCompletion: 'terminated',
+    reason: 'Operator paused before replacing Worker',
+  }));
+  assert.equal(terminatedPaused.status, 'completed');
+  assert.equal(terminatedPaused.subLabel, '已终止');
+  assert.equal(terminatedPaused.guidance, null);
+
+  const terminatedWithBarrier = deriveActorOperational(actorInput({
+    status: 'failed',
+    formalCompletion: 'terminated',
+    uncertainBarrierCount: 1,
+  }));
+  assert.equal(terminatedWithBarrier.status, 'attention');
+  assert.equal(terminatedWithBarrier.subLabel, '投递屏障阻塞');
+
+  const runningSuccessor = deriveActorOperational(actorInput({ status: 'running', executionStatus: 'running' }));
+  const deliveredSuccessor = deriveActorOperational(actorInput({ status: 'idle', executionStatus: 'completed', formalCompletion: 'delivered' }));
+  const openFailed = deriveActorOperational(actorInput({ status: 'failed', executionStatus: 'unknown', formalCompletion: 'open' }));
+
+  const handoffRunning = deriveBusinessRollup(active, [terminatedFailed, runningSuccessor]);
+  assert.equal(handoffRunning.status, 'running');
+  assert.equal(handoffRunning.subLabel, '推进中');
+  assert.deepEqual(handoffRunning.counts, { attention: 0, failed: 0, running: 1, idle: 0, completed: 1 });
+
+  const handoffDelivered = deriveBusinessRollup(active, [terminatedFailed, deliveredSuccessor]);
+  assert.equal(handoffDelivered.status, 'idle');
+  assert.equal(handoffDelivered.subLabel, '待验收归档');
+  assert.deepEqual(handoffDelivered.counts, { attention: 0, failed: 0, running: 0, idle: 0, completed: 2 });
+
+  const unclosedFailureStillBlocks = deriveBusinessRollup(active, [openFailed, deliveredSuccessor]);
+  assert.equal(unclosedFailureStillBlocks.status, 'failed');
+  assert.deepEqual(unclosedFailureStillBlocks.counts, { attention: 0, failed: 1, running: 0, idle: 0, completed: 1 });
+});
+
 test('ProjectDashboardReader projects execution profile, interruptCards, nextReminder, operational view, and business rollup without reading execution history', async t => {
   const root = await mkdtemp(join(tmpdir(), 'dashboard-view-model-reader-'));
   const store = new ControlPlaneStore(root);

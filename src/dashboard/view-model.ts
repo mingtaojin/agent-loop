@@ -395,8 +395,9 @@ export function deriveActorOperational(input: ActorOperationalInput): ActorOpera
     };
   }
 
+  const isFormallyCompleted = input.formalCompletion === 'delivered' || input.formalCompletion === 'terminated';
   const trimmedReason = input.reason?.trim() ?? '';
-  if (input.status === 'paused' && trimmedReason.length > 0) {
+  if (!isFormallyCompleted && input.status === 'paused' && trimmedReason.length > 0) {
     return {
       status: 'attention',
       subLabel: '等待人工处理',
@@ -440,7 +441,7 @@ export function deriveActorOperational(input: ActorOperationalInput): ActorOpera
     };
   }
 
-  if (input.status === 'failed' || input.executionStatus === 'failed') {
+  if (!isFormallyCompleted && (input.status === 'failed' || input.executionStatus === 'failed')) {
     const subLabel = input.recovery.attempts > 0 ? `已重试 ${input.recovery.attempts} 次` : '执行异常';
     const prompt = input.recovery.lastError?.trim() || trimmedReason || '执行异常，已停止自动恢复';
     return {
