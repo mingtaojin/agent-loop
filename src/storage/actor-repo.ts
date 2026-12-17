@@ -731,6 +731,14 @@ export class ActorRepository {
     this.db.prepare("UPDATE actors SET business_task_id = ? WHERE id = ? AND role = 'worker'").run(businessTaskId, actorId);
   }
 
+  businessTaskIdForActor(actorId: string): string | null {
+    if (!this.db.isAvailable()) return null;
+    const row = this.db.prepare('SELECT business_task_id FROM actors WHERE id = ?').get(actorId) as
+      | { business_task_id?: unknown }
+      | undefined;
+    return typeof row?.business_task_id === 'string' ? row.business_task_id : null;
+  }
+
   linkPredecessor(actorId: string, predecessorActorId: string): void {
     this.db.prepare("UPDATE actors SET predecessor_actor_id = ? WHERE id = ? AND role = 'worker'").run(predecessorActorId, actorId);
   }

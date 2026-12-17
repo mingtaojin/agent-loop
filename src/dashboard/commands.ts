@@ -91,6 +91,26 @@ export interface WorkbenchSendMessageResult {
   mirrored: boolean;
 }
 
+export interface WorkbenchSendWorkerMessageInput {
+  taskId: string;
+  text: string;
+  idempotencyKey: string;
+  mirrorToFeishu: boolean;
+  interruptCurrentTurn: boolean;
+}
+
+export interface WorkbenchSendWorkerMessageResult {
+  accepted: true;
+  duplicate: boolean;
+  projectId: string;
+  taskId: string;
+  businessTaskId: string | null;
+  inputId: string;
+  status: string;
+  interrupted: boolean;
+  mirrored: boolean;
+}
+
 export interface WorkbenchRespondDecisionInput {
   projectId: string;
   decisionId: string;
@@ -118,5 +138,6 @@ export interface WorkbenchCommands {
   controlActor(input: WorkbenchControlInput): Promise<WorkbenchControlResult>;
   setBusinessTaskLifecycle(input: WorkbenchBusinessLifecycleInput): Promise<WorkbenchBusinessLifecycleResult>;
   sendCoordinatorMessage(input: WorkbenchSendMessageInput): Promise<WorkbenchSendMessageResult>;
+  sendWorkerMessage(input: WorkbenchSendWorkerMessageInput): Promise<WorkbenchSendWorkerMessageResult>;
   respondDecision(input: WorkbenchRespondDecisionInput): Promise<WorkbenchRespondDecisionResult>;
 }
