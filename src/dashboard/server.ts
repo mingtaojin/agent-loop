@@ -550,10 +550,10 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
             if (changes === null || !business) {
               end('event: reset\ndata: {}\n\n'); return;
             }
-            const memberIds = new Set<string>([business.coordinatorTaskId, ...business.workerTaskIds]);
+            const workerIds = new Set<string>(business.workerTaskIds);
             for (const change of changes) {
               cursor = change.cursor;
-              if (!memberIds.has(change.event.taskId)) continue;
+              if (!workerIds.has(change.event.taskId)) continue;
               const normalized = dashboardEvent(change.event);
               if (!normalized) continue;
               if (!response.write('id: ' + cursor + '\nevent: execution\ndata: ' + JSON.stringify(normalized) + '\n\n')) { blocked = true; break; }

@@ -456,7 +456,7 @@ test('bidirectional messages, typed delivery audit, uncertain barrier attention,
   assert.ok(timeline.some(e => e.kind === 'gate' && e.eventKind === 'uncertain_barrier' && e.actorId === workerBarrierOnly.id));
 });
 
-test('/api/events?businessTaskId multiplexes coordinator, existing workers, and newly assigned workers and respects Last-Event-ID', async t => {
+test('/api/events?businessTaskId multiplexes existing and newly assigned workers without leaking coordinator or outsider execution events, and respects Last-Event-ID', async t => {
   const root = await mkdtemp(join(tmpdir(), 'workbench-biz-sse-'));
   const store = new ControlPlaneStore(root);
   const execution = new LiveExecution(undefined, 8192, store);
@@ -505,7 +505,7 @@ test('/api/events?businessTaskId multiplexes coordinator, existing workers, and 
   assert.equal(res.status, 200);
   const reader = res.body!.getReader();
 
-  execution.publish(coord.id, { threadId: 't-c', turnId: 'u-c', itemId: 'c1', kind: 'agent_message', label: 'Agent', text: 'coord-update', createdAt: 10 });
+  execution.publish(coord.id, { threadId: 't-c', turnId: 'u-c', itemId: 'c1', kind: 'agent_message', label: 'Agent', text: 'coord-global-unrelated-pr', createdAt: 10 });
   execution.publish(w1.id, { threadId: 't-1', turnId: 'u-1', itemId: 'm1', kind: 'agent_start', label: 'Agent', text: 'w1-chunk', createdAt: 11 });
   execution.publish(outsider.id, { threadId: 't-o', turnId: 'u-o', itemId: 'o1', kind: 'agent_message', label: 'Agent', text: 'outsider-secret', createdAt: 12 });
 
@@ -513,6 +513,7 @@ test('/api/events?businessTaskId multiplexes coordinator, existing workers, and 
   execution.publish(w2.id, { threadId: 't-2', turnId: 'u-2', itemId: 'm2', kind: 'tool_start', label: '命令 · running', text: '$ npm test\nsecond line', createdAt: 13 });
 
   const firstRaw = await readSseUntil(reader, raw => raw.includes('$ npm test'));
+  assert.equal(firstRaw.includes('coord-global-unrelated-pr'), false, 'Global coordinator execution events must not leak into businessTaskId SSE');
   assert.equal(firstRaw.includes('outsider-secret'), false, 'Events from unrelated workers must not leak into businessTaskId SSE');
 
   const frames = parseSseFrames(firstRaw).filter(f => f.event === 'execution' && f.data);
@@ -520,13 +521,13 @@ test('/api/events?businessTaskId multiplexes coordinator, existing workers, and 
   assert.deepEqual(
     parsed.map(p => [p.event.taskId, p.event.type, p.event.kind, p.event.text]),
     [
-      [coord.id, 'NARRATIVE', 'agent_message', 'coord-update'],
       [w1.id, 'NARRATIVE', 'agent_delta', 'w1-chunk'],
       [w2.id, 'TOOL_CALL', 'tool_start', '$ npm test'],
     ],
   );
 
   const resumeId = parsed.at(-1)!.id;
+  execution.publish(coord.id, { threadId: 't-c', turnId: 'u-c2', itemId: 'c2', kind: 'turn_start', label: '本轮开始', text: 'inProgress', createdAt: 19 });
   execution.publish(w2.id, { threadId: 't-2', turnId: 'u-2', itemId: 'm2-final', kind: 'agent_message', label: '最终回答', text: 'w2-done', createdAt: 20 });
 
   const resumedRes = await fetch(`${dashboard.url}/api/events?businessTaskId=${encodeURIComponent(biz.id)}`, {
@@ -536,6 +537,7 @@ test('/api/events?businessTaskId multiplexes coordinator, existing workers, and 
   assert.equal(resumedRes.status, 200);
   const resumedReader = resumedRes.body!.getReader();
   const resumedRaw = await readSseUntil(resumedReader, raw => raw.includes('w2-done'));
+  assert.equal(resumedRaw.includes('inProgress'), false, 'Resumed businessTaskId SSE must keep excluding coordinator execution events');
   const resumedFrames = parseSseFrames(resumedRaw)
     .filter(f => f.event === 'execution' && f.data)
     .map(f => JSON.parse(f.data!) as { taskId: string; type: string; text: string });

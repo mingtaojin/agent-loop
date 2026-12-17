@@ -2516,3 +2516,266 @@ test('workbench sidebar and business view do not keep terminated failed predeces
   const gatesSub1 = getEl('output').descendants().filter(el => el.classList.contains('kind-barrier'));
   assert.equal(gatesSub1.length, 1, 'direct sub-worker view retains manual recovery gate when underlying status is failed');
 });
+
+test('business task view ignores coordinator and foreign-worker SSE execution events and aligns all-scope execution identity', async () => {
+  const elements = new Map<string, DomEl>();
+  const getEl = (id: string): DomEl => {
+    let el = elements.get(id);
+    if (!el) {
+      el = new DomEl(id === 'mirror-chk' ? 'input' : 'div');
+      el.id = id;
+      if (id === 'mirror-chk') el.checked = true;
+      elements.set(id, el);
+    }
+    return el;
+  };
+  const docRoot = new DomEl('html');
+  const streams: FakeEventSource[] = [];
+
+  const coord = {
+    id: 'coord-1',
+    projectId: 'proj-1',
+    role: 'coordinator',
+    title: '项目协调者',
+    status: 'running',
+    executionStatus: 'running',
+    lifecycle: { kind: 'open' },
+    formalCompletion: 'open',
+    threadId: 'thr-c',
+    threadBackend: 'agy',
+    threadNode: 'local',
+    execution: null,
+    chatId: 'oc_c',
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    updatedAt: 1300,
+    operational: { status: 'running', subLabel: '推进中', rank: 4, note: '' },
+  };
+  const soleWorker = {
+    id: 'worker-1133',
+    projectId: 'proj-1',
+    role: 'worker',
+    title: 'CAN 限值判定修复',
+    status: 'running',
+    executionStatus: 'running',
+    lifecycle: { kind: 'open' },
+    formalCompletion: 'open',
+    threadId: 'thr-1133',
+    threadBackend: 'agy',
+    threadNode: 'neo',
+    execution: { backend: 'agy', node: 'neo', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    chatId: null,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    updatedAt: 1290,
+    operational: { status: 'running', subLabel: '推进中', rank: 4, note: '' },
+  };
+  const otherWorker = {
+    id: 'worker-1243',
+    projectId: 'proj-1',
+    role: 'worker',
+    title: '另一任务的 Worker',
+    status: 'running',
+    executionStatus: 'running',
+    lifecycle: { kind: 'open' },
+    formalCompletion: 'open',
+    threadId: 'thr-1243',
+    threadBackend: 'codex',
+    threadNode: 'local',
+    execution: { backend: 'codex', node: 'local', model: 'gpt-5', reasoningEffort: 'medium' },
+    chatId: null,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    updatedAt: 1280,
+    operational: { status: 'running', subLabel: '推进中', rank: 4, note: '' },
+  };
+  const multiWorker2 = {
+    id: 'worker-1243-b',
+    projectId: 'proj-1',
+    role: 'worker',
+    title: '第二执行者',
+    status: 'idle',
+    executionStatus: 'completed',
+    lifecycle: { kind: 'open' },
+    formalCompletion: 'open',
+    threadId: 'thr-1243-b',
+    threadBackend: 'agy',
+    threadNode: 'neo',
+    execution: { backend: 'agy', node: 'neo', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    chatId: null,
+    pendingRequests: [],
+    uncertainBarrierCount: 0,
+    updatedAt: 1270,
+    operational: { status: 'idle', subLabel: '待命', rank: 2, note: '' },
+  };
+  const bizSingle = {
+    id: 'biz-1133',
+    projectId: 'proj-1',
+    projectName: 'OpenTest',
+    title: '[Bug][实时监视] CAN Value 限值判定',
+    version: 3,
+    lifecycle: { kind: 'active' },
+    source: { kind: 'issue', provider: 'github', number: 1133, title: '[Bug][实时监视] CAN Value 限值判定', url: 'https://example.com/1133' },
+    owner: { taskId: coord.id, title: coord.title },
+    workers: [soleWorker],
+    openDecisions: [],
+    rollup: { status: 'running', subLabel: '1 运行中', rank: 4, counts: { running: 1, attention: 0, failed: 0, idle: 0, completed: 0, total: 1 } },
+    updatedAt: 1295,
+  };
+  const bizMulti = {
+    id: 'biz-1243',
+    projectId: 'proj-1',
+    projectName: 'OpenTest',
+    title: '[Bug] 多 Worker 协作任务',
+    version: 5,
+    lifecycle: { kind: 'active' },
+    source: { kind: 'issue', provider: 'github', number: 1243, title: '[Bug] 多 Worker 协作任务', url: 'https://example.com/1243' },
+    owner: { taskId: coord.id, title: coord.title },
+    workers: [otherWorker, multiWorker2],
+    openDecisions: [],
+    rollup: { status: 'running', subLabel: '1 运行中', rank: 4, counts: { running: 1, attention: 0, failed: 0, idle: 1, completed: 0, total: 2 } },
+    updatedAt: 1285,
+  };
+
+  const context = createContext({
+    console, URL, Map, Set, Date, Math, Number, String, Boolean, Array, Object, JSON, RegExp, Promise, Error,
+    setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {},
+    document: {
+      documentElement: docRoot,
+      getElementById: getEl,
+      createElement: (tag: string) => new DomEl(tag),
+      createDocumentFragment: () => new DomEl('fragment'),
+      querySelectorAll: () => new MockNodeList<DomEl>(),
+      addEventListener() {},
+      activeElement: null,
+    },
+    window: { addEventListener() {}, removeEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {}, innerWidth: 1440 },
+    EventSource: class extends FakeEventSource { constructor(url: string) { super(url, streams); } },
+    fetch: async (url: string) => {
+      if (url === '/api/snapshot') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            interactive: true, now: 2000, dataDir: '/data', runtime: null,
+            projects: [{ id: 'proj-1', name: 'OpenTest', directory: '/opentest', coordinatorTaskId: coord.id, members: [], tasks: [coord, soleWorker, otherWorker, multiWorker2] }],
+            tasks: [coord, soleWorker, otherWorker, multiWorker2],
+            businessTasks: [bizSingle, bizMulti],
+            unassociatedWorkers: [], decisions: [], diagnostics: [],
+          }),
+        };
+      }
+      if (url === '/api/business-tasks/biz-1133') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            businessTask: bizSingle,
+            coordinator: coord,
+            workers: [soleWorker],
+            decisions: [],
+            cursor: 'ep:1',
+            deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+            timeline: [
+              { id: 'msg:coord-to-1133', kind: 'agent_message', actorId: coord.id, actorTitle: coord.title, actorRole: 'coordinator', type: 'INPUT', eventKind: 'agent_message', label: '协作消息', text: '请联合返修 #1133', turnId: null, createdAt: 1100, seq: 1, meta: { fromActorId: coord.id, fromActorTitle: coord.title, toActorId: soleWorker.id, toActorTitle: soleWorker.title, status: 'completed', disposition: 'delivered' } },
+              { id: 'exec:1133:1', kind: 'execution', actorId: soleWorker.id, actorTitle: soleWorker.title, actorRole: 'worker', type: 'NARRATIVE', eventKind: 'agent_message', label: 'Agent', text: 'crydaq-service 关联回归测试通过', turnId: 'turn-1133', createdAt: 1150, seq: 2 },
+            ],
+          }),
+        };
+      }
+      if (url === '/api/business-tasks/biz-1243') {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            businessTask: bizMulti,
+            coordinator: coord,
+            workers: [otherWorker, multiWorker2],
+            decisions: [],
+            cursor: 'ep:2',
+            deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+            timeline: [],
+          }),
+        };
+      }
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          task: coord, threadId: 'thr-c', cursor: 'ep:1', history: { kind: 'available' },
+          timeline: [], inputs: [], outputs: [], messages: [], decisions: [], diagnostics: [],
+          deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+        }),
+      };
+    },
+  });
+
+  runInContext(dashboardScript, context);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  await runInContext('selectBusinessTask("biz-1133")', context);
+  const bizStream = streams.at(-1)!;
+  assert.match(bizStream.url, /\/api\/events\?businessTaskId=biz-1133/);
+  bizStream.open();
+
+  assert.equal(getEl('scope-identity').textContent, 'agy@neo · gemini-4-neon (high)', 'single-worker all scope shows the worker execution identity');
+  assert.match(getEl('scope-identity').title, /neo \(远端主机\) · 实际会话/);
+
+  // Simulate leaked coordinator global execution event and foreign worker event on the business SSE stream.
+  await runInContext('followingBottom = false; unreadCount = 0; updateFollowUI();', context);
+  bizStream.emit('execution', {
+    taskId: coord.id,
+    threadId: 'thr-c',
+    key: 'coord-leak-1',
+    turnId: 'turn-c-1243',
+    kind: 'agent_message',
+    label: 'Agent',
+    text: '已落实工作台拍板 wait-colleague-fix-1243',
+    createdAt: 1200,
+    seq: 10,
+  });
+  bizStream.emit('execution', {
+    taskId: otherWorker.id,
+    threadId: 'thr-1243',
+    key: 'foreign-leak-1',
+    turnId: 'turn-1243',
+    kind: 'agent_message',
+    label: 'Agent',
+    text: '外任务 Worker 私有输出',
+    createdAt: 1205,
+    seq: 11,
+  });
+  assert.equal(getEl('jump-count').hidden, true, 'ignored coordinator and foreign-worker events must not increment unread count');
+  bizStream.emit('execution', {
+    taskId: soleWorker.id,
+    threadId: 'thr-1133',
+    key: 'worker-1133-live',
+    turnId: 'turn-1133',
+    kind: 'agent_message',
+    label: 'Agent',
+    text: 'fix-main-1133-1255 回归门禁通过',
+    createdAt: 1210,
+    seq: 12,
+  });
+  assert.equal(getEl('jump-count').textContent, '+1');
+
+  const allText = getEl('output').innerText;
+  assert.match(allText, /请联合返修 #1133/);
+  assert.match(allText, /crydaq-service 关联回归测试通过/);
+  assert.match(allText, /fix-main-1133-1255 回归门禁通过/);
+  assert.doesNotMatch(allText, /wait-colleague-fix-1243/, 'coordinator global execution output must not appear in business all scope');
+  assert.doesNotMatch(allText, /外任务 Worker 私有输出/, 'foreign worker execution output must not appear in business all scope');
+  assert.equal(getEl('event-count').textContent, '3 条事件');
+
+  // Coordinator tab retains directed collaboration messages without leaked execution output, and shows coordinator identity.
+  const coordTab = getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'coordinator')!;
+  coordTab.click();
+  assert.equal(getEl('scope-identity').textContent, 'agy');
+  assert.match(getEl('output').innerText, /请联合返修 #1133/);
+  assert.doesNotMatch(getEl('output').innerText, /wait-colleague-fix-1243/);
+  assert.equal(getEl('event-count').textContent, '1 条事件');
+
+  // Multi-worker business task shows version/worker summary in all scope instead of coordinator identity.
+  await runInContext('selectBusinessTask("biz-1243")', context);
+  assert.equal(getEl('scope-identity').textContent, 'v5 · 2 workers');
+  const w1Tab = getEl('scope-tabs').descendants().find(el => el.dataset.scope === otherWorker.id)!;
+  w1Tab.click();
+  assert.equal(getEl('scope-identity').textContent, 'codex · gpt-5 (medium)');
+});
