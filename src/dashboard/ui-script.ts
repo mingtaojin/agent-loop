@@ -1028,8 +1028,7 @@ function buildSidebarNavRow(options) {
     'button',
     'nav-row'
       + (options.coord ? ' coord-entry' : '')
-      + (options.selected ? ' selected' : '')
-      + (options.selectedParent ? ' selected-parent' : ''),
+      + (options.selected ? ' selected' : ''),
   );
   btn.type = 'button';
   if (options.dataKey && options.dataVal) btn.dataset[options.dataKey] = options.dataVal;
@@ -1055,78 +1054,58 @@ function buildSidebarNavRow(options) {
   return btn;
 }
 
-function buildSidebarSubWorkerRow(options) {
-  const btn = node('button', 'nav-subrow' + (options.selected ? ' selected' : ''));
-  btn.type = 'button';
-  btn.dataset.selectBusinessWorker = options.workerId;
-  btn.dataset.workerBusinessId = options.businessId;
-  btn.dataset.projectId = options.projectId || '';
+function resolveBusinessPrimaryWorker(biz, byId) {
+  const bizWorkers = biz?.workers || [];
+  if (bizWorkers.length === 0) return null;
+  const fullWorkers = bizWorkers.map((w, idx) => ({ full: resolveFullWorkerCard(w, byId), idx }));
+  if (fullWorkers.length === 1) return fullWorkers[0].full;
 
-  const dot = node('span', 'dot ' + options.dot + (options.dot === 'running' ? ' pulse' : ''));
-  const titleEl = node('span', 'nav-sub-title', options.title);
-  titleEl.title = options.fullTitle || options.title;
-  btn.append(dot, titleEl);
-  if (options.nodeInfo) btn.append(buildNodeBadge(options.nodeInfo, 'node-badge-sub'));
+  const statusPriority = status => {
+    if (status === 'running') return 5;
+    if (status === 'attention') return 4;
+    if (status === 'failed') return 3;
+    if (status === 'idle') return 2;
+    return 1;
+  };
 
-  const statusCls = options.statusClass ? ('nav-sub-status ' + options.statusClass) : 'nav-sub-status';
-  const statusEl = node('span', statusCls, options.statusText || '');
-  statusEl.title = options.statusTitle || options.statusText || '';
-  btn.append(statusEl);
-
-  btn.addEventListener('click', options.onClick);
-  return btn;
+  let best = fullWorkers[0];
+  let bestScore = null;
+  for (const entry of fullWorkers) {
+    const op = fallbackActorOperational(entry.full);
+    const comp = actorFormalCompletion(entry.full);
+    const openWeight = comp === 'open' ? 2 : comp === 'delivered' ? 1 : 0;
+    const score = [
+      statusPriority(op.status),
+      openWeight,
+      entry.full.updatedAt || 0,
+      entry.idx,
+    ];
+    if (!bestScore) {
+      best = entry;
+      bestScore = score;
+      continue;
+    }
+    for (let i = 0; i < score.length; i++) {
+      if (score[i] !== bestScore[i]) {
+        if (score[i] > bestScore[i]) {
+          best = entry;
+          bestScore = score;
+        }
+        break;
+      }
+    }
+  }
+  return best.full;
 }
 
-function resolveSingleBusinessWorkerNodeInfo(biz, byId) {
-  const bizWorkers = biz?.workers || [];
-  if (bizWorkers.length !== 1) return null;
-  const full = resolveFullWorkerCard(bizWorkers[0], byId);
-  return resolveWorkerNodeInfo(full);
+function resolveBusinessPrimaryWorkerNodeInfo(biz, byId) {
+  const primary = resolveBusinessPrimaryWorker(biz, byId);
+  return primary ? resolveWorkerNodeInfo(primary) : null;
 }
 
 function businessSidebarMetaLeft(biz) {
   const count = (biz?.workers || []).length;
   return count > 1 ? (businessShortCode(biz) + ' · ' + count + 'w') : businessShortCode(biz);
-}
-
-function appendBusinessSubWorkers(parent, biz, byId) {
-  const bizWorkers = biz.workers || [];
-  if (bizWorkers.length <= 1) return;
-  const sublist = node('div', 'nav-sublist');
-  sublist.dataset.businessWorkersFor = biz.id;
-  for (const w of bizWorkers) {
-    const full = resolveFullWorkerCard(w, byId);
-    const op = fallbackActorOperational(full);
-    const nodeInfo = resolveWorkerNodeInfo(full);
-    const selected = activeView?.kind === 'business'
-      && activeView.businessTaskId === biz.id
-      && selectedScope === full.id;
-    const statusText = (op.status === 'completed' && op.subLabel)
-      ? op.subLabel
-      : (OP_STATUS[op.status]?.shortLabel || op.subLabel || '');
-    const statusClass = op.status === 'failed'
-      ? 'nav-flag-err'
-      : op.status === 'attention'
-        ? 'nav-flag-warn'
-        : op.status === 'running'
-          ? 'nav-flag-ok'
-          : '';
-    sublist.append(buildSidebarSubWorkerRow({
-      selected,
-      workerId: full.id,
-      businessId: biz.id,
-      projectId: biz.projectId || '',
-      dot: op.status,
-      title: actorDisplayName(full.id, full.title, bizWorkers),
-      fullTitle: full.title || full.id,
-      nodeInfo,
-      statusText,
-      statusTitle: op.subLabel || statusText,
-      statusClass,
-      onClick: () => { void selectBusinessTask(biz.id, full.id); },
-    }));
-  }
-  parent.append(sublist);
 }
 
 function standaloneWorkerMetaLeft(worker) {
@@ -1138,12 +1117,7 @@ function standaloneWorkerMetaLeft(worker) {
 function activeSidebarKey() {
   if (!activeView) return '';
   if (activeView.kind === 'coordinator') return 'coord:' + activeView.projectId;
-  if (activeView.kind === 'business') {
-    if (selectedScope && selectedScope !== 'all' && selectedScope !== 'coordinator') {
-      return 'biz-worker:' + activeView.businessTaskId + ':' + selectedScope;
-    }
-    return 'biz:' + activeView.businessTaskId;
-  }
+  if (activeView.kind === 'business') return 'biz:' + activeView.businessTaskId;
   return 'actor:' + activeView.taskId;
 }
 
@@ -1152,28 +1126,13 @@ function syncSidebarSelectionInPlace(container) {
   if (sidebarSelectedKey === nextSel) return;
   sidebarSelectedKey = nextSel;
   if (!container || typeof container.querySelectorAll !== 'function') return;
-  const selectedParentBizId = nextSel.startsWith('biz-worker:') && activeView?.kind === 'business'
-    ? activeView.businessTaskId
-    : '';
-  const subRows = container.querySelectorAll('.nav-subrow');
-  let matchedSubRow = false;
-  for (const sub of subRows) {
-    const subKey = sub.dataset?.workerBusinessId && sub.dataset?.selectBusinessWorker
-      ? ('biz-worker:' + sub.dataset.workerBusinessId + ':' + sub.dataset.selectBusinessWorker)
-      : '';
-    const isHit = subKey === nextSel;
-    if (isHit) matchedSubRow = true;
-    setClass(sub, 'selected', isHit);
-  }
   const rows = container.querySelectorAll('.nav-row');
   for (const row of rows) {
     let rowKey = '';
     if (row.dataset?.selectCoordinator) rowKey = 'coord:' + row.dataset.selectCoordinator;
     else if (row.dataset?.selectBusiness) rowKey = 'biz:' + row.dataset.selectBusiness;
     else if (row.dataset?.selectActor) rowKey = 'actor:' + row.dataset.selectActor;
-    const isSingleWorkerBizSelected = Boolean(!matchedSubRow && selectedParentBizId && row.dataset?.selectBusiness === selectedParentBizId);
-    setClass(row, 'selected', rowKey === nextSel || isSingleWorkerBizSelected);
-    setClass(row, 'selected-parent', Boolean(matchedSubRow && selectedParentBizId && row.dataset?.selectBusiness === selectedParentBizId));
+    setClass(row, 'selected', rowKey === nextSel);
   }
 }
 
@@ -1292,10 +1251,7 @@ function renderSidebar(force) {
     section.append(head);
     for (const { biz, rollup } of items) {
       const bizWorkers = biz.workers || [];
-      const hasMultipleWorkers = bizWorkers.length > 1;
-      const isBizActive = activeView?.kind === 'business' && activeView.businessTaskId === biz.id;
-      const isSubSelected = hasMultipleWorkers && isBizActive && Boolean(selectedScope && selectedScope !== 'all' && selectedScope !== 'coordinator');
-      const selected = isBizActive && !isSubSelected;
+      const selected = activeView?.kind === 'business' && activeView.businessTaskId === biz.id;
       const urgent = businessUrgentCount(biz, byId);
       const bizDecisionCount = (biz.openDecisions || []).filter(d => !d.status || d.status === 'open').length;
       const runningWorkers = bizWorkers.filter(w => fallbackActorOperational(byId.get(w.id) || w).status === 'running').length;
@@ -1310,7 +1266,7 @@ function renderSidebar(force) {
           : urgent + ' 待处理';
         rightClass = 'nav-flag-warn';
       } else if (rollup.status === 'running') {
-        rightText = hasMultipleWorkers ? ((runningWorkers || 1) + ' 运行中') : '推进中';
+        rightText = runningWorkers > 1 ? (runningWorkers + ' 运行中') : '推进中';
         rightClass = 'nav-flag-ok';
       } else if (rollup.subLabel === '待验收归档') {
         rightText = '待验收归档';
@@ -1318,18 +1274,16 @@ function renderSidebar(force) {
       }
       section.append(buildSidebarNavRow({
         selected,
-        selectedParent: isSubSelected,
         businessId: biz.id,
         projectId: biz.projectId,
         dot: rollup.status,
         title: biz.title,
-        nodeInfo: resolveSingleBusinessWorkerNodeInfo(biz, byId),
+        nodeInfo: resolveBusinessPrimaryWorkerNodeInfo(biz, byId),
         metaLeft: businessSidebarMetaLeft(biz),
         metaRight: rightText,
         metaRightClass: rightClass,
         onClick: () => { void selectBusinessTask(biz.id); },
       }));
-      appendBusinessSubWorkers(section, biz, byId);
     }
     frag.append(section);
   };
@@ -1403,23 +1357,18 @@ function renderSidebar(force) {
       for (const entry of visibleArchived) {
         if (entry.kind === 'business') {
           const { biz, rollup } = entry;
-          const hasMultipleWorkers = (biz.workers || []).length > 1;
-          const isBizActive = activeView?.kind === 'business' && activeView.businessTaskId === biz.id;
-          const isSubSelected = hasMultipleWorkers && isBizActive && Boolean(selectedScope && selectedScope !== 'all' && selectedScope !== 'coordinator');
-          const selected = isBizActive && !isSubSelected;
+          const selected = activeView?.kind === 'business' && activeView.businessTaskId === biz.id;
           archGroup.append(buildSidebarNavRow({
             selected,
-            selectedParent: isSubSelected,
             businessId: biz.id,
             projectId: biz.projectId,
             dot: 'completed',
             title: biz.title,
-            nodeInfo: resolveSingleBusinessWorkerNodeInfo(biz, byId),
+            nodeInfo: resolveBusinessPrimaryWorkerNodeInfo(biz, byId),
             metaLeft: businessSidebarMetaLeft(biz),
             metaRight: rollup.subLabel || '已归档',
             onClick: () => { void selectBusinessTask(biz.id); },
           }));
-          appendBusinessSubWorkers(archGroup, biz, byId);
         } else {
           const { worker, op } = entry;
           const selected = activeView?.kind === 'task' && activeView.taskId === worker.id;
@@ -1652,21 +1601,25 @@ function renderScopeBar(force) {
       biz?.id,
       selectedScope,
       workers.map(w => {
+        const op = fallbackActorOperational(w);
         const ni = resolveWorkerNodeInfo(w);
-        return [w.id, w.title, fallbackActorOperational(w).status, ni?.node || '', ni?.source || ''];
+        return [w.id, w.title, op.status, op.subLabel || '', ni?.node || '', ni?.source || ''];
       }),
     ]);
     if (force || nextKey !== scopeRenderKey) {
       scopeRenderKey = nextKey;
       if (tabsEl) {
         const frag = document.createDocumentFragment();
-        const addTab = (scopeKey, label, dotStatus, titleText) => {
+        const showWorkerMeta = workers.length > 1;
+        const addTab = (scopeKey, label, dotStatus, titleText, extra) => {
           const btn = node('button', 'scope-tab' + (selectedScope === scopeKey ? ' active' : ''));
           btn.type = 'button';
           btn.dataset.scope = scopeKey;
           if (titleText) btn.title = titleText;
           if (dotStatus) btn.append(node('span', 'dot ' + dotStatus + (dotStatus === 'running' ? ' pulse' : '')));
-          btn.append(node('span', '', label));
+          btn.append(node('span', 'scope-tab-label', label));
+          if (extra?.nodeInfo) btn.append(buildNodeBadge(extra.nodeInfo, 'node-badge-sub'));
+          if (extra?.metaText) btn.append(node('span', 'scope-tab-meta', extra.metaText));
           btn.addEventListener('click', () => {
             setBusinessScope(scopeKey);
           });
@@ -1675,8 +1628,16 @@ function renderScopeBar(force) {
         addTab('all', '全部动态', null, '');
         addTab('coordinator', '协调者', coord ? fallbackActorOperational(coord).status : null, '');
         for (const w of workers) {
+          const op = fallbackActorOperational(w);
           const ni = resolveWorkerNodeInfo(w);
-          addTab(w.id, actorDisplayName(w.id, w.title, workers), fallbackActorOperational(w).status, ni ? ni.tooltip : '');
+          const metaText = showWorkerMeta && op.status === 'completed' && op.subLabel ? op.subLabel : '';
+          addTab(
+            w.id,
+            actorDisplayName(w.id, w.title, workers),
+            op.status,
+            ni ? ni.tooltip : (op.subLabel || ''),
+            showWorkerMeta ? { nodeInfo: ni, metaText } : null,
+          );
         }
         tabsEl.replaceChildren(frag);
       }
