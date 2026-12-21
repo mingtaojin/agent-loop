@@ -554,4 +554,34 @@ export class ExecutionBackendMismatchError extends Error {
 export class UncertainOperationError extends Error {}
 export class TurnChangedError extends Error {}
 export class RejectedInputError extends Error {}
+
+export class CleanCreationError extends Error {
+  readonly cleanCreation = true as const;
+  readonly retryable: boolean;
+
+  constructor(message: string, options?: { retryable?: boolean; cause?: unknown }) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'CleanCreationError';
+    this.retryable = options?.retryable ?? false;
+  }
+}
+
+export class RetryableCreationError extends CleanCreationError {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, { retryable: true, ...(options?.cause !== undefined ? { cause: options.cause } : {}) });
+    this.name = 'RetryableCreationError';
+  }
+}
+
+export function isCleanCreationError(error: unknown): boolean {
+  if (error instanceof UncertainOperationError) return false;
+  if (error instanceof CleanCreationError) return true;
+  return error instanceof Error && (error as { cleanCreation?: unknown }).cleanCreation === true;
+}
+
+export function isRetryableCreationError(error: unknown): boolean {
+  if (error instanceof UncertainOperationError) return false;
+  return error instanceof CleanCreationError && error.retryable;
+}
+
 export function errorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }

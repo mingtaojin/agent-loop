@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { access, mkdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { basename, extname, join, resolve } from 'node:path';
 import type { Config } from '../config.js';
-import { errorMessage, RejectedInputError, TurnChangedError, type AgentInput, type ExecutionSnapshot, type ProjectDecision, type Task } from '../domain.js';
+import { errorMessage, isCleanCreationError, RejectedInputError, TurnChangedError, type AgentInput, type ExecutionSnapshot, type ProjectDecision, type Task } from '../domain.js';
 import { remoteAttachmentPath } from '../execution.js';
 import type { FeishuPort, RemoteFilesPort, RunningActivity } from '../ports.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
@@ -75,7 +75,11 @@ export class MailboxDriver {
       this.store.actors.finishOperation(id, result);
       return result;
     } catch (error) {
-      this.store.actors.uncertainOperation(id, errorMessage(error));
+      if (isCleanCreationError(error)) {
+        this.store.actors.abortCleanOperation(id);
+      } else {
+        this.store.actors.uncertainOperation(id, errorMessage(error));
+      }
       throw error;
     }
   }
