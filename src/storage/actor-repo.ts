@@ -1374,6 +1374,10 @@ export class ActorRepository {
       .run(error, Date.now(), id);
   }
 
+  abortCleanOperation(id: string): void {
+    this.db.prepare("DELETE FROM durable_operations WHERE id = ? AND status = 'attempting'").run(id);
+  }
+
   private upsertExecutionEvent(input: {
     actorId: string; threadId: string; route: ExecutionRoute; turnId: string | null; itemId: string | null;
     key: string; kind: ExecutionEvent['kind']; label: string; text: string; isFinalAnswer?: boolean; createdAt: number | null;

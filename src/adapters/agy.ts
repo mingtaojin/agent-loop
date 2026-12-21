@@ -6,8 +6,10 @@ import { extname, join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { z } from 'zod';
 import {
+  CleanCreationError,
   errorMessage,
   RejectedInputError,
+  RetryableCreationError,
   UncertainOperationError,
   type AgentInput,
   type AgentOutput,
@@ -49,6 +51,7 @@ export interface AgyOptions {
   titleModel?: string;
   env?: NodeJS.ProcessEnv;
   promptAckDelayMs?: number;
+  transientRetryDelaysMs?: readonly number[];
 }
 
 export interface AgyTransportHandlers {
@@ -80,11 +83,13 @@ export interface AgyAppServerDeps {
   transportFactory?: AgyTransportFactory;
   titleRunner?: AgyTitleRunner;
   mcpBridge?: AgyMcpBridge;
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
 }
 
 const defaultTitleModel = 'gemini-4-carbon-low';
 const defaultTitleTimeoutMs = 60_000;
 const defaultPromptAckDelayMs = 50;
+const defaultTransientRetryDelaysMs: readonly number[] = [2_000, 5_000, 10_000];
 const maxCapturedStderrLines = 50;
 
 const rpcIdSchema = z.union([z.string(), z.number().int()]);
@@ -214,8 +219,86 @@ class RpcError extends Error {
   }
 }
 
+class AgyModelCatalogUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'AgyModelCatalogUnavailableError';
+  }
+}
+
 function isSessionNotFoundError(error: unknown): boolean {
   return error instanceof RpcError && error.code === -32002;
+}
+
+const permanentAuthErrorPattern = new RegExp(
+  [
+    '(?:http(?:/\\d(?:\\.\\d)?)?(?:\\s+status)?|status(?:\\s+code)?|http\\s+code|status_code)\\s*[:=]?\\s*(?<![-\\d])(?:401|403)\\b',
+    '"code"\\s*:\\s*(?:401|403)\\b',
+    '\\b(?:unauthorized|forbidden|permission_denied|unauthenticated|invalid\\s+credentials|invalid\\s+api\\s+key)\\b',
+  ].join('|'),
+  'i',
+);
+
+const transientCaseSensitiveStatusPattern = /"status"\s*:\s*"(?:RESOURCE_EXHAUSTED|UNAVAILABLE|DEADLINE_EXCEEDED|INTERNAL)"|\b(?:RESOURCE_EXHAUSTED|UNAVAILABLE|RATE_LIMIT_EXCEEDED)\b|\bcode\s*=\s*(?:ResourceExhausted|Unavailable|DeadlineExceeded|Internal)\b/;
+
+const transientAgyErrorPattern = new RegExp(
+  [
+    'loadCodeAssist',
+    'fetchAvailableModels',
+    '\\bEOF\\b',
+    '\\b(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|ENOTFOUND)\\b',
+    'socket hang up',
+    'fetch failed',
+    'connection reset',
+    'connection refused',
+    'network error',
+    'temporarily unavailable',
+    'service unavailable',
+    'bad gateway',
+    'gateway timeout',
+    'overloaded',
+    'rate[\\s_-]?limit(?:ed|_exceeded)?',
+    'too many requests',
+    'resource[\\s_-]?(?:has\\s+been\\s+)?exhausted',
+    '"code"\\s*:\\s*(?:429|50[0234])\\b',
+    '(?:http(?:/\\d(?:\\.\\d)?)?(?:\\s+status)?|status(?:\\s+code)?|http\\s+code|status_code)\\s*[:=]?\\s*(?<![-\\d])(?:429|50[0234]|5xx)\\b',
+    '(?<!exit\\s)\\bcode\\s*[:=]\\s*(?<![-\\d])(?:429|50[0234])\\b',
+    '\\b(?:error\\s+(?:429|50[0234])|429\\s+too\\s+many|500\\s+internal|502\\s+bad\\s+gateway|503\\s+service|504\\s+gateway|5xx)\\b',
+  ].join('|'),
+  'i',
+);
+
+export function isTransientAgyError(error: unknown): boolean {
+  if (
+    error instanceof UncertainOperationError
+    || error instanceof InvalidExecutionProfileError
+    || error instanceof RejectedInputError
+    || isSessionNotFoundError(error)
+  ) {
+    return false;
+  }
+  if (error instanceof AgyModelCatalogUnavailableError) return true;
+  if (error instanceof RpcError && (error.code === 429 || (error.code >= 500 && error.code <= 599))) {
+    return true;
+  }
+  const message = errorMessage(error);
+  if (permanentAuthErrorPattern.test(message)) return false;
+  return transientCaseSensitiveStatusPattern.test(message) || transientAgyErrorPattern.test(message);
+}
+
+function defaultSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 interface ElicitationOption {
@@ -1106,10 +1189,13 @@ export class AgyAppServer implements ExecutionPort {
 
   private readonly permissionMode: AgyPermissionMode;
   private readonly promptAckDelayMs: number;
+  private readonly transientRetryDelaysMs: readonly number[];
   private readonly transportFactory: AgyTransportFactory;
   private readonly titleRunner: AgyTitleRunner;
+  private readonly sleep: (ms: number, signal: AbortSignal) => Promise<void>;
 
   private epoch = randomUUID();
+  private retryAbort = new AbortController();
   private sequence = 0;
   private transport: AgyTransport | undefined;
   private initialized: Promise<void> | undefined;
@@ -1143,6 +1229,13 @@ export class AgyAppServer implements ExecutionPort {
     if (options.promptAckDelayMs !== undefined && (!Number.isFinite(options.promptAckDelayMs) || options.promptAckDelayMs < 0)) {
       throw new Error('Non-negative agy promptAckDelayMs is required');
     }
+    if (options.transientRetryDelaysMs !== undefined) {
+      for (const delayMs of options.transientRetryDelaysMs) {
+        if (!Number.isFinite(delayMs) || delayMs < 0) {
+          throw new Error('Non-negative finite agy transientRetryDelaysMs entries are required');
+        }
+      }
+    }
     if (options.transport?.kind === 'ssh' && !deps.mcpBridge && !options.mcp?.publicHost) {
       throw new Error('Remote agy over SSH requires an MCP publicHost reachable from the remote node');
     }
@@ -1150,8 +1243,12 @@ export class AgyAppServer implements ExecutionPort {
     this.permissionMode = options.permissionMode ?? 'default';
     this.titleTimeoutMs = options.titleTimeoutMs ?? defaultTitleTimeoutMs;
     this.promptAckDelayMs = options.promptAckDelayMs ?? defaultPromptAckDelayMs;
+    this.transientRetryDelaysMs = options.transientRetryDelaysMs !== undefined
+      ? [...options.transientRetryDelaysMs]
+      : defaultTransientRetryDelaysMs;
     this.transportFactory = deps.transportFactory ?? createSpawnAgyTransportFactory(options);
     this.titleRunner = deps.titleRunner ?? createDefaultTitleRunner(options);
+    this.sleep = deps.sleep ?? defaultSleep;
     this.mcpBridge = deps.mcpBridge ?? new AgyMcpBridge(undefined, options.mcp);
     this.mcpBridge.setToolHandler(call => this.handleMcpToolCall(call));
   }
@@ -1196,74 +1293,159 @@ export class AgyAppServer implements ExecutionPort {
     reasoningEffort?: ReasoningEffort;
   }): Promise<string> {
     if (input.model !== undefined) {
-      resolveRequestedProfile(input.model, input.reasoningEffort);
+      try {
+        resolveRequestedProfile(input.model, input.reasoningEffort);
+      } catch (error) {
+        if (error instanceof InvalidExecutionProfileError) {
+          throw new InvalidExecutionProfileError(error.message, { cause: error, cleanCreation: true });
+        }
+        throw error;
+      }
     }
-    await this.ready();
+    try {
+      await this.ready();
+    } catch (error) {
+      if (this.closed || this.closing) {
+        throw error instanceof UncertainOperationError
+          ? error
+          : new UncertainOperationError(errorMessage(error), { cause: error });
+      }
+      throw new RetryableCreationError(errorMessage(error), { cause: error });
+    }
     const epoch = this.epoch;
-    const mcp = await this.mcpBridge.issueSessionServer({
-      ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
-      ...(input.role !== undefined ? { role: input.role } : {}),
-      connectionEpoch: epoch,
-    });
+    const signal = this.retryAbort.signal;
 
-    let sessionId: string;
-    let initialConfigOptions: ConfigOption[] | undefined;
-    try {
-      const response = sessionOpenResultSchema.parse(await this.rpc('session/new', {
-        cwd: input.cwd,
-        mcpServers: [mcp.config],
-        _meta: { antigravity: { systemPrompt: { append: input.instructions } } },
-      }));
-      if (!response.sessionId) {
-        throw new UncertainOperationError('agy session/new response did not include sessionId');
-      }
-      if (epoch !== this.epoch || this.failure || this.closed) {
-        throw new UncertainOperationError('agy connection changed during session creation');
-      }
-      sessionId = response.sessionId;
-      initialConfigOptions = response.configOptions;
-    } catch (error) {
-      this.mcpBridge.revokeSession(mcp.token);
-      throw error;
-    }
-
-    this.mcpBridge.bindSession(mcp.token, sessionId, input.taskId);
-    try {
-      await this.applyAndVerifyConfig(sessionId, initialConfigOptions, input.model, input.reasoningEffort);
-    } catch (error) {
-      this.mcpBridge.revokeSession(mcp.token);
-      if (epoch === this.epoch && !this.failure && !this.closed) {
-        await this.rpc('session/close', { sessionId }).catch(() => undefined);
-      }
-      throw error;
-    }
-
-    const entry: SessionEntry = {
-      sessionId,
-      cwd: input.cwd,
-      taskId: input.taskId,
-      role: input.role,
-      instructions: input.instructions,
-      model: input.model,
-      reasoningEffort: input.reasoningEffort,
-      mcpToken: mcp.token,
-      load: { kind: 'ready' },
-      untouched: true,
-      activeTurn: null,
-      lastSnapshot: {
-        threadId: sessionId,
-        turnId: null,
-        status: 'idle',
-        requests: [],
-        seenInputIds: [],
-        outputs: [],
-        error: null,
-      },
-      seenInputIds: new Set(),
-      outputs: new Map(),
+    const connectionChangedError = (fallback: string, cause?: unknown): UncertainOperationError => {
+      if (this.failure instanceof UncertainOperationError) return this.failure;
+      const underlying = this.failure ?? cause;
+      return new UncertainOperationError(
+        this.failure ? errorMessage(this.failure) : fallback,
+        underlying !== undefined ? { cause: underlying } : undefined,
+      );
     };
-    this.sessions.set(sessionId, entry);
-    return sessionId;
+
+    for (let attempt = 0; attempt <= this.transientRetryDelaysMs.length; attempt++) {
+      if (epoch !== this.epoch || this.failure || this.closed || this.closing) {
+        throw connectionChangedError('agy connection changed during session creation');
+      }
+
+      let mcp: Awaited<ReturnType<AgyMcpBridge['issueSessionServer']>>;
+      try {
+        mcp = await this.mcpBridge.issueSessionServer({
+          ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+          ...(input.role !== undefined ? { role: input.role } : {}),
+          connectionEpoch: epoch,
+        });
+      } catch (error) {
+        if (attempt === 0 && !this.closed && !this.closing && epoch === this.epoch && !this.failure) {
+          throw new RetryableCreationError(errorMessage(error), { cause: error });
+        }
+        throw error instanceof UncertainOperationError
+          ? error
+          : connectionChangedError(errorMessage(error), error);
+      }
+
+      let sessionId: string;
+      let initialConfigOptions: ConfigOption[] | undefined;
+      try {
+        const response = sessionOpenResultSchema.parse(await this.rpc('session/new', {
+          cwd: input.cwd,
+          mcpServers: [mcp.config],
+          _meta: { antigravity: { systemPrompt: { append: input.instructions } } },
+        }));
+        if (!response.sessionId) {
+          throw new UncertainOperationError('agy session/new response did not include sessionId');
+        }
+        if (epoch !== this.epoch || this.failure || this.closed || this.closing) {
+          throw connectionChangedError('agy connection changed during session creation');
+        }
+        sessionId = response.sessionId;
+        initialConfigOptions = response.configOptions;
+      } catch (error) {
+        this.mcpBridge.revokeSession(mcp.token);
+        if (error instanceof UncertainOperationError || epoch !== this.epoch || this.failure || this.closed || this.closing) {
+          throw error instanceof UncertainOperationError
+            ? error
+            : connectionChangedError(errorMessage(error), error);
+        }
+        if (error instanceof RpcError) {
+          if (isTransientAgyError(error)) {
+            if (attempt < this.transientRetryDelaysMs.length) {
+              await this.waitRetryDelay(this.transientRetryDelaysMs[attempt]!, epoch, signal);
+              if (epoch !== this.epoch || this.failure || this.closed || this.closing) {
+                throw connectionChangedError('agy connection changed during session creation retry');
+              }
+              continue;
+            }
+            throw new RetryableCreationError(error.message, { cause: error });
+          }
+          throw new CleanCreationError(error.message, { retryable: false, cause: error });
+        }
+        throw error;
+      }
+
+      this.mcpBridge.bindSession(mcp.token, sessionId, input.taskId);
+      try {
+        await this.applyAndVerifyConfig(sessionId, initialConfigOptions, input.model, input.reasoningEffort);
+        if (epoch !== this.epoch || this.failure || this.closed || this.closing) {
+          throw connectionChangedError('agy connection changed during session creation');
+        }
+      } catch (error) {
+        this.mcpBridge.revokeSession(mcp.token);
+        const closedCleanly = await this.closeSessionCleanly(sessionId, epoch);
+        if (!closedCleanly) {
+          throw error instanceof UncertainOperationError
+            ? error
+            : new UncertainOperationError(`Failed to confirm cleanup of agy session ${sessionId}: ${errorMessage(error)}`, { cause: error });
+        }
+        if (error instanceof UncertainOperationError) {
+          throw error;
+        }
+        if (error instanceof InvalidExecutionProfileError) {
+          throw new InvalidExecutionProfileError(error.message, { cause: error, cleanCreation: true });
+        }
+        if (isTransientAgyError(error)) {
+          if (attempt < this.transientRetryDelaysMs.length) {
+            await this.waitRetryDelay(this.transientRetryDelaysMs[attempt]!, epoch, signal);
+            if (epoch !== this.epoch || this.failure || this.closed || this.closing) {
+              throw connectionChangedError('agy connection changed during session creation retry');
+            }
+            continue;
+          }
+          throw new RetryableCreationError(errorMessage(error), { cause: error });
+        }
+        throw new CleanCreationError(errorMessage(error), { retryable: false, cause: error });
+      }
+
+      const entry: SessionEntry = {
+        sessionId,
+        cwd: input.cwd,
+        taskId: input.taskId,
+        role: input.role,
+        instructions: input.instructions,
+        model: input.model,
+        reasoningEffort: input.reasoningEffort,
+        mcpToken: mcp.token,
+        load: { kind: 'ready' },
+        untouched: true,
+        activeTurn: null,
+        lastSnapshot: {
+          threadId: sessionId,
+          turnId: null,
+          status: 'idle',
+          requests: [],
+          seenInputIds: [],
+          outputs: [],
+          error: null,
+        },
+        seenInputIds: new Set(),
+        outputs: new Map(),
+      };
+      this.sessions.set(sessionId, entry);
+      return sessionId;
+    }
+
+    throw new RetryableCreationError('agy session creation exhausted transient retries');
   }
 
   async inspect(
@@ -1631,6 +1813,7 @@ export class AgyAppServer implements ExecutionPort {
 
   async close(): Promise<void> {
     if (this.closing) return this.closing;
+    this.retryAbort.abort(new UncertainOperationError('agy connection closed'));
     this.closing = (async () => {
       const sessionIds = [...this.sessions.keys()];
       try {
@@ -1696,6 +1879,8 @@ export class AgyAppServer implements ExecutionPort {
   private fail(error: Error): void {
     if (this.failure) return;
     this.failure = error;
+    this.retryAbort.abort(error);
+    this.retryAbort = new AbortController();
     for (const call of this.calls.values()) {
       if (call.timer) clearTimeout(call.timer);
       call.reject(error);
@@ -2015,9 +2200,10 @@ export class AgyAppServer implements ExecutionPort {
     },
   ): Promise<ExecutionSnapshot | null> {
     await this.ready();
-    const existing = this.sessions.get(threadId);
-    if (existing?.load.kind === 'pending') {
+    let existing = this.sessions.get(threadId);
+    while (existing?.load.kind === 'pending') {
       await existing.load.request;
+      existing = this.sessions.get(threadId);
     }
 
     const current = this.sessions.get(threadId);
@@ -2054,6 +2240,7 @@ export class AgyAppServer implements ExecutionPort {
 
     const cwd = overrides.cwd ?? current?.cwd ?? this.options.anchorCwd;
     const epoch = this.epoch;
+    const signal = this.retryAbort.signal;
     const entry: SessionEntry = current ?? {
       sessionId: threadId,
       cwd,
@@ -2077,52 +2264,129 @@ export class AgyAppServer implements ExecutionPort {
 
     let reconciledSnapshot: ExecutionSnapshot | null = null;
     const operation = (async () => {
-      const previousToken = entry.mcpToken;
-      const mcp = await this.mcpBridge.issueSessionServer({
-        threadId,
-        ...(taskId !== undefined ? { taskId } : {}),
-        ...(role !== undefined ? { role } : {}),
-        connectionEpoch: epoch,
-      });
-
       const method = mode === 'load' ? 'session/load' : 'session/resume';
-      const replay: ReplayedUpdate[] | null = mode === 'load' ? [] : null;
-      if (replay) this.replayCollectors.set(threadId, replay);
+      let attachedMcpToken: string | null = null;
+      let attachedReplay: ReplayedUpdate[] | null = null;
 
-      let result: z.infer<typeof sessionOpenResultSchema>;
-      try {
-        result = sessionOpenResultSchema.parse(await this.rpc(method, {
-          sessionId: threadId,
-          cwd,
-          mcpServers: [mcp.config],
-          _meta: { antigravity: { systemPrompt: { append: instructions ?? '' } } },
-        }));
-        if (epoch !== this.epoch || this.failure || this.closed) {
-          throw new UncertainOperationError(`agy connection changed during ${method}`);
+      for (let attempt = 0; attempt <= this.transientRetryDelaysMs.length; attempt++) {
+        if (this.sessions.get(threadId) !== entry || epoch !== this.epoch || this.failure || this.closed || this.closing) {
+          const failure = this.failure ?? new UncertainOperationError(`agy connection changed during ${method}`);
+          if (this.sessions.get(threadId) === entry) {
+            entry.load = { kind: 'failed', error: failure };
+          }
+          throw failure;
         }
-        await this.applyAndVerifyConfig(threadId, result.configOptions, model, reasoningEffort);
-      } catch (error) {
-        this.mcpBridge.revokeSession(mcp.token);
-        const failure = error instanceof Error ? error : new Error(String(error));
+
+        let mcp: Awaited<ReturnType<AgyMcpBridge['issueSessionServer']>>;
+        try {
+          mcp = await this.mcpBridge.issueSessionServer({
+            threadId,
+            ...(taskId !== undefined ? { taskId } : {}),
+            ...(role !== undefined ? { role } : {}),
+            connectionEpoch: epoch,
+          });
+        } catch (error) {
+          const failure = error instanceof Error ? error : new Error(String(error));
+          if (this.sessions.get(threadId) === entry) {
+            entry.load = { kind: 'failed', error: failure };
+          }
+          throw failure;
+        }
+
+        const replay: ReplayedUpdate[] | null = mode === 'load' ? [] : null;
+        if (replay) this.replayCollectors.set(threadId, replay);
+        let attached = false;
+
+        try {
+          const result = sessionOpenResultSchema.parse(await this.rpc(method, {
+            sessionId: threadId,
+            cwd,
+            mcpServers: [mcp.config],
+            _meta: { antigravity: { systemPrompt: { append: instructions ?? '' } } },
+          }));
+          if (replay && this.replayCollectors.get(threadId) === replay) {
+            this.replayCollectors.delete(threadId);
+          }
+          if (epoch !== this.epoch || this.failure || this.closed || this.closing) {
+            throw this.failure ?? new UncertainOperationError(`agy connection changed during ${method}`);
+          }
+          attached = true;
+          await this.applyAndVerifyConfig(threadId, result.configOptions, model, reasoningEffort);
+          if (this.sessions.get(threadId) !== entry || epoch !== this.epoch || this.failure || this.closed || this.closing) {
+            throw this.failure ?? new UncertainOperationError(`agy connection changed during ${method}`);
+          }
+          attachedMcpToken = mcp.token;
+          attachedReplay = replay;
+          break;
+        } catch (error) {
+          if (replay && this.replayCollectors.get(threadId) === replay) {
+            this.replayCollectors.delete(threadId);
+          }
+          this.mcpBridge.revokeSession(mcp.token);
+          const failure = error instanceof Error ? error : new Error(String(error));
+          const canRetry = attempt < this.transientRetryDelaysMs.length
+            && isTransientAgyError(error)
+            && !(error instanceof UncertainOperationError)
+            && this.sessions.get(threadId) === entry
+            && epoch === this.epoch
+            && !this.failure
+            && !this.closed
+            && !this.closing;
+          if (attached) {
+            const closedCleanly = await this.closeSessionCleanly(threadId, epoch);
+            if (canRetry && !closedCleanly) {
+              const closeFailure = this.failure
+                ?? new UncertainOperationError(
+                  `Failed to close agy session ${threadId} before retry after error: ${errorMessage(failure)}`,
+                  { cause: failure },
+                );
+              if (this.sessions.get(threadId) === entry) {
+                entry.load = { kind: 'failed', error: closeFailure };
+              }
+              throw closeFailure;
+            }
+          }
+          if (!canRetry) {
+            if (this.sessions.get(threadId) === entry) {
+              entry.load = { kind: 'failed', error: failure };
+            }
+            throw failure;
+          }
+          await this.waitRetryDelay(this.transientRetryDelaysMs[attempt]!, epoch, signal);
+          if (this.sessions.get(threadId) !== entry || epoch !== this.epoch || this.failure || this.closed || this.closing) {
+            const abortFailure = this.failure ?? new UncertainOperationError(`agy connection changed during ${method} retry`);
+            if (this.sessions.get(threadId) === entry) {
+              entry.load = { kind: 'failed', error: abortFailure };
+            }
+            throw abortFailure;
+          }
+        } finally {
+          if (replay && this.replayCollectors.get(threadId) === replay) {
+            this.replayCollectors.delete(threadId);
+          }
+        }
+      }
+
+      if (!attachedMcpToken) {
+        const failure = new UncertainOperationError(`agy ${method} did not complete attachment`);
         if (this.sessions.get(threadId) === entry) {
           entry.load = { kind: 'failed', error: failure };
         }
         throw failure;
-      } finally {
-        if (replay) this.replayCollectors.delete(threadId);
       }
 
-      if (previousToken && previousToken !== mcp.token) {
+      const previousToken = entry.mcpToken;
+      if (previousToken && previousToken !== attachedMcpToken) {
         this.mcpBridge.revokeSession(previousToken);
       }
-      entry.mcpToken = mcp.token;
+      entry.mcpToken = attachedMcpToken;
       entry.instructions = instructions;
       entry.model = model;
       entry.reasoningEffort = reasoningEffort;
       entry.load = { kind: 'ready' };
 
-      if (replay) {
-        const reconciled = reconcileReplayedUpdates(threadId, replay);
+      if (attachedReplay) {
+        const reconciled = reconcileReplayedUpdates(threadId, attachedReplay);
         for (const id of reconciled.snapshot.seenInputIds) entry.seenInputIds.add(id);
         for (const output of reconciled.outputs) entry.outputs.set(output.id, output);
         entry.untouched = reconciled.snapshot.status === 'idle' && reconciled.snapshot.turnId === null;
@@ -2140,6 +2404,21 @@ export class AgyAppServer implements ExecutionPort {
     return reconciledSnapshot;
   }
 
+  private async closeSessionCleanly(sessionId: string, epoch: string): Promise<boolean> {
+    if (epoch !== this.epoch || this.failure || this.closed || !this.transport) return false;
+    try {
+      await this.rpc('session/close', { sessionId });
+      return epoch === this.epoch && !this.failure && !this.closed;
+    } catch (closeError) {
+      return isSessionNotFoundError(closeError) && epoch === this.epoch && !this.failure && !this.closed;
+    }
+  }
+
+  private async waitRetryDelay(ms: number, epoch: string, signal: AbortSignal): Promise<void> {
+    if (epoch !== this.epoch || this.failure || this.closed || this.closing || signal.aborted) return;
+    await this.sleep(ms, signal);
+  }
+
   private async applyAndVerifyConfig(
     sessionId: string,
     initialConfigOptions: ConfigOption[] | undefined,
@@ -2147,21 +2426,25 @@ export class AgyAppServer implements ExecutionPort {
     reasoningEffort: ReasoningEffort | undefined,
   ): Promise<void> {
     let configOptions = initialConfigOptions ?? [];
-    const targetModel = model ?? (reasoningEffort !== undefined
-      ? configOptions.find(option => option.id === 'model')?.currentValue
-      : undefined);
 
-    if (targetModel !== undefined) {
-      const resolved = resolveRequestedProfile(targetModel, reasoningEffort);
+    if (model !== undefined || reasoningEffort !== undefined) {
       const modelOption = configOptions.find(option => option.id === 'model');
       if (!modelOption) {
-        throw new InvalidExecutionProfileError('agy session did not advertise a model config option');
+        throw new AgyModelCatalogUnavailableError('agy session did not advertise a model config option');
       }
-      const matchedModel = modelOption.options?.find(
+      if (!modelOption.options || modelOption.options.length === 0) {
+        throw new AgyModelCatalogUnavailableError('agy session advertised an empty model catalog');
+      }
+      const targetModel = model ?? modelOption.currentValue;
+      if (!targetModel) {
+        throw new AgyModelCatalogUnavailableError('agy session did not advertise a current model value');
+      }
+      const resolved = resolveRequestedProfile(targetModel, reasoningEffort);
+      const matchedModel = modelOption.options.find(
         option => option.value === resolved.family || option.value === resolved.fullModelSlug,
       );
       if (!matchedModel) {
-        const offered = (modelOption.options ?? []).map(option => option.value).join(', ') || '(none)';
+        const offered = modelOption.options.map(option => option.value).join(', ');
         throw new InvalidExecutionProfileError(
           `agy model "${resolved.family}" is not offered by this session (offered: ${offered})`,
         );
@@ -2175,7 +2458,7 @@ export class AgyAppServer implements ExecutionPort {
           value: matchedModel.value,
         }));
       } catch (error) {
-        if (error instanceof RpcError && !isSessionNotFoundError(error)) {
+        if (error instanceof RpcError && !isSessionNotFoundError(error) && !isTransientAgyError(error)) {
           throw new InvalidExecutionProfileError(error.message);
         }
         throw error;
@@ -2210,7 +2493,7 @@ export class AgyAppServer implements ExecutionPort {
             value: resolved.effort,
           }));
         } catch (error) {
-          if (error instanceof RpcError && !isSessionNotFoundError(error)) {
+          if (error instanceof RpcError && !isSessionNotFoundError(error) && !isTransientAgyError(error)) {
             throw new InvalidExecutionProfileError(error.message);
           }
           throw error;
@@ -2328,10 +2611,6 @@ export class AgyAppServer implements ExecutionPort {
       this.activeTurns.delete(entry.sessionId);
     }
     this.clearRequestsForTurn(entry.sessionId, activeTurn.turnId, false);
-    if (entry.mcpToken) {
-      this.mcpBridge.revokeSession(entry.mcpToken);
-      entry.mcpToken = null;
-    }
     entry.load = { kind: 'unloaded' };
     entry.lastSnapshot = {
       threadId: entry.sessionId,
@@ -2497,10 +2776,6 @@ export class AgyAppServer implements ExecutionPort {
       this.activeTurns.delete(entry.sessionId);
     }
     this.clearRequestsForTurn(entry.sessionId, activeTurn.turnId, false);
-    if (entry.mcpToken) {
-      this.mcpBridge.revokeSession(entry.mcpToken);
-      entry.mcpToken = null;
-    }
     if (this.sessions.get(entry.sessionId) === entry) {
       entry.load = { kind: 'unloaded' };
     }

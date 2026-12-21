@@ -228,7 +228,15 @@ export function remoteAttachmentPath(node: ExecutionNodeConfig, taskId: string, 
   return posix.join(remoteDataRoot(node), 'attachments', taskId, inputHash, fileName);
 }
 
-export class InvalidExecutionProfileError extends Error {}
+export class InvalidExecutionProfileError extends Error {
+  readonly cleanCreation: boolean;
+
+  constructor(message: string, options?: { cause?: unknown; cleanCreation?: boolean }) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'InvalidExecutionProfileError';
+    this.cleanCreation = options?.cleanCreation === true;
+  }
+}
 
 export type AgyReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh';
 export interface ResolvedAgyModelProfile {

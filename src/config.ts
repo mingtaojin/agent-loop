@@ -57,7 +57,8 @@ export const configSchema = z.strictObject({
   recovery: z.strictObject({
     maxAttempts: z.number().int().nonnegative().default(3),
     retryDelayMs: positiveMilliseconds.default(1000),
-  }).default({ maxAttempts: 3, retryDelayMs: 1000 }),
+    maxRetryDelayMs: positiveMilliseconds.default(60_000),
+  }).default({ maxAttempts: 3, retryDelayMs: 1000, maxRetryDelayMs: 60_000 }),
   watchdog: watchdogConfigSchema.prefault({}),
   github: z.strictObject({
     tokenEnv: environmentName.default('GITHUB_TOKEN'),

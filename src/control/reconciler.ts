@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import type { Config } from '../config.js';
-import { errorMessage, isContinuationProvenance, type ExecutionSnapshot, type Task } from '../domain.js';
+import { errorMessage, isContinuationProvenance, isRetryableCreationError, type ExecutionSnapshot, type Task } from '../domain.js';
+import { InvalidExecutionProfileError } from '../execution.js';
 import { TaskGroupUnavailable, type FeishuPort, type RunningActivity, type TurnIdentity } from '../ports.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
 import type { ControlPlaneStore, UncertainBarrierReleaseResult } from '../storage/index.js';
@@ -14,6 +15,19 @@ import type { ProjectCommandService } from './project-commands.js';
 import { sha256Hex, type PromptAssembler } from './prompt-assembler.js';
 
 const recoveryState = () => ({ attempts: 0, nextAttemptAt: null, lastError: null, interruptedTurnId: null, lastUserInputSeq: null });
+
+export const DEFAULT_MAX_RECOVERY_RETRY_DELAY_MS = 60_000;
+
+export function recoveryBackoffDelayMs(
+  baseDelayMs: number,
+  attempts: number,
+  maxDelayMs = DEFAULT_MAX_RECOVERY_RETRY_DELAY_MS,
+): number {
+  const safeBase = Math.max(1, Math.trunc(Number.isFinite(baseDelayMs) ? baseDelayMs : 1));
+  const safeMax = Math.max(safeBase, Math.trunc(Number.isFinite(maxDelayMs) ? maxDelayMs : DEFAULT_MAX_RECOVERY_RETRY_DELAY_MS));
+  const exponent = Math.max(0, Math.min(30, Math.trunc(Number.isFinite(attempts) ? attempts : 0)));
+  return Math.min(safeBase * (2 ** exponent), safeMax);
+}
 
 export type ControlAction = 'pause' | 'resume' | 'status' | 'release_uncertain';
 
@@ -105,7 +119,9 @@ export class ActorReconciler {
     task.reason = message;
     task.recovery.lastError = message;
     task.recovery.interruptedTurnId = turnId;
-    if (task.recovery.attempts >= this.config.recovery.maxAttempts || !task.threadId) {
+    const nonRetryable = error instanceof InvalidExecutionProfileError
+      || (!task.threadId && !isRetryableCreationError(error));
+    if (task.recovery.attempts >= this.config.recovery.maxAttempts || nonRetryable) {
       task.status = 'failed';
       task.recovery.nextAttemptAt = null;
       task.recovery.lastUserInputSeq = this.store.mailbox.inputs(task.id)
@@ -113,7 +129,11 @@ export class ActorReconciler {
         .at(-1)?.seq ?? 0;
       this.outbox.notify(task, `任务恢复已停止，保留现场。\n${message}`, `recovery-exhausted:${sha256Hex(message)}`);
     } else {
-      task.recovery.nextAttemptAt = Date.now() + this.config.recovery.retryDelayMs;
+      task.recovery.nextAttemptAt = Date.now() + recoveryBackoffDelayMs(
+        this.config.recovery.retryDelayMs,
+        task.recovery.attempts,
+        this.config.recovery.maxRetryDelayMs,
+      );
     }
     this.persist(task);
     this.reportProblem(task.id, error);
@@ -230,6 +250,11 @@ export class ActorReconciler {
         if (task.threadId) {
           const route = this.prompts.threadRoute(task);
           await this.executionRouter.recover(route.backend, route.node);
+        } else {
+          const route = this.prompts.executionRoute(task);
+          if (this.executionRouter.hasBackend(route.backend, route.node)) {
+            await this.executionRouter.recover(route.backend, route.node);
+          }
         }
         reconcile = true;
       }
