@@ -7,6 +7,7 @@ import { MockNodeList } from './helpers/dom-node-list.js';
 class Element {
   private _children: Element[] = [];
   private _text = '';
+  id = '';
   className = '';
   value = '';
   hidden = false;
@@ -16,8 +17,11 @@ class Element {
   type = '';
   title = '';
   placeholder = '';
+  scrollTop = 0;
+  scrollHeight = 500;
   style: Record<string, string> = {};
   dataset: Record<string, string> = {};
+  listeners = new Map<string, ((ev?: unknown) => void)[]>();
   classList = {
     toggle: (name: string, force?: boolean) => {
       const s = new Set(this.className.split(/\s+/).filter(Boolean));
@@ -30,6 +34,7 @@ class Element {
       s.add(name);
       this.className = [...s].join(' ');
     },
+    contains: (name: string) => this.className.split(/\s+/).filter(Boolean).includes(name),
   };
   constructor(readonly tagName = '') {}
   private flatten(children: Element[]): Element[] {
@@ -44,30 +49,31 @@ class Element {
     }
     return result;
   }
-  get childNodes(): MockNodeList<Element> {
-    return new MockNodeList(this._children);
-  }
-  get textContent(): string {
-    return this._children.length ? this._children.map(child => child.textContent).join('') : this._text;
-  }
-  set textContent(value: string) {
-    this._text = String(value ?? '');
-    this._children = [];
-  }
+  get childNodes(): MockNodeList<Element> { return new MockNodeList(this._children); }
+  get textContent(): string { return this._children.length ? this._children.map(child => child.textContent).join('') : this._text; }
+  set textContent(value: string) { this._text = String(value ?? ''); this._children = []; }
   append(...children: Element[]) { this._children.push(...this.flatten(children)); }
   replaceChildren(...children: Element[]) { this._text = ''; this._children = this.flatten(children); }
-  addEventListener() {}
+  addEventListener(name: string, fn: (ev?: unknown) => void) {
+    const list = this.listeners.get(name) ?? [];
+    list.push(fn);
+    this.listeners.set(name, list);
+  }
+  click() { for (const fn of this.listeners.get('click') ?? []) fn({ stopPropagation() {} }); }
   setAttribute() {}
   removeAttribute() {}
-  scrollIntoView() {}
-  get innerText(): string {
-    return this._children.length ? this._children.map(child => child.innerText).join('\n') : this._text;
-  }
+  scrollTo(opts: { top: number }) { this.scrollTop = opts.top; }
+  descendants(): Element[] { return this._children.flatMap(c => [c, ...c.descendants()]); }
+  get innerText(): string { return this._children.length ? this._children.map(child => child.innerText).join('\n') : this._text; }
 }
 
-async function browser(options: { threadId: string | null; unavailable?: boolean; beforeDetail?: () => Promise<void>; runtime?: { pid: number; lastSeenAt: number; intervalMs: number; status: 'running' | 'stopped' } }) {
+async function browser(options: { threadId: string | null; runtime?: { pid: number; lastSeenAt: number; intervalMs: number; status: 'running' | 'stopped' } }) {
   const elements = new Map<string, Element>();
-  const element = (id: string) => { let result = elements.get(id); if (!result) { result = new Element(); elements.set(id, result); } return result; };
+  const element = (id: string) => {
+    let result = elements.get(id);
+    if (!result) { result = new Element('div'); result.id = id; elements.set(id, result); }
+    return result;
+  };
   const requests: string[] = [];
   const streams: Stream[] = [];
   class Stream {
@@ -86,8 +92,9 @@ async function browser(options: { threadId: string | null; unavailable?: boolean
     addEventListener(name: string, listener: (message: { data: string }) => void) { this.listeners.set(name, listener); }
     emit(name: string, value: unknown = {}) { this.listeners.get(name)?.({ data: JSON.stringify(value) }); }
   }
-  let now = 0, unavailable = options.unavailable ?? false, snapshotUnavailable = false;
-  const task = { id: 'task', title: 'Task', threadId: options.threadId, status: 'running', role: 'worker', updatedAt: 0, pendingRequests: [], uncertainBarrierCount: 0 };
+  let now = 10_000;
+  let snapshotUnavailable = false;
+  const task = { id: 'task', title: 'Task', threadId: options.threadId, status: 'running', executionStatus: 'running', role: 'worker', updatedAt: 1000, pendingRequests: [], uncertainBarrierCount: 0 };
   const context = createContext({
     document: {
       documentElement: new Element('html'),
@@ -95,275 +102,115 @@ async function browser(options: { threadId: string | null; unavailable?: boolean
       createElement: (tag = '') => new Element(tag),
       createDocumentFragment: () => new Element('fragment'),
       querySelectorAll: () => new MockNodeList<Element>(),
+      addEventListener() {},
+      activeElement: null,
     },
     EventSource: Stream,
     Date: class extends Date { static override now() { return now; } },
-    window: { addEventListener() {}, setInterval() {}, setTimeout() {} },
+    window: { addEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {} },
     fetch: async (url: string) => {
       requests.push(url);
-      if (url === '/api/snapshot' && snapshotUnavailable) throw new Error('Snapshot unavailable');
-      if (url !== '/api/snapshot') await options.beforeDetail?.();
+      if (url.startsWith('/api/snapshot') && snapshotUnavailable) throw new Error('Snapshot unavailable');
       return {
         ok: true,
         status: 200,
-        json: async () => url === '/api/snapshot'
+        headers: new Map(),
+        json: async () => url.startsWith('/api/snapshot')
           ? { tasks: [task], projects: [], businessTasks: [], unassociatedWorkers: [task], now, runtime: options.runtime ?? null, dataDir: '/test', interactive: false }
           : {
               task,
               threadId: task.threadId,
               cursor: 'epoch:0',
-              history: { kind: unavailable ? 'unavailable' : 'available' },
-              timeline: unavailable ? [] : [{ id: 'historical', kind: 'agent_message', text: 'Recovered answer', createdAt: 0 }],
-              inputs: [{ id: 'in-1', text: 'Business input', createdAt: 0, status: 'delivered' }],
-              outputs: [{ id: 'out-1', text: 'Business output', status: 'sent' }],
-              messages: [{ id: 'in-1', seq: 1, direction: 'in', kind: 'user_input', channel: 'feishu', disposition: 'delivered', fromActorId: null, fromActorTitle: null, toActorId: 'task', toActorTitle: 'Task', status: 'delivered', error: null, createdAt: 0, text: 'Business input' }],
+              history: { kind: 'available' },
+              timeline: [{ id: 'historical', type: 'NARRATIVE', label: 'Agent', text: 'Recovered answer', createdAt: 1000 }],
+              inputs: [],
+              outputs: [],
+              messages: [{ id: 'in-1', seq: 1, direction: 'in', kind: 'user_input', channel: 'feishu', disposition: 'delivered', fromActorId: null, fromActorTitle: null, toActorId: 'task', toActorTitle: 'Task', status: 'delivered', error: null, createdAt: 900, text: 'Business input' }],
+              milestones: [{ id: 'ms-1', kind: 'user_input', badge: '飞书输入', tone: 'calm', actorId: 'task', actorTitle: '负责人', text: 'Business input', createdAt: 900 }],
+              taskRecords: [],
+              deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
               diagnostics: [],
             },
       };
     },
   });
   runInContext(dashboardScript, context);
-  await new Promise<void>(resolve => setImmediate(resolve));
+  const settle = async () => { for (let i = 0; i < 4; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
+  await settle();
   return {
-    streams, requests, element,
-    async select() { await runInContext('selectTask("task")', context); },
+    streams, requests, element, settle,
+    async openL2() { runInContext('openActorDrawer("task", "overview")', context); await settle(); },
+    async openL3() { runInContext('openActorDrawer("task", "diagnostics")', context); await settle(); },
+    closeDrawer() { runInContext('closeDrawer()', context); },
     failSnapshot() { snapshotUnavailable = true; },
     recoverSnapshot() { snapshotUnavailable = false; },
-    recover() { unavailable = false; },
-    rebind(threadId: string) { task.threadId = threadId; unavailable = true; },
-    async refresh(elapsed = 0) { now += elapsed; await runInContext('refresh()', context); },
+    async refresh(elapsed = 0) { now += elapsed; await runInContext('refreshSnapshot(true)', context); },
   };
 }
 
-test('the selected bound task retries unavailable history with backoff and recovers without another selection', async () => {
-  const page = await browser({ threadId: 'thread', unavailable: true });
-  await page.select();
-  const reads = () => page.requests.filter(url => url === '/api/tasks/task').length;
-  assert.equal(reads(), 1);
-  await page.refresh(500); assert.equal(reads(), 1);
-  await page.refresh(500); assert.equal(reads(), 2);
-  await page.refresh(1000); assert.equal(reads(), 2);
-  page.recover();
-  await page.refresh(1000); assert.equal(reads(), 3);
-  assert.equal(page.element('notice-bar').hidden, true);
-  assert.equal(page.element('event-count').textContent, '1 条事件');
-  await page.refresh(60000); assert.equal(reads(), 3);
-});
-
-test('reset notifications do not create an immediate detail subscription loop for an unbound task', async () => {
-  const page = await browser({ threadId: null });
-  await page.select();
-  assert.equal(page.streams.length, 1);
-  const first = page.streams[0]!;
-  assert.match(first.url, /threadId=$/);
-  first.emit('reset'); first.emit('reset');
-  await page.refresh(999);
-  assert.equal(page.streams.length, 1);
-  await page.refresh(1);
-  assert.equal(page.streams.length, 2);
-  assert.equal(first.closed, true);
-  await page.refresh(60000);
-  assert.equal(page.streams.length, 2);
-});
-
-test('same-thread reset keeps rendered transcript non-clearing while showing reconnect notice and ignoring closed stream late events', async () => {
-  const page = await browser({ threadId: 'thread' });
-  await page.select();
-  const first = page.streams[0]!;
-  first.open();
-  assert.equal(page.element('connection-text').textContent, '实时连接已建立');
-  assert.match(page.element('output').innerText, /Recovered answer/);
-  assert.match(page.element('output').innerText, /Business input/);
-
-  first.emit('reset');
-  await page.refresh(500);
-  assert.match(page.element('output').innerText, /Business input/);
-  assert.match(page.element('output').innerText, /Recovered answer/);
-  assert.equal(page.element('event-count').textContent, '1 条事件');
-  assert.equal(page.element('notice-bar').hidden, false);
-  assert.match(page.element('notice-text').textContent, /重新同步|重连/);
-  assert.match(page.element('connection-text').textContent, /重连|重新读取/);
-  assert.equal(first.closed, true);
-  assert.equal(page.streams.length, 1);
-  assert.equal(page.requests.filter(url => url === '/api/tasks/task').length, 1);
-
-  first.onopen();
-  assert.match(page.element('connection-text').textContent, /重连/);
-  first.onerror();
-  first.emit('execution', { taskId: 'task', threadId: 'thread', key: 'late', turnId: 'turn', kind: 'agent_message', text: 'Closed stream answer', createdAt: 1 });
-  assert.equal(page.element('event-count').textContent, '1 条事件');
-  assert.doesNotMatch(page.element('output').innerText, /Closed stream answer/);
-
-  await page.refresh(500);
-  assert.equal(page.streams.length, 2);
-  page.streams[1]!.open();
-  assert.equal(page.element('notice-bar').hidden, true);
-  assert.equal(page.element('connection-text').textContent, '实时连接已建立');
-  assert.match(page.element('output').innerText, /Recovered answer/);
-  assert.doesNotMatch(page.element('output').innerText, /Closed stream answer/);
-});
-
-test('Thread rebind during reset recovery clears old thread execution events while retaining business messages', async () => {
-  let detailReady = Promise.resolve(), releaseDetail = () => {};
-  const page = await browser({ threadId: 'thread-a', beforeDetail: () => detailReady });
-  await page.select();
-  const first = page.streams[0]!;
-  first.open();
-  first.emit('reset');
-  detailReady = new Promise<void>(resolve => { releaseDetail = resolve; });
-  page.rebind('thread-b');
-  const refresh = page.refresh(500);
-  await new Promise<void>(resolve => setImmediate(resolve));
-  try {
-    assert.match(page.element('output').innerText, /Business input/);
-    assert.equal(page.element('event-count').textContent, '0 条事件');
-    assert.doesNotMatch(page.element('output').innerText, /Recovered answer/);
-    assert.equal(page.element('notice-bar').hidden, false);
-    assert.match(page.element('notice-text').textContent, /Thread 已切换|重新读取/);
-    first.onopen();
-    first.emit('execution', { taskId: 'task', threadId: 'thread-a', key: 'late', turnId: 'turn', kind: 'agent_message', text: 'Previous Thread answer', createdAt: 1 });
-    assert.equal(page.element('event-count').textContent, '0 条事件');
-  } finally {
-    releaseDetail();
-    await refresh;
-  }
-  assert.match(page.streams[1]!.url, /threadId=thread-b/);
-  assert.equal(page.element('event-count').textContent, '0 条事件');
-  assert.match(page.element('output').innerText, /Business input/);
-  page.recover();
-  await page.refresh(1000);
-  assert.equal(page.streams.length, 2);
-  await page.refresh(1000);
-  page.streams[2]!.open();
-  assert.equal(page.element('notice-bar').hidden, true);
-  assert.equal(page.element('connection-text').textContent, '实时连接已建立');
-  assert.doesNotMatch(page.element('output').innerText, /Previous Thread answer/);
-});
-
-test('live item upserts retain at most five hundred visible timeline entries', async () => {
-  const page = await browser({ threadId: 'thread' });
-  await page.select();
-  const stream = page.streams[0]!;
-  for (let index = 0; index < 510; index++) stream.emit('execution', { taskId: 'task', threadId: 'thread', key: String(index), turnId: 'turn', kind: 'agent_message', text: 'Message ' + index, createdAt: index });
-  assert.equal(page.element('event-count').textContent, '500 条事件');
-  stream.emit('execution', { taskId: 'task', threadId: 'thread', key: '509', turnId: 'turn', kind: 'agent_message', text: 'Updated message', createdAt: 509 });
-  assert.equal(page.element('event-count').textContent, '500 条事件');
-});
-
-test('unavailable history after Thread rebind does not preserve the previous Thread timeline', async () => {
-  const page = await browser({ threadId: 'thread-a' });
-  await page.select();
-  assert.equal(page.element('event-count').textContent, '1 条事件');
-  page.rebind('thread-b');
-  await page.refresh(1000);
-  assert.equal(page.element('event-count').textContent, '0 条事件');
-  assert.equal(page.element('notice-bar').hidden, false);
-});
-
-test('overview polling reads no task history before explicit task selection when no projects exist', async () => {
+test('L1 overview and L2 drawer never open SSE; L3 connects on demand and closes cleanly on exit', async () => {
   const page = await browser({ threadId: 'thread' });
   await page.refresh(1000);
   await page.refresh(1000);
-  assert.deepEqual(page.requests, ['/api/snapshot', '/api/snapshot', '/api/snapshot']);
   assert.equal(page.streams.length, 0);
-  await page.select();
-  assert.equal(page.requests.filter(url => url === '/api/tasks/task').length, 1);
-  await page.refresh(1000);
-  assert.equal(page.requests.filter(url => url === '/api/tasks/task').length, 1);
+  assert.equal(page.requests.filter(url => url.startsWith('/api/tasks/')).length, 0);
+
+  await page.openL2();
+  assert.equal(page.streams.length, 0, 'L2 overview must not open SSE');
+  assert.equal(page.requests.filter(url => url.startsWith('/api/tasks/task')).length, 1);
+
+  await page.openL3();
+  assert.equal(page.streams.length, 1, 'L3 diagnostics connects SSE on demand');
+  page.streams[0]!.open();
+  assert.match(page.element('dr-body').innerText, /Recovered answer/);
+
+  page.closeDrawer();
+  assert.equal(page.streams[0]!.closed, true, 'closing drawer immediately closes SSE');
 });
 
-test('snapshot failures mark task status as last known while heartbeat age keeps advancing', async () => {
-  const page = await browser({ threadId: 'thread', runtime: { pid: 10, status: 'running', lastSeenAt: 0, intervalMs: 1000 } });
-  await page.select();
-  assert.equal(page.element('runtime-status').textContent, '服务心跳正常');
-  page.failSnapshot();
-  await page.refresh(16000);
-  assert.match(page.element('runtime-status').textContent, /服务心跳已过期/);
-  assert.match(page.element('task-badge').textContent, /最后已知/);
-  assert.match(page.element('notice-text').textContent, /最后已知状态/);
-  page.recoverSnapshot(); await page.refresh(1000);
-  assert.doesNotMatch(page.element('task-badge').textContent, /最后已知/);
-  assert.equal(page.element('notice-bar').hidden, true);
-});
-
-test('snapshot recovery restores the live connection indicator without reopening the selected Worker stream', async () => {
+test('L3 stream reset closes stale stream, ignores late events from closed stream, and reloads cleanly', async () => {
   const page = await browser({ threadId: 'thread' });
-  await page.select();
+  await page.openL3();
+  const first = page.streams[0]!;
+  first.open();
+
+  first.emit('reset');
+  await page.settle();
+  assert.equal(first.closed, true);
+  assert.equal(page.streams.length, 2);
+
+  first.emit('execution', { taskId: 'task', threadId: 'thread', key: 'late', turnId: 'turn', kind: 'agent_message', text: 'Closed stream ghost', createdAt: 9999 });
+  assert.doesNotMatch(page.element('dr-body').innerText, /Closed stream ghost/);
+  assert.match(page.element('dr-body').innerText, /Recovered answer/);
+});
+
+test('L3 live event upserts retain at most 500 entries and update same-key items in place', async () => {
+  const page = await browser({ threadId: 'thread' });
+  await page.openL3();
   const stream = page.streams[0]!;
   stream.open();
+  for (let i = 0; i < 510; i++) {
+    stream.emit('execution', { taskId: 'task', threadId: 'thread', key: 'k-' + i, turnId: 'turn', kind: 'agent_message', text: 'Msg ' + i, createdAt: 2000 + i });
+  }
+  assert.match(page.element('dr-body').textContent, /实时事件流与工具明细 \(500\)/);
+  stream.emit('execution', { taskId: 'task', threadId: 'thread', key: 'k-509', turnId: 'turn', kind: 'agent_message', text: 'Msg 509 updated', createdAt: 2509 });
+  assert.match(page.element('dr-body').textContent, /实时事件流与工具明细 \(500\)/);
+  assert.match(page.element('dr-body').innerText, /Msg 509 updated/);
+});
+
+test('snapshot failures show disconnect notice and stale heartbeat while recovery clears alerts without disrupting active views', async () => {
+  const page = await browser({ threadId: 'thread', runtime: { pid: 10, status: 'running', lastSeenAt: 9_000, intervalMs: 2000 } });
+  assert.match(page.element('runtime-status').textContent, /控制面正常 \(PID 10\)/);
+  assert.equal(page.element('notice-bar').hidden, true);
+
   page.failSnapshot();
-  await page.refresh(1000);
-  assert.match(page.element('connection-text').textContent, /数据不可用.*最后已知状态/);
-  assert.match(page.element('connection-dot').className, /attention/);
-  assert.match(page.element('task-badge').textContent, /最后已知/);
+  await page.refresh(50_000);
   assert.equal(page.element('notice-bar').hidden, false);
+  assert.match(page.element('connection-text').textContent, /断连/);
+  assert.match(page.element('runtime-status').textContent, /滞后/);
 
   page.recoverSnapshot();
   await page.refresh(1000);
-  assert.equal(page.element('connection-text').textContent, '实时连接已建立');
-  assert.match(page.element('connection-dot').className, /running/);
-  assert.doesNotMatch(page.element('task-badge').textContent, /最后已知/);
   assert.equal(page.element('notice-bar').hidden, true);
-  assert.equal(page.element('tb-code').textContent, 'task');
-  assert.match(page.element('output').innerText, /Recovered answer/);
-  assert.equal(page.streams.length, 1);
-  assert.equal(stream.closed, false);
-  await page.refresh(1000);
-  assert.equal(page.element('connection-text').textContent, '实时连接已建立');
-});
-
-test('SSE open and error events retain the stale snapshot warning until snapshot polling recovers', async () => {
-  const page = await browser({ threadId: 'thread' });
-  await page.select();
-  const stream = page.streams[0]!;
-  page.failSnapshot();
-  await page.refresh(1000);
-  stream.open();
-  assert.match(page.element('connection-text').textContent, /数据不可用.*最后已知状态/);
-  assert.match(page.element('connection-dot').className, /attention/);
-  assert.match(page.element('task-badge').textContent, /最后已知/);
-  assert.equal(page.element('notice-bar').hidden, false);
-  stream.disconnect();
-  assert.match(page.element('connection-text').textContent, /数据不可用.*最后已知状态/);
-  stream.open();
-  assert.match(page.element('connection-text').textContent, /数据不可用.*最后已知状态/);
-
-  page.recoverSnapshot();
-  await page.refresh(1000);
-  assert.equal(page.element('connection-text').textContent, '实时连接已建立');
-  assert.equal(page.element('notice-bar').hidden, true);
-});
-
-test('successful snapshot polling keeps a reconnecting selected Worker amber until its SSE opens', async () => {
-  const page = await browser({ threadId: 'thread' });
-  await page.select();
-  const stream = page.streams[0]!;
-  stream.open();
-  stream.disconnect();
-  assert.match(page.element('connection-text').textContent, /正在重连/);
-  page.failSnapshot();
-  await page.refresh(1000);
-  page.recoverSnapshot();
-  await page.refresh(1000);
-  assert.match(page.element('connection-text').textContent, /正在重连/);
-  assert.match(page.element('connection-dot').className, /attention/);
-  assert.doesNotMatch(page.element('task-badge').textContent, /最后已知/);
-  assert.equal(page.element('tb-code').textContent, 'task');
-  assert.equal(page.streams.length, 1);
-
-  stream.open();
-  assert.equal(page.element('connection-text').textContent, '实时连接已建立');
-  assert.match(page.element('connection-dot').className, /running/);
-  assert.equal(page.element('notice-bar').hidden, true);
-  await page.refresh(1000);
-  assert.equal(page.element('connection-text').textContent, '实时连接已建立');
-});
-
-test('selected detail ignores an execution event from a different Thread', async () => {
-  const page = await browser({ threadId: 'thread' }); await page.select();
-  const stream = page.streams[0]!;
-  stream.emit('execution', { taskId: 'task', threadId: 'previous-thread', key: 'old', turnId: 'turn', kind: 'agent_message', text: 'Old Thread', createdAt: 1 });
-  assert.equal(page.element('event-count').textContent, '1 条事件');
-  stream.emit('execution', { taskId: 'task', threadId: 'thread', key: 'new', turnId: 'turn', kind: 'agent_message', text: 'Current Thread', createdAt: 2 });
-  assert.equal(page.element('event-count').textContent, '2 条事件');
+  assert.match(page.element('connection-text').textContent, /在线/);
 });

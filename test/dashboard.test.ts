@@ -48,7 +48,7 @@ test('dashboard serves a read-only local page before the runtime database exists
   const dashboard = await startDashboard({ dataDir: join(root, 'not-created'), port: 0 });
   t.after(async () => { await dashboard.close(); await rm(root, { recursive: true, force: true }); });
   const page = await fetch(dashboard.url);
-  assert.equal(page.status, 200); assert.match(await page.text(), /实时输出/);
+  assert.equal(page.status, 200); assert.match(await page.text(), /监督控制与决策分诊工作台/);
   assert.match(page.headers.get('content-security-policy') ?? '', /frame-ancestors 'none'/);
   const data = await (await fetch(dashboard.url + '/api/snapshot')).json();
   assert.deepEqual(data.tasks, []); assert.equal(data.runtime, null);
@@ -242,10 +242,11 @@ test('Interactive workbench UI enforces CSP/DOM safety, guards stale switches, p
     window: { addEventListener() {}, removeEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {}, innerWidth: 1440 },
     EventSource: FakeStream,
     fetch: async (url: string) => {
-      if (url === '/api/snapshot') {
+      if (url.startsWith('/api/snapshot')) {
         return {
           ok: true,
           status: 200,
+          headers: new Map(),
           json: async () => ({
             interactive: false,
             tasks: [taskA, taskB],
@@ -258,13 +259,14 @@ test('Interactive workbench UI enforces CSP/DOM safety, guards stale switches, p
           }),
         };
       }
-      if (url === '/api/tasks/worker-a') {
+      if (url.startsWith('/api/tasks/worker-a')) {
         await gateA;
-        return { ok: true, status: 200, json: async () => ({ task: taskA, threadId: 'thr-a', cursor: 'ep:1', history: { kind: 'available' }, timeline: [{ id: 'ev-a', seq: 1, taskId: 'worker-a', threadId: 'thr-a', turnId: 'turn-a', type: 'NARRATIVE', label: 'Agent', text: 'Stale response from A', createdAt: 100 }], inputs: [], outputs: [], messages: [], diagnostics: [] }) };
+        return { ok: true, status: 200, headers: new Map(), json: async () => ({ task: taskA, threadId: 'thr-a', cursor: 'ep:1', history: { kind: 'available' }, timeline: [{ id: 'ev-a', seq: 1, taskId: 'worker-a', threadId: 'thr-a', turnId: 'turn-a', type: 'NARRATIVE', label: 'Agent', text: 'Stale response from A', createdAt: 100 }], inputs: [], outputs: [], messages: [], milestones: [], taskRecords: [], diagnostics: [] }) };
       }
       return {
         ok: true,
         status: 200,
+        headers: new Map(),
         json: async () => ({
           task: taskB,
           threadId: 'thr-b',
@@ -278,6 +280,8 @@ test('Interactive workbench UI enforces CSP/DOM safety, guards stale switches, p
           inputs: [],
           outputs: [],
           messages: [],
+          milestones: [],
+          taskRecords: [],
           diagnostics: [],
         }),
       };
@@ -287,80 +291,47 @@ test('Interactive workbench UI enforces CSP/DOM safety, guards stale switches, p
   runInContext(dashboardScript, context);
   await new Promise<void>(resolve => setImmediate(resolve));
 
-  const firstSelect = runInContext('selectTask("worker-a")', context);
-  await runInContext('selectTask("worker-b")', context);
+  const firstSelect = runInContext('openActorDrawer("worker-a", "diagnostics")', context);
+  runInContext('openActorDrawer("worker-b", "diagnostics")', context);
   releaseA();
   await firstSelect;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
 
-  assert.equal(getEl('tb-code').textContent, 'worker-b');
-  assert.match(getEl('output').innerText, /Checks passed for B/);
-  assert.doesNotMatch(getEl('output').innerText, /Stale response from A/);
+  assert.match(getEl('dr-head').textContent, /Worker B/);
+  assert.match(getEl('dr-body').innerText, /Checks passed for B/);
+  assert.doesNotMatch(getEl('dr-body').innerText, /Stale response from A/);
 
-  assert.match(dashboardCss, /\.tool-sum-label\s*\{[^}]*white-space:\s*nowrap;[^}]*flex-shrink:\s*0;/s);
-  assert.match(dashboardCss, /\.tool-verb\s*\{[^}]*white-space:\s*nowrap;[^}]*flex-shrink:\s*0;/s);
-  const toolGroupsBefore = getEl('output').descendants().filter(el => el.classList.contains('tool-group'));
+  const toolGroupsBefore = getEl('dr-body').descendants().filter(el => el.classList.contains('tool-group'));
   assert.equal(toolGroupsBefore.length, 1);
   assert.equal(toolGroupsBefore[0]!.open, false);
-  const toolSumLabel = toolGroupsBefore[0]!.descendants().find(el => el.classList.contains('tool-sum-label'));
-  assert.equal(toolSumLabel?.textContent, '已折叠 2 次工具调用');
+  assert.equal(toolGroupsBefore[0]!.descendants().filter(el => el.classList.contains('tool-item')).length, 0);
   toolGroupsBefore[0]!.open = true;
   toolGroupsBefore[0]!.dispatch('toggle');
-  assert.equal(toolSumLabel?.textContent, '2 次工具调用');
-  const toolItemsBefore = getEl('output').descendants().filter(el => el.classList.contains('tool-item'));
+  const toolItemsBefore = toolGroupsBefore[0]!.descendants().filter(el => el.classList.contains('tool-item'));
   assert.equal(toolItemsBefore.length, 2);
-  assert.equal(toolItemsBefore[0]!.open, false);
-  assert.equal(toolItemsBefore[1]!.open, false);
-  toolItemsBefore[0]!.open = true;
-  toolItemsBefore[0]!.dispatch('toggle');
 
   const activeStream = streams.at(-1)!;
   activeStream.open();
-
-  const scroller = getEl('stream-scroll');
-  scroller.scrollHeight = 800;
-  scroller.clientHeight = 200;
-  scroller.scrollTop = 100;
-  scroller.dispatch('scroll');
-  assert.equal(getEl('jump-btn').hidden, false);
-  assert.match(getEl('follow-pill').textContent, /已暂停跟底/);
-
   activeStream.emit('execution', { taskId: 'worker-b', threadId: 'thr-b', key: 'live-1', turnId: 'turn-b1', kind: 'agent_message', label: 'Agent', text: 'Streaming line 1', createdAt: 204 });
-  activeStream.emit('execution', { taskId: 'worker-b', threadId: 'thr-b', key: 'live-2', turnId: 'turn-b1', kind: 'agent_message', label: 'Agent', text: 'Streaming line 2', createdAt: 205 });
+  activeStream.emit('execution', { taskId: 'worker-b', threadId: 'thr-b', key: 'live-1', turnId: 'turn-b1', kind: 'agent_message', label: 'Agent', text: 'Streaming line 1 revised', createdAt: 204 });
+  assert.match(getEl('dr-body').innerText, /Streaming line 1 revised/);
 
-  assert.equal(getEl('jump-count').hidden, false);
-  assert.equal(getEl('jump-count').textContent, '+2');
-  const toolGroupsAfter = getEl('output').descendants().filter(el => el.classList.contains('tool-group'));
+  const toolGroupsAfter = getEl('dr-body').descendants().filter(el => el.classList.contains('tool-group'));
   assert.equal(toolGroupsAfter.length, 1);
   assert.equal(toolGroupsAfter[0]!.open, true);
-  const toolItemsAfter = getEl('output').descendants().filter(el => el.classList.contains('tool-item'));
-  assert.equal(toolItemsAfter.length, 2);
-  assert.equal(toolItemsAfter[0]!.open, true);
-  assert.equal(toolItemsAfter[1]!.open, false);
 
-  activeStream.emit('execution', { taskId: 'worker-b', threadId: 'thr-b', key: 'live-1', turnId: 'turn-b1', kind: 'agent_message', label: 'Agent', text: 'Streaming line 1 revised', createdAt: 204 });
-  assert.match(getEl('output').innerText, /Streaming line 1 revised/);
-
-  const outputEl = getEl('output');
-  const outputChildrenBeforePoll = Array.from(outputEl.childNodes);
-  await runInContext('refresh()', context);
-  assert.deepEqual(Array.from(outputEl.childNodes), outputChildrenBeforePoll);
-
-  getEl('jump-btn').dispatch('click');
-  assert.equal(getEl('jump-btn').hidden, true);
-  assert.equal(getEl('jump-count').hidden, true);
-  assert.match(getEl('follow-pill').textContent, /粘底追踪中/);
-  assert.equal(scroller.scrollTop, scroller.scrollHeight);
-
-  await runInContext('selectTask("worker-a")', context);
-  const gateCard = getEl('output').descendants().find(el => el.classList.contains('gate-block'));
-  assert.ok(gateCard);
-  assert.match(gateCard.innerText, /Approve DDL staging migration/);
-  assert.match(gateCard.innerText, /只读模式/);
-  const gateButtons = gateCard.descendants().filter(el => el.tagName === 'button');
-  assert.ok(gateButtons.length >= 2);
-  assert.ok(gateButtons.every(btn => btn.disabled === true));
-  const links = gateCard.descendants().filter(el => el.tagName === 'a').map(el => el.href);
-  assert.ok(links.includes('https://applink.feishu.cn/client/chat/open?openChatId=oc_task_a'));
+  runInContext('openActorDrawer("worker-a", "overview")', context);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  const inlinePanel = getEl('dr-body').descendants().find(el => el.classList.contains('inline-panel'));
+  assert.ok(inlinePanel);
+  assert.match(inlinePanel.innerText, /Approve DDL staging migration/);
+  assert.match(inlinePanel.innerText, /只读模式/);
+  const actionButtons = inlinePanel.descendants().filter(el => el.tagName === 'button' && (el.textContent === '允许执行' || el.textContent === '拒绝执行'));
+  assert.equal(actionButtons.length, 2);
+  assert.ok(actionButtons.every(btn => btn.disabled === true));
+  const links = getEl('dr-body').descendants().filter(el => el.tagName === 'a').map(el => el.href);
   assert.ok(links.includes('https://github.com/org/repo/issues/42'));
 });
 

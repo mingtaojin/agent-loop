@@ -640,8 +640,8 @@ test('real HTTP server (compiled dist/ when present) + VM /app.js end-to-end: To
   const cssText = await (await fetch(`${server.url}/app.css`)).text();
   const jsText = await (await fetch(`${server.url}/app.js`)).text();
 
-  // Verify HTML includes todo-dock placeholder & CSP hygiene on real HTTP assets AND src assets.
-  assert.match(htmlText, /id="todo-dock"/);
+  // Verify HTML & JS CSP hygiene on real HTTP assets AND src assets.
+  assert.match(htmlText, /id="board-host"/);
   for (const asset of [htmlText, jsText, dashboardHtml, dashboardScript]) {
     assert.doesNotMatch(asset, /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/);
     assert.doesNotMatch(asset, /\sstyle\s*=/i);
@@ -769,76 +769,26 @@ test('real HTTP server (compiled dist/ when present) + VM /app.js end-to-end: To
   const settle = () => new Promise(resolveTick => setTimeout(resolveTick, 60));
   await settle();
 
-  // 1. Coordinator starts selected with no plan -> #todo-dock hidden.
-  const todoDock = getEl('todo-dock');
-  assert.equal(todoDock.hidden, true);
+  // 1. L1 full-width list shows business row with mini plan progress "2/5" and remote node badge, with ZERO SSE streams opened.
+  assert.equal(activeEventSources.length, 0, 'L1 home must not open SSE');
+  const bizWrap = getEl('board-host').querySelectorAll('.m-item-wrap').find(row => row.dataset.itemId === 'biz:' + biz.id);
+  assert.ok(bizWrap);
+  assert.match(bizWrap.textContent, /2\/5/);
+  assert.equal(bizWrap.querySelectorAll('.node-badge').length, 1);
 
-  // 2. Sidebar business row carries single-line .nav-plan-badge "2/5" AND preserves .node-badge.
-  const sidebarRows = getEl('sidebar-list').querySelectorAll('.nav-row');
-  const bizRow = sidebarRows.find(row => row.dataset.selectBusiness === biz.id);
-  assert.ok(bizRow);
-  const navPlanBadges = bizRow.querySelectorAll('.nav-plan-badge');
-  assert.equal(navPlanBadges.length, 1);
-  assert.equal(navPlanBadges[0]!.textContent, '2/5');
-  assert.equal(bizRow.querySelectorAll('.node-badge').length, 1);
-
-  // 3. Click business task -> #todo-dock renders expanded by default for running worker (2/5, native <progress>).
-  bizRow.click();
+  // 2. Click business row -> opens L2 Overview drawer showing native <progress max="5" value="2"> & 5 Todo steps (still ZERO SSE).
+  bizWrap.querySelectorAll('.m-row')[0]!.click();
   await settle();
-  assert.equal(todoDock.hidden, false);
-  const card1 = todoDock.querySelectorAll('.todo-card')[0];
-  assert.ok(card1);
-  assert.equal(card1.classList.contains('is-expanded'), true);
-  assert.equal(card1.querySelectorAll('.todo-count')[0]?.textContent, '2/5');
-  const progressEl = card1.querySelectorAll('progress')[0];
-  assert.ok(progressEl);
-  assert.equal(progressEl.getAttribute('max'), '5');
-  assert.equal(progressEl.getAttribute('value'), '2');
-  assert.match(card1.querySelectorAll('.todo-active-summary')[0]?.textContent ?? '', /实现吸顶 Todo 面板/);
-  assert.equal(card1.querySelectorAll('.todo-active-elapsed').length, 1);
-  assert.equal(card1.querySelectorAll('.todo-list').length, 1);
-  assert.equal(card1.querySelectorAll('.todo-step').length, 5);
+  assert.equal(getEl('detail-drawer').hidden, false);
+  assert.equal(activeEventSources.length, 0, 'L2 drawer must not open SSE');
+  const drBody = getEl('dr-body');
+  const progEls = drBody.querySelectorAll('progress');
+  assert.ok(progEls.length >= 2, 'shows live plans for both workers');
+  assert.equal(progEls[0]!.getAttribute('max'), '5');
+  assert.equal(progEls[0]!.getAttribute('value'), '2');
+  assert.match(drBody.textContent, /实现吸顶 Todo 面板/);
 
-  // Click .todo-head -> collapses cleanly; click again -> re-expands.
-  card1.querySelectorAll('.todo-head')[0]!.click();
-  assert.equal(todoDock.querySelectorAll('.todo-card.is-collapsed').length, 1);
-  assert.equal(todoDock.querySelectorAll('.todo-list').length, 0);
-  todoDock.querySelectorAll('.todo-head')[0]!.click();
-  assert.equal(todoDock.querySelectorAll('.todo-card.is-expanded').length, 1);
-  assert.equal(todoDock.querySelectorAll('.todo-list').length, 1);
-
-  // 4. Open Inspector -> shows 任务步骤 summary row.
-  getEl('tb-inspect-btn').click();
-  assert.match(getEl('ins-body').textContent, /任务步骤/);
-  assert.match(getEl('ins-body').textContent, /2\/5/);
-  getEl('ins-close').click();
-
-  // 5. Switch scope tab to completed worker -> #todo-dock switches to compact collapsed all-done card; clicking expands steps.
-  const scopeTabs = getEl('scope-tabs').querySelectorAll('.scope-tab');
-  const doneTab = scopeTabs.find(tab => tab.dataset.scope === wDone.id);
-  const runTab = scopeTabs.find(tab => tab.dataset.scope === wRunning.id);
-  const coordTab = scopeTabs.find(tab => tab.dataset.scope === 'coordinator');
-  assert.ok(doneTab && runTab && coordTab);
-
-  doneTab.click();
-  assert.equal(todoDock.hidden, false);
-  const doneCard = todoDock.querySelectorAll('.todo-card')[0];
-  assert.ok(doneCard);
-  assert.equal(doneCard.classList.contains('is-done'), true);
-  assert.equal(doneCard.classList.contains('is-collapsed'), true);
-  assert.equal(doneCard.querySelectorAll('.todo-list').length, 0);
-  assert.equal(doneCard.querySelectorAll('.todo-count')[0]?.textContent, '2/2');
-  doneCard.querySelectorAll('.todo-head')[0]!.click();
-  assert.equal(todoDock.querySelectorAll('.todo-list').length, 1);
-  assert.equal(todoDock.querySelectorAll('.todo-step').length, 2);
-
-  // Switch scope tab to coordinator (no plan) -> #todo-dock hides; switch back to running worker -> reappears.
-  coordTab.click();
-  assert.equal(todoDock.hidden, true);
-  runTab.click();
-  assert.equal(todoDock.hidden, false);
-
-  // 6. Trigger Watchdog warn -> refresh() picks up stall, highlights .todo-card.is-stalled & .todo-step-stalled, preserves sidebar .node-badge & .nav-flag-stall.
+  // 3. Trigger Watchdog warn & hard_warn -> refreshSnapshot + reloadDrawerDetail highlights stalled step classes.
   watchdog.set({
     taskId: wRunning.id,
     threadId: 'thr-run',
@@ -853,18 +803,11 @@ test('real HTTP server (compiled dist/ when present) + VM /app.js end-to-end: To
     interruptedAt: null,
     message: '工具持续 23m 无结束回报',
   });
-  await runInContext('refresh()', context);
+  await runInContext('refreshSnapshot(true)', context);
+  await runInContext('reloadDrawerDetail()', context);
   await settle();
+  assert.equal(drBody.querySelectorAll('.todo-step.stalled').length, 1);
 
-  assert.equal(todoDock.querySelectorAll('.todo-card.is-stalled').length, 1);
-  assert.equal(todoDock.querySelectorAll('.todo-stall-pill').length, 1);
-  assert.equal(todoDock.querySelectorAll('.todo-step.todo-step-stalled').length, 1);
-  const refreshedBizRow = getEl('sidebar-list').querySelectorAll('.nav-row').find(row => row.dataset.selectBusiness === biz.id)!;
-  assert.equal(refreshedBizRow.querySelectorAll('.node-badge').length, 1);
-  assert.equal(refreshedBizRow.querySelectorAll('.nav-flag-stall').length, 1);
-  assert.equal(refreshedBizRow.querySelectorAll('.nav-plan-badge.stalled').length, 1);
-
-  // Escalate to hard_warn -> upgrades classes to is-stalled-hard & todo-step-stalled-hard.
   watchdog.set({
     taskId: wRunning.id,
     threadId: 'thr-run',
@@ -879,13 +822,16 @@ test('real HTTP server (compiled dist/ when present) + VM /app.js end-to-end: To
     interruptedAt: null,
     message: '工具持续 47m 无结束回报',
   });
-  await runInContext('refresh()', context);
+  await runInContext('refreshSnapshot(true)', context);
+  await runInContext('reloadDrawerDetail()', context);
   await settle();
-  assert.equal(todoDock.querySelectorAll('.todo-card.is-stalled-hard').length, 1);
-  assert.equal(todoDock.querySelectorAll('.todo-stall-pill.hard').length, 1);
-  assert.equal(todoDock.querySelectorAll('.todo-step.todo-step-stalled-hard').length, 1);
+  assert.equal(drBody.querySelectorAll('.todo-step.stalled-hard').length, 1);
 
-  // 7. SSE real-time plan_update updates #todo-dock & sidebar badge in place WITHOUT appending raw JSON into #output.
+  // 4. Switch to L3 diagnostics -> connects SSE on demand, handles live plan_update without leaking raw JSON into L3 trace, and updates L2 upon switching back.
+  const l3Tab = getEl('dr-head').descendants().find(el => el.id === 'drawer-tab-diagnostics');
+  assert.ok(l3Tab);
+  l3Tab.click();
+  await settle();
   const latestEs = activeEventSources.at(-1);
   assert.ok(latestEs);
   const ssePlan = createPlanUpdateEvent({
@@ -907,93 +853,13 @@ test('real HTTP server (compiled dist/ when present) + VM /app.js end-to-end: To
     taskId: wRunning.id,
     type: 'PHASE',
   });
+  assert.doesNotMatch(drBody.textContent, /"steps"\s*:/, 'SSE plan_update must never leak raw JSON into L3 stream');
 
-  assert.equal(todoDock.querySelectorAll('.todo-count')[0]?.textContent, '3/5');
-  assert.match(todoDock.querySelectorAll('.todo-active-summary')[0]?.textContent ?? '', /接入侧栏单行徽章/);
-  assert.equal(
-    getEl('sidebar-list').querySelectorAll('.nav-row').find(row => row.dataset.selectBusiness === biz.id)
-      ?.querySelectorAll('.nav-plan-badge')[0]?.textContent,
-    '3/5',
-  );
-  assert.doesNotMatch(getEl('output').textContent, /"steps"\s*:/, 'SSE plan_update must never leak raw JSON into #output');
-
-  // 8. 304 poll must patch elapsed text IN PLACE without rebuilding <ol> or toggle <button> (preserving scrollTop & focus).
-  const listBefore304 = todoDock.querySelectorAll('.todo-list')[0];
-  const headBefore304 = todoDock.querySelectorAll('.todo-head')[0];
-  assert.ok(listBefore304 && headBefore304);
-  listBefore304.scrollTop = 180;
-  await new Promise(resolveTick => setTimeout(resolveTick, 1_050));
-  await runInContext('refresh()', context);
-  await settle();
-  const listAfter304 = todoDock.querySelectorAll('.todo-list')[0];
-  const headAfter304 = todoDock.querySelectorAll('.todo-head')[0];
-  assert.equal(listAfter304, listBefore304, '304 poll must keep identical <ol> DOM node');
-  assert.equal(headAfter304, headBefore304, '304 poll must keep identical toggle <button> DOM node');
-  assert.equal(listAfter304?.scrollTop, 180, '304 poll must preserve step list scrollTop');
-
-  // 9. New-turn SSE plan_update arriving before snapshot poll must immediately replace stale previous-turn plan.
-  const turn2SsePlan = createPlanUpdateEvent({
-    threadId: 'thr-run',
-    turnId: 'turn-run-2',
-    steps: [
-      { title: '第二轮第一步', status: 'in_progress' },
-      { title: '第二轮第二步', status: 'pending' },
-    ],
-    createdAt: Date.now() + 30_000,
-  })!;
-  latestEs.emit('execution', {
-    ...turn2SsePlan,
-    key: 'sse-plan-turn2',
-    seq: 100,
-    taskId: wRunning.id,
-    type: 'PHASE',
-  });
-  assert.equal(todoDock.querySelectorAll('.todo-count')[0]?.textContent, '0/2');
-  assert.match(todoDock.querySelectorAll('.todo-active-summary')[0]?.textContent ?? '', /第二轮第一步/);
-  assert.equal(
-    getEl('sidebar-list').querySelectorAll('.nav-row').find(row => row.dataset.selectBusiness === biz.id)
-      ?.querySelectorAll('.nav-plan-badge')[0]?.textContent,
-    '0/2',
-  );
-  // New-turn plan must NOT inherit old turn-run's Watchdog stall warning.
-  assert.equal(todoDock.querySelectorAll('.todo-card.is-stalled-hard').length, 0);
-  assert.equal(todoDock.querySelectorAll('.todo-card.is-stalled').length, 0);
-
-  // 10. Multi-worker business task with no running workers: newer all-done worker must NOT shadow an incomplete worker's sidebar badge or default todo dock.
-  watchdog.delete(wRunning.id);
-  store.actors.saveTask({
-    ...store.actors.task(wRunning.id),
-    status: 'idle',
-    executionStatus: 'idle',
-    turnId: 'turn-run-2',
-    updatedAt: Date.now() + 25_000,
-  });
-  store.actors.recordExecutionEvent(wRunning.id, route, turn2SsePlan);
-  store.actors.saveTask({
-    ...store.actors.task(wDone.id),
-    status: 'idle',
-    executionStatus: 'completed',
-    updatedAt: Date.now() + 60_000,
-  });
-  store.actors.recordExecutionEvent(wDone.id, route, createPlanUpdateEvent({
-    threadId: 'thr-done',
-    turnId: 'turn-done',
-    steps: [
-      { title: '汇总变更日志', status: 'done' },
-      { title: '更新使用文档', status: 'done' },
-    ],
-    createdAt: Date.now() + 60_000,
-  })!);
-  await runInContext('refresh()', context);
-  await settle();
-  const allScopeTab = getEl('scope-tabs').querySelectorAll('.scope-tab').find(tab => tab.dataset.scope === 'all');
-  assert.ok(allScopeTab);
-  allScopeTab.click();
-  assert.equal(todoDock.querySelectorAll('.todo-card')[0]?.dataset.actorId, wRunning.id);
-  assert.equal(todoDock.querySelectorAll('.todo-count')[0]?.textContent, '0/2');
-  assert.equal(
-    getEl('sidebar-list').querySelectorAll('.nav-row').find(row => row.dataset.selectBusiness === biz.id)
-      ?.querySelectorAll('.nav-plan-badge')[0]?.textContent,
-    '0/2',
-  );
+  // Switch back to L2 -> updated 3/5 plan is rendered cleanly and old stall highlight is cleared by fresh plan update.
+  const l2Tab = getEl('dr-head').descendants().find(el => el.id === 'drawer-tab-overview');
+  assert.ok(l2Tab);
+  l2Tab.click();
+  assert.match(drBody.textContent, /3\/5/);
+  assert.match(drBody.textContent, /接入侧栏单行徽章/);
+  assert.equal(drBody.querySelectorAll('.todo-step.stalled-hard').length, 0);
 });

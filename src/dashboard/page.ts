@@ -6,127 +6,137 @@ export const dashboardHtml = String.raw`<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Agent Loop · 交互式工作台</title>
+<title>Agent Loop · 监督控制与决策分诊工作台</title>
 <link rel="stylesheet" href="/app.css">
 <script src="/app.js" defer></script>
 </head>
 <body>
 <div class="shell" id="shell">
-  <aside class="sidebar" id="sidebar" aria-label="导航">
-    <header class="sb-top">
-      <div class="brand">
+  <header class="topbar">
+    <div class="tb-left">
+      <span class="brand">
         <span class="brand-dot" aria-hidden="true"></span>
         <span class="brand-name">Agent Loop</span>
-        <span class="brand-proj" id="brand-proj" hidden></span>
-        <select class="proj-select" id="project-filter" aria-label="按项目筛选" hidden>
-          <option value="">全部项目</option>
-        </select>
-      </div>
-      <div class="sb-top-actions">
-        <button type="button" class="icon-btn" id="theme-btn" title="切换主题（暖炭 / 柔雾石墨 / 浅色）" aria-label="切换主题">◐</button>
-        <button type="button" class="icon-btn mono" id="open-cmdk-btn" title="打开命令面板 (⌘K)">⌘K</button>
-      </div>
-    </header>
-    <div class="sb-scroll" id="sidebar-list"></div>
-    <footer class="sb-foot">
-      <span class="sb-foot-left">
-        <span class="dot idle" id="connection-dot"></span>
-        <span class="tnum" id="connection-text" role="status">连接中</span>
-        <span class="foot-sep" aria-hidden="true">·</span>
-        <span class="tnum" id="runtime-status">读取心跳</span>
+      </span>
+      <select class="proj-select" id="project-filter" aria-label="按项目筛选">
+        <option value="">全部项目</option>
+      </select>
+      <span class="health-chip tnum" id="health-chip">
+        <span class="health-dot" id="connection-dot"></span>
+        <span id="connection-text" role="status">连接中</span>
+        <span class="chip-sep" aria-hidden="true">·</span>
+        <span id="runtime-status">读取心跳</span>
       </span>
       <span class="mode-badge readonly" id="mode-badge">只读模式</span>
-    </footer>
-    <div class="sb-resizer" id="sb-resizer" role="separator" aria-orientation="vertical" aria-label="拖动调整左侧栏宽度" title="拖动调整左侧栏宽度（双击重置）"></div>
-  </aside>
-
-  <main class="main" id="main-stage">
-    <header class="topbar">
-      <div class="tb-left">
-        <button type="button" class="icon-btn" id="toggle-sb-btn" title="收起或展开侧栏 ([)" aria-label="切换侧栏">◧</button>
-        <span class="tb-code" id="tb-code">workbench</span>
-        <span class="tb-slash" aria-hidden="true">/</span>
-        <span class="tb-title" id="tb-title">Agent Loop</span>
-        <span class="tb-badge" id="task-badge" hidden></span>
-        <span class="node-badge" id="tb-node-badge" hidden></span>
-      </div>
-      <div class="tb-right">
-        <button type="button" class="tb-btn warn" id="tb-urgent-btn" hidden></button>
-        <button type="button" class="tb-btn" id="tb-tools-btn" title="展开或收起全部工具细节">展开工具</button>
-        <button type="button" class="tb-btn" id="tb-inspect-btn" title="查看底层运行态与通道投递审计">透视</button>
-        <button type="button" class="tb-btn" id="tb-cmdk-btn" title="打开命令面板 (⌘K)"><span class="kbd">⌘K</span></button>
-      </div>
-    </header>
-
-    <div class="scope-bar" id="scope-bar" hidden>
-      <div class="scope-tabs" id="scope-tabs"></div>
-      <div class="scope-right tnum" id="scope-meta">
-        <span id="scope-identity"></span>
-        <span id="event-count">0 条事件</span>
-        <span class="follow-pill following" id="follow-pill">● 粘底追踪中</span>
-      </div>
     </div>
-
-    <div class="notice-bar" id="notice-bar" role="status" hidden>
-      <span id="notice-text"></span>
-      <span id="notice-right" class="tnum"></span>
+    <div class="tb-right">
+      <button type="button" class="tb-btn triage-go" id="rapid-clear-btn" hidden></button>
+      <button type="button" class="tb-btn primary" id="open-dispatch-btn">+ 下达任务</button>
+      <button type="button" class="tb-btn" id="open-coord-btn">协调者与槽位</button>
+      <button type="button" class="tb-btn mono" id="open-cmdk-btn" title="打开命令面板 (⌘K)">⌘K</button>
+      <button type="button" class="icon-btn" id="theme-btn" title="切换护眼主题（暖炭 / 柔雾石墨 / 浅色）" aria-label="切换主题">◐</button>
     </div>
+  </header>
 
-    <section class="todo-dock" id="todo-dock" aria-label="实时任务进度" hidden></section>
+  <main class="main-scroll" id="main-scroll">
+    <div class="canvas-inner">
+      <div class="notice-bar" id="notice-bar" role="status" hidden>
+        <span id="notice-text"></span>
+        <span id="notice-right" class="tnum"></span>
+      </div>
 
-    <div class="stream-scroll" id="stream-scroll">
-      <div class="stream-col" id="output" aria-label="实时输出日志流" tabindex="0"></div>
-    </div>
+      <section class="kpi-strip" id="kpi-strip" aria-label="任务状态汇总"></section>
 
-    <button type="button" class="jump-btn" id="jump-btn" hidden>
-      <span>↓ 最新输出</span>
-      <span class="jump-count" id="jump-count" hidden></span>
-    </button>
-
-    <section class="composer-area" aria-label="消息与指令输入">
-      <div class="composer-col">
-        <div class="composer-target-bar" id="composer-target-bar">
-          <div class="composer-target-left">
-            <span class="composer-target-pill mode-coordinator" id="composer-target-pill">发给项目协调者</span>
-            <span class="composer-scope-hint" id="composer-scope-hint">等待连接工作台…</span>
+      <section class="toolbar" aria-label="筛选与视图切换">
+        <div class="toolbar-left">
+          <div class="search-wrap">
+            <span class="search-icon" aria-hidden="true">⌕</span>
+            <input class="search-input" id="search-input" type="search" aria-label="搜索任务" placeholder="搜索任务标题、进展摘要、执行节点、来源号…">
           </div>
-          <button type="button" class="composer-switch-btn" id="composer-switch-coord" hidden>切回发给协调者</button>
+          <select class="filter-select" id="kind-select" aria-label="按工作单元归属筛选">
+            <option value="all">全部工作单元（业务 + 独立 + 协调者待办）</option>
+            <option value="business_task">仅正式业务任务</option>
+            <option value="standalone_worker">仅独立执行者</option>
+            <option value="coordinator_item">仅协调者待办</option>
+          </select>
+          <button type="button" class="filter-chip" id="clear-filter-btn" hidden></button>
         </div>
-        <div class="composer-box" id="composer-box">
-          <span class="composer-prompt-glyph" aria-hidden="true">›</span>
-          <textarea class="composer-input" id="composer-input" rows="1" placeholder="向项目协调者发指令、追问或调整方向…"></textarea>
-          <button type="button" class="composer-send" id="composer-send">发送</button>
-        </div>
-        <div class="composer-feedback" id="composer-feedback" role="alert" hidden></div>
-        <div class="composer-meta">
-          <span class="composer-meta-note" id="composer-status-note"></span>
-          <div class="composer-opts">
-            <label class="opt-toggle" id="mirror-opt-wrap">
-              <input type="checkbox" id="mirror-chk" checked>
-              <span id="mirror-chk-label">同步飞书群</span>
-            </label>
-            <button type="button" class="mode-cycle" id="interrupt-toggle" aria-pressed="false" title="切换忙碌时的发送策略">忙碌: 排队</button>
+        <div class="toolbar-right">
+          <button type="button" class="filter-chip" id="only-pending-btn" aria-pressed="false">仅看待我处理</button>
+          <div class="seg-tabs" id="view-mode-tabs" role="tablist" aria-label="全景视图模式">
+            <button type="button" class="seg-tab active" id="view-list-btn" data-view-mode="list" role="tab" aria-selected="true">状态分组清单</button>
+            <button type="button" class="seg-tab" id="view-board-btn" data-view-mode="board" role="tab" aria-selected="false">5 列状态看板</button>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
+
+      <section class="receipt-stack" id="receipts-host" aria-label="近期异步生效回执" hidden></section>
+      <div id="calm-host" hidden></div>
+      <section id="board-host" aria-label="全局任务总览"></section>
+    </div>
   </main>
 </div>
 
-<div class="mask" id="ins-mask" hidden></div>
-<aside class="inspector" id="inspector" aria-label="底层透视与投递审计" hidden>
-  <header class="ins-head">
-    <span id="ins-title">底层透视与投递审计</span>
-    <button type="button" class="icon-btn" id="ins-close" aria-label="关闭透视">✕</button>
-  </header>
-  <div class="ins-body" id="ins-body"></div>
+<div class="drawer-mask" id="drawer-mask" hidden></div>
+<aside class="drawer" id="detail-drawer" aria-label="任务详情与排障抽屉" hidden>
+  <header class="dr-head" id="dr-head"></header>
+  <div class="dr-body" id="dr-body"></div>
+  <footer class="dr-foot" id="dr-foot" hidden></footer>
 </aside>
 
-<div class="mask" id="cmdk-mask" hidden></div>
-<div class="cmdk-modal" id="cmdk-modal" hidden role="dialog" aria-label="命令面板">
+<div class="mask" id="modal-mask" hidden></div>
+
+<div class="modal" id="dispatch-modal" role="dialog" aria-label="下达新任务或向协调者发指令" hidden>
+  <div class="modal-head">
+    <span>下达新任务 / 向协调者发指令</span>
+    <button type="button" class="icon-btn" id="dispatch-close-btn" aria-label="关闭">✕</button>
+  </div>
+  <div class="modal-body">
+    <label class="form-field">
+      <span class="form-label">目标项目</span>
+      <select class="fc-input" id="dispatch-project"></select>
+    </label>
+    <label class="form-field">
+      <span class="form-label">任务目标或指令</span>
+      <textarea class="fc-input" id="dispatch-text" rows="4" placeholder="描述任务目标、验收标准或约束，发送后协调者将自动建档并调度执行…"></textarea>
+    </label>
+    <div class="form-opts-row">
+      <label class="inline-check">
+        <input type="checkbox" id="dispatch-mirror" checked>
+        <span>同步飞书项目群</span>
+      </label>
+      <label class="inline-check">
+        <input type="checkbox" id="dispatch-interrupt">
+        <span>协调者忙碌时打断当前回合</span>
+      </label>
+    </div>
+    <div class="form-feedback" id="dispatch-feedback" role="alert" hidden></div>
+  </div>
+  <div class="modal-foot">
+    <span class="muted-note">幂等入队 · 发送后可在异步回执区追踪投递状态</span>
+    <div class="btn-row">
+      <button type="button" class="btn-ghost" id="dispatch-cancel-btn">取消</button>
+      <button type="button" class="btn-cta" id="dispatch-submit-btn">发送给协调者</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="coord-modal" role="dialog" aria-label="项目协调者健康与并发槽位" hidden>
+  <div class="modal-head">
+    <span>项目协调者与并发槽位负载</span>
+    <button type="button" class="icon-btn" id="coord-close-btn" aria-label="关闭">✕</button>
+  </div>
+  <div class="modal-body" id="coord-modal-body"></div>
+  <div class="modal-foot">
+    <span class="muted-note">项目级待拍板与协调者审批已直接并入主列表顶部</span>
+    <button type="button" class="btn-ghost" id="coord-done-btn">关闭</button>
+  </div>
+</div>
+
+<div class="modal" id="cmdk-modal" role="dialog" aria-label="命令面板" hidden>
   <div class="cmdk-input-wrap">
     <span class="mono cmdk-caret" aria-hidden="true">›</span>
-    <input class="cmdk-input" id="cmdk-input" aria-label="搜索命令或任务" placeholder="输入命令、切换任务或搜索执行者…">
+    <input class="cmdk-input" id="cmdk-input" aria-label="搜索命令或任务" placeholder="搜索任务、连续清空待办、切换清单/看板或切主题…">
     <span class="kbd">ESC</span>
   </div>
   <div class="cmdk-list" id="cmdk-list"></div>

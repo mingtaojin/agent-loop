@@ -205,6 +205,14 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
     return new Map(this.stalls);
   }
 
+  clearActor(taskId: string): void {
+    this.trackers.delete(taskId);
+    this.turnStates.delete(taskId);
+    if (this.stalls.delete(taskId)) {
+      this.rev++;
+    }
+  }
+
   recordEvent(taskId: string, event: ExecutionEvent): void {
     if (!this.config.watchdog.enabled) return;
     if (!event.threadId) return;

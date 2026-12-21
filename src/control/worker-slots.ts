@@ -45,8 +45,13 @@ export interface WorkerSlotCheckContext {
 export class WorkerSlotScheduler {
   private readonly reservedByRoute = new Map<string, Set<string>>();
   private readonly queuedByTaskId = new Map<string, WorkerSlotQueuedEntry>();
+  private rev = 0;
 
   constructor(private readonly config: Config) {}
+
+  revision(): number {
+    return this.rev;
+  }
 
   limitFor(route: ExecutionRoute): number | null {
     return resolveWorkerSlotLimit(this.config.execution, route);
@@ -109,13 +114,13 @@ export class WorkerSlotScheduler {
     const routeKey = executionRouteKey(route.backend, route.node);
     const limit = this.limitFor(route);
     if (limit === null) {
-      this.queuedByTaskId.delete(taskId);
+      if (this.queuedByTaskId.delete(taskId)) this.rev++;
       return { kind: 'acquired', routeKey, reserved: false };
     }
 
     const reserved = this.reservedByRoute.get(routeKey);
     if (context.runningTaskIds.has(taskId) || reserved?.has(taskId)) {
-      this.queuedByTaskId.delete(taskId);
+      if (this.queuedByTaskId.delete(taskId)) this.rev++;
       return { kind: 'acquired', routeKey, reserved: false };
     }
 
@@ -150,6 +155,15 @@ export class WorkerSlotScheduler {
         activeCount,
         limit,
       };
+      if (
+        !existing
+        || existing.routeKey !== entry.routeKey
+        || existing.priority !== entry.priority
+        || existing.activeCount !== entry.activeCount
+        || existing.limit !== entry.limit
+      ) {
+        this.rev++;
+      }
       this.queuedByTaskId.set(taskId, entry);
       return {
         kind: 'queued',
@@ -166,28 +180,30 @@ export class WorkerSlotScheduler {
       nextReserved = new Set<string>();
       this.reservedByRoute.set(routeKey, nextReserved);
     }
+    const addedReservation = !nextReserved.has(taskId);
     nextReserved.add(taskId);
-    this.queuedByTaskId.delete(taskId);
+    const removedQueue = this.queuedByTaskId.delete(taskId);
+    if (addedReservation || removedQueue) this.rev++;
     return { kind: 'acquired', routeKey, reserved: true };
   }
 
   releaseReservation(routeKey: string, taskId: string): void {
     const set = this.reservedByRoute.get(routeKey);
     if (!set) return;
-    set.delete(taskId);
+    if (set.delete(taskId)) this.rev++;
     if (set.size === 0) {
       this.reservedByRoute.delete(routeKey);
     }
   }
 
   clearQueued(taskId: string): void {
-    this.queuedByTaskId.delete(taskId);
+    if (this.queuedByTaskId.delete(taskId)) this.rev++;
   }
 
   pruneMissing(existingTaskIds: ReadonlySet<string>): void {
     for (const taskId of [...this.queuedByTaskId.keys()]) {
       if (!existingTaskIds.has(taskId)) {
-        this.queuedByTaskId.delete(taskId);
+        if (this.queuedByTaskId.delete(taskId)) this.rev++;
       }
     }
   }

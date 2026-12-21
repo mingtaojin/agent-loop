@@ -364,7 +364,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) test(`actual CLI run serves
   assert.equal(started.dashboard.url, fixture.url); assert.equal(started.dashboard.listenAddress, `0.0.0.0:${fixture.port}`);
   assert.ok(Array.isArray(started.dashboard.networkUrls));
   const page = await fetch(fixture.url);
-  assert.equal(page.status, 200); assert.match(await page.text(), /实时输出/);
+  assert.equal(page.status, 200); assert.match(await page.text(), /监督控制与决策分诊工作台/);
   const snapshot = await (await fetch(fixture.url + '/api/snapshot')).json();
   assert.equal(snapshot.runtime.pid, fixture.child.pid); assert.equal(snapshot.runtime.status, 'running');
   assert.deepEqual(snapshot.tasks, []);

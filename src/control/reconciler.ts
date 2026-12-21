@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import type { Config } from '../config.js';
-import { errorMessage, isContinuationProvenance, isRetryableCreationError, type ExecutionSnapshot, type Task } from '../domain.js';
+import { errorMessage, isContinuationProvenance, isRetryableCreationError, TurnChangedError, type ExecutionSnapshot, type Task } from '../domain.js';
 import {
   executionProfileRoute,
   executionRouteKey,
@@ -42,7 +42,7 @@ export function recoveryBackoffDelayMs(
   return Math.min(safeBase * (2 ** exponent), safeMax);
 }
 
-export type ControlAction = 'pause' | 'resume' | 'status' | 'release_uncertain';
+export type ControlAction = 'pause' | 'resume' | 'status' | 'release_uncertain' | 'interrupt';
 
 type ThreadReleaseDecision =
   | { kind: 'keep' }
@@ -72,6 +72,7 @@ export class ActorReconciler {
     private readonly lifecycle: RuntimeLifecycle,
     private readonly reportProblem: (scope: string, error: unknown) => void,
     private readonly onTickEnd?: () => Promise<void> | void,
+    private readonly onActorControlReset?: (taskId: string) => void,
   ) {
     this.slots = new WorkerSlotScheduler(config);
   }
@@ -129,6 +130,14 @@ export class ActorReconciler {
     }
 
     return { runningTaskIds, pendingUserFollowUpTaskIds, now };
+  }
+
+  workerSlotRevision(): number {
+    return this.slots.revision();
+  }
+
+  workerSlotQueuedFor(taskId: string) {
+    return this.slots.queuedEntry(taskId);
   }
 
   workerSlotStatus(): WorkerRouteSlotSnapshot[] {
@@ -811,13 +820,45 @@ export class ActorReconciler {
     }
   }
 
+  private async interruptTurn(task: Task, reason: string): Promise<void> {
+    let interruptedTurnId = task.turnId;
+    if (task.threadId) {
+      const snapshot = await this.inspect(task.threadId);
+      if (snapshot.status === 'running' && snapshot.turnId) {
+        interruptedTurnId = snapshot.turnId;
+        try {
+          await this.executionRouter.interrupt({ threadId: task.threadId, turnId: snapshot.turnId });
+        } catch (error) {
+          if (!(error instanceof TurnChangedError)) throw error;
+        }
+      }
+    }
+    task.status = task.threadId ? 'idle' : 'pending';
+    task.executionStatus = 'interrupted';
+    if (interruptedTurnId) {
+      task.lastHandledTurnId = interruptedTurnId;
+    }
+    task.reason = reason;
+    task.recovery.nextAttemptAt = null;
+    this.persist(task);
+    this.onActorControlReset?.(task.id);
+    if (this.store.actors.membership(task.id)?.role === 'worker') {
+      this.projects.observe(
+        task,
+        `operator:interrupt:${interruptedTurnId ?? Date.now()}`,
+        reason,
+        'execution_status',
+      );
+    }
+  }
+
   async control(
     taskId: string,
     action: ControlAction,
     options?: { reason?: string },
   ): Promise<UncertainBarrierReleaseResult | undefined> {
     let releaseResult: UncertainBarrierReleaseResult | undefined;
-    let pausedRouteKey: string | null = null;
+    let releasedRouteKey: string | null = null;
     try {
       await this.lanes.run(taskId, async () => {
         const task = this.store.actors.task(taskId);
@@ -827,8 +868,14 @@ export class ActorReconciler {
         const route = wasRunningWorker ? this.resolveWorkerRoute(task) : null;
         if (action === 'pause') {
           this.slots.clearQueued(taskId);
-          if (route) pausedRouteKey = executionRouteKey(route.backend, route.node);
+          if (route) releasedRouteKey = executionRouteKey(route.backend, route.node);
           await this.pause(task, options?.reason?.trim() || 'Operator paused');
+          this.onActorControlReset?.(taskId);
+        } else if (action === 'interrupt') {
+          this.slots.clearQueued(taskId);
+          if (route) releasedRouteKey = executionRouteKey(route.backend, route.node);
+          await this.interruptTurn(task, options?.reason?.trim() || 'Operator interrupted active turn');
+          return;
         } else if (action === 'status') {
           this.outbox.notify(task, `Task ${task.id}\n${task.status}\n${task.reason ?? ''}`, `status:${randomUUID()}`);
           await this.outbox.flush(task);
@@ -842,15 +889,16 @@ export class ActorReconciler {
           task.reason = null;
           task.recovery = recoveryState();
           this.persist(task);
+          this.onActorControlReset?.(taskId);
           for (const input of this.store.mailbox.inputs(task.id)) if (input.status === 'held') this.store.mailbox.markInput(input.id, 'pending');
         }
         await this.advance(taskId);
       });
     } finally {
-      if (pausedRouteKey !== null) {
+      if (releasedRouteKey !== null) {
         const after = this.store.actors.findTask(taskId);
         if (!after || after.status !== 'running' || after.executionStatus !== 'running') {
-          this.scheduleQueuedWorkers(pausedRouteKey);
+          this.scheduleQueuedWorkers(releasedRouteKey);
         }
       }
     }

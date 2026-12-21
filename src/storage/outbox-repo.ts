@@ -704,4 +704,130 @@ export class OutboxRepository {
     this.db.prepare('UPDATE approval_actions SET status = ?, error = ?, updated_at = ? WHERE id = ?')
       .run(status, error, Date.now(), id);
   }
+
+  latestExplicitGroupByActor(actorIds?: readonly string[]): Map<string, { text: string; createdAt: number }> {
+    const map = new Map<string, { text: string; createdAt: number }>();
+    if (!this.db.isAvailable()) return map;
+    if (actorIds && actorIds.length > 0) {
+      const stmt = this.db.prepare(`
+        SELECT text, created_at
+        FROM actor_outbox
+        WHERE actor_id = ?
+          AND status IN ('sent', 'pending', 'sending', 'uncertain')
+          AND kind = 'explicit_group'
+        ORDER BY seq DESC
+        LIMIT 1
+      `);
+      for (const actorId of actorIds) {
+        const row = stmt.get(actorId) as { text: string; created_at: number } | undefined;
+        if (row) map.set(actorId, { text: row.text, createdAt: row.created_at });
+      }
+      return map;
+    }
+    const rows = this.db.prepare(`
+      SELECT o.actor_id, o.text, o.created_at
+      FROM actor_outbox o
+      INNER JOIN (
+        SELECT actor_id, MAX(seq) AS max_seq
+        FROM actor_outbox
+        WHERE kind = 'explicit_group' AND status != 'dropped'
+        GROUP BY actor_id
+      ) latest ON latest.actor_id = o.actor_id AND latest.max_seq = o.seq
+    `).all() as Array<{ actor_id: string; text: string; created_at: number }>;
+    for (const row of rows) {
+      map.set(row.actor_id, { text: row.text, createdAt: row.created_at });
+    }
+    return map;
+  }
+
+  recentWorkbenchOutputs(sinceMs: number, limit = 30): Array<{
+    id: string;
+    actorId: string;
+    kind: OutboxKind;
+    status: OutboxStatus;
+    error: string | null;
+    text: string;
+    createdAt: number;
+    updatedAt: number;
+  }> {
+    if (!this.db.isAvailable() || limit <= 0) return [];
+    const rows = this.db.prepare(`
+      SELECT id, actor_id, kind, status, error, text, created_at, updated_at, seq FROM (
+        SELECT id, actor_id, kind, status, error, text, created_at, updated_at, seq
+        FROM actor_outbox
+        WHERE id >= 'dashboard-decision-mirror:' AND id < 'dashboard-decision-mirror;' AND created_at >= ?
+        UNION ALL
+        SELECT id, actor_id, kind, status, error, text, created_at, updated_at, seq
+        FROM actor_outbox
+        WHERE id >= 'dashboard-lifecycle:' AND id < 'dashboard-lifecycle;' AND created_at >= ?
+        UNION ALL
+        SELECT id, actor_id, kind, status, error, text, created_at, updated_at, seq
+        FROM actor_outbox
+        WHERE id >= 'dashboard-mirror:' AND id < 'dashboard-mirror;' AND created_at >= ?
+      )
+      ORDER BY created_at DESC, seq DESC
+      LIMIT ?
+    `).all(sinceMs, sinceMs, sinceMs, limit) as Array<{
+      id: string;
+      actor_id: string;
+      kind: OutboxKind;
+      status: OutboxStatus;
+      error: string | null;
+      text: string;
+      created_at: number;
+      updated_at: number;
+    }>;
+    return rows.map(row => ({
+      id: row.id,
+      actorId: row.actor_id,
+      kind: row.kind,
+      status: row.status,
+      error: row.error,
+      text: row.text,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+  }
+
+  recentWorkbenchApprovals(sinceMs: number, limit = 30): Array<{
+    id: string;
+    actorId: string;
+    requestId: string;
+    decision: 'approve' | 'reject';
+    senderId: string;
+    status: ApprovalActionRow['status'];
+    error: string | null;
+    createdAt: number;
+    updatedAt: number;
+  }> {
+    if (!this.db.isAvailable() || limit <= 0) return [];
+    const rows = this.db.prepare(`
+      SELECT id, actor_id, request_id, decision, sender_id, status, error, created_at, updated_at
+      FROM approval_actions
+      WHERE sender_id LIKE 'dashboard:operator:%' AND created_at >= ?
+      ORDER BY created_at DESC, rowid DESC
+      LIMIT ?
+    `).all(sinceMs, limit) as Array<{
+      id: string;
+      actor_id: string;
+      request_id: string;
+      decision: 'approve' | 'reject';
+      sender_id: string;
+      status: ApprovalActionRow['status'];
+      error: string | null;
+      created_at: number;
+      updated_at: number;
+    }>;
+    return rows.map(row => ({
+      id: row.id,
+      actorId: row.actor_id,
+      requestId: row.request_id,
+      decision: row.decision,
+      senderId: row.sender_id,
+      status: row.status,
+      error: row.error,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
+  }
 }

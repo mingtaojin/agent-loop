@@ -75,7 +75,7 @@ const setBusinessTaskLifecycleActionSchema = z.strictObject({
   requestId: idSchema.describe('Stable idempotency key.'),
   businessTaskId: businessTaskIdSchema.describe('Target business task ID from status section business_tasks.'),
   expectedVersion: versionSchema.describe('Current business task version for optimistic concurrency control.'),
-  lifecycle: businessLifecycleChangeSchema.describe('Target lifecycle: archive as historical (delivered/terminated) or reopen as active with summary.'),
+  lifecycle: businessLifecycleChangeSchema.describe('Target lifecycle: archive as historical (delivered/terminated) or reopen as active. Lead summary with a concise 1-2 sentence conclusion and key verification evidence for human acceptance review.'),
 }).describe('Explicitly archive or reopen a business task lifecycle.');
 
 const completeTaskActionSchema = z.strictObject({
@@ -83,22 +83,22 @@ const completeTaskActionSchema = z.strictObject({
   requestId: idSchema.describe('Stable idempotency key.'),
   taskId: idSchema.describe('Owned Worker taskId to mark completed.'),
   outcome: z.enum(['delivered', 'terminated']).describe('Completion outcome for the Worker assignment.'),
-  summary: textSchema.describe('Verified completion conclusion.'),
+  summary: textSchema.describe('Concise 1-2 sentence verified conclusion and key evidence shown directly to the human owner for acceptance review.'),
   deliveryReferences: z.array(textSchema).describe('Verifiable delivery references such as artifact paths, commits, or PR links.'),
 }).describe('Record formal completion for an owned Worker without deleting files.');
 
 const requestDecisionActionSchema = z.strictObject({
   action: z.literal('request_decision'),
   requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
-  title: z.string().trim().min(1).max(240).describe('Concise decision title shown to the user.'),
-  summary: textSchema.describe('Decision background, tradeoffs, and recommendation.'),
+  title: z.string().trim().min(1).max(240).describe('Concise decision question shown to the user.'),
+  summary: textSchema.describe('Self-contained decision brief: background, impact/risks, tradeoffs across options, and recommendation rationale so the owner can decide without reading logs.'),
   options: z.array(decisionOptionSchema).min(1).max(6).refine(
     opts => new Set(opts.map(o => o.id)).size === opts.length,
     'Duplicate decision option id',
-  ).describe('1 to 6 selectable options with unique ids.'),
-  businessTaskId: businessTaskIdSchema.describe('Optional related business task ID.').optional(),
+  ).describe('1 to 6 selectable options with unique ids; include concise option description and mark recommended when appropriate.'),
+  businessTaskId: businessTaskIdSchema.describe('Related business task ID (provide whenever this decision belongs to a specific business task).').optional(),
   mirrorToFeishu: z.boolean().default(true).describe('Whether to mirror the decision notice to the project Feishu group.'),
-}).describe('Register a structured human decision awaiting user confirmation and optionally mirror it to Feishu.');
+}).describe('Register a self-contained structured human decision awaiting user confirmation and optionally mirror it to Feishu.');
 
 const resolveDecisionActionSchema = z.strictObject({
   action: z.literal('resolve_decision'),
@@ -107,7 +107,7 @@ const resolveDecisionActionSchema = z.strictObject({
   outcome: z.enum(['resolved', 'dismissed']).describe('Close outcome: resolved with user reply or dismissed as obsolete.'),
   selectedOptionId: idSchema.describe('Selected option ID when outcome is resolved.').optional(),
   note: z.string().trim().min(1).max(16_384).describe('Resolution note or dismissal reason.'),
-}).describe('Close an open human decision once the user responds or the decision becomes obsolete.');
+}).describe('Close an open human decision when answered via Feishu group or no longer needed (decisions answered on the workbench are already closed automatically).');
 
 export const coordinatorActionSchema = z.discriminatedUnion('action', [
   ...sharedActionSchemas,

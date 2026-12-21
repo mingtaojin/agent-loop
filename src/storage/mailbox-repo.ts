@@ -90,11 +90,13 @@ const actorDeliveryAlertRow = z.object({
   actor_id: z.string(),
   uncertain_count: z.number(),
   failed_count: z.number(),
+  oldest_uncertain_at: z.number().nullable(),
 });
 
 export interface ActorDeliveryAlertCounts {
   uncertainBarrierCount: number;
   failedInputCount: number;
+  oldestUncertainBarrierAt: number | null;
 }
 
 export interface DownloadedAttachmentRecord {
@@ -426,7 +428,8 @@ export class MailboxRepository {
     const rows = this.db.prepare(`
       SELECT actor_id,
              SUM(CASE WHEN status IN ('delivering', 'uncertain') THEN 1 ELSE 0 END) AS uncertain_count,
-             SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count
+             SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_count,
+             MIN(CASE WHEN status IN ('delivering', 'uncertain') THEN created_at END) AS oldest_uncertain_at
       FROM actor_mailbox
       WHERE status IN ('delivering', 'uncertain', 'failed')
       GROUP BY actor_id
@@ -436,9 +439,88 @@ export class MailboxRepository {
       counts.set(row.actor_id, {
         uncertainBarrierCount: row.uncertain_count,
         failedInputCount: row.failed_count,
+        oldestUncertainBarrierAt: row.oldest_uncertain_at,
       });
     }
     return counts;
+  }
+
+  oldestUncertainBarrierAtByActor(): Map<string, number> {
+    const map = new Map<string, number>();
+    if (!this.db.isAvailable()) return map;
+    const rows = this.db.prepare(`
+      SELECT actor_id, MIN(created_at) AS oldest_at
+      FROM actor_mailbox
+      WHERE status IN ('delivering', 'uncertain')
+      GROUP BY actor_id
+    `).all() as Array<{ actor_id: string; oldest_at: number | null }>;
+    for (const row of rows) {
+      if (typeof row.oldest_at === 'number') map.set(row.actor_id, row.oldest_at);
+    }
+    return map;
+  }
+
+  oldestUncertainBarrierAt(actorId: string): number | null {
+    if (!this.db.isAvailable()) return null;
+    const row = this.db.prepare(
+      "SELECT MIN(created_at) AS oldest_at FROM actor_mailbox WHERE actor_id = ? AND status IN ('delivering', 'uncertain')",
+    ).get(actorId) as { oldest_at: number | null } | undefined;
+    return typeof row?.oldest_at === 'number' ? row.oldest_at : null;
+  }
+
+  latestWorkerAgentReports(): Map<string, { text: string; createdAt: number }> {
+    const map = new Map<string, { text: string; createdAt: number }>();
+    if (!this.db.isAvailable()) return map;
+    const rows = this.db.prepare(`
+      SELECT m.from_actor_id, m.text, m.created_at
+      FROM actor_mailbox m
+      INNER JOIN (
+        SELECT from_actor_id, MAX(seq) AS max_seq
+        FROM actor_mailbox
+        WHERE provenance_kind = 'agent_message' AND from_actor_id IS NOT NULL
+        GROUP BY from_actor_id
+      ) latest ON latest.from_actor_id = m.from_actor_id AND latest.max_seq = m.seq
+    `).all() as Array<{ from_actor_id: string; text: string; created_at: number }>;
+    for (const row of rows) {
+      map.set(row.from_actor_id, { text: row.text, createdAt: row.created_at });
+    }
+    return map;
+  }
+
+  recentWorkbenchInputs(sinceMs: number, limit = 30): Array<{
+    id: string;
+    actorId: string;
+    status: MailboxStatus;
+    error: string | null;
+    text: string;
+    createdAt: number;
+    updatedAt: number;
+  }> {
+    if (!this.db.isAvailable() || limit <= 0) return [];
+    const rows = this.db.prepare(`
+      SELECT id, actor_id, status, error, text, created_at, updated_at
+      FROM actor_mailbox
+      WHERE id >= 'dashboard:' AND id < 'dashboard;' AND created_at >= ?
+      ORDER BY created_at DESC, seq DESC
+      LIMIT ?
+    `).all(sinceMs, limit) as Array<{
+      id: string;
+      actor_id: string;
+      status: MailboxStatus;
+      error: string | null;
+      text: string;
+      created_at: number;
+      updated_at: number;
+    }>;
+    return rows.map(row => ({
+      id: row.id,
+      actorId: row.actor_id,
+      status: row.status,
+      error: row.error,
+      text: row.text,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }));
   }
 
   hasInputs(actorId: string, filter: InboxFilter): boolean {
