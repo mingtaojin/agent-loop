@@ -1,5 +1,17 @@
 import { z } from 'zod';
 import { normalizeExecutionNode, workerExecutionIdentitySchema } from './execution.js';
+export {
+  PLAN_EVENT_ITEM_ID,
+  MAX_PLAN_STEPS,
+  MAX_PLAN_STEP_TITLE_LENGTH,
+  MAX_PLAN_EXPLANATION_LENGTH,
+  planStepStatusSchema,
+  executionPlanStepSchema,
+  storedExecutionPlanSchema,
+  type PlanStepStatus,
+  type ExecutionPlanStep,
+  type StoredExecutionPlan,
+} from './execution-events.js';
 
 export const idSchema = z.string().min(1).max(512)
   .refine(value => value.trim().length > 0 && !/[\u0000-\u001f\u007f]/u.test(value), 'Invalid identifier');

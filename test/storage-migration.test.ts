@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { SchemaVersionMismatchError } from '../src/domain.js';
+import { businessTaskIdSchema, SchemaVersionMismatchError } from '../src/domain.js';
+import { createPlanUpdateEvent, parseStoredExecutionPlan } from '../src/execution-events.js';
 import { ControlPlaneStore, SCHEMA_VERSION } from '../src/storage/index.js';
 import { createV4Database } from './schema-v4.js';
 
@@ -55,10 +56,59 @@ function assertOwnerLockReleased(dir: string): void {
   ownerCheck.close();
 }
 
+function indexesByName(db: { prepare(sql: string): { all(): unknown[] } }): string[] {
+  return (db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as { name: string }[])
+    .map(row => row.name);
+}
+
+const V6_EXECUTION_EVENTS_DDL = `CREATE TABLE execution_events__v6 (
+  actor_id        TEXT    NOT NULL REFERENCES actors(id),
+  thread_id       TEXT    NOT NULL,
+  thread_backend  TEXT    NOT NULL CHECK (thread_backend IN ('codex', 'agy')),
+  thread_node     TEXT    NOT NULL DEFAULT 'local' CHECK (length(trim(thread_node)) > 0),
+  turn_id         TEXT,
+  item_id         TEXT,
+  event_key       TEXT    NOT NULL,
+  seq             INTEGER NOT NULL,
+  kind            TEXT    NOT NULL CHECK (kind IN ('agent_start', 'agent_delta', 'agent_message', 'tool_start', 'tool_output', 'tool_end', 'turn_start', 'turn_end', 'turn_status', 'error')),
+  label           TEXT    NOT NULL,
+  text            TEXT    NOT NULL,
+  is_final_answer INTEGER NOT NULL DEFAULT 0 CHECK (is_final_answer IN (0, 1)),
+  created_at      INTEGER,
+  PRIMARY KEY (actor_id, thread_id, event_key)
+) STRICT;`;
+
+function rebuildExecutionEventsToV6(db: DatabaseSync): void {
+  db.exec('PRAGMA foreign_keys = OFF;');
+  db.exec(V6_EXECUTION_EVENTS_DDL);
+  db.exec(`
+    INSERT INTO execution_events__v6 SELECT * FROM execution_events;
+    DROP TABLE execution_events;
+    ALTER TABLE execution_events__v6 RENAME TO execution_events;
+    CREATE INDEX idx_execution_events_actor_seq ON execution_events (actor_id, seq);
+    CREATE INDEX idx_execution_events_thread_seq ON execution_events (thread_id, seq);
+  `);
+  db.exec('PRAGMA foreign_keys = ON;');
+}
+
+function createV6Database(dir: string, seed?: (db: DatabaseSync) => void): void {
+  new ControlPlaneStore(dir).close();
+  const db = new DatabaseSync(join(dir, 'tasks.sqlite'));
+  try {
+    rebuildExecutionEventsToV6(db);
+    db.exec('PRAGMA foreign_keys=ON; BEGIN IMMEDIATE');
+    seed?.(db);
+    db.exec('PRAGMA user_version = 6; COMMIT');
+  } finally {
+    db.close();
+  }
+}
+
 function createV5Database(dir: string, seed?: (db: DatabaseSync) => void): void {
   new ControlPlaneStore(dir).close();
   const db = new DatabaseSync(join(dir, 'tasks.sqlite'));
   try {
+    rebuildExecutionEventsToV6(db);
     db.exec('PRAGMA foreign_keys=ON; BEGIN IMMEDIATE');
     db.exec('DROP TABLE project_decisions');
     seed?.(db);
@@ -68,7 +118,7 @@ function createV5Database(dir: string, seed?: (db: DatabaseSync) => void): void 
   }
 }
 
-test('read-write open chains v4 -> v5 -> v6 upgrade in place and preserves actors, threads, migrations and events', async t => {
+test('read-write open chains v4 -> v5 -> v6 -> v7 upgrade in place and preserves actors, threads, migrations and events', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v4-upgrade-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await createV4Database(dir, seedV4State);
@@ -133,22 +183,33 @@ test('read-write open chains v4 -> v5 -> v6 upgrade in place and preserves actor
   assert.equal(reopened.actors.task('worker-neo').threadNode, 'neo');
   assert.equal(reopened.actors.task('coord').threadNode, 'local');
 
-  const freshDir = await mkdtemp(join(tmpdir(), 'agent-loop-v6-fresh-'));
+  const freshDir = await mkdtemp(join(tmpdir(), 'agent-loop-v7-fresh-'));
   t.after(() => rm(freshDir, { recursive: true, force: true }));
   const fresh = new ControlPlaneStore(freshDir);
   t.after(() => fresh.close());
   assert.deepEqual(upgradedColumns, columnsByTable(fresh.db));
+  assert.deepEqual(indexesByName(reopened.db), indexesByName(fresh.db));
 
   const decision = reopened.projects.createDecision({
     projectId: 'p1',
     coordinatorTaskId: 'coord',
     requestId: 'after-v4-upgrade',
     title: 'Confirm rollout window',
-    summary: 'Choose release schedule after v4->v6 migration.',
+    summary: 'Choose release schedule after v4->v7 migration.',
     options: [{ id: 'now', label: 'Release now', recommended: true }, { id: 'later', label: 'Wait for Monday' }],
   });
   assert.equal(decision.status, 'open');
   assert.equal(reopened.projects.getDecision('p1', decision.id).title, 'Confirm rollout window');
+
+  const planEvent = createPlanUpdateEvent({
+    threadId: 'thread-a',
+    turnId: 'turn-after-v4',
+    steps: [{ title: 'Verify v7 plan write', status: 'in_progress' }],
+    createdAt: 500,
+  });
+  assert.ok(planEvent);
+  reopened.actors.recordExecutionEvent('worker-a', { backend: 'agy', node: 'local' }, planEvent);
+  assert.equal(parseStoredExecutionPlan(reopened.actors.latestPlanEvent('worker-a', 'thread-a')!.text)?.totalCount, 1);
 
   assert.throws(() => reopened.db.prepare("UPDATE actors SET execution_node = 'neo' WHERE id = 'coord'").run(), /CHECK constraint failed/);
   assert.throws(() => reopened.db.prepare("UPDATE actors SET execution_node = NULL WHERE id = 'worker-a'").run(), /CHECK constraint failed/);
@@ -197,8 +258,8 @@ test('a v5 database missing required node columns fails fast and releases owner 
   assertOwnerLockReleased(dir);
 });
 
-test('read-write open upgrades a v5 database to v6 in place, preserves data, and enables project_decisions constraints', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v5-to-v6-'));
+test('read-write open chains v5 -> v6 -> v7 upgrade in place, preserves data, and enables project_decisions and plan_update', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v5-to-v7-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   createV5Database(dir, db => {
     db.exec(`
@@ -219,14 +280,19 @@ test('read-write open upgrades a v5 database to v6 in place, preserves data, and
       INSERT INTO project_records (
         project_id, version, request_id, author_actor_id, scope_kind, scope_actor_id, record_key, text, created_at
       ) VALUES ('p1', 1, 'rec-1', 'coord', 'project', NULL, 'note', 'Keep v5 record', 3);
+      INSERT INTO execution_events (
+        actor_id, thread_id, thread_backend, thread_node, turn_id, item_id, event_key, seq,
+        kind, label, text, is_final_answer, created_at
+      ) VALUES ('worker-a', 'thread-a', 'agy', 'neo', 'turn-1', 'msg-1', 'k-1', 1, 'agent_message', 'Agent', 'V5 event', 0, 100);
     `);
   });
 
   const store = new ControlPlaneStore(dir);
   t.after(() => store.close());
-  assert.equal((store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 6);
+  assert.equal((store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 7);
   assert.equal(store.actors.task('worker-a').threadNode, 'neo');
   assert.deepEqual(store.projects.project('p1')?.records.map(r => r.text), ['Keep v5 record']);
+  assert.deepEqual(store.actors.readExecutionEvents('worker-a').map(e => e.text), ['V5 event']);
 
   const decision = store.projects.createDecision({
     projectId: 'p1',
@@ -247,11 +313,242 @@ test('read-write open upgrades a v5 database to v6 in place, preserves data, and
     /CHECK constraint failed/,
   );
 
-  const freshDir = await mkdtemp(join(tmpdir(), 'agent-loop-v6-compare-'));
+  const planEvent = createPlanUpdateEvent({
+    threadId: 'thread-a',
+    turnId: 'turn-2',
+    steps: [{ title: 'Step after v5->v7', status: 'in_progress' }],
+    createdAt: 200,
+  });
+  assert.ok(planEvent);
+  store.actors.recordExecutionEvent('worker-a', { backend: 'agy', node: 'neo' }, planEvent);
+  assert.equal(parseStoredExecutionPlan(store.actors.latestPlanEvent('worker-a', 'thread-a')!.text)?.currentStepTitle, 'Step after v5->v7');
+
+  const freshDir = await mkdtemp(join(tmpdir(), 'agent-loop-v7-compare-'));
   t.after(() => rm(freshDir, { recursive: true, force: true }));
   const fresh = new ControlPlaneStore(freshDir);
   t.after(() => fresh.close());
   assert.deepEqual(columnsByTable(store.db), columnsByTable(fresh.db));
+  assert.deepEqual(indexesByName(store.db), indexesByName(fresh.db));
+});
+
+test('read-write open upgrades a real v6 database to v7 losslessly, preserves all rows, enables plan_update in-place upsert, and is idempotent', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v6-to-v7-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  createV6Database(dir, db => {
+    db.exec(`
+      INSERT INTO projects (id, name, canonical_directory, created_at, updated_at) VALUES ('p1', 'P1', '/work/p1', 1, 1);
+      INSERT INTO actors (
+        id, project_id, source_id, role, context_directory, lifecycle_status, execution_status, coordinator_prompt,
+        thread_id, thread_backend, thread_node, session_generation, created_at, updated_at
+      ) VALUES ('coord', 'p1', 'project:p1', 'coordinator', '/data/tasks/coord', 'running', 'running', 'Coordinate p1',
+        'thread-coord', 'agy', 'local', 1, 1, 1);
+      INSERT INTO actors (
+        id, project_id, source_id, role, context_directory, lifecycle_status, execution_status,
+        delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+        execution_backend, execution_model, execution_effort, execution_node,
+        thread_id, thread_backend, thread_node, session_generation, created_at, updated_at
+      ) VALUES ('worker-1', 'p1', 'project:p1:dispatch:coord:req-1', 'worker', '/data/tasks/worker-1', 'running', 'running',
+        'Implement feature', 2, 'req-1', 'coord', 'codex', 'gpt-6.1-sol', 'high', 'local',
+        'thread-w1', 'codex', 'local', 0, 2, 2);
+      INSERT INTO business_tasks (
+        id, project_id, coordinator_actor_id, title, source_kind, source_identity, source_json,
+        lifecycle_kind, lifecycle_outcome, lifecycle_summary, lifecycle_at, lifecycle_author_actor_id,
+        version, created_at, updated_at
+      ) VALUES (
+        'bt-1', 'p1', 'coord', 'Feature task', 'manual', 'manual:chat:m1',
+        '{"kind":"manual","messageId":"m1","chatId":"chat","senderId":"u1","text":"Implement feature","createdAt":10}',
+        'active', NULL, 'In progress', 10, 'coord', 1, 10, 10
+      );
+      INSERT INTO project_decisions (
+        id, project_id, coordinator_actor_id, business_task_id, request_id,
+        title, summary, options_json, status, resolution_json, response_idempotency_key, created_at, updated_at
+      ) VALUES (
+        'dec-1', 'p1', 'coord', 'bt-1', 'req-dec-1',
+        'Choose strategy', 'Pick migration path', '[{"id":"a","label":"A"}]', 'open', NULL, NULL, 12, 12
+      );
+      INSERT INTO project_records (
+        project_id, version, request_id, author_actor_id, scope_kind, scope_actor_id, record_key, text, created_at
+      ) VALUES ('p1', 1, 'rec-v6', 'coord', 'project', NULL, 'plan-note', 'Preserve v6 record', 15);
+      INSERT INTO actor_mailbox (
+        id, actor_id, provenance_kind, sender_id, source_chat_id, chat_type, from_actor_id,
+        text, reply_to_json, provenance_json, associated_request_id, status, error, created_at, updated_at
+      ) VALUES (
+        'mb-1', 'worker-1', 'user', 'u1', 'chat-1', 'group', NULL,
+        'Hello v6', NULL, '{"kind":"user","message":{"id":"m1","chatId":"chat-1","senderId":"u1","text":"Hello v6","attachments":[],"createdAt":20,"chatType":"group"}}',
+        NULL, 'delivered', NULL, 20, 20
+      );
+      INSERT INTO actor_outbox (
+        id, actor_id, kind, text, status, created_at, updated_at
+      ) VALUES ('ob-1', 'coord', 'system_notice', 'Notice v6', 'sent', 25, 25);
+      INSERT INTO execution_events (
+        actor_id, thread_id, thread_backend, thread_node, turn_id, item_id, event_key, seq,
+        kind, label, text, is_final_answer, created_at
+      ) VALUES
+        ('coord', 'thread-coord', 'agy', 'local', 'turn-c1', NULL, '["thread-coord","turn-c1",null,"turn"]', 1, 'turn_start', '本轮开始', 'inProgress', 0, 100),
+        ('coord', 'thread-coord', 'agy', 'local', 'turn-c1', 'msg-c1', '["thread-coord","turn-c1","msg-c1","agent"]', 2, 'agent_message', '最终回答', 'Coord summary', 1, 110),
+        ('worker-1', 'thread-w1', 'codex', 'local', 'turn-w1', 'cmd-1', '["thread-w1","turn-w1","cmd-1","tool"]', 1, 'tool_end', '命令 · completed', '$ npm test', 0, 120),
+        ('worker-1', 'thread-w1', 'codex', 'local', 'turn-w1', NULL, '["thread-w1","turn-w1",null,"error"]', 2, 'error', '执行错误', 'transient hiccup', 0, 130);
+    `);
+  });
+
+  // Verify pre-upgrade v6 database rejects plan_update and snapshot exact execution_events rows.
+  let beforeEvents: Array<Record<string, unknown>>;
+  {
+    const pre = new DatabaseSync(join(dir, 'tasks.sqlite'));
+    try {
+      assert.equal((pre.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 6);
+      assert.throws(() => pre.prepare(`
+        INSERT INTO execution_events (
+          actor_id, thread_id, thread_backend, thread_node, turn_id, item_id, event_key, seq,
+          kind, label, text, is_final_answer, created_at
+        ) VALUES ('worker-1', 'thread-w1', 'codex', 'local', 'turn-w1', 'plan', 'k-pre', 3, 'plan_update', '任务步骤 · 0/1', '{}', 0, 140)
+      `).run(), /CHECK constraint failed/);
+      beforeEvents = pre.prepare('SELECT * FROM execution_events ORDER BY actor_id, seq').all().map(row => ({ ...row }));
+    } finally {
+      pre.close();
+    }
+  }
+
+  const store = new ControlPlaneStore(dir);
+  assert.equal((store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 7);
+
+  // Exact row-for-row preservation of all 13 columns of execution_events.
+  const afterEvents = store.db.prepare('SELECT * FROM execution_events ORDER BY actor_id, seq').all().map(row => ({ ...row }));
+  assert.deepEqual(afterEvents, beforeEvents);
+
+  // Zero data loss across other tables.
+  assert.equal(store.projects.project('p1')?.records.at(0)?.text, 'Preserve v6 record');
+  assert.equal(store.projects.getBusinessTask('p1', businessTaskIdSchema.parse('bt-1')).title, 'Feature task');
+  assert.equal(store.projects.getDecision('p1', 'dec-1').title, 'Choose strategy');
+  assert.equal(store.mailbox.inputs('worker-1').length, 1);
+  assert.equal(store.outbox.outputs('coord').length, 1);
+
+  // Inserting and updating plan_update succeeds and overwrites in place (zero row bloat).
+  const initialCount = store.actors.executionEventCount('worker-1');
+  const firstPlan = createPlanUpdateEvent({
+    threadId: 'thread-w1',
+    turnId: 'turn-w2',
+    steps: [
+      { title: 'Read schema', status: 'in_progress' },
+      { title: 'Run tests', status: 'pending' },
+    ],
+    createdAt: 1_000,
+  });
+  const secondPlan = createPlanUpdateEvent({
+    threadId: 'thread-w1',
+    turnId: 'turn-w2',
+    steps: [
+      { title: 'Read schema', status: 'done' },
+      { title: 'Run tests', status: 'in_progress' },
+    ],
+    createdAt: 2_000,
+  });
+  assert.ok(firstPlan && secondPlan);
+  store.actors.recordExecutionEvent('worker-1', { backend: 'codex', node: 'local' }, firstPlan);
+  assert.equal(store.actors.executionEventCount('worker-1'), initialCount + 1);
+  store.actors.recordExecutionEvent('worker-1', { backend: 'codex', node: 'local' }, secondPlan);
+  assert.equal(store.actors.executionEventCount('worker-1'), initialCount + 1);
+
+  const persistedPlan = store.actors.latestPlanEvent('worker-1', 'thread-w1');
+  assert.ok(persistedPlan);
+  const parsedPlan = parseStoredExecutionPlan(persistedPlan.text);
+  assert.equal(parsedPlan?.completedCount, 1);
+  assert.equal(parsedPlan?.currentStepIndex, 1);
+  assert.equal(parsedPlan?.steps[0]?.startedAt, 1_000);
+  assert.equal(parsedPlan?.steps[1]?.startedAt, 2_000);
+
+  const upgradedColumns = columnsByTable(store.db);
+  const upgradedIndexes = indexesByName(store.db);
+  store.close();
+
+  // Reopen is idempotent and matches fresh v7 schema columns + indexes.
+  const reopened = new ControlPlaneStore(dir);
+  t.after(() => reopened.close());
+  assert.equal((reopened.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 7);
+  assert.equal(reopened.actors.executionEventCount('worker-1'), initialCount + 1);
+
+  const freshDir = await mkdtemp(join(tmpdir(), 'agent-loop-v7-fresh-compare-'));
+  t.after(() => rm(freshDir, { recursive: true, force: true }));
+  const fresh = new ControlPlaneStore(freshDir);
+  t.after(() => fresh.close());
+  assert.deepEqual(upgradedColumns, columnsByTable(fresh.db));
+  assert.deepEqual(upgradedIndexes, indexesByName(fresh.db));
+  assert.ok(upgradedIndexes.includes('idx_execution_events_plan_latest'));
+});
+
+test('a failed v6 -> v7 upgrade rolls back completely to v6, releases owner lock, and succeeds once fixed', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v6-upgrade-abort-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  createV6Database(dir, db => {
+    db.exec(`
+      INSERT INTO projects (id, name, canonical_directory, created_at, updated_at) VALUES ('p1', 'P1', '/work/p1', 1, 1);
+      INSERT INTO actors (
+        id, project_id, source_id, role, context_directory, lifecycle_status, execution_status, coordinator_prompt,
+        thread_id, thread_backend, thread_node, session_generation, created_at, updated_at
+      ) VALUES ('coord', 'p1', 'project:p1', 'coordinator', '/data/tasks/coord', 'idle', 'idle', 'Coordinate p1',
+        'thread-coord', 'agy', 'local', 0, 1, 1);
+    `);
+  });
+
+  const corrupt = new DatabaseSync(join(dir, 'tasks.sqlite'));
+  corrupt.exec(`
+    PRAGMA foreign_keys = OFF;
+    INSERT INTO execution_events (
+      actor_id, thread_id, thread_backend, thread_node, turn_id, item_id, event_key, seq,
+      kind, label, text, is_final_answer, created_at
+    ) VALUES ('missing-actor', 'thread-orphan', 'agy', 'local', 'turn-1', 'item-1', 'orphan-key', 1, 'error', 'err', 'orphan', 0, 11);
+  `);
+  corrupt.close();
+
+  assert.throws(() => new ControlPlaneStore(dir), /foreign key integrity/);
+  assertOwnerLockReleased(dir);
+
+  const raw = new DatabaseSync(join(dir, 'tasks.sqlite'));
+  assert.equal((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 6);
+  assert.throws(() => raw.prepare(`
+    INSERT INTO execution_events (
+      actor_id, thread_id, thread_backend, thread_node, turn_id, item_id, event_key, seq,
+      kind, label, text, is_final_answer, created_at
+    ) VALUES ('coord', 'thread-coord', 'agy', 'local', 'turn-1', 'plan', 'k-plan', 1, 'plan_update', 'p', '{}', 0, 12)
+  `).run(), /CHECK constraint failed/);
+  raw.exec("DELETE FROM execution_events WHERE actor_id = 'missing-actor'");
+  raw.close();
+
+  const store = new ControlPlaneStore(dir);
+  t.after(() => store.close());
+  assert.equal((store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 7);
+});
+
+test('read-only stores refuse an unmigrated v6 database without modifying it and read after read-write upgrade', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v6-readonly-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  createV6Database(dir, db => {
+    db.exec(`
+      INSERT INTO projects (id, name, canonical_directory, created_at, updated_at) VALUES ('p1', 'P1', '/work/p1', 1, 1);
+      INSERT INTO actors (
+        id, project_id, source_id, role, context_directory, lifecycle_status, execution_status, coordinator_prompt,
+        session_generation, created_at, updated_at
+      ) VALUES ('coord', 'p1', 'project:p1', 'coordinator', '/data/tasks/coord', 'idle', 'unbound', 'Coordinate p1', 0, 1, 1);
+    `);
+  });
+
+  assert.throws(
+    () => new ControlPlaneStore(dir, { readOnly: true }),
+    error => error instanceof SchemaVersionMismatchError
+      && error.foundVersion === 6
+      && error.expectedVersion === SCHEMA_VERSION,
+  );
+  assertOwnerLockReleased(dir);
+  const checkRaw = new DatabaseSync(join(dir, 'tasks.sqlite'), { readOnly: true });
+  assert.equal((checkRaw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 6);
+  checkRaw.close();
+
+  new ControlPlaneStore(dir).close();
+  const reader = new ControlPlaneStore(dir, { readOnly: true });
+  t.after(() => reader.close());
+  assert.equal(reader.actors.task('coord').id, 'coord');
+  assert.equal(reader.actors.latestPlanEvent('coord', 'missing'), null);
 });
 
 test('read-only stores refuse an unmigrated v5 database without modifying it and read after read-write upgrade', async t => {

@@ -152,11 +152,15 @@ export class ControlPlaneRuntime {
         if (!taskId) return;
         const task = this.store.actors.task(taskId);
         const route = task.threadBackend ? this.prompts.threadRoute(task) : this.prompts.resolveThreadRoute(event.threadId);
-        try { this.store.actors.recordExecutionEvent(taskId, route, event); }
+        const isReconciledReplay = Boolean(event.turnId?.startsWith('reconciled:'));
+        let effectiveEvent = event;
+        try { effectiveEvent = this.store.actors.recordExecutionEvent(taskId, route, event); }
         catch (error) { this.problem('execution-event:' + taskId, error); }
-        try { this.watchdog.recordEvent(taskId, event); }
-        catch (error) { this.problem('watchdog:' + taskId, error); }
-        this.execution.publish(taskId, event);
+        if (!isReconciledReplay) {
+          try { this.watchdog.recordEvent(taskId, effectiveEvent); }
+          catch (error) { this.problem('watchdog:' + taskId, error); }
+        }
+        this.execution.publish(taskId, effectiveEvent);
         if (event.kind === 'turn_end' && !this.stopping && (this.running || !this.started)
           && (this.store.mailbox.hasInputs(taskId, { statuses: ['pending'] }) || this.reconciler.needsTurnEndAdvance(taskId))) {
           void this.lanes.run(taskId, () => this.reconciler.advance(taskId)).catch(error => this.problem(taskId, error));

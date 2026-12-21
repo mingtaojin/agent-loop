@@ -25,6 +25,7 @@ const ACTIVITY_KINDS = new Set<ExecutionEvent['kind']>([
   'tool_start',
   'tool_output',
   'tool_end',
+  'plan_update',
 ]);
 
 interface ActiveTurnTracker {
@@ -204,6 +205,7 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
   recordEvent(taskId: string, event: ExecutionEvent): void {
     if (!this.config.watchdog.enabled) return;
     if (!event.threadId) return;
+    if (event.turnId?.startsWith('reconciled:')) return;
     if (event.kind !== 'turn_end' && !ACTIVITY_KINDS.has(event.kind)) return;
 
     const task = this.store.actors.findTask(taskId);

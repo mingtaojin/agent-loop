@@ -24,16 +24,16 @@ function pendingRequest(overrides: Partial<PendingRequest> = {}): PendingRequest
   };
 }
 
-test('fresh v6 database creates exact 26 STRICT tables with user_version=6, node columns and project_decisions', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v6-schema-'));
+test('fresh v7 database creates exact 26 STRICT tables with user_version=7, plan_update CHECK, and partial plan index', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v7-schema-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const store = new ControlPlaneStore(dir);
   t.after(() => store.close());
 
   const versionRow = store.db.prepare('PRAGMA user_version').get() as { user_version: number };
-  assert.equal(versionRow.user_version, 6);
-  assert.equal(SCHEMA_VERSION, 6);
+  assert.equal(versionRow.user_version, 7);
+  assert.equal(SCHEMA_VERSION, 7);
 
   const tables = (store.db.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string; sql: string }>);
   assert.deepEqual(
@@ -53,10 +53,72 @@ test('fresh v6 database creates exact 26 STRICT tables with user_version=6, node
   for (const column of ['id', 'project_id', 'coordinator_actor_id', 'business_task_id', 'request_id', 'title', 'summary', 'options_json', 'status', 'resolution_json', 'response_idempotency_key', 'created_at', 'updated_at']) {
     assert.ok(columns('project_decisions').includes(column), `project_decisions missing ${column}`);
   }
+
+  const eventsTable = tables.find(row => row.name === 'execution_events');
+  assert.ok(eventsTable && eventsTable.sql.includes("'plan_update'"), 'execution_events CHECK must allow plan_update');
+
+  const planIndex = store.db.prepare(
+    "SELECT name, sql FROM sqlite_master WHERE type='index' AND name='idx_execution_events_plan_latest'",
+  ).get() as { name?: string; sql?: string } | undefined;
+  assert.ok(planIndex && typeof planIndex.sql === 'string', 'idx_execution_events_plan_latest must exist');
+  assert.match(planIndex.sql, /WHERE\s+kind\s*=\s*'plan_update'/i);
+
+  store.projects.ensureProjectRow(projectConfigSchema.parse({ id: 'p1', name: 'P1', directory: join(dir, 'repo'), repositories: [] }));
+  store.actors.createCoordinator({
+    id: 'coord-1',
+    projectId: 'p1',
+    sourceId: 'project:p1',
+    prompt: 'Coordinate project p1.',
+    contextDirectory: join(dir, 'ctx-coord'),
+    skillPath: null,
+  });
+  store.db.prepare(`
+    INSERT INTO execution_events (
+      actor_id, thread_id, thread_backend, thread_node, turn_id, item_id, event_key, seq,
+      kind, label, text, is_final_answer, created_at
+    ) VALUES ('coord-1', 'thread-1', 'agy', 'local', 'turn-1', 'plan', 'k-plan', 1, 'plan_update', '任务步骤 · 0/1', '{}', 0, 100)
+  `).run();
+  assert.throws(() => store.db.prepare(`
+    INSERT INTO execution_events (
+      actor_id, thread_id, thread_backend, thread_node, turn_id, item_id, event_key, seq,
+      kind, label, text, is_final_answer, created_at
+    ) VALUES ('coord-1', 'thread-1', 'agy', 'local', 'turn-1', 'bad', 'k-bad', 2, 'unknown_kind', 'bad', '{}', 0, 101)
+  `).run(), /CHECK constraint failed/);
 });
 
-test('incompatible schema versions, stray meta table, or missing tables fail fast and release owner lock', async t => {
-  const cases: Array<{ name: string; seed: 'none' | 'v4' | 'v5' | 'v6'; setup: (db: DatabaseSync) => void; expectedFound: number; readOnly?: boolean }> = [
+const OLD_V6_EXECUTION_EVENTS_DDL = `CREATE TABLE execution_events__v6 (
+  actor_id        TEXT    NOT NULL REFERENCES actors(id),
+  thread_id       TEXT    NOT NULL,
+  thread_backend  TEXT    NOT NULL CHECK (thread_backend IN ('codex', 'agy')),
+  thread_node     TEXT    NOT NULL DEFAULT 'local' CHECK (length(trim(thread_node)) > 0),
+  turn_id         TEXT,
+  item_id         TEXT,
+  event_key       TEXT    NOT NULL,
+  seq             INTEGER NOT NULL,
+  kind            TEXT    NOT NULL CHECK (kind IN ('agent_start', 'agent_delta', 'agent_message', 'tool_start', 'tool_output', 'tool_end', 'turn_start', 'turn_end', 'turn_status', 'error')),
+  label           TEXT    NOT NULL,
+  text            TEXT    NOT NULL,
+  is_final_answer INTEGER NOT NULL DEFAULT 0 CHECK (is_final_answer IN (0, 1)),
+  created_at      INTEGER,
+  PRIMARY KEY (actor_id, thread_id, event_key)
+) STRICT;`;
+
+function downgradeExecutionEventsToV6(db: DatabaseSync): void {
+  db.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;');
+  db.exec(OLD_V6_EXECUTION_EVENTS_DDL);
+  db.exec(`
+    INSERT INTO execution_events__v6 SELECT * FROM execution_events;
+    DROP TABLE execution_events;
+    ALTER TABLE execution_events__v6 RENAME TO execution_events;
+    CREATE INDEX idx_execution_events_actor_seq ON execution_events (actor_id, seq);
+    CREATE INDEX idx_execution_events_thread_seq ON execution_events (thread_id, seq);
+    COMMIT;
+    PRAGMA foreign_keys = ON;
+  `);
+}
+
+test('incompatible schema versions, stray meta table, missing tables, or corrupted v7 CHECK fail fast and release owner lock', async t => {
+  const cases: Array<{ name: string; seed: 'none' | 'v4' | 'v5' | 'v6' | 'v7'; setup: (db: DatabaseSync) => void; expectedFound: number; readOnly?: boolean }> = [
     {
       name: 'old user_version=3 database',
       seed: 'none',
@@ -66,8 +128,12 @@ test('incompatible schema versions, stray meta table, or missing tables fail fas
       },
       expectedFound: 3,
     },
+    { name: 'v7 database with stray meta table', seed: 'v7', setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 7 },
+    { name: 'v7 database missing required table', seed: 'v7', setup: db => db.exec('DROP TABLE project_decisions'), expectedFound: 7 },
+    { name: 'corrupted v7 database missing plan_update in execution_events CHECK', seed: 'v7', setup: db => downgradeExecutionEventsToV6(db), expectedFound: 7 },
     { name: 'v6 database with stray meta table', seed: 'v6', setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 6 },
     { name: 'v6 database missing required table', seed: 'v6', setup: db => db.exec('DROP TABLE project_decisions'), expectedFound: 6 },
+    { name: 'read-only open of an unmigrated v6 database', seed: 'v6', setup: () => undefined, expectedFound: 6, readOnly: true },
     { name: 'v5 database with stray meta table', seed: 'v5', setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 5 },
     { name: 'v5 database missing required table', seed: 'v5', setup: db => db.exec('DROP TABLE execution_events'), expectedFound: 5 },
     { name: 'read-only open of an unmigrated v5 database', seed: 'v5', setup: () => undefined, expectedFound: 5, readOnly: true },
@@ -80,10 +146,18 @@ test('incompatible schema versions, stray meta table, or missing tables fail fas
     const dir = await mkdtemp(join(tmpdir(), 'agent-loop-schema-mismatch-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
 
-    if (scenario.seed === 'v6') new ControlPlaneStore(dir).close();
+    if (scenario.seed === 'v7') new ControlPlaneStore(dir).close();
+    if (scenario.seed === 'v6') {
+      new ControlPlaneStore(dir).close();
+      const downgrade = new DatabaseSync(join(dir, 'tasks.sqlite'));
+      downgradeExecutionEventsToV6(downgrade);
+      downgrade.exec('PRAGMA user_version = 6;');
+      downgrade.close();
+    }
     if (scenario.seed === 'v5') {
       new ControlPlaneStore(dir).close();
       const downgrade = new DatabaseSync(join(dir, 'tasks.sqlite'));
+      downgradeExecutionEventsToV6(downgrade);
       downgrade.exec('DROP TABLE project_decisions; PRAGMA user_version = 5;');
       downgrade.close();
     }
