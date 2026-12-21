@@ -4,7 +4,7 @@
 
 每个项目通过自己的轻量协调者接单、把关授权并推进任务。具体调查、需求澄清、开发和常规验证由单个 Worker 端到端使用 `poteto-mode` 完成，仅在用户要求、高风险改动或交付证据存在缺口时再另派独立验证。用户只在项目协调群交办，包括没有 Issue 的 Bug 和新需求。GitHub 收集作为协调者证据，Runtime 不自动创建普通执行任务。CLI 和私聊不再接单。
 
-Worker 默认不建群。需要直接交流时，Worker 可以为自己建群，协调者也可以打开本项目指定 Worker 的群。
+Worker 不拥有独立的飞书任务群（见 [ADR 0030](adr/0030-retire-worker-task-groups.md)）。日常需求交办与决策在项目协调群或 Agent Loop 工作台进行；Worker 触发原生审批或权限请求时，由工作台审批卡片承载，并在项目协调群发出简洁提醒。
 
 ## 配置项目
 
@@ -62,13 +62,13 @@ GitHub 和历史接单记录保留原文、来源和附件，不自动创建执�
 
 GitHub Feature 和 Agent 消息是工作材料。协调者依据用户指示、项目规则和已有授权判断调查还是实现，将允许和禁止的范围写入任务说明。`dispatch` 不要求业务模式、授权消息、Issue 版本或范围指纹。目标、背景、范围、已有决定、验收和交付是任务说明的写作指导，不是额外的必填字段。
 
-用户要求“只讨论、不实现”时，结论齐备也不自动进入开发，直到用户改变该限制。“少发消息、只在需要决策时发消息”减少日常进度噪声，必要问题与文档确认仍需完成。需求变化先记录与当前约定的差异，只澄清受影响的事项。普通业务回答不是原生工具批准。原生审批仍绑定具体请求与实际任务群，不能通过项目消息代为批准。
+用户要求“只讨论、不实现”时，结论齐备也不自动进入开发，直到用户改变该限制。“少发消息、只在需要决策时发消息”减少日常进度噪声，必要问题与文档确认仍需完成。需求变化先记录与当前约定的差异，只澄清受影响的事项。普通业务回答不是原生工具批准。协调者的原生审批绑定具体请求与项目群，Worker 的原生审批通过工作台审批卡片处理，均不能通过项目消息代为批准。
 
-Issue 评论先交协调者判断影响，再按需转给原 Worker。Worker 使用 `send_agent_message` 主动向协调者发送进展、阻塞、重要变化和成果，不需要任务群或用户先要求汇报。协调者使用同一工具向自己的 Worker 发送指导。消息接受后立即安排接收者处理，不等待发送者结束本轮。普通最终答复、记录和群消息不会自动成为 Agent 消息。
+Issue 评论先交协调者判断影响，再按需转给原 Worker。Worker 使用 `send_agent_message` 主动向协调者发送进展、阻塞、重要变化和成果。协调者使用同一工具向自己的 Worker 发送指导。消息接受后立即安排接收者处理，不等待发送者结束本轮。普通最终答复、记录和群消息不会自动成为 Agent 消息。
 
 `send_agent_message` 接收 `requestId`、接收方 `taskId`、`text` 和可选 `references`。引用可以是资料位置，也可以是实际用户消息的 `{messageId,chatId,senderId}`。Runtime 校验结构化用户引用，将原文和真实来源随消息保存。代理转述不成为用户授权。Worker 之间及跨项目通信被拒绝。
 
-协调者通过 `send_group_message` 选择发送给群内用户的内容，包括回复用户直接提问。普通最终答复不自动发到协调群。Worker 群继续自动展示完整助手过程说明、问题和最终回复。Worker 只在需要额外主动投递时使用群消息工具，避免重复普通回复。原生问题、审批、权限请求和系统异常保留各自渠道。
+协调者通过 `send_group_message` 选择发送给项目群内用户的内容，包括回复用户直接提问。普通最终答复不自动发到协调群。Worker 不再拥有飞书任务群，也不暴露 `send_group_message` 工具；用户可在 Agent Loop 工作台查看 Worker 实时轨迹、发起细节追问或处理原生审批。原生问题、审批、权限请求和系统异常保留各自渠道。
 
 两种消息均返回原投递 ID 和当前实际状态。重试相同请求读取当前 inbox 或 outbox 状态，不重复入队。显式群消息固定接受时的群与代次，不随重绑转发到新群。未知群发送结果保持 `uncertain`，不会盲目重发。
 
@@ -76,18 +76,17 @@ Issue 评论先交协调者判断影响，再按需转给原 Worker。Worker 使
 
 ## 项目工具
 
-新正式 Thread 按调用方角色提供 `project_action`、`send_agent_message` 和 `send_group_message`。工具从当前 Thread 确定调用方，Runtime 在边界按角色 Schema 校验权限与参数，不能在参数中冒充另一个 Task。Worker 的 `project_action` 仅暴露其允许的五个动作，不包含协调者专属动作。
-保留的 Thread 缺少工具，或其旧 schema 缺少所需 action 或字段时，按当前 Runtime 指令使用 `project-client` 回退命令；该命令仍检查同一 Task 的活动 turn、连接 epoch 和调用方角色。
+新正式 Thread 按调用方角色提供工具面：项目协调者拥有 `project_action`、`send_agent_message` 和 `send_group_message` 三个工具；Worker 仅拥有 `project_action` 与 `send_agent_message` 两个工具。工具从当前 Thread 确定调用方，Runtime 与适配层在边界按角色 Schema 校验权限与参数，不能在参数中冒充另一个 Task。Worker 的 `project_action` 仅暴露 `status`、`record`、`schedule_reminder`、`cancel_reminder` 四个动作，不包含协调者专属动作，且已移除 `open_group`。
 
 | action | 作用 | 允许角色 |
 | --- | --- | --- |
-| `status` | 查询项目、任务、业务任务和持久记录 | 项目成员 |
-| `dispatch` | 携带可选 `source` 或 `businessTaskId` 原子登记/关联业务任务，并接管 `intakeTaskId` 或创建 Worker | 协调者 |
+| `status` | 查询项目、任务、业务任务、决策、消息与持久记录 | 项目成员 |
+| `dispatch` | 携带可选 `source` 或 `businessTaskId` 原子登记/关联业务任务，并创建 Worker | 协调者 |
 | `set_business_task_lifecycle` | 显式归档或重开业务任务生命周期 | 协调者 |
-| `open_group` | 打开或复用 Worker 任务群（Worker 可省略 `taskId`） | 协调者，或目标 Worker 自己 |
-| `record` | 按 scope 追加带项目版本的记录（Worker 仅写入自身任务范围） | 项目成员 |
 | `complete_task` | 记录 Worker 当前约定工作的完成或终止结论 | 协调者 |
-| `cleanup_artifacts` | 清理目标任务专属产物空间（`scopeIds` 可选） | 协调者 |
+| `request_decision` | 登记结构化待决策并可选镜像同步至项目群 | 协调者 |
+| `resolve_decision` | 关闭已答复或已过时的结构化待决策 | 协调者 |
+| `record` | 按 scope 追加带项目版本的记录（Worker 仅写入自身任务范围） | 项目成员 |
 | `schedule_reminder` | 安排一次性定时自我唤醒提醒 | 项目成员 |
 | `cancel_reminder` | 取消待触发提醒（当前待触发提醒已随上下文提供） | 项目成员 |
 

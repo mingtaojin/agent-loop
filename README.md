@@ -1,6 +1,6 @@
 # Agent Loop
 
-Agent Loop 是一个极简持久代理控制平面（Durable Agent Control Plane）。每个项目拥有一个常驻项目协调者和按需派发的多个 Worker，平时在项目协调群与用户交互，需要直接沟通或审批高风险工具权限时按需打开任务群并发送中断审批卡片。系统通过防腐层统一适配 Codex 与 AGY 两种底层执行代理。
+Agent Loop 是一个极简持久代理控制平面（Durable Agent Control Plane）。每个项目拥有一个常驻项目协调者和按需派发的多个 Worker，平时在项目协调群与用户交互，Worker 触发高风险工具权限审批或需要直接追问时统一通过 Agent Loop 工作台处理，并由系统在项目协调群发出简洁提醒。系统通过防腐层统一适配 Codex 与 AGY 两种底层执行代理。
 
 架构分层与 25 表关系型存储详见[架构说明](docs/architecture.md)与 [ADR 0028](docs/adr/0028-actor-control-plane-and-relational-storage.md)。
 
@@ -61,8 +61,8 @@ npm start -- release-uncertain --config config.json --task-id <id> [--reason <te
 ## 工作流与交互边界
 
 - **星型拓扑**：用户在项目协调群提出需求或补充附件，GitHub Issue 与评论也直接进入协调者信箱。协调者评估后按需派发 Worker。Worker 之间不直连，协作消息统一经过协调者。
-- **按需任务群**：Worker 默认不建群。用户需要直接沟通时由协调者打开任务群；底层代理触发原生工具审批时，控制平面自动打开任务群、在任务群发送绑定具体请求的审批卡片，并在项目协调群发出链接提醒。
-- **最小三工具面**：框架只暴露 `project_action`、`send_agent_message` 与 `send_group_message`，按调用方角色在控制平面硬校验。普通聊天消息不会审批高风险工具权限。
+- **项目群 + 工作台审批**：仅项目协调者拥有飞书项目群，Worker 不再创建或使用独立的飞书任务群（见 [ADR 0030](docs/adr/0030-retire-worker-task-groups.md)）。Worker 触发原生工具审批或权限确认时，控制平面在工作台登记审批卡片，并在项目协调群发送简洁文字提醒；用户可在工作台查看轨迹、直接追问或批准/拒绝请求。
+- **角色裁剪工具面**：项目协调者暴露 `project_action`（9 个动作，无 `open_group`）、`send_agent_message` 与 `send_group_message`；Worker 仅暴露 `project_action`（`status`、`record`、`schedule_reminder`、`cancel_reminder`）与 `send_agent_message`，按调用方角色在适配层与控制平面硬校验。普通聊天消息不会审批高风险工具权限。
 - **定时自我唤醒**：代理可自行安排或取消未来提醒，到期后写入自身信箱唤醒执行。
 - **任务结束与继续**：协调者可显式标记 Worker 交付或终止（轻量持久化账本，不删除文件）。后续收到新输入时，Worker 自动在原上下文重新打开继续工作。
 
