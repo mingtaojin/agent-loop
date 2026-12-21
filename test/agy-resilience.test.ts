@@ -999,7 +999,7 @@ test('delayed MCP revocation after single-turn failure fences tools/call and lea
     assert.equal(listRes.status, 200);
     const callRes = await postMcp(
       mcp.url,
-      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'send_group_message', arguments: { requestId: 'r1', text: 'hi' } } },
+      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'send_agent_message', arguments: { requestId: 'r1', taskId: 'coord-1', text: 'hi' } } },
       { Authorization: mcp.headers[0]!.value },
     );
     assert.equal(callRes.status, 200);

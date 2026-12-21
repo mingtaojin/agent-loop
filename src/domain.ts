@@ -469,6 +469,37 @@ export interface ExecutionSnapshot {
   error: string | null;
 }
 
+export type WatchdogStallKind = 'inactivity' | 'stuck_tool';
+export type WatchdogStallLevel = 'warn' | 'hard_warn' | 'interrupted';
+
+export interface WatchdogStuckTool {
+  itemId: string;
+  label: string;
+  text: string;
+  startedAt: number;
+}
+
+export interface WatchdogStallState {
+  taskId: string;
+  threadId: string;
+  turnId: string;
+  kind: WatchdogStallKind;
+  level: WatchdogStallLevel;
+  sinceAt: number;
+  lastActivityAt: number;
+  detectedAt: number;
+  idleMs: number;
+  stuckTool: WatchdogStuckTool | null;
+  interruptedAt: number | null;
+  message: string;
+}
+
+export interface WatchdogStatusSource {
+  revision(): number;
+  get(taskId: string): WatchdogStallState | null;
+  snapshot(): ReadonlyMap<string, WatchdogStallState>;
+}
+
 export const inputProvenanceSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('agent_message'), projectId: z.string(), fromTaskId: z.string(), toTaskId: z.string(),

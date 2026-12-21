@@ -75,6 +75,7 @@ const countRowSchema = z.object({ count: z.number() });
 const actorCountRowSchema = z.object({ actor_id: z.string(), count: z.number() });
 
 export const NO_GROUP_SUPPRESSION_ERROR = '任务当前无群，不补发历史';
+export const WORKBENCH_APPROVAL_CHAT_ID = 'dashboard';
 
 const interruptCardRowSchema = z.object({
   id: z.string(),
@@ -333,6 +334,48 @@ export class OutboxRepository {
       );
     });
     return { outputId, cardId };
+  }
+
+  recordWorkbenchApprovalCard(input: {
+    actorId: string;
+    request: PendingRequest;
+    groupGeneration: number;
+    ownerId: string;
+  }): { cardId: string; created: boolean } {
+    const identity = `${input.request.connectionEpoch}:${input.request.id}:group:${input.groupGeneration}`;
+    const cardId = `native:${input.actorId}:${identity}`;
+    const now = Date.now();
+    const fingerprint = createHash('sha256')
+      .update(JSON.stringify({
+        taskId: input.actorId,
+        requestId: input.request.id,
+        epoch: input.request.connectionEpoch,
+        generation: input.groupGeneration,
+      }))
+      .digest('hex');
+    const result = this.db.prepare(`
+      INSERT OR IGNORE INTO interrupt_cards (
+        id, actor_id, request_id, connection_epoch, group_generation,
+        thread_id, turn_id, chat_id, owner_id, request_json,
+        card_id, message_id, sequence, uuid, status,
+        expires_at, fingerprint, receipt, last_attempt_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, 'pending', ?, ?, NULL, NULL, ?)
+    `).run(
+      cardId,
+      input.actorId,
+      input.request.id,
+      input.request.connectionEpoch,
+      input.groupGeneration,
+      input.request.threadId,
+      input.request.turnId,
+      WORKBENCH_APPROVAL_CHAT_ID,
+      input.ownerId,
+      JSON.stringify(input.request),
+      now + 7 * 24 * 60 * 60 * 1000,
+      fingerprint,
+      now,
+    );
+    return { cardId, created: Number(result.changes) > 0 };
   }
 
   hasOutput(actorId: string, key: string): boolean {

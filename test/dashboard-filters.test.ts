@@ -160,6 +160,7 @@ function makeTaskCard(input: {
     interruptCards: [],
     openDecisions: [],
     nextReminder,
+    watchdog: null,
     operational,
   };
 }
@@ -182,6 +183,7 @@ function workerRowFromCard(card: ProjectTaskCard): BusinessWorkerRow {
     updatedAt: card.updatedAt,
     threadNode: card.threadNode,
     execution: card.execution,
+    watchdog: card.watchdog,
     operational: card.operational,
   };
 }

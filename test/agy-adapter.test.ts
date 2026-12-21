@@ -12,7 +12,12 @@ import {
   type AgyTransportFactory,
   type AgyTransportHandlers,
 } from '../src/adapters/agy.js';
-import { AgyMcpBridge, type AgyMcpServerConfig } from '../src/adapters/agy-mcp.js';
+import {
+  AgyMcpBridge,
+  agyCoordinatorHostTools,
+  agyWorkerHostTools,
+  type AgyMcpServerConfig,
+} from '../src/adapters/agy-mcp.js';
 import { configSchema } from '../src/config.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { RejectedInputError, UncertainOperationError } from '../src/domain.js';
@@ -709,7 +714,7 @@ test('per-session worker crash (-32002 Session not found) isolates S1 without di
 
   const s1OldMcpCallBefore = await postMcp(
     s1McpBefore.url,
-    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'send_group_message', arguments: { requestId: 'r1', text: 'hi' } } },
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'send_agent_message', arguments: { requestId: 'r1', taskId: 'coord-1', text: 'hi' } } },
     { Authorization: s1McpBefore.headers[0]!.value },
   );
   assert.equal(s1OldMcpCallBefore.status, 200);
@@ -719,7 +724,7 @@ test('per-session worker crash (-32002 Session not found) isolates S1 without di
 
   const s2McpRes = await postMcp(
     s2Mcp.url,
-    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'send_group_message', arguments: { requestId: 'r2', text: 'still alive' } } },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'send_agent_message', arguments: { requestId: 'r2', taskId: 'coord-1', text: 'still alive' } } },
     { Authorization: s2Mcp.headers[0]!.value },
   );
   assert.equal(s2McpRes.status, 200);
@@ -1069,6 +1074,21 @@ test('loopback AgyMcpBridge security fencing: token-derived identity, active/end
   const token2 = mcp2.url.split('/mcp/')[1]!;
   const baseUrl = mcp1.url.slice(0, mcp1.url.indexOf('/mcp/'));
 
+  assert.deepEqual(agyCoordinatorHostTools.map(tool => tool.name), ['project_action', 'send_agent_message', 'send_group_message']);
+  assert.deepEqual(agyWorkerHostTools.map(tool => tool.name), ['project_action', 'send_agent_message']);
+  assert.ok(!JSON.stringify(agyCoordinatorHostTools).includes('"open_group"'));
+  assert.ok(!JSON.stringify(agyWorkerHostTools).includes('"open_group"'));
+  assert.ok(!JSON.stringify(agyWorkerHostTools).includes('"send_group_message"'));
+
+  const coordinatorGuidance = server.promptGuidanceForRole('coordinator');
+  const workerGuidance = server.promptGuidanceForRole('worker');
+  for (const toolName of ['project_action', 'send_agent_message', 'send_group_message']) {
+    assert.ok(coordinatorGuidance.includes(toolName), `Coordinator prompt guidance must mention ${toolName}`);
+  }
+  assert.ok(workerGuidance.includes('project_action'));
+  assert.ok(workerGuidance.includes('send_agent_message'));
+  assert.ok(!workerGuidance.includes('send_group_message'), 'Worker prompt guidance must omit send_group_message');
+
   const coordToolsRes = await postMcp(mcp1.url, { jsonrpc: '2.0', id: 'list-coord', method: 'tools/list' }, { Authorization: `Bearer ${token1}` });
   const workerToolsRes = await postMcp(mcp2.url, { jsonrpc: '2.0', id: 'list-worker', method: 'tools/list' }, { Authorization: `Bearer ${token2}` });
   assert.equal(coordToolsRes.status, 200);
@@ -1076,16 +1096,63 @@ test('loopback AgyMcpBridge security fencing: token-derived identity, active/end
   const coordTools = (coordToolsRes.json.result as { tools: { name: string; inputSchema: unknown }[] }).tools;
   const workerTools = (workerToolsRes.json.result as { tools: { name: string; inputSchema: unknown }[] }).tools;
   assert.deepEqual(coordTools.map(tool => tool.name), ['project_action', 'send_agent_message', 'send_group_message']);
-  assert.deepEqual(workerTools.map(tool => tool.name), ['project_action', 'send_agent_message', 'send_group_message']);
+  assert.deepEqual(workerTools.map(tool => tool.name), ['project_action', 'send_agent_message']);
   const coordSchemaJson = JSON.stringify(coordTools[0]?.inputSchema);
   const workerSchemaJson = JSON.stringify(workerTools[0]?.inputSchema);
   assert.ok(coordSchemaJson.includes('"dispatch"'));
   assert.ok(!workerSchemaJson.includes('"dispatch"'));
+  assert.ok(!coordSchemaJson.includes('"open_group"'));
+  assert.ok(!workerSchemaJson.includes('"open_group"'));
   assert.ok(!coordSchemaJson.includes('"ensure_workspace"'));
   assert.ok(!workerSchemaJson.includes('"ensure_workspace"'));
 
   const turn1 = await server.startTurn({ threadId: s1, deliveryId: 'mcp-turn-1', input: [{ kind: 'text', text: 'Run' }] });
-  await waitFor(() => pending.has(s1));
+  const turn2 = await server.startTurn({ threadId: s2, deliveryId: 'mcp-worker-turn-1', input: [{ kind: 'text', text: 'Run worker' }] });
+  await waitFor(() => pending.has(s1) && pending.has(s2));
+  void turn2;
+
+  const workerGroupBlocked = await postMcp(
+    mcp2.url,
+    {
+      jsonrpc: '2.0',
+      id: 'worker-group-blocked',
+      method: 'tools/call',
+      params: { name: 'send_group_message', arguments: { requestId: 'w-grp-1', text: 'Forbidden worker group post' } },
+    },
+    { Authorization: `Bearer ${token2}` },
+  );
+  assert.equal(workerGroupBlocked.status, 200);
+  const workerGroupBlockedResult = workerGroupBlocked.json.result as { isError: boolean; content: { text: string }[] };
+  assert.equal(workerGroupBlockedResult.isError, true);
+  assert.match(workerGroupBlockedResult.content[0]!.text, /Unsupported host tool: send_group_message/);
+
+  const coordOpenGroupBlocked = await postMcp(
+    mcp1.url,
+    {
+      jsonrpc: '2.0',
+      id: 'coord-open-group-blocked',
+      method: 'tools/call',
+      params: { name: 'project_action', arguments: { action: 'open_group', requestId: 'og-coord', taskId: 'task-beta' } },
+    },
+    { Authorization: `Bearer ${token1}` },
+  );
+  assert.equal(coordOpenGroupBlocked.status, 200);
+  assert.equal((coordOpenGroupBlocked.json.result as { isError: boolean }).isError, true);
+
+  const workerOpenGroupBlocked = await postMcp(
+    mcp2.url,
+    {
+      jsonrpc: '2.0',
+      id: 'worker-open-group-blocked',
+      method: 'tools/call',
+      params: { name: 'project_action', arguments: { action: 'open_group', requestId: 'og-worker', taskId: 'task-beta' } },
+    },
+    { Authorization: `Bearer ${token2}` },
+  );
+  assert.equal(workerOpenGroupBlocked.status, 200);
+  assert.equal((workerOpenGroupBlocked.json.result as { isError: boolean }).isError, true);
+  assert.equal(projectCalls.length, 0, 'disallowed tools/actions must be rejected before invoking projectHandler');
+  pending.get(s2)!.complete('end_turn');
 
   assert.equal((await postMcp(`${baseUrl}/mcp/`, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).status, 403);
   assert.equal(
@@ -1200,6 +1267,7 @@ test('loopback AgyMcpBridge security fencing: token-derived identity, active/end
   const staleEpochServer = await server.mcpBridge.issueSessionServer({
     threadId: s1,
     taskId: 'task-alpha',
+    role: 'coordinator',
     connectionEpoch: oldEpoch,
   });
   const staleRes = await postMcp(
@@ -1794,7 +1862,7 @@ test('idle per-session worker exit (-32002 before update) reloads via session/lo
   assert.equal(await server.executionUse(s2), 'busy', 'sibling S2 must remain unaffected');
   const s2McpRes = await postMcp(
     s2Mcp.url,
-    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'send_group_message', arguments: { requestId: 'sib-1', text: 'alive' } } },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'send_agent_message', arguments: { requestId: 'sib-1', taskId: 'coord-1', text: 'alive' } } },
     { Authorization: s2Mcp.headers[0]!.value },
   );
   assert.equal(s2McpRes.status, 200);

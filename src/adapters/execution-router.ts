@@ -72,8 +72,9 @@ export class ExecutionRouter implements ExecutionPort {
     return port.capabilities ?? defaultExecutionCapabilities(backend);
   }
 
-  promptGuidanceFor(backend: ExecutionBackend, node?: string | null): string | undefined {
-    return this.ports.get(executionRouteKey(backend, node))?.promptGuidance;
+  promptGuidanceFor(backend: ExecutionBackend, node?: string | null, role: ProjectRole = 'coordinator'): string | undefined {
+    const port = this.ports.get(executionRouteKey(backend, node));
+    return port?.promptGuidanceForRole?.(role) ?? port?.promptGuidance;
   }
 
   titleTimeoutMsFor(backend: ExecutionBackend): number | undefined {

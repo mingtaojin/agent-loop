@@ -509,6 +509,7 @@ test('switching targets syncs textarea height, send button enabled state, compos
   wb.typeComposer('第一行\n第二行\n第三行\n第四行');
   assert.equal(wb.getEl('composer-input').style.height, '96px');
   assert.equal(wb.getEl('composer-send').disabled, false);
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, true);
   assert.equal(wb.getEl('mirror-chk').disabled, true);
   assert.equal(wb.getEl('mirror-chk').checked, false);
 
@@ -531,11 +532,13 @@ test('switching targets syncs textarea height, send button enabled state, compos
   assert.equal(wb.getEl('composer-send').disabled, true);
   assert.equal(wb.getEl('composer-feedback').hidden, true);
   assert.equal(wb.getEl('interrupt-toggle').getAttribute('aria-pressed'), 'false');
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, true);
   assert.equal(wb.getEl('mirror-chk').disabled, true);
   assert.equal(wb.getEl('mirror-chk').checked, false);
 
   await runInContext('selectCoordinator("proj-1")', wb.context);
   await flushMicrotasks();
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, false);
   assert.equal(wb.getEl('mirror-chk').disabled, false);
   assert.equal(wb.getEl('mirror-chk').checked, true);
   wb.getEl('mirror-chk').checked = false;
@@ -543,11 +546,13 @@ test('switching targets syncs textarea height, send button enabled state, compos
 
   await runInContext('selectCoordinator("proj-2")', wb.context);
   await flushMicrotasks();
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, false);
   assert.equal(wb.getEl('mirror-chk').disabled, false);
   assert.equal(wb.getEl('mirror-chk').checked, true);
 
   await runInContext('selectCoordinator("proj-1")', wb.context);
   await flushMicrotasks();
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, false);
   assert.equal(wb.getEl('mirror-chk').checked, false);
 
   await runInContext('selectTask("worker-a")', wb.context);
@@ -558,6 +563,7 @@ test('switching targets syncs textarea height, send button enabled state, compos
   assert.equal(wb.getEl('composer-feedback').hidden, false);
   assert.match(wb.getEl('composer-feedback').textContent, /协调者通道暂时繁忙/);
   assert.equal(wb.getEl('interrupt-toggle').getAttribute('aria-pressed'), 'true');
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, true);
   assert.equal(wb.getEl('mirror-chk').disabled, true);
   assert.equal(wb.getEl('mirror-chk').checked, false);
 
@@ -878,6 +884,7 @@ test('switching between coordinator and worker scopes inside the same business t
   await flushMicrotasks();
   wb.typeComposer('协调者总体方案补充\n第二行');
   assert.equal(wb.getEl('composer-input').style.height, '48px');
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, false);
   assert.equal(wb.getEl('mirror-chk').disabled, false);
   assert.equal(wb.getEl('mirror-chk').checked, true);
 
@@ -887,14 +894,13 @@ test('switching between coordinator and worker scopes inside the same business t
   assert.equal(wb.getEl('composer-input').value, '');
   assert.equal(wb.getEl('composer-input').style.height, 'auto');
   assert.equal(wb.getEl('composer-send').disabled, true);
-  assert.equal(wb.getEl('mirror-chk').disabled, false);
-  assert.equal(wb.getEl('mirror-chk').checked, true);
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, true);
+  assert.equal(wb.getEl('mirror-chk').disabled, true);
+  assert.equal(wb.getEl('mirror-chk').checked, false);
 
   wb.typeComposer('追问 Worker #1 细节\n日志第2行\n日志第3行');
   assert.equal(wb.getEl('composer-input').style.height, '72px');
   wb.getEl('interrupt-toggle').click();
-  wb.getEl('mirror-chk').checked = false;
-  wb.getEl('mirror-chk').dispatch('change');
   wb.getEl('composer-send').click();
   await flushMicrotasks(2);
 
@@ -916,6 +922,8 @@ test('switching between coordinator and worker scopes inside the same business t
   assert.equal(wb.getEl('composer-input').disabled, false);
   assert.equal(wb.getEl('composer-send').textContent, '发送');
   assert.equal(wb.getEl('interrupt-toggle').getAttribute('aria-pressed'), 'false');
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, false);
+  assert.equal(wb.getEl('mirror-chk').disabled, false);
   assert.equal(wb.getEl('mirror-chk').checked, true);
 
   wb.pendingPosts[0]!.resolve({
@@ -931,6 +939,8 @@ test('switching between coordinator and worker scopes inside the same business t
   assert.equal(wb.getEl('composer-input').value, '追问 Worker #1 细节\n日志第2行\n日志第3行');
   assert.equal(wb.getEl('composer-input').style.height, '72px');
   assert.equal(wb.getEl('interrupt-toggle').getAttribute('aria-pressed'), 'true');
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, true);
+  assert.equal(wb.getEl('mirror-chk').disabled, true);
   assert.equal(wb.getEl('mirror-chk').checked, false);
   assert.equal(wb.getEl('composer-feedback').hidden, false);
   assert.match(wb.getEl('composer-feedback').textContent, /该 Worker 已暂停/);
@@ -939,6 +949,8 @@ test('switching between coordinator and worker scopes inside the same business t
   await flushMicrotasks(2);
   assert.equal(wb.pendingPosts.length, 2);
   wb.getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'coordinator')!.click();
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, false);
+  assert.equal(wb.getEl('mirror-chk').checked, true);
   const scroller = wb.getEl('stream-scroll');
   scroller.scrollTop = 40;
   scroller.dispatch('scroll');
@@ -955,6 +967,7 @@ test('switching between coordinator and worker scopes inside the same business t
   assert.equal(wb.getEl('composer-input').value, '');
   assert.equal(wb.getEl('composer-input').style.height, 'auto');
   assert.equal(wb.getEl('composer-feedback').hidden, true);
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, true);
 });
 
 test('coordinator view composer options govern business-linked decision cards rendered on the coordinator page', async () => {

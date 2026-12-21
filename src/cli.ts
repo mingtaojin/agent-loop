@@ -364,6 +364,7 @@ async function main(): Promise<void> {
     dashboardStart = startDashboard({
       execution: loop.execution,
       commands: loop.workbench,
+      watchdog: loop.watchdog,
       dataDir: config.dataDir,
       host: config.dashboard.host,
       port: config.dashboard.port,

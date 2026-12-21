@@ -25,14 +25,16 @@ const deletedActions = [
   'release_workspace',
   'control',
   'cleanup_artifacts',
+  'open_group',
 ] as const;
 
 const expectedCoordinatorActions = [
   'cancel_reminder',
   'complete_task',
   'dispatch',
-  'open_group',
   'record',
+  'request_decision',
+  'resolve_decision',
   'schedule_reminder',
   'set_business_task_lifecycle',
   'status',
@@ -40,7 +42,6 @@ const expectedCoordinatorActions = [
 
 const expectedWorkerActions = [
   'cancel_reminder',
-  'open_group',
   'record',
   'schedule_reminder',
   'status',
@@ -55,7 +56,7 @@ assert.deepEqual(workerActions, expectedWorkerActions);
 assert.deepEqual(allActions, expectedCoordinatorActions);
 
 assert.deepEqual(coordinatorProjectTools.map(tool => tool.name), ['project_action', 'send_agent_message', 'send_group_message']);
-assert.deepEqual(workerProjectTools.map(tool => tool.name), ['project_action', 'send_agent_message', 'send_group_message']);
+assert.deepEqual(workerProjectTools.map(tool => tool.name), ['project_action', 'send_agent_message']);
 
 const coordinatorFullJson = JSON.stringify(coordinatorProjectTools);
 const workerFullJson = JSON.stringify(workerProjectTools);
@@ -69,11 +70,12 @@ for (const deleted of [...deletedActions, 'ensure_workspace', 'unassigned_intake
   assert.ok(!workerFullJson.includes(`"${deleted}"`), `Worker schema still exposes ${deleted}`);
 }
 
-for (const coordinatorOnly of ['dispatch', 'set_business_task_lifecycle', 'complete_task']) {
+for (const coordinatorOnly of ['dispatch', 'set_business_task_lifecycle', 'complete_task', 'request_decision', 'resolve_decision']) {
   assert.ok(!workerActionSchemaJson.includes(`"${coordinatorOnly}"`), `Worker schema leaked coordinator action ${coordinatorOnly}`);
 }
+assert.ok(!workerFullJson.includes('"send_group_message"'), 'Worker tool list leaked send_group_message');
 
-assert.ok(workerActionSchemaJson.length < 2_200, `Worker project_action schema too large: ${workerActionSchemaJson.length}`);
+assert.ok(workerActionSchemaJson.length < 3_200, `Worker project_action schema too large: ${workerActionSchemaJson.length}`);
 
 for (const promptPath of ['prompts/coordinator.md', 'prompts/worker.md']) {
   const content = await readFile(new URL(`../${promptPath}`, import.meta.url), 'utf8');

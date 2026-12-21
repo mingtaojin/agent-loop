@@ -22,6 +22,16 @@ import { builtInRolePromptPath, readValidatedPromptFile } from './control/coordi
 const environmentName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'Use an environment variable name, not a credential');
 const positiveMilliseconds = z.number().int().positive();
 
+export const watchdogConfigSchema = z.strictObject({
+  enabled: z.boolean().default(true),
+  inactivityWarnMs: positiveMilliseconds.default(15 * 60_000),
+  stuckToolWarnMs: positiveMilliseconds.default(20 * 60_000),
+  hardTimeoutMs: positiveMilliseconds.default(45 * 60_000),
+  hardAction: z.enum(['warn_only', 'interrupt_and_report']).default('warn_only'),
+  mirrorWarnToFeishu: z.boolean().default(false),
+});
+export type WatchdogConfig = z.infer<typeof watchdogConfigSchema>;
+
 export const configSchema = z.strictObject({
   dataDir: z.string().min(1).default('./data'),
   dashboard: z.strictObject({
@@ -49,6 +59,7 @@ export const configSchema = z.strictObject({
     retryDelayMs: positiveMilliseconds.default(1000),
     maxRetryDelayMs: positiveMilliseconds.default(60_000),
   }).default({ maxAttempts: 3, retryDelayMs: 1000, maxRetryDelayMs: 60_000 }),
+  watchdog: watchdogConfigSchema.prefault({}),
   github: z.strictObject({
     tokenEnv: environmentName.default('GITHUB_TOKEN'),
     apiUrl: z.url().refine(value => ['http:', 'https:'].includes(new URL(value).protocol)).default('https://api.github.com'),
@@ -193,6 +204,7 @@ export function applyReloadableConfig(target: Config, next: Config): void {
     throw new Error('execution.nodes changed; restart Agent Loop to register remote execution nodes');
   }
   target.execution = next.execution;
+  target.watchdog = next.watchdog;
   applyGlobalCoordinatorPromptPath(target, next.engineering?.coordinatorPromptPath);
   const nextProjects = new Map(next.projects.map(project => [project.id, project]));
   for (const project of target.projects) {
@@ -258,6 +270,7 @@ export class ExecutionConfigWatcher {
 
       if (globalValid) {
         this.target.execution = next.execution;
+        this.target.watchdog = next.watchdog;
         applyGlobalCoordinatorPromptPath(this.target, nextGlobalPromptPath);
       }
 

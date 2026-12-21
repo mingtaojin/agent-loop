@@ -1,5 +1,12 @@
-import type { BusinessTask, Task } from '../domain.js';
-import { NO_GROUP_SUPPRESSION_ERROR, type Inbox, type MailboxAuditData, type MailboxStatus, type Outbox, type OutboxAuditData, type OutboxStatus } from '../storage/index.js';
+import type {
+  BusinessTask,
+  Task,
+  WatchdogStallKind,
+  WatchdogStallLevel,
+  WatchdogStallState,
+  WatchdogStuckTool,
+} from '../domain.js';
+import { NO_GROUP_SUPPRESSION_ERROR, WORKBENCH_APPROVAL_CHAT_ID, type Inbox, type MailboxAuditData, type MailboxStatus, type Outbox, type OutboxAuditData, type OutboxStatus } from '../storage/index.js';
 
 export type OperationalStatus = 'attention' | 'failed' | 'running' | 'idle' | 'completed';
 export type OperationalLane = 'urgent' | 'active' | 'idle' | 'archived';
@@ -256,11 +263,53 @@ export interface ActionGuidance {
   destinations: ActionDestination[];
 }
 
+export interface ActorStallView {
+  kind: WatchdogStallKind;
+  level: WatchdogStallLevel;
+  sinceAt: number;
+  lastActivityAt: number;
+  idleMs: number;
+  label: string;
+  detail: string;
+  stuckTool: WatchdogStuckTool | null;
+  interruptedAt: number | null;
+}
+
+export function formatStallDuration(ms: number): string {
+  const safeMs = Math.max(0, Math.floor(ms));
+  if (safeMs < 60_000) {
+    return `${Math.max(1, Math.floor(safeMs / 1_000))}s`;
+  }
+  const totalMinutes = Math.floor(safeMs / 60_000);
+  if (totalMinutes < 60) {
+    return `${totalMinutes}m`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return minutes > 0 ? `${hours}h${minutes}m` : `${hours}h`;
+}
+
+function buildStallDetail(watchdog: WatchdogStallState, durationText: string): string {
+  if (watchdog.stuckTool) {
+    const cmd = watchdog.stuckTool.text ? ` (${watchdog.stuckTool.text})` : '';
+    return `工具「${watchdog.stuckTool.label}」${cmd} 已持续 ${durationText} 未结束 · ${watchdog.message}`;
+  }
+  return watchdog.message || `已连续 ${durationText} 无任何活动`;
+}
+
+function stallPriority(stall: ActorStallView | null | undefined): number {
+  if (!stall) return 0;
+  if (stall.level === 'hard_warn') return 3;
+  if (stall.level === 'warn') return 2;
+  return 1;
+}
+
 export interface ActorOperationalView {
   status: OperationalStatus;
   subLabel: string;
   rank: number;
   guidance: ActionGuidance | null;
+  stall?: ActorStallView | null;
 }
 
 export interface BusinessRollupView {
@@ -269,6 +318,7 @@ export interface BusinessRollupView {
   rank: number;
   counts: Record<OperationalStatus, number>;
   note: string;
+  stall?: ActorStallView | null;
 }
 
 export interface InterruptCardSummary {
@@ -301,6 +351,7 @@ export interface ActorOperationalInput {
   uncertainBarrierCount?: number;
   openDecisionCount?: number;
   firstOpenDecisionTitle?: string | null;
+  watchdog?: WatchdogStallState | null;
 }
 
 const FEISHU_CHAT_ID_PATTERN = /^oc_[A-Za-z0-9_-]+$/;
@@ -330,16 +381,31 @@ function buildDestinations(input: ActorOperationalInput, preferInterruptCard: bo
   const openCard = preferInterruptCard ? input.interruptCards?.[0] ?? null : null;
 
   if (openCard) {
-    const cardRef = openCard.cardId ?? openCard.id;
-    destinations.push({
-      kind: 'task-group',
-      label: '任务群 · 人工中断卡片',
-      target: `${openCard.chatId} · 卡片 ${cardRef}`,
-      chatId: openCard.chatId,
-      url: feishuAppLink(openCard.chatId),
-      cardId: cardRef,
-      expiresAt: openCard.expiresAt,
-    });
+    if (openCard.chatId === WORKBENCH_APPROVAL_CHAT_ID) {
+      if (input.role !== 'coordinator' && input.coordinatorChatId) {
+        destinations.push({
+          kind: 'project-group',
+          label: '项目协调群',
+          target: input.coordinatorChatId,
+          chatId: input.coordinatorChatId,
+          url: feishuAppLink(input.coordinatorChatId),
+          cardId: null,
+          expiresAt: null,
+        });
+      }
+    } else {
+      const cardRef = openCard.cardId ?? openCard.id;
+      const isCoordinator = input.role === 'coordinator';
+      destinations.push({
+        kind: isCoordinator ? 'project-group' : 'task-group',
+        label: isCoordinator ? '项目协调群 · 人工中断卡片' : '任务群 · 人工中断卡片',
+        target: `${openCard.chatId} · 卡片 ${cardRef}`,
+        chatId: openCard.chatId,
+        url: feishuAppLink(openCard.chatId),
+        cardId: cardRef,
+        expiresAt: openCard.expiresAt,
+      });
+    }
   } else if (input.chatId) {
     const isCoordinator = input.role === 'coordinator';
     destinations.push({
@@ -458,6 +524,30 @@ export function deriveActorOperational(input: ActorOperationalInput): ActorOpera
   }
 
   if (input.status === 'running' || input.executionStatus === 'running') {
+    const wd = input.watchdog;
+    if (wd && (wd.level === 'warn' || wd.level === 'hard_warn')) {
+      const dur = formatStallDuration(wd.idleMs);
+      const prefix = wd.level === 'hard_warn' ? '严重卡顿' : '疑似卡顿';
+      const label = `${prefix} · ${dur}`;
+      const stall: ActorStallView = {
+        kind: wd.kind,
+        level: wd.level,
+        sinceAt: wd.sinceAt,
+        lastActivityAt: wd.lastActivityAt,
+        idleMs: wd.idleMs,
+        label,
+        detail: buildStallDetail(wd, dur),
+        stuckTool: wd.stuckTool,
+        interruptedAt: null,
+      };
+      return {
+        status: 'running',
+        subLabel: label,
+        rank: OPERATIONAL_STATUS_META.running.rank,
+        guidance: null,
+        stall,
+      };
+    }
     return {
       status: 'running',
       subLabel: '推进中',
@@ -472,6 +562,29 @@ export function deriveActorOperational(input: ActorOperationalInput): ActorOpera
       subLabel: input.formalCompletion === 'delivered' ? '已交付' : '已终止',
       rank: OPERATIONAL_STATUS_META.completed.rank,
       guidance: null,
+    };
+  }
+
+  if (input.watchdog?.level === 'interrupted') {
+    const wd = input.watchdog;
+    const label = '超时已中断';
+    const stall: ActorStallView = {
+      kind: wd.kind,
+      level: 'interrupted',
+      sinceAt: wd.sinceAt,
+      lastActivityAt: wd.lastActivityAt,
+      idleMs: wd.idleMs,
+      label,
+      detail: wd.message,
+      stuckTool: wd.stuckTool,
+      interruptedAt: wd.interruptedAt,
+    };
+    return {
+      status: 'idle',
+      subLabel: label,
+      rank: OPERATIONAL_STATUS_META.idle.rank,
+      guidance: null,
+      stall,
     };
   }
 
@@ -507,6 +620,15 @@ export function deriveBusinessRollup(
     counts[view.status]++;
     if (!top || view.rank > top.rank) {
       top = view;
+    } else if (view.rank === top.rank && (view.status === 'running' || view.status === 'idle')) {
+      const viewPriority = stallPriority(view.stall);
+      const topPriority = stallPriority(top.stall);
+      if (
+        viewPriority > topPriority
+        || (viewPriority > 0 && viewPriority === topPriority && (view.stall?.idleMs ?? 0) > (top.stall?.idleMs ?? 0))
+      ) {
+        top = view;
+      }
     }
   }
 
@@ -556,5 +678,6 @@ export function deriveBusinessRollup(
     rank: OPERATIONAL_STATUS_META[top.status].rank,
     counts,
     note: '',
+    ...(top.stall && (top.status === 'running' || top.status === 'idle') ? { stall: top.stall } : {}),
   };
 }

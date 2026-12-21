@@ -457,17 +457,14 @@ test('local AGY coordinator dispatches to both local and remote neo AGY workers 
   assert.equal(neoStatusRow?.threadBackend, 'agy');
   assert.equal(neoStatusRow?.threadNode, 'neo');
 
-  const opened = z.object({ chatId: z.string() }).parse(await f.runtime.projectAction(
-    f.coordinatorId,
-    projectActionSchema.parse({ action: 'open_group', requestId: 'open-neo', taskId: neoWorker.id }),
-  ));
+  assert.equal(neoWorker.chatId, null, 'Remote Worker must not bind an independent Feishu group');
   f.neoAgy.complete(neoWorker.threadId!, 'Ready for attachment');
   await f.runtime.tick();
 
   f.feishu.resources.set('file-1', Buffer.from('diagnostic log payload'));
-  await f.runtime.receive({
+  f.runtime.store.mailbox.receive(neoWorker.id, {
     id: 'msg-att-1',
-    chatId: opened.chatId,
+    chatId: '',
     senderId: 'owner-1',
     chatType: 'group',
     text: 'Please inspect this log',
@@ -488,9 +485,9 @@ test('local AGY coordinator dispatches to both local and remote neo AGY workers 
   f.feishu.resources.set('file-2', Buffer.from('second log'));
   f.remoteFiles.failNextStageWith = 'ssh neo unreachable';
   const startsBeforeFailure = f.neoAgy.starts.length;
-  await f.runtime.receive({
+  f.runtime.store.mailbox.receive(neoWorker.id, {
     id: 'msg-att-fail',
-    chatId: opened.chatId,
+    chatId: '',
     senderId: 'owner-1',
     chatType: 'group',
     text: 'Check second log',

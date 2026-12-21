@@ -18,6 +18,7 @@ import {
 } from '../domain.js';
 import {
   AGY_PROMPT_GUIDANCE,
+  executionBackendPromptGuidance,
   InvalidExecutionProfileError,
   resolveAgyModelProfile,
   type AgyReasoningEffort,
@@ -1181,6 +1182,10 @@ export class AgyAppServer implements ExecutionPort {
   readonly promptGuidance = AGY_PROMPT_GUIDANCE;
   readonly titleTimeoutMs: number;
   readonly mcpBridge: AgyMcpBridge;
+
+  promptGuidanceForRole(role: ProjectRole): string {
+    return executionBackendPromptGuidance('agy', role)!;
+  }
 
   private readonly permissionMode: AgyPermissionMode;
   private readonly promptAckDelayMs: number;
