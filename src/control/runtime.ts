@@ -8,7 +8,7 @@ import type { ProjectAction, ProjectToolCall } from '../tools.js';
 import type { WorkbenchCommands } from '../dashboard/commands.js';
 import { LiveExecution } from '../dashboard/live-execution.js';
 import { FeishuIngress } from '../ingress/feishu-ingress.js';
-import { GitHubIngress } from '../ingress/github-ingress.js';
+import { GitHubIngress, type GitHubFilteredCommentAuditEntry, type GitHubNoiseFilterStats } from '../ingress/github-ingress.js';
 import { ExecutionMigrator, type MigrateExecutionInput, type MigrateExecutionReceipt } from './execution-migrator.js';
 import { GroupManager } from './group-manager.js';
 import { InterruptManager } from './interrupt-manager.js';
@@ -34,6 +34,7 @@ export interface ControlPlanePorts {
 
 export interface ControlPlaneRuntimeOptions {
   now?: () => number;
+  onFilteredGitHubComment?: (entry: GitHubFilteredCommentAuditEntry) => void;
 }
 
 export class ControlPlaneRuntime {
@@ -140,7 +141,14 @@ export class ControlPlaneRuntime {
       (taskId, call) => this.projectCall(taskId, call),
       reportProblem,
     );
-    this.githubIngress = new GitHubIngress(config, this.store, ports.github, this.projects, reportProblem);
+    this.githubIngress = new GitHubIngress(
+      config,
+      this.store,
+      ports.github,
+      this.projects,
+      reportProblem,
+      options?.onFilteredGitHubComment ? { onFilteredComment: options.onFilteredGitHubComment } : undefined,
+    );
     this.feishuIngress = new FeishuIngress(
       config, this.store, ports.feishu, this.groups, this.outbox, this.interrupts, lifecycle, wakeup, reportProblem,
     );
@@ -180,6 +188,10 @@ export class ControlPlaneRuntime {
 
   tasks(): Task[] {
     return this.store.actors.tasks();
+  }
+
+  githubNoiseFilterStats(): GitHubNoiseFilterStats {
+    return this.githubIngress.noiseFilterStats();
   }
 
   async projectAction(taskId: string, action: ProjectAction, assertActive?: () => void, identity?: TurnIdentity): Promise<unknown> {

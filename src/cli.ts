@@ -305,7 +305,13 @@ async function main(): Promise<void> {
     agy: new AgyAppServer({ ...config.execution.backends.agy, anchorCwd: join(config.dataDir, 'agy-runtime-cwd') }),
     routes: remote.routes,
     remoteFiles: remote.remoteFiles,
-  }, store);
+  }, store, command === 'run'
+    ? {
+        onFilteredGitHubComment: entry => {
+          process.stderr.write(`github comment filtered: ${JSON.stringify(entry)}\n`);
+        },
+      }
+    : undefined);
 
   if (migrationRequest) {
     try {
@@ -326,7 +332,12 @@ async function main(): Promise<void> {
     try {
       await loop.collect();
       const collectedIssues = config.projects.reduce((total, project) => total + (loop.store.projects.project(project.id)?.issues.length ?? 0), 0);
-      output({ collectedIssues, diagnostics: loop.store.diagnostics() });
+      const filteredComments = loop.githubNoiseFilterStats();
+      output({
+        collectedIssues,
+        ...(filteredComments.totalFiltered > 0 ? { filteredComments } : {}),
+        diagnostics: loop.store.diagnostics(),
+      });
       if (loop.store.diagnostics().length) process.exitCode = 1;
     } finally { await loop.close(); }
     return;

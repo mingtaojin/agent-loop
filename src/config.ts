@@ -212,6 +212,17 @@ function applyProjectOverlayPath(
   }
 }
 
+function applyProjectGitHubFilter(
+  project: Config['projects'][number],
+  nextFilter: Config['projects'][number]['githubFilter'],
+): void {
+  if (nextFilter !== undefined) {
+    project.githubFilter = nextFilter;
+  } else {
+    delete project.githubFilter;
+  }
+}
+
 export function applyReloadableConfig(target: Config, next: Config): void {
   if (!isDeepStrictEqual(target.execution.nodes ?? {}, next.execution.nodes ?? {})) {
     throw new Error('execution.nodes changed; restart Agent Loop to register remote execution nodes');
@@ -225,6 +236,8 @@ export function applyReloadableConfig(target: Config, next: Config): void {
     const updated = nextProjects.get(project.id);
     if (!updated) continue;
     project.instructions = updated.instructions;
+    project.repositories = updated.repositories;
+    applyProjectGitHubFilter(project, updated.githubFilter);
     applyProjectOverlayPath(project, updated.coordinatorPromptPath);
   }
 }
@@ -294,6 +307,8 @@ export class ExecutionConfigWatcher {
         const updated = nextProjects.get(project.id);
         if (!updated) continue;
         project.instructions = updated.instructions;
+        project.repositories = updated.repositories;
+        applyProjectGitHubFilter(project, updated.githubFilter);
         if (updated.coordinatorPromptPath === undefined) {
           applyProjectOverlayPath(project, undefined);
           continue;
