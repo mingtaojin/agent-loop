@@ -6,6 +6,7 @@ export class WorkbenchCommandError extends Error {
   constructor(
     readonly statusCode: WorkbenchCommandStatusCode,
     message: string,
+    readonly details?: Record<string, unknown>,
   ) {
     super(message);
     this.name = 'WorkbenchCommandError';
@@ -31,9 +32,10 @@ export interface WorkbenchApprovalResult {
   requestId: string;
   decision: ApprovalDecision;
   status: string;
+  approvalActionId?: string;
 }
 
-export type WorkbenchControlAction = 'release_uncertain' | 'resume' | 'pause';
+export type WorkbenchControlAction = 'release_uncertain' | 'resume' | 'pause' | 'interrupt';
 
 export interface WorkbenchControlInput {
   taskId: string;
@@ -68,6 +70,7 @@ export interface WorkbenchBusinessLifecycleResult {
   ok: true;
   businessTask: BusinessTask;
   mirrored: boolean;
+  mirrorOutputId?: string | null;
 }
 
 export interface WorkbenchSendMessageInput {
@@ -89,6 +92,7 @@ export interface WorkbenchSendMessageResult {
   status: string;
   interrupted: boolean;
   mirrored: boolean;
+  mirrorOutputId?: string | null;
 }
 
 export interface WorkbenchSendWorkerMessageInput {
@@ -131,6 +135,7 @@ export interface WorkbenchRespondDecisionResult {
   inputId: string | null;
   interrupted: boolean;
   mirrored: boolean;
+  mirrorOutputId?: string | null;
 }
 
 export interface WorkbenchCommands {

@@ -1,5 +1,5 @@
 import type { Config } from '../config.js';
-import { errorMessage, type ApprovalAction, type IncomingMessage, type Task } from '../domain.js';
+import { errorMessage, type ApprovalAction, type IncomingMessage, type Task, type WorkerSlotStatusSource } from '../domain.js';
 import type { ExecutionBackend } from '../execution.js';
 import type { ExecutionPort, FeishuPort, GitHubPort, RemoteFilesPort, TurnIdentity } from '../ports.js';
 import { ExecutionRouter } from '../adapters/execution-router.js';
@@ -44,6 +44,7 @@ export class ControlPlaneRuntime {
   readonly execution: LiveExecution;
   readonly projects: ProjectCommandService;
   readonly watchdog: ControlPlaneWatchdog;
+  readonly workerSlots: WorkerSlotStatusSource;
   readonly workbench: WorkbenchCommands;
   readonly lanes = new KeyedLaneQueue();
   private readonly groups: GroupManager;
@@ -132,7 +133,13 @@ export class ControlPlaneRuntime {
       config, this.store, ports.feishu, this.executionRouter, this.projects,
       this.groups, this.prompts, this.outbox, this.interrupts, this.mailbox, this.lanes, lifecycle, reportProblem,
       () => this.watchdog.check(),
+      taskId => this.watchdog.clearActor(taskId),
     );
+    this.workerSlots = {
+      revision: () => this.reconciler.workerSlotRevision(),
+      queuedFor: taskId => this.reconciler.workerSlotQueuedFor(taskId),
+      snapshot: () => this.reconciler.workerSlotStatus(),
+    };
     this.workbench = new WorkbenchCommandService(
       config,
       this.store,

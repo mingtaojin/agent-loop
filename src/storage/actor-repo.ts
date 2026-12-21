@@ -569,6 +569,13 @@ export class ActorRepository {
   replacePendingRequests(actorId: string, requests: readonly PendingRequest[]): void {
     const now = Date.now();
     this.db.transaction(() => {
+      const priorRows = this.db.prepare(
+        'SELECT connection_epoch, request_id, observed_at FROM actor_pending_requests WHERE actor_id = ?',
+      ).all(actorId) as Array<{ connection_epoch: string; request_id: string; observed_at: number }>;
+      const priorObservedAt = new Map<string, number>();
+      for (const row of priorRows) {
+        priorObservedAt.set(`${row.connection_epoch}\0${row.request_id}`, row.observed_at);
+      }
       this.db.prepare('DELETE FROM actor_pending_requests WHERE actor_id = ?').run(actorId);
       const insert = this.db.prepare(`
         INSERT INTO actor_pending_requests (
@@ -577,6 +584,7 @@ export class ActorRepository {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
       for (const req of requests) {
+        const preservedAt = priorObservedAt.get(`${req.connectionEpoch}\0${req.id}`) ?? now;
         insert.run(
           actorId,
           req.connectionEpoch,
@@ -588,7 +596,7 @@ export class ActorRepository {
           req.method,
           JSON.stringify(req.payload ?? null),
           req.isBlocking ? 1 : 0,
-          now,
+          preservedAt,
         );
       }
     });
@@ -1584,5 +1592,58 @@ export class ActorRepository {
     if (!this.db.isAvailable()) return 0;
     const row = this.db.prepare('SELECT COUNT(*) AS count FROM execution_events WHERE actor_id = ?').get(actorId) as { count?: number } | undefined;
     return typeof row?.count === 'number' ? row.count : 0;
+  }
+
+  pendingRequestObservedAtByActor(): Map<string, Map<string, number>> {
+    const map = new Map<string, Map<string, number>>();
+    if (!this.db.isAvailable()) return map;
+    const rows = this.db.prepare(
+      'SELECT actor_id, connection_epoch, request_id, observed_at FROM actor_pending_requests ORDER BY actor_id ASC, observed_at ASC',
+    ).all() as Array<{ actor_id: string; connection_epoch: string; request_id: string; observed_at: number }>;
+    for (const row of rows) {
+      let inner = map.get(row.actor_id);
+      if (!inner) {
+        inner = new Map<string, number>();
+        map.set(row.actor_id, inner);
+      }
+      inner.set(`${row.connection_epoch}:${row.request_id}`, row.observed_at);
+    }
+    return map;
+  }
+
+  pendingRequestObservedAtForActor(actorId: string): Map<string, number> {
+    const inner = new Map<string, number>();
+    if (!this.db.isAvailable()) return inner;
+    const rows = this.db.prepare(
+      'SELECT connection_epoch, request_id, observed_at FROM actor_pending_requests WHERE actor_id = ?',
+    ).all(actorId) as Array<{ connection_epoch: string; request_id: string; observed_at: number }>;
+    for (const row of rows) {
+      inner.set(`${row.connection_epoch}:${row.request_id}`, row.observed_at);
+    }
+    return inner;
+  }
+
+  allLastFinalSummaries(): Map<string, { text: string; updatedAt: number }> {
+    const map = new Map<string, { text: string; updatedAt: number }>();
+    if (!this.db.isAvailable()) return map;
+    const rows = this.db.prepare(
+      "SELECT id, last_final_summary, updated_at FROM actors WHERE last_final_summary IS NOT NULL AND length(trim(last_final_summary)) > 0",
+    ).all() as Array<{ id: string; last_final_summary: string; updated_at: number }>;
+    for (const row of rows) {
+      map.set(row.id, { text: row.last_final_summary, updatedAt: row.updated_at });
+    }
+    return map;
+  }
+
+  coordinatorSessionStates(): Map<string, { sessionGeneration: number; sessionTurnCount: number }> {
+    const map = new Map<string, { sessionGeneration: number; sessionTurnCount: number }>();
+    if (!this.db.isAvailable()) return map;
+    const rows = this.db.prepare(
+      "SELECT id, session_generation, session_turn_count FROM actors WHERE role = 'coordinator'",
+    ).all() as Array<{ id: string; session_generation: number; session_turn_count: number }>;
+    for (const row of rows) {
+      map.set(row.id, { sessionGeneration: row.session_generation, sessionTurnCount: row.session_turn_count });
+    }
+    return map;
   }
 }

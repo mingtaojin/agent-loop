@@ -6,7 +6,7 @@ import { hostname, networkInterfaces } from 'node:os';
 import { gzipSync } from 'node:zlib';
 import { z } from 'zod';
 import { ControlPlaneStore, type DiagnosticEntry, type RuntimeHeartbeat } from '../storage/index.js';
-import { businessLifecycleChangeSchema, errorMessage, idSchema, type WatchdogStatusSource } from '../domain.js';
+import { businessLifecycleChangeSchema, errorMessage, idSchema, type WatchdogStatusSource, type WorkerSlotStatusSource } from '../domain.js';
 import { WorkbenchCommandError, type WorkbenchCommands } from './commands.js';
 import { LiveExecution } from './live-execution.js';
 import { boundedDashboardText, dashboardEvent, ProjectDashboardReader, toWorkbenchOverview } from './reader.js';
@@ -63,7 +63,7 @@ const approvalBodySchema = z.strictObject({
 });
 
 const controlBodySchema = z.strictObject({
-  action: z.enum(['release_uncertain', 'resume', 'pause']),
+  action: z.enum(['release_uncertain', 'resume', 'pause', 'interrupt']),
   reason: z.string().max(1_024).optional(),
   idempotencyKey: idempotencyKeySchema.optional(),
 });
@@ -146,14 +146,14 @@ async function readJsonObjectBody(request: IncomingMessage, maxBytes = MAX_POST_
   return parsed as Record<string, unknown>;
 }
 
-export async function startDashboard(options: { execution?: LiveExecution; commands?: WorkbenchCommands; watchdog?: WatchdogStatusSource; dataDir: string; port: number; host?: '127.0.0.1' | '0.0.0.0' }) {
+export async function startDashboard(options: { execution?: LiveExecution; commands?: WorkbenchCommands; watchdog?: WatchdogStatusSource; workerSlots?: WorkerSlotStatusSource; dataDir: string; port: number; host?: '127.0.0.1' | '0.0.0.0' }) {
   const execution = options.execution ?? new LiveExecution();
   const listenHost = options.host ?? '0.0.0.0';
   const networkAddresses = () => Object.values(networkInterfaces()).flatMap(addresses => (addresses ?? []).filter(address => address.family === 'IPv4' && !address.internal).map(address => address.address));
   let store: ControlPlaneStore | null = null;
   const clients = new Set<ServerResponse>();
   let dashboardReader: ProjectDashboardReader | null = null;
-  const readerFor = (db: ControlPlaneStore) => dashboardReader ??= new ProjectDashboardReader(db, execution, options.watchdog);
+  const readerFor = (db: ControlPlaneStore) => dashboardReader ??= new ProjectDashboardReader(db, execution, options.watchdog, options.workerSlots);
   interface SerializedSnapshotEntry {
     builtAt: number;
     raw: Buffer;
@@ -164,6 +164,7 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
     cursor: string;
     planRevision: number;
     watchdogRevision: number;
+    slotRevision: number;
     heartbeat: RuntimeHeartbeat | null;
     diagnostics: DiagnosticEntry[];
     projectsRaw?: Buffer;
@@ -212,19 +213,33 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
     const version = db?.dataVersion() ?? 0;
     const planRevision = execution.planRevision();
     const watchdogRevision = options.watchdog?.revision() ?? 0;
+    const slotRevision = options.workerSlots?.revision() ?? 0;
     const existing = view === 'workbench' ? workbenchReadModelCache : fullReadModelCache;
     if (view === 'workbench') {
-      if (existing && existing.version === version && existing.planRevision === planRevision && existing.watchdogRevision === watchdogRevision) {
+      if (existing && existing.version === version && existing.planRevision === planRevision && existing.watchdogRevision === watchdogRevision && existing.slotRevision === slotRevision) {
         return existing;
       }
-    } else if (existing && existing.version === version && existing.cursor === execution.cursor && existing.planRevision === planRevision && existing.watchdogRevision === watchdogRevision) {
+    } else if (existing && existing.version === version && existing.cursor === execution.cursor && existing.planRevision === planRevision && existing.watchdogRevision === watchdogRevision && existing.slotRevision === slotRevision) {
       return existing;
     }
-    const empty = { tasks: [], projects: [], businessTasks: [], unassociatedWorkers: [], decisions: [] };
+    const empty: ReturnType<ProjectDashboardReader['overview']> = {
+      tasks: [],
+      projects: [],
+      businessTasks: [],
+      unassociatedWorkers: [],
+      decisions: [],
+      supervisory: {
+        counts: { needs_decision: 0, blocked: 0, pending_acceptance: 0, in_progress: 0, queued_waiting: 0, archived: 0 },
+        items: [],
+        coordinators: [],
+        workerSlots: [...(options.workerSlots?.snapshot() ?? [])],
+        recentReceipts: [],
+      },
+    };
     const overview = !db
       ? empty
       : view === 'workbench'
-        ? (fullReadModelCache && fullReadModelCache.version === version && fullReadModelCache.cursor === execution.cursor && fullReadModelCache.planRevision === planRevision && fullReadModelCache.watchdogRevision === watchdogRevision
+        ? (fullReadModelCache && fullReadModelCache.version === version && fullReadModelCache.cursor === execution.cursor && fullReadModelCache.planRevision === planRevision && fullReadModelCache.watchdogRevision === watchdogRevision && fullReadModelCache.slotRevision === slotRevision
             ? toWorkbenchOverview(fullReadModelCache)
             : readerFor(db).workbenchOverview())
         : readerFor(db).overview();
@@ -233,13 +248,14 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
     const interactiveFlag = options.commands ? '1' : '0';
     const hbKey = heartbeat ? `${heartbeat.pid}:${heartbeat.status}:${heartbeat.lastSeenAt}` : 'none';
     const etagBase = view === 'workbench'
-      ? `${version}:${writeGeneration}:plan-${planRevision}:${watchdogRevision}:${hbKey}:${interactiveFlag}`
-      : `${version}:${writeGeneration}:${execution.cursor}:${planRevision}:${watchdogRevision}:${hbKey}:${interactiveFlag}`;
+      ? `${version}:${writeGeneration}:plan-${planRevision}:${watchdogRevision}:slot-${slotRevision}:${hbKey}:${interactiveFlag}`
+      : `${version}:${writeGeneration}:${execution.cursor}:${planRevision}:${watchdogRevision}:slot-${slotRevision}:${hbKey}:${interactiveFlag}`;
     const next: CachedReadModel = {
       version,
       cursor: execution.cursor,
       planRevision,
       watchdogRevision,
+      slotRevision,
       heartbeat,
       ...overview,
       diagnostics,
@@ -261,6 +277,7 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
         businessTasks: model.businessTasks,
         unassociatedWorkers: model.unassociatedWorkers,
         decisions: model.decisions,
+        supervisory: model.supervisory,
         diagnostics: model.diagnostics,
       }).slice(1);
     }
@@ -397,7 +414,9 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
         json(response, 404, { error: '未找到' }); return;
       } catch (error) {
         if (error instanceof HttpBodyError) { json(response, error.statusCode, { error: error.message }); return; }
-        if (error instanceof WorkbenchCommandError) { json(response, error.statusCode, { error: error.message }); return; }
+        if (error instanceof WorkbenchCommandError) {
+          json(response, error.statusCode, { error: error.message, ...(error.details ?? {}) }); return;
+        }
         if (error instanceof z.ZodError) { json(response, 400, { error: error.issues[0]?.message ?? '请求参数无效' }); return; }
         json(response, 500, { error: errorMessage(error) }); return;
       }
@@ -523,6 +542,8 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
           messages: detail.messages,
           decisions: detail.decisions,
           deliveryAudit: detail.deliveryAudit,
+          milestones: detail.milestones,
+          taskRecords: detail.taskRecords,
           projectId: detail.projectId, task: detail.task,
           threadId: detail.threadId, cursor: detail.cursor, history: detail.history, timeline: detail.timeline, diagnostics: detail.diagnostics,
           ...(detail.pageInfo ? { pageInfo: detail.pageInfo } : {}),

@@ -484,9 +484,9 @@ test('frontend UI supports upward history prepend without losing history on poll
 
   const fetchMock = async (url: string, init?: { headers?: Record<string, string>; signal?: AbortSignal }) => {
     const headers = init?.headers ?? {};
-    if (url === '/api/snapshot') {
+    if (url.startsWith('/api/snapshot')) {
       snapshotCalls++;
-      if (headers['If-None-Match'] === '"etag-v1"') {
+      if (headers['if-none-match'] === '"etag-v1"' || headers['If-None-Match'] === '"etag-v1"') {
         serverNow += 2_000;
         return {
           ok: true,
@@ -516,33 +516,6 @@ test('frontend UI supports upward history prepend without losing history on poll
       };
     }
 
-    if (url === '/api/tasks/coord-a') {
-      return {
-        ok: true,
-        status: 200,
-        headers: new Map(),
-        json: async () => ({
-          task: coordA,
-          threadId: 'thr-a',
-          cursor: 'epoch:10',
-          history: { kind: 'available' },
-          pageInfo: { hasMore: true, nextCursor: 'cursor-page-1', limit: 80 },
-          messages: [
-            { id: 'msg-new', seq: 20, direction: 'in', kind: 'user_input', channel: 'feishu', disposition: 'delivered', fromActorId: null, fromActorTitle: null, toActorId: 'coord-a', toActorTitle: 'Coord A', status: 'delivered', error: null, createdAt: 2_000, text: 'Latest question', attachments: [{ name: 'log.txt', kind: 'file' }] },
-          ],
-          timeline: [
-            { id: 'event:t1', seq: 1, taskId: 'coord-a', threadId: 'thr-a', turnId: 'turn-1', kind: 'tool_end', label: '命令 · completed', text: '$ npm test', createdAt: 2_010 },
-            { id: 'event:t2', seq: 2, taskId: 'coord-a', threadId: 'thr-a', turnId: 'turn-1', kind: 'tool_end', label: '命令 · completed', text: '$ npm run check', createdAt: 2_020 },
-            { id: 'event:a1', seq: 3, taskId: 'coord-a', threadId: 'thr-a', turnId: 'turn-1', kind: 'agent_message', label: 'Agent', text: 'Newest answer', createdAt: 2_030 },
-          ],
-          inputs: [],
-          outputs: [],
-          decisions: [],
-          diagnostics: [],
-        }),
-      };
-    }
-
     if (url.startsWith('/api/tasks/coord-a/history?')) {
       return {
         ok: true,
@@ -560,7 +533,36 @@ test('frontend UI supports upward history prepend without losing history on poll
       };
     }
 
-    if (url === '/api/tasks/coord-b') {
+    if (url.startsWith('/api/tasks/coord-a')) {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        json: async () => ({
+          task: coordA,
+          threadId: 'thr-a',
+          cursor: 'epoch:10',
+          history: { kind: 'available' },
+          pageInfo: { hasMore: true, nextCursor: 'cursor-page-1', limit: 80 },
+          messages: [
+            { id: 'msg-new', seq: 20, direction: 'in', kind: 'user_input', channel: 'feishu', disposition: 'delivered', fromActorId: null, fromActorTitle: null, toActorId: 'coord-a', toActorTitle: 'Coord A', status: 'delivered', error: null, createdAt: 2_000, text: 'Latest question', attachments: [{ name: 'log.txt', kind: 'file' }] },
+          ],
+          timeline: [
+            { id: 'event:t1', seq: 1, taskId: 'coord-a', threadId: 'thr-a', turnId: 'turn-1', type: 'TOOL_CALL', kind: 'tool_end', label: '命令 · completed', text: '$ npm test', createdAt: 2_010 },
+            { id: 'event:t2', seq: 2, taskId: 'coord-a', threadId: 'thr-a', turnId: 'turn-1', type: 'TOOL_CALL', kind: 'tool_end', label: '命令 · completed', text: '$ npm run check', createdAt: 2_020 },
+            { id: 'event:a1', seq: 3, taskId: 'coord-a', threadId: 'thr-a', turnId: 'turn-1', type: 'NARRATIVE', kind: 'agent_message', label: 'Agent', text: 'Newest answer', createdAt: 2_030 },
+          ],
+          inputs: [],
+          outputs: [],
+          decisions: [],
+          milestones: [],
+          taskRecords: [],
+          diagnostics: [],
+        }),
+      };
+    }
+
+    if (url.startsWith('/api/tasks/coord-b')) {
       await new Promise<void>((resolve, reject) => {
         if (init?.signal?.aborted) {
           abortedCoordBCount++;
@@ -626,11 +628,27 @@ test('frontend UI supports upward history prepend without losing history on poll
   await new Promise<void>(resolve => setImmediate(resolve));
   await new Promise<void>(resolve => setImmediate(resolve));
 
-  const output = getEl('output');
-  assert.match(output.innerText, /log\.txt/);
-  assert.match(output.innerText, /Latest question/);
-  assert.match(output.innerText, /Newest answer/);
-  const toolGroups = output.descendants().filter(el => el.classList.contains('tool-group'));
+  // L1 archived section defaults to collapsed, expands 30 rows, then loads remaining 15 rows
+  const toggleArch = getEl('board-host').descendants().find(el => el.classList.contains('archived-toggle'));
+  assert.ok(toggleArch);
+  toggleArch.click();
+  const initialArchivedRows = getEl('board-host').descendants().filter(el => el.classList.contains('m-item-wrap'));
+  assert.equal(initialArchivedRows.length, 30, 'archived section initially renders 30 rows');
+  const loadMoreArch = getEl('board-host').descendants().find(el => el.classList.contains('archived-more'));
+  assert.ok(loadMoreArch, 'expand more archived button shown');
+  loadMoreArch.click();
+  const expandedArchivedRows = getEl('board-host').descendants().filter(el => el.classList.contains('m-item-wrap'));
+  assert.equal(expandedArchivedRows.length, 45, 'clicking expand more renders remaining archived rows');
+
+  // Open L3 diagnostics drawer for coord-a -> lazy tool group mount + reverse-cursor pagination + 304 skip + abort on switch
+  runInContext('openActorDrawer("coord-a", "diagnostics")', context);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+
+  const drBody = getEl('dr-body');
+  assert.match(drBody.innerText, /Latest question/);
+  assert.match(drBody.innerText, /Newest answer/);
+  const toolGroups = drBody.descendants().filter(el => el.classList.contains('tool-group'));
   assert.equal(toolGroups.length, 1);
   assert.equal(toolGroups[0]!.open, false);
   assert.equal(toolGroups[0]!.descendants().filter(el => el.classList.contains('tool-item')).length, 0, 'collapsed tool group defers child DOM creation');
@@ -638,36 +656,24 @@ test('frontend UI supports upward history prepend without losing history on poll
   toolGroups[0]!.dispatch('toggle');
   assert.equal(toolGroups[0]!.descendants().filter(el => el.classList.contains('tool-item')).length, 2, 'opening tool group lazily mounts its items');
 
-  await runInContext('loadOlderHistory()', context);
-  const textAfterPage = output.innerText;
+  await runInContext('loadOlderL3History()', context);
+  const textAfterPage = drBody.innerText;
   assert.match(textAfterPage, /Earlier question/);
   assert.match(textAfterPage, /Earlier answer/);
   assert.match(textAfterPage, /Latest question/);
-  assert.match(textAfterPage, /已显示全部历史记录/);
   assert.ok(textAfterPage.indexOf('Earlier question') < textAfterPage.indexOf('Latest question'), 'older history prepended before newer items');
 
-  const childrenBefore304 = Array.from(output.childNodes);
-  await runInContext('refresh()', context);
+  const boardChildrenBefore304 = Array.from(getEl('board-host').childNodes);
+  await runInContext('refreshSnapshot(false)', context);
   assert.equal(snapshotCalls, 2);
-  assert.deepEqual(Array.from(output.childNodes), childrenBefore304, '304 response skips DOM rebuild');
+  assert.deepEqual(Array.from(getEl('board-host').childNodes), boardChildrenBefore304, '304 response skips DOM rebuild');
 
-  const switchToB = runInContext('selectCoordinator("proj-b")', context) as Promise<void>;
+  runInContext('openActorDrawer("coord-b", "diagnostics")', context);
   await new Promise<void>(resolve => setImmediate(resolve));
-  await runInContext('selectCoordinator("proj-a")', context);
-  await switchToB;
+  runInContext('openActorDrawer("coord-a", "diagnostics")', context);
+  await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(abortedCoordBCount, 1, 'switching away aborts in-flight detail request');
   assert.equal(resolveSlowCoordB !== null, true);
-  assert.match(output.innerText, /Latest question/, 'cached coord-a restored immediately without stale coord-b overwrite');
-  assert.doesNotMatch(output.innerText, /Coord B answer/);
-
-  const toggleArch = getEl('sidebar-list').descendants().find(el => el.id === 'toggle-archived');
-  assert.ok(toggleArch);
-  toggleArch.click();
-  const initialArchivedRows = getEl('sidebar-list').descendants().filter(el => Boolean(el.dataset.selectBusiness));
-  assert.equal(initialArchivedRows.length, 30, 'archived section initially renders 30 rows');
-  const loadMoreArch = getEl('sidebar-list').descendants().find(el => el.id === 'archived-load-more');
-  assert.ok(loadMoreArch, 'expand more archived button shown');
-  loadMoreArch.click();
-  const expandedArchivedRows = getEl('sidebar-list').descendants().filter(el => Boolean(el.dataset.selectBusiness));
-  assert.equal(expandedArchivedRows.length, 45, 'clicking expand more renders remaining archived rows');
+  assert.match(getEl('dr-body').innerText, /Latest question/, 'cached coord-a restored immediately without stale coord-b overwrite');
+  assert.doesNotMatch(getEl('dr-body').innerText, /Coord B answer/);
 });

@@ -3,7 +3,13 @@ import { test } from 'node:test';
 import { createContext, runInContext } from 'node:vm';
 import { businessTaskIdSchema } from '../src/domain.js';
 import type { BusinessTaskCard, BusinessWorkerRow, ProjectDashboard, ProjectTaskCard } from '../src/dashboard/reader.js';
-import { deriveActorOperational, deriveBusinessRollup } from '../src/dashboard/view-model.js';
+import {
+  deriveActorOperational,
+  deriveActorSupervisory,
+  deriveBusinessRollup,
+  deriveBusinessSupervisory,
+  deriveDecisionSummary,
+} from '../src/dashboard/view-model.js';
 import { dashboardScript } from '../src/dashboard/page.js';
 import { MockNodeList } from './helpers/dom-node-list.js';
 
@@ -51,56 +57,43 @@ class Element {
     }
     return result;
   }
-  get childNodes(): MockNodeList<Element> {
-    return new MockNodeList(this._children);
-  }
-  get textContent(): string {
-    return this._children.length ? this._children.map(child => child.textContent).join('') : this._text;
-  }
-  set textContent(value: string) {
-    this._text = String(value ?? '');
-    this._children = [];
-  }
-  get innerText(): string {
-    return this._children.length ? this._children.map(child => child.innerText).join('\n') : this._text;
-  }
+  get childNodes(): MockNodeList<Element> { return new MockNodeList(this._children); }
+  get textContent(): string { return this._children.length ? this._children.map(c => c.textContent).join('') : this._text; }
+  set textContent(v: string) { this._text = String(v ?? ''); this._children = []; }
+  get innerText(): string { return this._children.length ? this._children.map(c => c.innerText).join('\n') : this._text; }
   append(...children: Element[]) { this._children.push(...this.flatten(children)); }
   replaceChildren(...children: Element[]) { this._text = ''; this._children = this.flatten(children); }
-  setAttribute(name: string, value: string) { this.attributes.set(name, value); }
-  removeAttribute(name: string) { this.attributes.delete(name); }
-  addEventListener(name: string, listener: (event?: unknown) => void) {
+  setAttribute(k: string, v: string) { this.attributes.set(k, v); }
+  removeAttribute(k: string) { this.attributes.delete(k); }
+  addEventListener(name: string, fn: (event?: unknown) => void) {
     const list = this.listeners.get(name) ?? [];
-    list.push(listener);
+    list.push(fn);
     this.listeners.set(name, list);
   }
-  focus() {}
-  click() { for (const listener of this.listeners.get('click') ?? []) listener({}); }
-  dispatch(name: string, event: unknown = {}) { for (const listener of this.listeners.get(name) ?? []) listener(event); }
-  descendants(): Element[] { return this._children.flatMap(child => [child, ...child.descendants()]); }
+  dispatch(name: string, event: unknown = {}) { for (const fn of this.listeners.get(name) ?? []) fn(event); }
+  click() { this.dispatch('click', { stopPropagation() {} }); }
+  descendants(): Element[] { return this._children.flatMap(c => [c, ...c.descendants()]); }
+  querySelectorAll(cls: string): Element[] {
+    const name = cls.replace(/^\./, '');
+    return this.descendants().filter(el => el.classList.contains(name));
+  }
 }
 
-function makeTaskCard(input: {
+function makeTask(input: {
   id: string;
   projectId: string;
   role: 'coordinator' | 'worker';
   title: string;
   status: ProjectTaskCard['status'];
   executionStatus?: ProjectTaskCard['executionStatus'];
-  requests?: { kind: string; prompt: string }[];
-  reason?: string | null;
-  updatedAt?: number;
   formalCompletion?: 'open' | 'delivered' | 'terminated';
-  nextReminder?: ProjectTaskCard['nextReminder'];
-  workSummary?: ProjectTaskCard['workSummary'];
-  threadBackend?: string | null;
+  requests?: { kind: string; prompt: string }[];
   threadNode?: string | null;
-  execution?: ProjectTaskCard['execution'];
+  updatedAt?: number;
 }): ProjectTaskCard {
-  const executionStatus = input.executionStatus ?? (input.status === 'running' ? 'running' : input.status === 'failed' ? 'failed' : 'idle');
   const formalCompletion = input.formalCompletion ?? 'open';
+  const executionStatus = input.executionStatus ?? (input.status === 'running' ? 'running' : 'idle');
   const requests = input.requests ?? [];
-  const reason = input.reason ?? null;
-  const nextReminder = input.nextReminder ?? null;
   const lifecycle: ProjectTaskCard['lifecycle'] = formalCompletion === 'open'
     ? { kind: 'open' }
     : { kind: 'completed', outcome: formalCompletion, summary: 'Done', deliveryReferences: [], at: 100, operationId: 'op', inboxSequence: 0, pendingInputIds: [] };
@@ -109,11 +102,20 @@ function makeTaskCard(input: {
     status: input.status,
     executionStatus,
     formalCompletion,
-    reason,
+    reason: null,
     requests,
     recovery: { attempts: input.status === 'failed' ? 2 : 0, lastError: input.status === 'failed' ? 'Connection lost' : null },
     chatId: 'oc_' + input.id,
-    nextReminder,
+  });
+  const supervisory = deriveActorSupervisory({
+    status: input.status,
+    executionStatus,
+    formalCompletion,
+    reason: null,
+    requests: requests.map((r, i) => ({ id: `req-${input.id}-${i}`, kind: r.kind, prompt: r.prompt, connectionEpoch: 'ep-1' })),
+    recovery: { attempts: input.status === 'failed' ? 2 : 0, lastError: input.status === 'failed' ? 'Connection lost' : null },
+    updatedAt: input.updatedAt ?? 100,
+    completedAt: lifecycle.kind === 'completed' ? lifecycle.at : null,
   });
   return {
     id: input.id,
@@ -127,11 +129,11 @@ function makeTaskCard(input: {
     issueId: null,
     status: input.status,
     executionStatus,
-    reason,
+    reason: null,
     lifecycle,
-    workSummary: input.workSummary ?? { kind: 'no-record' },
+    workSummary: { kind: 'no-record' },
     threadId: 'thr-' + input.id,
-    threadBackend: input.threadBackend !== undefined ? input.threadBackend : 'codex',
+    threadBackend: 'codex',
     threadNode: input.threadNode !== undefined ? input.threadNode : 'local',
     turnId: null,
     chatId: 'oc_' + input.id,
@@ -156,23 +158,19 @@ function makeTaskCard(input: {
     updatedAt: input.updatedAt ?? 100,
     completion: lifecycle,
     completionHistory: [],
-    execution: input.execution !== undefined ? input.execution : { backend: 'codex', node: 'local', model: 'gpt-5.4', reasoningEffort: 'high' },
+    execution: { backend: 'codex', node: input.threadNode || 'local', model: 'gpt-5.4', reasoningEffort: 'high' },
     interruptCards: [],
     openDecisions: [],
-    nextReminder,
+    nextReminder: null,
     watchdog: null,
     currentPlan: null,
     operational,
+    supervisory,
+    decisionSummary: deriveDecisionSummary({ supervisory }),
   };
 }
 
 function workerRowFromCard(card: ProjectTaskCard): BusinessWorkerRow {
-  const work = card.workSummary;
-  const summary: BusinessWorkerRow['summary'] = work.kind === 'event'
-    ? { kind: work.kind, source: '最近可见事件 · ' + work.event.label, text: work.event.text, at: work.event.createdAt }
-    : work.kind === 'waiting'
-      ? { kind: work.kind, source: '等待或阻塞原因', text: work.text, at: null }
-      : { kind: work.kind, source: '无可用记录', text: '', at: null };
   return {
     id: card.id,
     title: card.title,
@@ -180,13 +178,15 @@ function workerRowFromCard(card: ProjectTaskCard): BusinessWorkerRow {
     status: card.status,
     executionStatus: card.executionStatus,
     formalCompletion: card.lifecycle.kind === 'completed' ? card.lifecycle.outcome : 'open',
-    summary,
+    summary: { kind: 'no-record', source: '', text: '', at: null },
     updatedAt: card.updatedAt,
     threadNode: card.threadNode,
     execution: card.execution,
     watchdog: card.watchdog,
     currentPlan: card.currentPlan,
     operational: card.operational,
+    supervisory: card.supervisory,
+    decisionSummary: card.decisionSummary,
   };
 }
 
@@ -198,6 +198,13 @@ function makeBusiness(
   lifecycle: BusinessTaskCard['lifecycle'] = { kind: 'active', summary: title, at: 100, authorTaskId: 'coord-' + project.id },
 ): BusinessTaskCard {
   const rows = workers.map(workerRowFromCard);
+  const supervisory = deriveBusinessSupervisory({
+    lifecycle,
+    workerViews: rows.map(v => v.supervisory),
+    openDecisions: [],
+    createdAt: 10,
+    updatedAt: Math.max(100, ...rows.map(v => v.updatedAt)),
+  });
   return {
     id: businessTaskIdSchema.parse(id),
     projectId: project.id,
@@ -210,312 +217,116 @@ function makeBusiness(
     workers: rows,
     openDecisions: [],
     counts: {
-      taskStatus: {
-        pending: rows.filter(v => v.status === 'pending').length,
-        running: rows.filter(v => v.status === 'running').length,
-        idle: rows.filter(v => v.status === 'idle').length,
-        paused: rows.filter(v => v.status === 'paused').length,
-        failed: rows.filter(v => v.status === 'failed').length,
-      },
-      executionStatus: {
-        unbound: rows.filter(v => v.executionStatus === 'unbound').length,
-        idle: rows.filter(v => v.executionStatus === 'idle').length,
-        running: rows.filter(v => v.executionStatus === 'running').length,
-        completed: rows.filter(v => v.executionStatus === 'completed').length,
-        interrupted: rows.filter(v => v.executionStatus === 'interrupted').length,
-        failed: rows.filter(v => v.executionStatus === 'failed').length,
-        unknown: rows.filter(v => v.executionStatus === 'unknown').length,
-      },
-      formalCompletion: {
-        open: rows.filter(v => v.formalCompletion === 'open').length,
-        delivered: rows.filter(v => v.formalCompletion === 'delivered').length,
-        terminated: rows.filter(v => v.formalCompletion === 'terminated').length,
-      },
+      taskStatus: { pending: 0, running: 0, idle: 0, paused: 0, failed: 0 },
+      executionStatus: { unbound: 0, idle: 0, running: 0, completed: 0, interrupted: 0, failed: 0, unknown: 0 },
+      formalCompletion: { open: 0, delivered: 0, terminated: 0 },
     },
     rollup: deriveBusinessRollup(lifecycle, rows.map(v => v.operational)),
+    supervisory,
+    decisionSummary: deriveDecisionSummary({ supervisory }),
     updatedAt: Math.max(100, ...rows.map(v => v.updatedAt)),
   };
 }
 
-async function browser(options?: {
-  extraTasks?: ProjectTaskCard[];
-  extraBusinessTasks?: BusinessTaskCard[];
-}) {
+test('v3 workbench filters by project, KPI status, unit kind, pending-only, keyword search (auto-expanding archived), and switches between list & 5-column board', async () => {
   const elements = new Map<string, Element>();
-  const element = (id: string) => {
-    let value = elements.get(id);
-    if (!value) { value = new Element('div'); value.id = id; elements.set(id, value); }
-    return value;
+  const getEl = (id: string) => {
+    let el = elements.get(id);
+    if (!el) { el = new Element('div'); el.id = id; elements.set(id, el); }
+    return el;
   };
-  const initialSelect = element('project-filter');
-  const initialOption = new Element('option');
-  initialOption.value = '';
-  initialOption.textContent = '全部项目';
-  initialSelect.append(initialOption);
-
-  const requests: string[] = [];
-  const streams: string[] = [];
-  let now = 1000;
-
   const orchid = { id: 'proj-orchid', name: 'Orchid' };
-  const maple = { id: 'proj-maple', name: 'Maple' };
-  const coordOrchid = makeTaskCard({ id: 'coord-proj-orchid', projectId: orchid.id, role: 'coordinator', title: 'Orchid Coordinator', status: 'running', updatedAt: 400 });
-  const coordMaple = makeTaskCard({ id: 'coord-proj-maple', projectId: maple.id, role: 'coordinator', title: 'Maple Coordinator', status: 'idle', updatedAt: 300 });
+  const pine = { id: 'proj-pine', name: 'Pine' };
 
-  const wAttn = makeTaskCard({ id: 'w-attn', projectId: orchid.id, role: 'worker', title: 'Run schema migration', status: 'paused', executionStatus: 'interrupted', requests: [{ kind: 'approval', prompt: 'Approve DDL' }], updatedAt: 500 });
-  const wRunSib = makeTaskCard({ id: 'w-run-sib', projectId: orchid.id, role: 'worker', title: 'Implement renderer', status: 'running', updatedAt: 450 });
-  const wRelease = makeTaskCard({ id: 'w-release', projectId: maple.id, role: 'worker', title: 'Publish release', status: 'running', updatedAt: 350 });
-  const wReview = makeTaskCard({ id: 'w-review', projectId: maple.id, role: 'worker', title: 'Review runtime', status: 'idle', updatedAt: 320 });
-  const legacyFailed = makeTaskCard({ id: 'legacy-failed', projectId: orchid.id, role: 'worker', title: 'Legacy cleanup job', status: 'failed', executionStatus: 'failed', updatedAt: 480 });
+  const coordO = makeTask({ id: 'coord-proj-orchid', projectId: orchid.id, role: 'coordinator', title: 'Orchid Coord', status: 'idle' });
+  const coordP = makeTask({ id: 'coord-proj-pine', projectId: pine.id, role: 'coordinator', title: 'Pine Coord', status: 'idle' });
+  const wRun = makeTask({ id: 'w-run', projectId: orchid.id, role: 'worker', title: '运行中接口优化', status: 'running', threadNode: 'mac-mini', updatedAt: 300 });
+  const wAppr = makeTask({ id: 'w-appr', projectId: orchid.id, role: 'worker', title: '审批变更脚本', status: 'paused', requests: [{ kind: 'approval', prompt: 'Approve script' }], updatedAt: 400 });
+  const wSolo = makeTask({ id: 'w-solo', projectId: pine.id, role: 'worker', title: '独立探针任务', status: 'failed', executionStatus: 'failed', threadNode: 'win-qa', updatedAt: 500 });
+  const wDone = makeTask({ id: 'w-done', projectId: pine.id, role: 'worker', title: '已完成发布归档', status: 'idle', executionStatus: 'completed', formalCompletion: 'delivered', updatedAt: 200 });
 
-  const tasks = [coordOrchid, coordMaple, wAttn, wRunSib, wRelease, wReview, legacyFailed, ...(options?.extraTasks ?? [])];
+  const bizRun = makeBusiness('biz-run', '接口延迟优化', orchid, [wRun]);
+  const bizAppr = makeBusiness('biz-appr', '生产配置审批', orchid, [wAppr]);
+  const bizArch = makeBusiness('biz-arch', '历史已交付需求', pine, [wDone], { kind: 'historical', outcome: 'delivered', summary: '已上线验收', at: 200, authorTaskId: coordP.id });
+
   const projects: ProjectDashboard[] = [
-    { id: orchid.id, name: orchid.name, directory: '/orchid', coordinatorTaskId: coordOrchid.id, members: [], tasks: tasks.filter(t => t.projectId === orchid.id) },
-    { id: maple.id, name: maple.name, directory: '/maple', coordinatorTaskId: coordMaple.id, members: [], tasks: tasks.filter(t => t.projectId === maple.id) },
-  ];
-  const businessTasks: BusinessTaskCard[] = [
-    makeBusiness('urgent-biz', 'Migration goal', orchid, [wAttn, wRunSib]),
-    makeBusiness('running-biz', 'Release goal', maple, [wRelease, wReview]),
-    makeBusiness('empty-biz', 'Plan next goal', orchid, []),
-    makeBusiness('done-biz', 'Archived delivery', maple, [], { kind: 'historical', outcome: 'delivered', summary: 'Shipped v1', at: 200, authorTaskId: coordMaple.id }),
-    ...(options?.extraBusinessTasks ?? []),
+    { id: orchid.id, name: orchid.name, directory: '/orchid', coordinatorTaskId: coordO.id, members: [], tasks: [coordO, wRun, wAppr] },
+    { id: pine.id, name: pine.name, directory: '/pine', coordinatorTaskId: coordP.id, members: [], tasks: [coordP, wSolo, wDone] },
   ];
 
   const context = createContext({
     document: {
       documentElement: new Element('html'),
-      getElementById: element,
+      getElementById: getEl,
       createElement: (tag: string) => new Element(tag),
       createDocumentFragment: () => new Element('fragment'),
       querySelectorAll: () => new MockNodeList<Element>(),
       addEventListener() {},
       activeElement: null,
     },
-    Date: class extends Date { static override now() { return now; } },
-    window: { addEventListener() {}, removeEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {}, innerWidth: 1440 },
-    EventSource: class {
-      static readonly OPEN = 1;
-      readyState = 0;
-      constructor(url: string) { streams.push(url); }
-      close() {}
-      addEventListener() {}
-    },
-    fetch: async (url: string) => {
-      requests.push(url);
-      if (url === '/api/snapshot') {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({ interactive: true, tasks, projects, businessTasks, unassociatedWorkers: [legacyFailed], now, runtime: null, dataDir: '/test' }),
-        };
-      }
-      if (url.startsWith('/api/business-tasks/')) {
-        const bid = decodeURIComponent(url.replace('/api/business-tasks/', ''));
-        const biz = businessTasks.find(b => b.id === bid)!;
-        const coord = tasks.find(t => t.id === biz.owner.taskId) ?? null;
-        const workers = biz.workers.map(w => tasks.find(t => t.id === w.id)!).filter(Boolean);
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            businessTask: biz,
-            coordinator: coord,
-            workers,
-            cursor: 'ep:1',
-            deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
-            timeline: [],
-          }),
-        };
-      }
-      const id = decodeURIComponent(url.replace('/api/tasks/', ''));
-      const task = tasks.find(t => t.id === id) ?? null;
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          task,
-          threadId: task?.threadId ?? null,
-          cursor: 'ep:1',
-          history: { kind: 'available' },
-          timeline: [],
-          inputs: [],
-          outputs: [],
-          messages: [],
-          deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
-          diagnostics: [],
-        }),
-      };
-    },
+    window: { addEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {}, innerWidth: 1440 },
+    EventSource: class { close() {} addEventListener() {} },
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Map(),
+      json: async () => ({
+        now: 10_000,
+        interactive: true,
+        runtime: { pid: 1, status: 'running', lastSeenAt: 9_800, intervalMs: 2000 },
+        projects,
+        tasks: [coordO, coordP, wRun, wAppr, wSolo, wDone],
+        businessTasks: [bizRun, bizAppr, bizArch],
+        unassociatedWorkers: [wSolo],
+        decisions: [],
+      }),
+    }),
   });
 
   runInContext(dashboardScript, context);
-  await new Promise<void>(resolve => setImmediate(resolve));
-  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(r => setImmediate(r));
+  await new Promise<void>(r => setImmediate(r));
 
-  const navGroup = (id: string) => element('sidebar-list').descendants().find(el => el.id === id);
-  const groupBusinessIds = (id: string) => (navGroup(id)?.descendants() ?? [])
-    .map(el => el.dataset.selectBusiness)
-    .filter((bid): bid is string => Boolean(bid));
-  const groupActorIds = (id: string) => (navGroup(id)?.descendants() ?? [])
-    .map(el => el.dataset.selectActor)
-    .filter((aid): aid is string => Boolean(aid));
+  const visibleRowIds = () => getEl('board-host').querySelectorAll('.m-item-wrap').map(el => el.dataset.itemId);
 
-  return {
-    context,
-    element,
-    requests,
-    streams,
-    tasks,
-    businessTasks,
-    navGroup,
-    groupBusinessIds,
-    groupActorIds,
-    async refresh(elapsed = 0) {
-      now += elapsed;
-      await runInContext('refresh()', context);
-    },
-    setProject(projectId: string) {
-      element('project-filter').value = projectId;
-      element('project-filter').dispatch('change');
-    },
-    openCmdk(query = '') {
-      runInContext('openCmdk()', context);
-      element('cmdk-input').value = query;
-      element('cmdk-input').dispatch('input');
-    },
-  };
-}
+  // 1. Default view shows 3 active items (archived collapsed by default) + remote node badge rendered
+  assert.deepEqual(new Set(visibleRowIds()), new Set(['biz:biz-appr', 'worker:w-solo', 'biz:biz-run']));
+  const remoteBadges = getEl('board-host').querySelectorAll('.node-badge-remote');
+  assert.ok(remoteBadges.some(b => b.textContent === 'mac-mini'));
+  assert.ok(remoteBadges.some(b => b.textContent === 'win-qa'));
 
-test('two-pane sidebar groups business tasks by urgency, collapses archived by default, and surfaces unassociated workers', async () => {
-  const page = await browser();
+  // 2. Project filter isolates Orchid vs Pine
+  const projSel = getEl('project-filter');
+  projSel.value = orchid.id;
+  projSel.dispatch('change');
+  assert.deepEqual(new Set(visibleRowIds()), new Set(['biz:biz-appr', 'biz:biz-run']));
 
-  assert.deepEqual(page.groupBusinessIds('nav-group-urgent'), ['urgent-biz']);
-  assert.deepEqual(page.groupBusinessIds('nav-group-running'), ['running-biz']);
-  assert.deepEqual(page.groupBusinessIds('nav-group-idle'), ['empty-biz']);
-  assert.deepEqual(page.groupBusinessIds('nav-group-archived'), []);
-  assert.deepEqual(page.groupActorIds('nav-group-unassociated'), ['legacy-failed']);
+  projSel.value = '';
+  projSel.dispatch('change');
 
-  const toggleArch = page.navGroup('nav-group-archived')?.descendants().find(el => el.id === 'toggle-archived');
-  assert.ok(toggleArch);
-  toggleArch.click();
-  assert.deepEqual(page.groupBusinessIds('nav-group-archived'), ['done-biz']);
-});
+  // 3. Only-pending toggle keeps needs_decision + blocked(requiresTriage)
+  getEl('only-pending-btn').click();
+  assert.deepEqual(new Set(visibleRowIds()), new Set(['biz:biz-appr', 'worker:w-solo']));
+  getEl('only-pending-btn').click();
 
-test('multi-project selector filters sidebar coordinators, business tasks, and unassociated workers while keeping option nodes stable', async () => {
-  const page = await browser();
+  // 4. Kind filter isolates standalone workers
+  const kindSel = getEl('kind-select');
+  kindSel.value = 'standalone_worker';
+  kindSel.dispatch('change');
+  assert.deepEqual(visibleRowIds(), ['worker:w-solo']);
+  kindSel.value = 'all';
+  kindSel.dispatch('change');
 
-  const projectOptionsBefore = Array.from(page.element('project-filter').childNodes);
-  assert.deepEqual(projectOptionsBefore.map(opt => opt.value), ['', 'proj-orchid', 'proj-maple']);
-  await page.refresh(1000);
-  assert.deepEqual(Array.from(page.element('project-filter').childNodes), projectOptionsBefore);
+  // 5. Keyword search auto-expands archived items matching query
+  const searchInp = getEl('search-input');
+  searchInp.value = '历史已交付';
+  searchInp.dispatch('input');
+  assert.deepEqual(visibleRowIds(), ['biz:biz-arch']);
+  searchInp.value = '';
+  searchInp.dispatch('input');
 
-  page.setProject('proj-maple');
-  assert.deepEqual(page.groupBusinessIds('nav-group-urgent'), []);
-  assert.deepEqual(page.groupBusinessIds('nav-group-running'), ['running-biz']);
-  assert.deepEqual(page.groupBusinessIds('nav-group-idle'), []);
-  assert.deepEqual(page.groupActorIds('nav-group-unassociated'), []);
-
-  page.setProject('proj-orchid');
-  assert.deepEqual(page.groupBusinessIds('nav-group-urgent'), ['urgent-biz']);
-  assert.deepEqual(page.groupBusinessIds('nav-group-idle'), ['empty-biz']);
-  assert.deepEqual(page.groupActorIds('nav-group-unassociated'), ['legacy-failed']);
-});
-
-test('idle polling preserves sidebar and transcript DOM node identity and updates cleanly on snapshot change', async () => {
-  const page = await browser();
-
-  const bizBtn = page.navGroup('nav-group-running')!.descendants().find(el => el.dataset.selectBusiness === 'running-biz');
-  assert.ok(bizBtn);
-  bizBtn.click();
-  await new Promise<void>(resolve => setImmediate(resolve));
-  await new Promise<void>(resolve => setImmediate(resolve));
-
-  const sidebarBefore = Array.from(page.element('sidebar-list').childNodes);
-  const outputBefore = Array.from(page.element('output').childNodes);
-  assert.ok(sidebarBefore.length > 0);
-  assert.ok(outputBefore.length > 0);
-
-  await page.refresh(1000);
-  await page.refresh(1000);
-  assert.deepEqual(Array.from(page.element('sidebar-list').childNodes), sidebarBefore);
-  assert.deepEqual(Array.from(page.element('output').childNodes), outputBefore);
-
-  const wRelease = page.tasks.find(t => t.id === 'w-release')!;
-  wRelease.status = 'failed';
-  wRelease.executionStatus = 'failed';
-  wRelease.operational = deriveActorOperational({
-    role: 'worker',
-    status: 'failed',
-    executionStatus: 'failed',
-    formalCompletion: 'open',
-    reason: 'Build crashed',
-    requests: [],
-    recovery: { attempts: 1, lastError: 'Build crashed' },
-    chatId: wRelease.chatId,
-  });
-  const runningBiz = page.businessTasks.find(b => b.id === 'running-biz')!;
-  runningBiz.rollup = deriveBusinessRollup(runningBiz.lifecycle, [wRelease.operational]);
-  await page.refresh(1000);
-  await new Promise<void>(resolve => setImmediate(resolve));
-
-  assert.notDeepEqual(Array.from(page.element('sidebar-list').childNodes), sidebarBefore);
-  assert.ok(page.groupBusinessIds('nav-group-urgent').includes('running-biz'));
-});
-
-test('command palette searches across titles, IDs, and remote backend@node execution identities and inspector displays backend@node', async () => {
-  const orchid = { id: 'proj-orchid', name: 'Orchid' };
-  const wRemote = makeTaskCard({
-    id: 'w-remote-neo',
-    projectId: 'proj-orchid',
-    role: 'worker',
-    title: 'Remote worker task',
-    status: 'running',
-    executionStatus: 'running',
-    threadBackend: 'agy',
-    threadNode: 'neo',
-    execution: { backend: 'agy', node: 'neo', model: 'gemini-4-neon', reasoningEffort: 'high' },
-    updatedAt: 500,
-  });
-  const wLocal = makeTaskCard({
-    id: 'w-local-agy',
-    projectId: 'proj-orchid',
-    role: 'worker',
-    title: 'Local worker task',
-    status: 'running',
-    executionStatus: 'running',
-    threadBackend: 'agy',
-    threadNode: 'local',
-    execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high' },
-    updatedAt: 490,
-  });
-  const mixedBiz = makeBusiness(
-    'mixed-node-biz',
-    'Cross-node business task',
-    orchid,
-    [wRemote, wLocal],
-    { kind: 'active', summary: 'Coordinating local and remote workers', at: 500, authorTaskId: 'coord-proj-orchid' },
-  );
-
-  const page = await browser({
-    extraTasks: [wRemote, wLocal],
-    extraBusinessTasks: [mixedBiz],
-  });
-
-  for (const query of ['neo', 'agy@neo']) {
-    page.openCmdk(query);
-    const items = page.element('cmdk-list').descendants().filter(el => el.classList.contains('cmdk-item'));
-    assert.equal(items.length, 1, `query "${query}" should match only remote-node business task`);
-    assert.match(items[0]!.textContent, /Cross-node business task/);
-  }
-
-  const matched = page.element('cmdk-list').descendants().find(el => el.classList.contains('cmdk-item'));
-  assert.ok(matched);
-  matched.click();
-  await new Promise<void>(resolve => setImmediate(resolve));
-  await new Promise<void>(resolve => setImmediate(resolve));
-
-  runInContext('openInspector()', page.context);
-  const inspectorText = page.element('ins-body').innerText;
-  assert.match(inspectorText, /agy@neo · gemini-4-neon \(high\)/);
-  assert.match(inspectorText, /agy · gemini-4-neon \(high\)/);
+  // 6. Switch to 5-column state board renders .board-grid with 5 .board-col lanes
+  getEl('view-board-btn').click();
+  assert.equal(getEl('board-host').querySelectorAll('.board-col').length, 5);
+  assert.equal(getEl('board-host').querySelectorAll('.b-card').length, 3);
 });

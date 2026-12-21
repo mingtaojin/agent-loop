@@ -101,11 +101,14 @@ function resolveExistingApproval(
         requestId: input.requestId,
         decision: existing.action.decision,
         status: existing.status,
+        approvalActionId: existing.id,
       };
     }
     throw new WorkbenchCommandError(409, 'Idempotency-Key 已被不同审批决策占用');
   }
-  throw new WorkbenchCommandError(409, '审批请求已被处理');
+  throw new WorkbenchCommandError(409, '审批请求已被处理', {
+    approval: { id: existing.id, decision: existing.action.decision, status: existing.status },
+  });
 }
 
 export class WorkbenchCommandService implements WorkbenchCommands {
@@ -184,6 +187,7 @@ export class WorkbenchCommandService implements WorkbenchCommands {
       requestId: input.requestId,
       decision: input.decision,
       status: 'pending',
+      approvalActionId: this.store.outbox.approvalKey(action),
     };
   }
 
@@ -251,9 +255,12 @@ export class WorkbenchCommandService implements WorkbenchCommands {
       if (message === 'Runtime is stopping' || message === 'Project runtime is stopping') {
         throw new WorkbenchCommandError(503, '控制平面正在停止');
       }
+      if (message === 'Business task version conflict') {
+        const latest = this.store.projects.findBusinessTask(input.businessTaskId);
+        throw new WorkbenchCommandError(409, message, latest ? { businessTask: latest } : undefined);
+      }
       if (
-        message === 'Business task version conflict'
-        || message === 'Project request ID already has different content'
+        message === 'Project request ID already has different content'
         || message === 'Project request conflicts with an existing receipt'
       ) {
         throw new WorkbenchCommandError(409, message);
@@ -270,11 +277,13 @@ export class WorkbenchCommandService implements WorkbenchCommands {
 
     const { businessTask } = lifecycleResultSchema.parse(rawResult);
     let mirrored = false;
+    let mirrorOutputId: string | null = null;
     if (input.mirrorToFeishu) {
       const coordinator = this.store.actors.findTask(coordinatorTaskId);
       if (coordinator?.chatId) {
         const mirrorText = lifecycleMirrorText(businessTask, input.lifecycle);
-        this.store.outbox.enqueue(coordinatorTaskId, mirrorText, 'dashboard-lifecycle:' + input.requestId);
+        mirrorOutputId = 'dashboard-lifecycle:' + input.requestId;
+        this.store.outbox.enqueue(coordinatorTaskId, mirrorText, mirrorOutputId);
         mirrored = true;
         void this.wakeup.flush(coordinatorTaskId).catch(error => this.reportProblem(coordinatorTaskId, error));
       }
@@ -284,6 +293,7 @@ export class WorkbenchCommandService implements WorkbenchCommands {
       ok: true,
       businessTask,
       mirrored,
+      mirrorOutputId,
     };
   }
 
@@ -359,11 +369,13 @@ export class WorkbenchCommandService implements WorkbenchCommands {
       }
 
       let mirrored = false;
+      let mirrorOutputId: string | null = null;
       if (input.mirrorToFeishu && coordinator.chatId) {
         const mirrorText = business
           ? `[工作台 -> 协调者 · ${business.title}]\n${input.text}`
           : `[工作台 -> 协调者]\n${input.text}`;
-        this.store.outbox.enqueue(coordinatorTaskId, mirrorText, 'dashboard-mirror:' + input.idempotencyKey);
+        mirrorOutputId = 'dashboard-mirror:' + input.idempotencyKey;
+        this.store.outbox.enqueue(coordinatorTaskId, mirrorText, mirrorOutputId);
         mirrored = true;
       }
 
@@ -382,6 +394,7 @@ export class WorkbenchCommandService implements WorkbenchCommands {
         status: savedInput.status,
         interrupted,
         mirrored,
+        mirrorOutputId,
       };
     });
 
@@ -565,7 +578,11 @@ export class WorkbenchCommandService implements WorkbenchCommands {
             throw new WorkbenchCommandError(400, error.issues[0]?.message ?? '拍板参数无效');
           }
           const message = errorMessage(error);
-          if (message === 'Decision is already closed' || message === 'Decision response idempotency conflict') {
+          if (message === 'Decision is already closed') {
+            const latest = this.store.projects.findDecision(input.decisionId);
+            throw new WorkbenchCommandError(409, message, latest ? { decision: latest } : undefined);
+          }
+          if (message === 'Decision response idempotency conflict') {
             throw new WorkbenchCommandError(409, message);
           }
           if (message === 'Selected decision option does not exist') {
@@ -598,11 +615,13 @@ export class WorkbenchCommandService implements WorkbenchCommands {
         }, 'user');
 
         let mirrored = false;
+        let mirrorOutputId: string | null = null;
         if (input.mirrorToFeishu && coordinator.chatId) {
+          mirrorOutputId = 'dashboard-decision-mirror:' + input.idempotencyKey;
           this.store.outbox.enqueue(
             coordinatorTaskId,
             decisionMirrorText(resolved.decision),
-            'dashboard-decision-mirror:' + input.idempotencyKey,
+            mirrorOutputId,
           );
           mirrored = true;
         }
@@ -612,6 +631,7 @@ export class WorkbenchCommandService implements WorkbenchCommands {
           decision: resolved.decision,
           inputId,
           mirrored,
+          mirrorOutputId,
         };
       });
 
@@ -625,6 +645,7 @@ export class WorkbenchCommandService implements WorkbenchCommands {
           inputId: txResult.inputId,
           interrupted: false,
           mirrored: false,
+          mirrorOutputId: null,
         };
       }
 
@@ -641,6 +662,7 @@ export class WorkbenchCommandService implements WorkbenchCommands {
         inputId: txResult.inputId,
         interrupted,
         mirrored: txResult.mirrored,
+        mirrorOutputId: txResult.mirrorOutputId,
       };
     });
 

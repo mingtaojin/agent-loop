@@ -376,6 +376,7 @@ async function main(): Promise<void> {
       execution: loop.execution,
       commands: loop.workbench,
       watchdog: loop.watchdog,
+      workerSlots: loop.workerSlots,
       dataDir: config.dataDir,
       host: config.dashboard.host,
       port: config.dashboard.port,

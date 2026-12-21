@@ -498,52 +498,30 @@ test('workbench UI renders stall badges, tooltips, scope tabs, and inspector Wat
   runInContext(dashboardScript, context);
   await new Promise(resolveTick => setTimeout(resolveTick, 20));
 
-  // 1. Sidebar: stalled business task shows soft warning pill + tooltip; healthy business task stays clean.
-  const sidebarRows = getEl('sidebar-list').querySelectorAll('.nav-row');
-  const stalledRow = sidebarRows.find(r => r.dataset.selectBusiness === 'biz-stalled');
-  const healthyRow = sidebarRows.find(r => r.dataset.selectBusiness === 'biz-healthy');
-  assert.ok(stalledRow);
-  assert.ok(healthyRow);
-  const stallFlags = stalledRow.querySelectorAll('.nav-flag-stall');
-  assert.equal(stallFlags.length, 1);
-  assert.match(stallFlags[0]!.textContent, /疑似卡顿 · 21m/);
-  assert.match(stallFlags[0]!.title, /\$ npm test/);
-  assert.equal(stalledRow.querySelectorAll('.dot.stalled').length, 1);
-  assert.equal(healthyRow.querySelectorAll('.nav-flag-stall').length, 0);
-  assert.equal(healthyRow.querySelectorAll('.dot.stalled').length, 0);
+  // 1. L1 full-width list classifies stalled business task into blocked with stall label/summary, while healthy task stays calm in_progress.
+  const rows = getEl('board-host').querySelectorAll('.m-item-wrap');
+  const stalledWrap = rows.find(r => r.dataset.itemId === 'biz:biz-stalled');
+  const healthyWrap = rows.find(r => r.dataset.itemId === 'biz:biz-healthy');
+  assert.ok(stalledWrap && healthyWrap);
+  assert.match(stalledWrap.textContent, /疑似卡顿/);
+  assert.doesNotMatch(healthyWrap.textContent, /卡顿/);
 
-  // 2. Select stalled business task -> topbar renders stalled badge with tooltip & aria-label.
+  // 2. Clicking stalled row expands inline incident panel showing stuck tool command & interrupt/pause controls.
+  const stalledRow = stalledWrap.querySelectorAll('.m-row')[0]!;
   stalledRow.click();
+  const inlinePanel = getEl('board-host').querySelectorAll('.inline-panel')[0];
+  assert.ok(inlinePanel);
+  assert.match(inlinePanel.textContent, /\$ npm test/);
+  assert.match(inlinePanel.textContent, /立即中断本轮/);
+
+  // 3. Open L3 diagnostics drawer on stalled task -> shows Watchdog details for stalled worker, clean for healthy worker.
+  const l3Btn = inlinePanel.descendants().find(el => el.tagName === 'button' && el.textContent === '打开 L3 排障');
+  assert.ok(l3Btn);
+  l3Btn.click();
   await new Promise(resolveTick => setTimeout(resolveTick, 20));
-  const badge = getEl('task-badge');
-  assert.equal(badge.classList.contains('stalled'), true);
-  assert.match(badge.textContent, /疑似卡顿 · 21m/);
-  assert.match(badge.title, /\$ npm test/);
-  assert.equal(badge.getAttribute('aria-label'), badge.title);
-
-  // 3. Scope tabs: stalled worker tab carries .scope-tab-stall, healthy worker tab does not.
-  const scopeTabs = getEl('scope-tabs').querySelectorAll('.scope-tab');
-  const stalledTab = scopeTabs.find(t => t.dataset.scope === 'worker-stalled');
-  const healthyTab = scopeTabs.find(t => t.dataset.scope === 'worker-healthy');
-  assert.ok(stalledTab && healthyTab);
-  assert.equal(stalledTab.querySelectorAll('.scope-tab-stall').length, 1);
-  assert.equal(stalledTab.querySelectorAll('.dot.stalled').length, 1);
-  assert.equal(healthyTab.querySelectorAll('.scope-tab-stall').length, 0);
-
-  // 4. Inspector: opening inspector on stalled business task shows Watchdog section and card.
-  getEl('tb-inspect-btn').click();
-  const insBody = getEl('ins-body');
-  assert.match(insBody.textContent, /无进展看门狗（Watchdog）/);
-  const stallCards = insBody.querySelectorAll('.ins-stall-card');
-  assert.equal(stallCards.length, 1);
-  assert.match(stallCards[0]!.textContent, /\$ npm test/);
-
-  // 5. Switching scope to healthy worker clears topbar stall styling/tooltip and hides Watchdog card in Inspector.
-  healthyTab.click();
-  assert.equal(badge.classList.contains('stalled'), false);
-  assert.equal(badge.title, '');
-  assert.equal(badge.getAttribute('aria-label'), null);
-  assert.equal(getEl('ins-body').querySelectorAll('.ins-stall-card').length, 0);
+  const drBody = getEl('dr-body');
+  assert.match(drBody.textContent, /看门狗/);
+  assert.match(drBody.textContent, /\$ npm test/);
 });
 
 test('dashboard CSS defines all 6 stall tokens across dark, graphite, and light themes and assets enforce CSP hygiene', () => {

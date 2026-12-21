@@ -538,6 +538,29 @@ export interface WatchdogStatusSource {
   snapshot(): ReadonlyMap<string, WatchdogStallState>;
 }
 
+export interface WorkerSlotQueuedInfo {
+  readonly taskId: string;
+  readonly routeKey: string;
+  readonly priority: 'user_followup' | 'normal';
+  readonly queuedAt: number;
+  readonly activeCount: number;
+  readonly limit: number;
+}
+
+export interface WorkerRouteSlotInfo {
+  readonly routeKey: string;
+  readonly limit: number | null;
+  readonly runningTaskIds: readonly string[];
+  readonly reservedTaskIds: readonly string[];
+  readonly queued: readonly WorkerSlotQueuedInfo[];
+}
+
+export interface WorkerSlotStatusSource {
+  revision(): number;
+  queuedFor(taskId: string): WorkerSlotQueuedInfo | null;
+  snapshot(): readonly WorkerRouteSlotInfo[];
+}
+
 export const inputProvenanceSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('agent_message'), projectId: z.string(), fromTaskId: z.string(), toTaskId: z.string(),

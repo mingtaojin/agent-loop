@@ -1,10 +1,12 @@
 import type {
   BusinessTask,
+  ProjectDecision,
   Task,
   WatchdogStallKind,
   WatchdogStallLevel,
   WatchdogStallState,
   WatchdogStuckTool,
+  WorkerSlotQueuedInfo,
 } from '../domain.js';
 import { isWorkerSlotQueuedReason } from '../execution.js';
 import {
@@ -760,5 +762,693 @@ export function deriveActorPlanView(
     stallLevel: stalled && stall ? stall.level : null,
     stallLabel: stalled && stall ? stall.label : null,
     stallDetail: stalled && stall ? stall.detail : null,
+  };
+}
+
+export type SupervisoryStatus =
+  | 'needs_decision'
+  | 'blocked'
+  | 'pending_acceptance'
+  | 'in_progress'
+  | 'queued_waiting'
+  | 'archived';
+
+export type SupervisoryTone = 'warn' | 'err' | 'info' | 'calm';
+
+export type SupervisorySubStatus =
+  | 'decision'
+  | 'approval'
+  | 'permissions'
+  | 'question'
+  | 'native_request'
+  | 'uncertain_barrier'
+  | 'failed'
+  | 'paused'
+  | 'watchdog_interrupted'
+  | 'watchdog_hard_stall'
+  | 'watchdog_warn_stall'
+  | 'awaiting_acceptance'
+  | 'running'
+  | 'slot_queued'
+  | 'pending_dispatch'
+  | 'scheduled_wakeup'
+  | 'waiting_input'
+  | 'delivered'
+  | 'terminated';
+
+export interface SupervisoryStatusMeta {
+  readonly key: SupervisoryStatus;
+  readonly rank: number;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly tone: SupervisoryTone;
+}
+
+export const SUPERVISORY_STATUS_META: Readonly<Record<SupervisoryStatus, SupervisoryStatusMeta>> = {
+  needs_decision:     { key: 'needs_decision',     rank: 6, label: '待拍板 / 需审批', shortLabel: '待拍板/审批', tone: 'warn' },
+  blocked:            { key: 'blocked',            rank: 5, label: '异常 / 卡顿阻塞', shortLabel: '异常/阻塞',   tone: 'err'  },
+  pending_acceptance: { key: 'pending_acceptance', rank: 4, label: '待验收归档',     shortLabel: '待验收',     tone: 'info' },
+  in_progress:        { key: 'in_progress',        rank: 3, label: '推进中',         shortLabel: '推进中',     tone: 'calm' },
+  queued_waiting:     { key: 'queued_waiting',     rank: 2, label: '排队 / 等待条件', shortLabel: '排队/等待',   tone: 'calm' },
+  archived:           { key: 'archived',           rank: 1, label: '已归档',         shortLabel: '已归档',     tone: 'calm' },
+};
+
+export interface SupervisoryStateView {
+  status: SupervisoryStatus;
+  subStatus: SupervisorySubStatus;
+  subLabel: string;
+  rank: number;
+  tone: SupervisoryTone;
+  requiresTriage: boolean;
+  agingSinceAt: number | null;
+  detail: string | null;
+}
+
+export interface ActorSupervisoryInput {
+  status: Task['status'];
+  executionStatus: Task['executionStatus'];
+  formalCompletion: 'open' | 'delivered' | 'terminated';
+  reason: string | null;
+  requests: readonly { id?: string; kind: string; prompt: string; connectionEpoch?: string }[];
+  requestObservedAt?: ReadonlyMap<string, number> | null;
+  recovery: Pick<Task['recovery'], 'attempts' | 'lastError'>;
+  nextReminder?: NextReminderSummary | null;
+  uncertainBarrierCount?: number;
+  oldestUncertainBarrierAt?: number | null;
+  openDecisions?: readonly Pick<ProjectDecision, 'id' | 'title' | 'createdAt'>[];
+  watchdog?: WatchdogStallState | null;
+  slotQueued?: WorkerSlotQueuedInfo | null;
+  updatedAt: number;
+  completedAt?: number | null;
+}
+
+const SUB_STATUS_PRIORITY: Readonly<Record<SupervisorySubStatus, number>> = {
+  decision: 100,
+  approval: 95,
+  permissions: 94,
+  question: 90,
+  native_request: 88,
+  uncertain_barrier: 80,
+  failed: 78,
+  watchdog_interrupted: 76,
+  watchdog_hard_stall: 74,
+  paused: 72,
+  watchdog_warn_stall: 65,
+  awaiting_acceptance: 50,
+  running: 40,
+  slot_queued: 30,
+  pending_dispatch: 28,
+  scheduled_wakeup: 25,
+  waiting_input: 20,
+  delivered: 10,
+  terminated: 9,
+};
+
+function firstRequestAgingAt(
+  requests: readonly { id?: string; connectionEpoch?: string }[],
+  observedAt: ReadonlyMap<string, number> | null | undefined,
+  fallbackAt: number,
+): number {
+  let oldest: number | null = null;
+  if (observedAt && observedAt.size > 0) {
+    for (const req of requests) {
+      if (!req.id || !req.connectionEpoch) continue;
+      const ts = observedAt.get(`${req.connectionEpoch}:${req.id}`);
+      if (typeof ts === 'number' && Number.isFinite(ts) && (oldest === null || ts < oldest)) {
+        oldest = ts;
+      }
+    }
+  }
+  return oldest ?? fallbackAt;
+}
+
+export function deriveActorSupervisory(input: ActorSupervisoryInput): SupervisoryStateView {
+  const isFormallyCompleted = input.formalCompletion === 'delivered' || input.formalCompletion === 'terminated';
+  const trimmedReason = input.reason?.trim() ?? '';
+  const openDecisions = input.openDecisions ?? [];
+
+  const firstReq = input.requests[0];
+  if (firstReq) {
+    const subStatus: SupervisorySubStatus = firstReq.kind === 'approval'
+      ? 'approval'
+      : firstReq.kind === 'permissions'
+        ? 'permissions'
+        : firstReq.kind === 'question'
+          ? 'question'
+          : 'native_request';
+    const subLabel = subStatus === 'approval'
+      ? '执行审批'
+      : subStatus === 'permissions'
+        ? '权限确认'
+        : subStatus === 'question'
+          ? '等待回答'
+          : '待处理请求';
+    return {
+      status: 'needs_decision',
+      subStatus,
+      subLabel,
+      rank: SUPERVISORY_STATUS_META.needs_decision.rank,
+      tone: 'warn',
+      requiresTriage: true,
+      agingSinceAt: firstRequestAgingAt(input.requests, input.requestObservedAt, input.updatedAt),
+      detail: firstReq.prompt,
+    };
+  }
+
+  if (openDecisions.length > 0) {
+    const oldestDecision = openDecisions.reduce((best, cur) => (cur.createdAt < best.createdAt ? cur : best), openDecisions[0]!);
+    return {
+      status: 'needs_decision',
+      subStatus: 'decision',
+      subLabel: openDecisions.length > 1 ? `待拍板 (${openDecisions.length})` : '待你拍板',
+      rank: SUPERVISORY_STATUS_META.needs_decision.rank,
+      tone: 'warn',
+      requiresTriage: true,
+      agingSinceAt: oldestDecision.createdAt,
+      detail: oldestDecision.title,
+    };
+  }
+
+  const barrierCount = input.uncertainBarrierCount ?? 0;
+  if (barrierCount > 0) {
+    return {
+      status: 'blocked',
+      subStatus: 'uncertain_barrier',
+      subLabel: '投递屏障',
+      rank: SUPERVISORY_STATUS_META.blocked.rank,
+      tone: 'err',
+      requiresTriage: true,
+      agingSinceAt: input.oldestUncertainBarrierAt ?? input.updatedAt,
+      detail: `存在 ${barrierCount} 条未确认投递屏障，已暂停后续输入投递防重复副作用`,
+    };
+  }
+
+  if (!isFormallyCompleted && (input.status === 'failed' || input.executionStatus === 'failed')) {
+    const subLabel = input.recovery.attempts > 0 ? `失败 · 重试 ${input.recovery.attempts} 次` : '执行失败';
+    return {
+      status: 'blocked',
+      subStatus: 'failed',
+      subLabel,
+      rank: SUPERVISORY_STATUS_META.blocked.rank,
+      tone: 'err',
+      requiresTriage: true,
+      agingSinceAt: input.updatedAt,
+      detail: input.recovery.lastError?.trim() || trimmedReason || '执行异常，已停止自动恢复',
+    };
+  }
+
+  if (!isFormallyCompleted && input.status === 'paused') {
+    return {
+      status: 'blocked',
+      subStatus: 'paused',
+      subLabel: '已暂停',
+      rank: SUPERVISORY_STATUS_META.blocked.rank,
+      tone: 'err',
+      requiresTriage: true,
+      agingSinceAt: input.updatedAt,
+      detail: trimmedReason || '执行者已人工暂停，待手动恢复运行',
+    };
+  }
+
+  const wd = input.watchdog ?? null;
+  if (!isFormallyCompleted && wd?.level === 'interrupted') {
+    return {
+      status: 'blocked',
+      subStatus: 'watchdog_interrupted',
+      subLabel: '超时已中断',
+      rank: SUPERVISORY_STATUS_META.blocked.rank,
+      tone: 'err',
+      requiresTriage: true,
+      agingSinceAt: wd.interruptedAt ?? wd.detectedAt ?? input.updatedAt,
+      detail: wd.message,
+    };
+  }
+
+  if (input.status === 'running' || input.executionStatus === 'running') {
+    if (wd && wd.level === 'hard_warn') {
+      const dur = formatStallDuration(wd.idleMs);
+      return {
+        status: 'blocked',
+        subStatus: 'watchdog_hard_stall',
+        subLabel: `严重卡顿 · ${dur}`,
+        rank: SUPERVISORY_STATUS_META.blocked.rank,
+        tone: 'err',
+        requiresTriage: true,
+        agingSinceAt: wd.sinceAt,
+        detail: buildStallDetail(wd, dur),
+      };
+    }
+    if (wd && wd.level === 'warn') {
+      const dur = formatStallDuration(wd.idleMs);
+      return {
+        status: 'blocked',
+        subStatus: 'watchdog_warn_stall',
+        subLabel: `疑似卡顿 · ${dur}`,
+        rank: SUPERVISORY_STATUS_META.blocked.rank,
+        tone: 'warn',
+        requiresTriage: false,
+        agingSinceAt: wd.sinceAt,
+        detail: buildStallDetail(wd, dur),
+      };
+    }
+    return {
+      status: 'in_progress',
+      subStatus: 'running',
+      subLabel: '推进中',
+      rank: SUPERVISORY_STATUS_META.in_progress.rank,
+      tone: 'calm',
+      requiresTriage: false,
+      agingSinceAt: null,
+      detail: null,
+    };
+  }
+
+  if (isFormallyCompleted) {
+    return {
+      status: 'archived',
+      subStatus: input.formalCompletion === 'delivered' ? 'delivered' : 'terminated',
+      subLabel: input.formalCompletion === 'delivered' ? '已交付' : '已终止',
+      rank: SUPERVISORY_STATUS_META.archived.rank,
+      tone: 'calm',
+      requiresTriage: false,
+      agingSinceAt: input.completedAt ?? input.updatedAt,
+      detail: null,
+    };
+  }
+
+  if (input.slotQueued) {
+    const q = input.slotQueued;
+    const prio = q.priority === 'user_followup' ? ' · 追问优先' : '';
+    return {
+      status: 'queued_waiting',
+      subStatus: 'slot_queued',
+      subLabel: '排队等槽位',
+      rank: SUPERVISORY_STATUS_META.queued_waiting.rank,
+      tone: 'calm',
+      requiresTriage: false,
+      agingSinceAt: q.queuedAt,
+      detail: `排队等待 ${q.routeKey} 并发槽位（${q.activeCount}/${q.limit}${prio}）`,
+    };
+  }
+
+  if (isWorkerSlotQueuedReason(trimmedReason)) {
+    return {
+      status: 'queued_waiting',
+      subStatus: 'slot_queued',
+      subLabel: '排队等槽位',
+      rank: SUPERVISORY_STATUS_META.queued_waiting.rank,
+      tone: 'calm',
+      requiresTriage: false,
+      agingSinceAt: input.updatedAt,
+      detail: trimmedReason,
+    };
+  }
+
+  if (input.nextReminder) {
+    const clock = formatClockHHmm(input.nextReminder.dueAt);
+    return {
+      status: 'queued_waiting',
+      subStatus: 'scheduled_wakeup',
+      subLabel: `定时唤醒 ${clock}`,
+      rank: SUPERVISORY_STATUS_META.queued_waiting.rank,
+      tone: 'calm',
+      requiresTriage: false,
+      agingSinceAt: null,
+      detail: `定时 ${clock} · ${cleanSummarySentence(input.nextReminder.text, 120)}`,
+    };
+  }
+
+  if (input.status === 'pending') {
+    return {
+      status: 'queued_waiting',
+      subStatus: 'pending_dispatch',
+      subLabel: '待启动',
+      rank: SUPERVISORY_STATUS_META.queued_waiting.rank,
+      tone: 'calm',
+      requiresTriage: false,
+      agingSinceAt: input.updatedAt,
+      detail: '已委派执行者，等待首次启动运行',
+    };
+  }
+
+  return {
+    status: 'queued_waiting',
+    subStatus: 'waiting_input',
+    subLabel: '运行等待',
+    rank: SUPERVISORY_STATUS_META.queued_waiting.rank,
+    tone: 'calm',
+    requiresTriage: false,
+    agingSinceAt: null,
+    detail: null,
+  };
+}
+
+export interface BusinessSupervisoryInput {
+  lifecycle: BusinessTask['lifecycle'];
+  workerViews: readonly SupervisoryStateView[];
+  openDecisions: readonly Pick<ProjectDecision, 'id' | 'title' | 'createdAt'>[];
+  latestWorkerCompletedAt?: number | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export function deriveBusinessSupervisory(input: BusinessSupervisoryInput): SupervisoryStateView {
+  if (input.lifecycle.kind === 'historical') {
+    return {
+      status: 'archived',
+      subStatus: input.lifecycle.outcome === 'delivered' ? 'delivered' : 'terminated',
+      subLabel: input.lifecycle.outcome === 'delivered' ? '已交付' : '已终止',
+      rank: SUPERVISORY_STATUS_META.archived.rank,
+      tone: 'calm',
+      requiresTriage: false,
+      agingSinceAt: input.lifecycle.at,
+      detail: input.lifecycle.summary,
+    };
+  }
+
+  const workerNeedsDecision = input.workerViews
+    .filter(view => view.status === 'needs_decision')
+    .sort((a, b) => (SUB_STATUS_PRIORITY[b.subStatus] - SUB_STATUS_PRIORITY[a.subStatus]) || ((a.agingSinceAt ?? Infinity) - (b.agingSinceAt ?? Infinity)));
+
+  if (input.openDecisions.length > 0 && workerNeedsDecision.length === 0) {
+    const oldest = input.openDecisions.reduce((best, cur) => (cur.createdAt < best.createdAt ? cur : best), input.openDecisions[0]!);
+    return {
+      status: 'needs_decision',
+      subStatus: 'decision',
+      subLabel: input.openDecisions.length > 1 ? `待拍板 (${input.openDecisions.length})` : '待你拍板',
+      rank: SUPERVISORY_STATUS_META.needs_decision.rank,
+      tone: 'warn',
+      requiresTriage: true,
+      agingSinceAt: oldest.createdAt,
+      detail: oldest.title,
+    };
+  }
+
+  if (workerNeedsDecision.length > 0) {
+    const top = workerNeedsDecision[0]!;
+    if (input.openDecisions.length > 0) {
+      const oldest = input.openDecisions.reduce((best, cur) => (cur.createdAt < best.createdAt ? cur : best), input.openDecisions[0]!);
+      if (oldest.createdAt < (top.agingSinceAt ?? Infinity)) {
+        return {
+          status: 'needs_decision',
+          subStatus: 'decision',
+          subLabel: `待拍板 (${input.openDecisions.length + workerNeedsDecision.length})`,
+          rank: SUPERVISORY_STATUS_META.needs_decision.rank,
+          tone: 'warn',
+          requiresTriage: true,
+          agingSinceAt: oldest.createdAt,
+          detail: oldest.title,
+        };
+      }
+    }
+    return top;
+  }
+
+  if (input.workerViews.length === 0) {
+    return {
+      status: 'queued_waiting',
+      subStatus: 'pending_dispatch',
+      subLabel: '待派发',
+      rank: SUPERVISORY_STATUS_META.queued_waiting.rank,
+      tone: 'calm',
+      requiresTriage: false,
+      agingSinceAt: input.createdAt,
+      detail: '已建档，尚未委派执行者，等待协调者排期派发',
+    };
+  }
+
+  const blocked = input.workerViews
+    .filter(view => view.status === 'blocked')
+    .sort((a, b) => (SUB_STATUS_PRIORITY[b.subStatus] - SUB_STATUS_PRIORITY[a.subStatus]) || ((a.agingSinceAt ?? Infinity) - (b.agingSinceAt ?? Infinity)));
+  if (blocked.length > 0) {
+    return blocked[0]!;
+  }
+
+  const running = input.workerViews.filter(view => view.status === 'in_progress');
+  if (running.length > 0) {
+    return {
+      status: 'in_progress',
+      subStatus: 'running',
+      subLabel: running.length > 1 ? `推进中 · ${running.length} 执行者` : '推进中',
+      rank: SUPERVISORY_STATUS_META.in_progress.rank,
+      tone: 'calm',
+      requiresTriage: false,
+      agingSinceAt: null,
+      detail: null,
+    };
+  }
+
+  const waiting = input.workerViews
+    .filter(view => view.status === 'queued_waiting')
+    .sort((a, b) => (SUB_STATUS_PRIORITY[b.subStatus] - SUB_STATUS_PRIORITY[a.subStatus]) || ((a.agingSinceAt ?? Infinity) - (b.agingSinceAt ?? Infinity)));
+  if (waiting.length > 0) {
+    return waiting[0]!;
+  }
+
+  // All assigned workers are formally completed while the business task is still active
+  return {
+    status: 'pending_acceptance',
+    subStatus: 'awaiting_acceptance',
+    subLabel: '待验收归档',
+    rank: SUPERVISORY_STATUS_META.pending_acceptance.rank,
+    tone: 'info',
+    requiresTriage: true,
+    agingSinceAt: input.latestWorkerCompletedAt ?? input.updatedAt,
+    detail: '全部子执行者已正式完工，待确认交付或终止归档',
+  };
+}
+
+export type DecisionSummarySourceKind =
+  | 'decision'
+  | 'native_request'
+  | 'barrier'
+  | 'watchdog'
+  | 'failure'
+  | 'paused'
+  | 'acceptance'
+  | 'archived'
+  | 'plan'
+  | 'group_report'
+  | 'task_record'
+  | 'worker_report'
+  | 'final_summary'
+  | 'waiting_condition'
+  | 'fallback';
+
+export interface DecisionSummary {
+  text: string;
+  sourceKind: DecisionSummarySourceKind;
+  sourceLabel: string;
+  updatedAt: number | null;
+}
+
+const DEFAULT_SUMMARY_MAX_LEN = 180;
+
+export function cleanSummarySentence(raw: string, maxLen = DEFAULT_SUMMARY_MAX_LEN): string {
+  const lines = raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .split(/\r?\n/)
+    .map(line => line
+      .replace(/^\s*#{1,6}\s+/, '')
+      .replace(/^\s*[-*•]\s+/, '')
+      .replace(/^\s*\d+[.)、]\s+/, '')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/^\[(?:工作台|Agent\s*Loop)[^\]]*\]\s*/i, '')
+      .replace(/\s+/g, ' ')
+      .trim())
+    .filter(line => line.length > 0 && !/^[-=_]{3,}$/.test(line));
+  const picked = lines[0] ?? '';
+  if (!picked) return '';
+  return picked.length <= maxLen ? picked : `${picked.slice(0, maxLen - 1)}…`;
+}
+
+export interface DecisionSummaryInput {
+  supervisory: SupervisoryStateView;
+  openDecisionTitle?: string | null;
+  openDecisionAt?: number | null;
+  nativeRequestKind?: string | null;
+  nativeRequestPrompt?: string | null;
+  nativeRequestAt?: number | null;
+  archiveSummary?: string | null;
+  archiveAt?: number | null;
+  latestCompletionSummary?: string | null;
+  latestCompletionRefCount?: number;
+  latestCompletionAt?: number | null;
+  currentPlan?: ActorPlanView | null;
+  latestGroupReport?: { text: string; createdAt: number } | null;
+  latestTaskRecord?: { key: string; text: string; createdAt: number } | null;
+  latestWorkerReport?: { text: string; createdAt: number } | null;
+  lastFinalSummary?: { text: string; updatedAt: number } | null;
+}
+
+export function deriveDecisionSummary(input: DecisionSummaryInput): DecisionSummary {
+  const sup = input.supervisory;
+
+  if (sup.status === 'needs_decision') {
+    if (sup.subStatus === 'decision') {
+      const title = cleanSummarySentence(input.openDecisionTitle ?? sup.detail ?? '');
+      return {
+        text: title ? `待确认：${title}` : '存在待拍板事项，请确认方案',
+        sourceKind: 'decision',
+        sourceLabel: '未决待拍板',
+        updatedAt: input.openDecisionAt ?? sup.agingSinceAt,
+      };
+    }
+    const prompt = cleanSummarySentence(input.nativeRequestPrompt ?? sup.detail ?? '');
+    const prefix = sup.subStatus === 'permissions'
+      ? '权限确认'
+      : sup.subStatus === 'question'
+        ? '等待回答'
+        : '审批';
+    return {
+      text: prompt ? `${prefix}：${prompt}` : `存在待处理的${sup.subLabel}`,
+      sourceKind: 'native_request',
+      sourceLabel: sup.subLabel,
+      updatedAt: input.nativeRequestAt ?? sup.agingSinceAt,
+    };
+  }
+
+  if (sup.status === 'blocked') {
+    if (sup.subStatus === 'uncertain_barrier') {
+      return {
+        text: cleanSummarySentence(sup.detail ?? '存在未确认投递屏障，已暂停后续输入'),
+        sourceKind: 'barrier',
+        sourceLabel: '投递屏障阻塞',
+        updatedAt: sup.agingSinceAt,
+      };
+    }
+    if (sup.subStatus === 'watchdog_hard_stall' || sup.subStatus === 'watchdog_warn_stall' || sup.subStatus === 'watchdog_interrupted') {
+      return {
+        text: cleanSummarySentence(sup.detail ?? sup.subLabel),
+        sourceKind: 'watchdog',
+        sourceLabel: sup.subStatus === 'watchdog_interrupted'
+          ? '看门狗自动中断'
+          : sup.subStatus === 'watchdog_hard_stall'
+            ? '看门狗严重卡顿'
+            : '看门狗疑似卡顿',
+        updatedAt: sup.agingSinceAt,
+      };
+    }
+    if (sup.subStatus === 'paused') {
+      return {
+        text: cleanSummarySentence(sup.detail ?? '执行者已人工暂停，等待恢复'),
+        sourceKind: 'paused',
+        sourceLabel: '人工暂停',
+        updatedAt: sup.agingSinceAt,
+      };
+    }
+    return {
+      text: cleanSummarySentence(sup.detail ?? '执行异常，已停止自动恢复'),
+      sourceKind: 'failure',
+      sourceLabel: '执行失败',
+      updatedAt: sup.agingSinceAt,
+    };
+  }
+
+  if (sup.status === 'archived') {
+    const cleaned = cleanSummarySentence(input.archiveSummary ?? input.latestCompletionSummary ?? '');
+    const prefix = sup.subStatus === 'terminated' ? '已终止' : '已交付';
+    return {
+      text: cleaned ? (cleaned.startsWith(prefix) ? cleaned : `${prefix}：${cleaned}`) : `${prefix}归档`,
+      sourceKind: 'archived',
+      sourceLabel: '结单摘要',
+      updatedAt: input.archiveAt ?? sup.agingSinceAt,
+    };
+  }
+
+  if (sup.status === 'pending_acceptance') {
+    const cleaned = cleanSummarySentence(input.latestCompletionSummary ?? '');
+    const refSuffix = (input.latestCompletionRefCount ?? 0) > 0 ? `（含 ${input.latestCompletionRefCount} 项交付引用）` : '';
+    return {
+      text: cleaned ? `${cleaned}${refSuffix}` : `全部子执行者已完工${refSuffix}，待确认交付或终止`,
+      sourceKind: 'acceptance',
+      sourceLabel: '交付结论',
+      updatedAt: input.latestCompletionAt ?? sup.agingSinceAt,
+    };
+  }
+
+  if (sup.status === 'in_progress' && input.currentPlan && input.currentPlan.totalCount > 0) {
+    const stepText = input.currentPlan.currentStepTitle
+      ? ` · ${cleanSummarySentence(input.currentPlan.currentStepTitle, 110)}`
+      : input.currentPlan.isAllCompleted
+        ? ' · 全部计划步骤已完成'
+        : '';
+    return {
+      text: `进度 ${input.currentPlan.completedCount}/${input.currentPlan.totalCount}${stepText}`,
+      sourceKind: 'plan',
+      sourceLabel: '实时计划',
+      updatedAt: input.currentPlan.updatedAt,
+    };
+  }
+
+  if (sup.status === 'queued_waiting' && sup.subStatus !== 'waiting_input' && sup.detail) {
+    return {
+      text: cleanSummarySentence(sup.detail),
+      sourceKind: 'waiting_condition',
+      sourceLabel: sup.subStatus === 'slot_queued'
+        ? '并发槽位调度'
+        : sup.subStatus === 'scheduled_wakeup'
+          ? '自我唤醒提醒'
+          : '等待条件',
+      updatedAt: sup.agingSinceAt,
+    };
+  }
+
+  const substantiveCandidates: Array<{
+    text: string;
+    sourceKind: DecisionSummarySourceKind;
+    sourceLabel: string;
+    updatedAt: number;
+  }> = [];
+
+  if (input.latestGroupReport) {
+    const t = cleanSummarySentence(input.latestGroupReport.text);
+    if (t) substantiveCandidates.push({ text: t, sourceKind: 'group_report', sourceLabel: '对外汇报', updatedAt: input.latestGroupReport.createdAt });
+  }
+  if (input.latestTaskRecord) {
+    const t = cleanSummarySentence(input.latestTaskRecord.text);
+    if (t) substantiveCandidates.push({ text: t, sourceKind: 'task_record', sourceLabel: '阶段记录', updatedAt: input.latestTaskRecord.createdAt });
+  }
+  if (input.latestWorkerReport) {
+    const t = cleanSummarySentence(input.latestWorkerReport.text);
+    if (t) substantiveCandidates.push({ text: t, sourceKind: 'worker_report', sourceLabel: '执行回报', updatedAt: input.latestWorkerReport.createdAt });
+  }
+  if (input.lastFinalSummary) {
+    const t = cleanSummarySentence(input.lastFinalSummary.text);
+    if (t) substantiveCandidates.push({ text: t, sourceKind: 'final_summary', sourceLabel: '最近结论', updatedAt: input.lastFinalSummary.updatedAt });
+  }
+
+  if (substantiveCandidates.length > 0) {
+    substantiveCandidates.sort((a, b) => b.updatedAt - a.updatedAt);
+    return substantiveCandidates[0]!;
+  }
+
+  if (input.currentPlan && input.currentPlan.totalCount > 0) {
+    const stepText = input.currentPlan.currentStepTitle
+      ? ` · ${cleanSummarySentence(input.currentPlan.currentStepTitle, 110)}`
+      : '';
+    return {
+      text: `进度 ${input.currentPlan.completedCount}/${input.currentPlan.totalCount}${stepText}`,
+      sourceKind: 'plan',
+      sourceLabel: '实时计划',
+      updatedAt: input.currentPlan.updatedAt,
+    };
+  }
+
+  if (sup.status === 'queued_waiting') {
+    return {
+      text: cleanSummarySentence(sup.detail ?? '保留会话上下文，静候后续指令或外部事件'),
+      sourceKind: 'waiting_condition',
+      sourceLabel: '运行等待',
+      updatedAt: null,
+    };
+  }
+
+  return {
+    text: '正在自主推进，等待首次实质进展',
+    sourceKind: 'fallback',
+    sourceLabel: '状态摘要',
+    updatedAt: null,
   };
 }

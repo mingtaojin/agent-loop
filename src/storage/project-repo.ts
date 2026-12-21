@@ -1129,4 +1129,58 @@ export class ProjectRepository {
       throw new Error('Decision is already closed');
     });
   }
+
+  latestTaskScopedRecords(): Map<string, { key: string; text: string; createdAt: number }> {
+    const map = new Map<string, { key: string; text: string; createdAt: number }>();
+    if (!this.db.isAvailable()) return map;
+    const rows = this.db.prepare(`
+      SELECT r.scope_actor_id, r.record_key, r.text, r.created_at
+      FROM project_records r
+      INNER JOIN (
+        SELECT project_id, scope_actor_id, MAX(version) AS max_ver
+        FROM project_records
+        WHERE scope_kind = 'task' AND scope_actor_id IS NOT NULL
+        GROUP BY project_id, scope_actor_id
+      ) latest
+        ON latest.project_id = r.project_id
+       AND latest.scope_actor_id = r.scope_actor_id
+       AND latest.max_ver = r.version
+    `).all() as Array<{ scope_actor_id: string; record_key: string; text: string; created_at: number }>;
+    for (const row of rows) {
+      map.set(row.scope_actor_id, { key: row.record_key, text: row.text, createdAt: row.created_at });
+    }
+    return map;
+  }
+
+  listTaskRecordsForActors(
+    projectId: string,
+    actorIds: readonly string[],
+    limit = 20,
+  ): Array<{ version: number; key: string; text: string; actorId: string; authorActorId: string; createdAt: number }> {
+    if (!this.db.isAvailable() || actorIds.length === 0 || limit <= 0) return [];
+    const unique = [...new Set(actorIds)];
+    const placeholders = unique.map(() => '?').join(', ');
+    const rows = this.db.prepare(`
+      SELECT version, record_key, text, scope_actor_id, author_actor_id, created_at
+      FROM project_records
+      WHERE project_id = ? AND scope_kind = 'task' AND scope_actor_id IN (${placeholders})
+      ORDER BY version DESC
+      LIMIT ?
+    `).all(projectId, ...unique, limit) as Array<{
+      version: number;
+      record_key: string;
+      text: string;
+      scope_actor_id: string;
+      author_actor_id: string;
+      created_at: number;
+    }>;
+    return rows.reverse().map(row => ({
+      version: row.version,
+      key: row.record_key,
+      text: row.text,
+      actorId: row.scope_actor_id,
+      authorActorId: row.author_actor_id,
+      createdAt: row.created_at,
+    }));
+  }
 }
