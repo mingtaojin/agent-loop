@@ -37,7 +37,7 @@ CLI (src/cli.ts)
 | 控制平面 | `control/outbox-dispatcher.ts` | 群代际栅栏过滤、审批卡片 30 秒退避重试、Worker 文本与结束提示顺序投递 |
 | 控制平面 | `control/interrupt-manager.ts` | 原生审批按需开群、中断卡片入队、回调鉴权与栅栏校验、重启后 `processing -> uncertain` 收敛 |
 | 控制平面 | `control/mailbox-driver.ts` | 线程创建幂等保护、Codex 回合内 `steer` 及竞态回退、AGY 排队待 `turn_end` 续跑、附件下载与显式重试 |
-| 控制平面 | `control/project-commands.ts` | 最小三工具面按角色硬校验、星型拓扑消息路由、事务性派单与业务任务建档、幂等回执 |
+| 控制平面 | `control/project-commands.ts` | 最小三工具面按角色硬校验、星型拓扑消息路由、双桶记录热上下文注入（常驻规则桶 + 活跃动态桶）、轮转首轮结构化换班快照、事务性派单与业务任务建档、幂等回执 |
 | 控制平面 | `control/execution-migrator.ts` | 协调者与 Worker 显式跨底座迁移、旧线程归档、代际递增与幂等回执 |
 | 控制平面 | `control/reconciler.ts` | 周期对账循环、有限故障恢复、定时提醒唤醒、操作员 `pause` / `resume` / `status` / `release_uncertain` 控制 |
 | 控制平面 | `control/runtime.ts` | 组合所有控制平面模块、入口与只读实时事件流，管理启停与定时器 |
