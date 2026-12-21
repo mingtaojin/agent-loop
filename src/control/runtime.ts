@@ -18,6 +18,7 @@ import { OutboxDispatcher } from './outbox-dispatcher.js';
 import { ProjectCommandService } from './project-commands.js';
 import { PromptAssembler } from './prompt-assembler.js';
 import { ActorReconciler, type ControlAction } from './reconciler.js';
+import { ControlPlaneWatchdog } from './watchdog.js';
 import { WorkbenchCommandService } from './workbench-commands.js';
 
 export interface ControlPlanePorts {
@@ -31,11 +32,16 @@ export interface ControlPlanePorts {
   remoteFiles?: RemoteFilesPort;
 }
 
+export interface ControlPlaneRuntimeOptions {
+  now?: () => number;
+}
+
 export class ControlPlaneRuntime {
   readonly store: ControlPlaneStore;
   readonly executionRouter: ExecutionRouter;
   readonly execution: LiveExecution;
   readonly projects: ProjectCommandService;
+  readonly watchdog: ControlPlaneWatchdog;
   readonly workbench: WorkbenchCommands;
   readonly lanes = new KeyedLaneQueue();
   private readonly groups: GroupManager;
@@ -58,6 +64,7 @@ export class ControlPlaneRuntime {
     readonly config: Config,
     readonly ports: ControlPlanePorts,
     store?: ControlPlaneStore,
+    options?: ControlPlaneRuntimeOptions,
   ) {
     this.store = store ?? new ControlPlaneStore(config.dataDir);
     if (ports.execution) {
@@ -112,9 +119,14 @@ export class ControlPlaneRuntime {
       ports.remoteFiles,
     );
     this.migrator = new ExecutionMigrator(config, this.store, this.executionRouter, this.projects, this.lanes, lifecycle);
+    this.watchdog = new ControlPlaneWatchdog(
+      config, this.store, this.executionRouter, this.projects, this.outbox, this.lanes, lifecycle, reportProblem,
+      options?.now ? { now: options.now } : undefined,
+    );
     this.reconciler = new ActorReconciler(
       config, this.store, ports.feishu, this.executionRouter, this.projects,
       this.groups, this.prompts, this.outbox, this.interrupts, this.mailbox, this.lanes, lifecycle, reportProblem,
+      () => this.watchdog.check(),
     );
     this.workbench = new WorkbenchCommandService(
       config,
@@ -142,6 +154,8 @@ export class ControlPlaneRuntime {
         const route = task.threadBackend ? this.prompts.threadRoute(task) : this.prompts.resolveThreadRoute(event.threadId);
         try { this.store.actors.recordExecutionEvent(taskId, route, event); }
         catch (error) { this.problem('execution-event:' + taskId, error); }
+        try { this.watchdog.recordEvent(taskId, event); }
+        catch (error) { this.problem('watchdog:' + taskId, error); }
         this.execution.publish(taskId, event);
         if (event.kind === 'turn_end' && !this.stopping && (this.running || !this.started)
           && (this.store.mailbox.hasInputs(taskId, { statuses: ['pending'] }) || this.reconciler.needsTurnEndAdvance(taskId))) {
@@ -279,6 +293,7 @@ export class ControlPlaneRuntime {
     await this.ports.feishu.close();
     await this.githubIngress.close();
     await this.reconciler.drainSweeps();
+    await this.watchdog.drain();
     await this.lanes.drain();
     await this.projects.close();
     await this.executionRouter.close();

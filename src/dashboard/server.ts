@@ -6,7 +6,7 @@ import { hostname, networkInterfaces } from 'node:os';
 import { gzipSync } from 'node:zlib';
 import { z } from 'zod';
 import { ControlPlaneStore, type DiagnosticEntry, type RuntimeHeartbeat } from '../storage/index.js';
-import { businessLifecycleChangeSchema, errorMessage, idSchema } from '../domain.js';
+import { businessLifecycleChangeSchema, errorMessage, idSchema, type WatchdogStatusSource } from '../domain.js';
 import { WorkbenchCommandError, type WorkbenchCommands } from './commands.js';
 import { LiveExecution } from './live-execution.js';
 import { boundedDashboardText, dashboardEvent, ProjectDashboardReader, toWorkbenchOverview } from './reader.js';
@@ -146,14 +146,14 @@ async function readJsonObjectBody(request: IncomingMessage, maxBytes = MAX_POST_
   return parsed as Record<string, unknown>;
 }
 
-export async function startDashboard(options: { execution?: LiveExecution; commands?: WorkbenchCommands; dataDir: string; port: number; host?: '127.0.0.1' | '0.0.0.0' }) {
+export async function startDashboard(options: { execution?: LiveExecution; commands?: WorkbenchCommands; watchdog?: WatchdogStatusSource; dataDir: string; port: number; host?: '127.0.0.1' | '0.0.0.0' }) {
   const execution = options.execution ?? new LiveExecution();
   const listenHost = options.host ?? '0.0.0.0';
   const networkAddresses = () => Object.values(networkInterfaces()).flatMap(addresses => (addresses ?? []).filter(address => address.family === 'IPv4' && !address.internal).map(address => address.address));
   let store: ControlPlaneStore | null = null;
   const clients = new Set<ServerResponse>();
   let dashboardReader: ProjectDashboardReader | null = null;
-  const readerFor = (db: ControlPlaneStore) => dashboardReader ??= new ProjectDashboardReader(db, execution);
+  const readerFor = (db: ControlPlaneStore) => dashboardReader ??= new ProjectDashboardReader(db, execution, options.watchdog);
   interface SerializedSnapshotEntry {
     builtAt: number;
     raw: Buffer;
@@ -162,6 +162,7 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
   interface CachedReadModel extends ReturnType<ProjectDashboardReader['overview']> {
     version: number;
     cursor: string;
+    watchdogRevision: number;
     heartbeat: RuntimeHeartbeat | null;
     diagnostics: DiagnosticEntry[];
     projectsRaw?: Buffer;
@@ -208,13 +209,14 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
   const buildCachedModel = (view: 'full' | 'workbench'): CachedReadModel => {
     const db = readStore();
     const version = db?.dataVersion() ?? 0;
+    const watchdogRevision = options.watchdog?.revision() ?? 0;
     const existing = view === 'workbench' ? workbenchReadModelCache : fullReadModelCache;
-    if (existing && existing.version === version && existing.cursor === execution.cursor) return existing;
+    if (existing && existing.version === version && existing.cursor === execution.cursor && existing.watchdogRevision === watchdogRevision) return existing;
     const empty = { tasks: [], projects: [], businessTasks: [], unassociatedWorkers: [], decisions: [] };
     const overview = !db
       ? empty
       : view === 'workbench'
-        ? (fullReadModelCache && fullReadModelCache.version === version && fullReadModelCache.cursor === execution.cursor
+        ? (fullReadModelCache && fullReadModelCache.version === version && fullReadModelCache.cursor === execution.cursor && fullReadModelCache.watchdogRevision === watchdogRevision
             ? toWorkbenchOverview(fullReadModelCache)
             : readerFor(db).workbenchOverview())
         : readerFor(db).overview();
@@ -225,10 +227,11 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
     const next: CachedReadModel = {
       version,
       cursor: execution.cursor,
+      watchdogRevision,
       heartbeat,
       ...overview,
       diagnostics,
-      etagBase: `${version}:${writeGeneration}:${execution.cursor}:${hbKey}:${interactiveFlag}`,
+      etagBase: `${version}:${writeGeneration}:${execution.cursor}:${watchdogRevision}:${hbKey}:${interactiveFlag}`,
     };
     if (view === 'workbench') workbenchReadModelCache = next;
     else fullReadModelCache = next;
