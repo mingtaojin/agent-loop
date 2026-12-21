@@ -23,6 +23,11 @@ import {
   boundedExecutionText,
   executionEventSchema,
   executionKey,
+  mergeStoredExecutionPlan,
+  parseStoredExecutionPlan,
+  planEventLabel,
+  sameExecutionPlanSteps,
+  serializeExecutionPlan,
   type ExecutionEvent,
   type ExecutionHistory,
   type VisibleExecution,
@@ -1394,6 +1399,7 @@ export class ActorRepository {
         thread_node = excluded.thread_node,
         turn_id = excluded.turn_id,
         item_id = excluded.item_id,
+        seq = CASE WHEN excluded.kind = 'plan_update' THEN excluded.seq ELSE execution_events.seq END,
         kind = excluded.kind,
         label = excluded.label,
         text = excluded.text,
@@ -1419,24 +1425,62 @@ export class ActorRepository {
     `).run(actorId, actorId, executionEventRetentionLimit);
   }
 
-  recordExecutionEvent(actorId: string, route: ExecutionRoute, event: ExecutionEvent): void {
-    if (event.kind === 'tool_output' || event.kind === 'agent_delta') return;
+  recordExecutionEvent(actorId: string, route: ExecutionRoute, event: ExecutionEvent): ExecutionEvent {
+    if (event.kind === 'tool_output' || event.kind === 'agent_delta') return event;
+
+    let effectiveEvent = event;
+    if (event.kind === 'plan_update') {
+      const incomingPlan = parseStoredExecutionPlan(event.text);
+      if (!incomingPlan) return event;
+      const key = executionKey(event);
+      const isReconciled = Boolean(event.turnId?.startsWith('reconciled:'));
+      if (isReconciled) {
+        const latest = this.latestPlanEvent(actorId, event.threadId);
+        const existingLatestPlan = latest ? parseStoredExecutionPlan(latest.text) : null;
+        if (latest && existingLatestPlan && sameExecutionPlanSteps(existingLatestPlan, incomingPlan)) {
+          return {
+            ...event,
+            turnId: latest.turnId,
+            label: planEventLabel(existingLatestPlan),
+            text: serializeExecutionPlan(existingLatestPlan),
+            createdAt: latest.createdAt ?? existingLatestPlan.updatedAt,
+          };
+        }
+      }
+
+      const existingRow = this.db.prepare(
+        'SELECT text FROM execution_events WHERE actor_id = ? AND thread_id = ? AND event_key = ?',
+      ).get(actorId, event.threadId, key) as { text?: unknown } | undefined;
+      let prevPlan = typeof existingRow?.text === 'string' ? parseStoredExecutionPlan(existingRow.text) : null;
+      if (!prevPlan && isReconciled) {
+        const latest = this.latestPlanEvent(actorId, event.threadId);
+        if (latest) prevPlan = parseStoredExecutionPlan(latest.text);
+      }
+
+      const merged = mergeStoredExecutionPlan(prevPlan, incomingPlan);
+      effectiveEvent = {
+        ...event,
+        label: planEventLabel(merged),
+        text: serializeExecutionPlan(merged),
+      };
+    }
+
     this.upsertExecutionEvent({
       actorId,
-      threadId: event.threadId,
+      threadId: effectiveEvent.threadId,
       route,
-      turnId: event.turnId,
-      itemId: event.itemId,
-      key: executionKey(event),
-      kind: event.kind,
-      label: event.label,
-      text: event.text,
-      isFinalAnswer: event.isFinalAnswer,
-      createdAt: event.createdAt,
+      turnId: effectiveEvent.turnId,
+      itemId: effectiveEvent.itemId,
+      key: executionKey(effectiveEvent),
+      kind: effectiveEvent.kind,
+      label: effectiveEvent.label,
+      text: effectiveEvent.text,
+      isFinalAnswer: effectiveEvent.isFinalAnswer,
+      createdAt: effectiveEvent.createdAt,
     });
     this.pruneExecutionEvents(actorId);
+    return effectiveEvent;
   }
-
 
   readExecutionEvents(actorId: string, options?: { threadId?: string | null }): VisibleExecution[] {
     if (!this.db.isAvailable() || options?.threadId === null) return [];
@@ -1453,8 +1497,9 @@ export class ActorRepository {
 
   latestExecutionEvent(actorId: string, threadId: string | null): VisibleExecution | null {
     if (!this.db.isAvailable() || threadId === null) return null;
-    const row = this.db.prepare('SELECT * FROM execution_events WHERE actor_id = ? AND thread_id = ? ORDER BY seq DESC LIMIT 1')
-      .get(actorId, threadId);
+    const row = this.db.prepare(
+      "SELECT * FROM execution_events WHERE actor_id = ? AND thread_id = ? AND kind != 'plan_update' ORDER BY seq DESC LIMIT 1",
+    ).get(actorId, threadId);
     return row ? visibleExecutionFromRow(row) : null;
   }
 
@@ -1466,7 +1511,9 @@ export class ActorRepository {
       thread_id: string;
     }>;
     if (!actorsWithThread.length) return map;
-    const stmt = this.db.prepare('SELECT * FROM execution_events WHERE actor_id = ? AND thread_id = ? ORDER BY seq DESC LIMIT 1');
+    const stmt = this.db.prepare(
+      "SELECT * FROM execution_events WHERE actor_id = ? AND thread_id = ? AND kind != 'plan_update' ORDER BY seq DESC LIMIT 1",
+    );
     for (const actor of actorsWithThread) {
       const row = stmt.get(actor.id, actor.thread_id);
       if (row) map.set(actor.id, visibleExecutionFromRow(row));
@@ -1474,9 +1521,41 @@ export class ActorRepository {
     return map;
   }
 
+  latestPlanEvent(actorId: string, threadId: string | null): VisibleExecution | null {
+    if (!this.db.isAvailable() || threadId === null) return null;
+    const row = this.db.prepare(
+      "SELECT * FROM execution_events WHERE actor_id = ? AND thread_id = ? AND kind = 'plan_update' ORDER BY seq DESC LIMIT 1",
+    ).get(actorId, threadId);
+    return row ? visibleExecutionFromRow(row) : null;
+  }
+
+  latestPlanEventsByActor(): Map<string, VisibleExecution> {
+    const map = new Map<string, VisibleExecution>();
+    if (!this.db.isAvailable()) return map;
+    const rows = this.db.prepare(`
+      SELECT e.*
+      FROM execution_events e
+      INNER JOIN actors a
+        ON a.id = e.actor_id AND a.thread_id = e.thread_id
+      WHERE e.kind = 'plan_update'
+        AND e.seq = (
+          SELECT MAX(e2.seq)
+          FROM execution_events e2
+          WHERE e2.actor_id = e.actor_id
+            AND e2.thread_id = e.thread_id
+            AND e2.kind = 'plan_update'
+        )
+    `).all();
+    for (const raw of rows) {
+      const event = visibleExecutionFromRow(raw);
+      map.set(event.taskId, event);
+    }
+    return map;
+  }
+
   readExecutionEventsWindow(
     actorId: string,
-    options: { threadId?: string | null; beforeSeq?: number | null; limit: number },
+    options: { threadId?: string | null; beforeSeq?: number | null; limit: number; excludeKinds?: readonly ExecutionEvent['kind'][] },
   ): VisibleExecution[] {
     if (!this.db.isAvailable() || options.threadId === null || options.limit <= 0) return [];
     const clauses = ['actor_id = ?'];
@@ -1488,6 +1567,11 @@ export class ActorRepository {
     if (options.beforeSeq !== undefined && options.beforeSeq !== null) {
       clauses.push('seq < ?');
       params.push(options.beforeSeq);
+    }
+    if (options.excludeKinds && options.excludeKinds.length > 0) {
+      const placeholders = options.excludeKinds.map(() => '?').join(', ');
+      clauses.push(`kind NOT IN (${placeholders})`);
+      params.push(...options.excludeKinds);
     }
     params.push(options.limit);
     const rows = this.db.prepare(

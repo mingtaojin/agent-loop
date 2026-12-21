@@ -161,6 +161,7 @@ function makeTaskCard(input: {
     openDecisions: [],
     nextReminder,
     watchdog: null,
+    currentPlan: null,
     operational,
   };
 }
@@ -184,6 +185,7 @@ function workerRowFromCard(card: ProjectTaskCard): BusinessWorkerRow {
     threadNode: card.threadNode,
     execution: card.execution,
     watchdog: card.watchdog,
+    currentPlan: card.currentPlan,
     operational: card.operational,
   };
 }

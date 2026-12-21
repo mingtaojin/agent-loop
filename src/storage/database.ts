@@ -5,7 +5,7 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { z } from 'zod';
 import { SchemaVersionMismatchError } from '../domain.js';
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 const V5_REQUIRED_TABLES = [
   'runtime_state',
@@ -238,7 +238,7 @@ function executionEventsTableDdl(tableName: string): string {
   item_id         TEXT,
   event_key       TEXT    NOT NULL,
   seq             INTEGER NOT NULL,
-  kind            TEXT    NOT NULL CHECK (kind IN ('agent_start', 'agent_delta', 'agent_message', 'tool_start', 'tool_output', 'tool_end', 'turn_start', 'turn_end', 'turn_status', 'error')),
+  kind            TEXT    NOT NULL CHECK (kind IN ('agent_start', 'agent_delta', 'agent_message', 'tool_start', 'tool_output', 'tool_end', 'turn_start', 'turn_end', 'turn_status', 'plan_update', 'error')),
   label           TEXT    NOT NULL,
   text            TEXT    NOT NULL,
   is_final_answer INTEGER NOT NULL DEFAULT 0 CHECK (is_final_answer IN (0, 1)),
@@ -253,6 +253,10 @@ CREATE INDEX idx_execution_events_actor_seq
 
 CREATE INDEX idx_execution_events_thread_seq
   ON execution_events (thread_id, seq);
+
+CREATE INDEX idx_execution_events_plan_latest
+  ON execution_events (actor_id, thread_id, seq DESC)
+  WHERE kind = 'plan_update';
 `;
 
 export const diagnosticRetentionLimit = 1_000;
@@ -730,7 +734,7 @@ CREATE INDEX idx_project_decisions_business
   WHERE business_task_id IS NOT NULL;
 `;
 
-const V6_SCHEMA_DDL = `${V5_SCHEMA_DDL}
+const V7_SCHEMA_DDL = `${V5_SCHEMA_DDL}
 ${PROJECT_DECISIONS_DDL}`;
 
 function migrateV4ToV5(db: DatabaseSync): void {
@@ -843,11 +847,47 @@ function migrateV5ToV6(db: DatabaseSync): void {
     if (fkViolations.length > 0) {
       throw new Error(`v5 to v6 migration violated foreign key integrity (${fkViolations.length} issues)`);
     }
-    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+    db.exec('PRAGMA user_version = 6');
     db.exec('COMMIT');
   } catch (error) {
     try { db.exec('ROLLBACK'); } catch {}
     throw error;
+  }
+}
+
+function migrateV6ToV7(db: DatabaseSync): void {
+  db.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec('DROP TABLE IF EXISTS execution_events__v7;');
+      db.exec(executionEventsTableDdl('execution_events__v7'));
+      db.exec(`
+        INSERT INTO execution_events__v7 (
+          actor_id, thread_id, thread_backend, thread_node, turn_id, item_id, event_key, seq,
+          kind, label, text, is_final_answer, created_at
+        )
+        SELECT
+          actor_id, thread_id, thread_backend, thread_node, turn_id, item_id, event_key, seq,
+          kind, label, text, is_final_answer, created_at
+        FROM execution_events;
+        DROP TABLE execution_events;
+        ALTER TABLE execution_events__v7 RENAME TO execution_events;
+      `);
+      db.exec(EXECUTION_EVENTS_INDEXES_DDL);
+
+      const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
+      if (fkViolations.length > 0) {
+        throw new Error(`v6 to v7 migration violated foreign key integrity (${fkViolations.length} issues)`);
+      }
+      db.exec('PRAGMA user_version = 7');
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
+  } finally {
+    try { db.exec('PRAGMA foreign_keys = ON;'); } catch {}
   }
 }
 
@@ -919,7 +959,7 @@ export class ControlPlaneDatabase {
       }
       db.exec('BEGIN IMMEDIATE');
       try {
-        db.exec(V6_SCHEMA_DDL);
+        db.exec(V7_SCHEMA_DDL);
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
         db.exec('COMMIT');
       } catch (error) {
@@ -932,6 +972,28 @@ export class ControlPlaneDatabase {
     if (version === SCHEMA_VERSION) {
       this.assertRequiredTables(tables, version, REQUIRED_TABLES, REQUIRED_TABLE_SET);
       this.assertRequiredColumns(db, version, V6_REQUIRED_COLUMNS);
+      const eventsTable = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='execution_events'").get() as { sql?: unknown } | undefined;
+      if (typeof eventsTable?.sql !== 'string' || !eventsTable.sql.includes("'plan_update'")) {
+        throw new SchemaVersionMismatchError(
+          `Corrupted or incompatible v${version} database schema in ${this.dataDir} (execution_events CHECK constraint missing 'plan_update'). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+          version,
+          SCHEMA_VERSION,
+        );
+      }
+      return;
+    }
+
+    if (version === 6) {
+      if (this.readOnly) {
+        throw new SchemaVersionMismatchError(
+          `Database at ${this.dataDir} uses schema v6; start Agent Loop read-write once to upgrade it to v${SCHEMA_VERSION}.`,
+          version,
+          SCHEMA_VERSION,
+        );
+      }
+      this.assertRequiredTables(tables, version, REQUIRED_TABLES, REQUIRED_TABLE_SET);
+      this.assertRequiredColumns(db, version, V6_REQUIRED_COLUMNS);
+      migrateV6ToV7(db);
       return;
     }
 
@@ -946,6 +1008,7 @@ export class ControlPlaneDatabase {
       this.assertRequiredTables(tables, version, V5_REQUIRED_TABLES, V5_REQUIRED_TABLE_SET);
       this.assertRequiredColumns(db, version, V5_REQUIRED_COLUMNS);
       migrateV5ToV6(db);
+      migrateV6ToV7(db);
       return;
     }
 
@@ -960,11 +1023,12 @@ export class ControlPlaneDatabase {
       this.assertRequiredTables(tables, version, V5_REQUIRED_TABLES, V5_REQUIRED_TABLE_SET);
       migrateV4ToV5(db);
       migrateV5ToV6(db);
+      migrateV6ToV7(db);
       return;
     }
 
     throw new SchemaVersionMismatchError(
-      `Unsupported database schema in ${this.dataDir} (found user_version=${version}, expected ${SCHEMA_VERSION}). Only v4 and v5 databases upgrade automatically. Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+      `Unsupported database schema in ${this.dataDir} (found user_version=${version}, expected ${SCHEMA_VERSION}). Only v4, v5, and v6 databases upgrade automatically. Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
       version,
       SCHEMA_VERSION,
     );

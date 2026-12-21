@@ -5,9 +5,11 @@ import {
   classifyInboxDelivery,
   classifyOutboxDelivery,
   deriveActorOperational,
+  deriveActorPlanView,
   deriveBusinessRollup,
   RETIRED_BINDING_ERROR_LIST,
   type ActorOperationalView,
+  type ActorPlanView,
   type BusinessRollupView,
   type DeliveryAuditSummary,
   type InboxDisposition,
@@ -27,7 +29,7 @@ import {
   type WatchdogStatusSource,
 } from '../domain.js';
 import { normalizeExecutionNode } from '../execution.js';
-import type { VisibleExecution } from '../execution-events.js';
+import { parseStoredExecutionPlan, type VisibleExecution } from '../execution-events.js';
 import type { ActorDeliveryAlertCounts, ControlPlaneStore, DashboardProjectMeta, DiagnosticEntry, Inbox, NextActorReminder, Outbox, ProjectIssueRef } from '../storage/index.js';
 
 export const visibleTextLimit = 32_768;
@@ -206,6 +208,7 @@ export interface ProjectTaskCard {
   openDecisions: ProjectDecision[];
   nextReminder: NextReminderSummary | null;
   watchdog: WatchdogStallState | null;
+  currentPlan: ActorPlanView | null;
   operational: ActorOperationalView;
 }
 
@@ -237,6 +240,7 @@ export interface BusinessWorkerRow {
   threadNode?: string | null;
   execution: DashboardExecutionIdentity | null;
   watchdog: WatchdogStallState | null;
+  currentPlan: ActorPlanView | null;
   operational: ActorOperationalView;
 }
 
@@ -279,7 +283,7 @@ function businessWorker(task: ProjectTaskCard): BusinessWorkerRow {
   return {
     id: task.id, title: compactText(task.title), role: 'worker', status: task.status, executionStatus: task.executionStatus,
     formalCompletion: task.lifecycle.kind === 'completed' ? task.lifecycle.outcome : 'open', summary, updatedAt: task.updatedAt,
-    threadNode: task.threadNode, execution: task.execution, watchdog: task.watchdog, operational: task.operational,
+    threadNode: task.threadNode, execution: task.execution, watchdog: task.watchdog, currentPlan: task.currentPlan, operational: task.operational,
   };
 }
 
@@ -483,6 +487,9 @@ function eventType(event: Pick<VisibleExecution, 'kind' | 'label' | 'text'>): Da
 
 export function dashboardEvent(event: VisibleExecution): DashboardExecutionEvent | null {
   if (event.kind === 'tool_output') return null;
+  if (event.kind === 'plan_update') {
+    return { ...event, type: 'PHASE', text: boundedDashboardText(event.text) } as DashboardExecutionEvent;
+  }
   let text = event.text;
   if (event.kind === 'tool_start' || event.kind === 'tool_end') {
     if (event.label.startsWith('命令 · ') || event.label.startsWith('文件变更 · ')) {
@@ -492,6 +499,21 @@ export function dashboardEvent(event: VisibleExecution): DashboardExecutionEvent
     }
   }
   return { ...event, type: eventType(event), text: boundedDashboardText(text) } as DashboardExecutionEvent;
+}
+
+function planEventFreshness(event: VisibleExecution): number {
+  const parsed = parseStoredExecutionPlan(event.text);
+  if (parsed && Number.isFinite(parsed.updatedAt)) return parsed.updatedAt;
+  return event.createdAt ?? 0;
+}
+
+function selectLatestPlanEvent(
+  live: VisibleExecution | null,
+  persisted: VisibleExecution | null,
+): VisibleExecution | null {
+  if (!live) return persisted;
+  if (!persisted) return live;
+  return planEventFreshness(live) >= planEventFreshness(persisted) ? live : persisted;
 }
 
 type DashboardOwnership = { projectId: string; role: 'coordinator' | 'worker'; issueId?: string };
@@ -508,6 +530,8 @@ interface DashboardContext {
   completions: Map<string, TaskCompletionLedger>;
   latestEvents: Map<string, VisibleExecution>;
   liveLatestByActorThread: Map<string, VisibleExecution>;
+  latestPlans: Map<string, VisibleExecution>;
+  livePlansByActorThread: Map<string, VisibleExecution>;
   interruptCards: Map<string, InterruptCardSummary[]>;
   nextReminders: Map<string, NextActorReminder>;
   taskTitles: Map<string, string>;
@@ -590,6 +614,8 @@ export class ProjectDashboardReader {
     const completions = this.store.actors.allCompletions();
     const latestEvents = light ? new Map<string, VisibleExecution>() : this.store.actors.latestExecutionEventsByActor();
     const liveLatestByActorThread = light ? new Map<string, VisibleExecution>() : this.execution.latestLiveByActorThread();
+    const latestPlans = this.store.actors.latestPlanEventsByActor();
+    const livePlansByActorThread = this.execution.latestLivePlansByActorThread();
     const rawInterruptCards = this.store.outbox.allOpenInterruptCardsByActor();
     const interruptCards = new Map<string, InterruptCardSummary[]>();
     for (const [actorId, cards] of rawInterruptCards) {
@@ -611,7 +637,7 @@ export class ProjectDashboardReader {
     return {
       tasks, projects, issueRefs, ownership, coordinatorChatIds, deliveryAlerts, filteredOutboxCounts,
       openDecisionsByActor, openDecisionsByBusinessTask, completions, latestEvents, liveLatestByActorThread,
-      interruptCards, nextReminders, taskTitles, watchdogStates,
+      latestPlans, livePlansByActorThread, interruptCards, nextReminders, taskTitles, watchdogStates,
     };
   }
 
@@ -629,6 +655,9 @@ export class ProjectDashboardReader {
       }
     }
     const latestActivity = this.execution.latestPublished(task.id, task.threadId, this.store);
+    const livePlan = this.execution.latestLivePlan(task.id, task.threadId);
+    const persistedPlan = this.store.actors.latestPlanEvent(task.id, task.threadId);
+    const planEvent = selectLatestPlanEvent(livePlan, persistedPlan);
     const completion = this.store.actors.readCompletion(task.id);
     const interruptCards: InterruptCardSummary[] = this.store.outbox.openInterruptCardsForActor(task.id).map(card => ({
       id: card.id,
@@ -666,6 +695,7 @@ export class ProjectDashboardReader {
       filteredOutboxCount,
       openDecisions,
       watchdog,
+      planEvent,
     });
     return { card, ownership };
   }
@@ -871,6 +901,7 @@ export class ProjectDashboardReader {
       filteredOutboxCount: number;
       openDecisions: ProjectDecision[];
       watchdog: WatchdogStallState | null;
+      planEvent: VisibleExecution | null;
     },
   ): ProjectTaskCard {
     const visibleActivity = params.latestActivity ? dashboardEvent(params.latestActivity) : null;
@@ -914,6 +945,7 @@ export class ProjectDashboardReader {
       firstOpenDecisionTitle: params.openDecisions[0]?.title ?? null,
       watchdog: params.watchdog,
     });
+    const currentPlan = deriveActorPlanView(params.planEvent, operational, task.turnId);
     return {
       completion: params.completion.lifecycle,
       completionHistory: params.completion.completionHistory,
@@ -952,6 +984,7 @@ export class ProjectDashboardReader {
       openDecisions: params.openDecisions,
       nextReminder: params.nextReminder,
       watchdog: params.watchdog,
+      currentPlan,
       operational,
     };
   }
@@ -965,6 +998,10 @@ export class ProjectDashboardReader {
     const persistedRaw = !liveEvent && task.threadId !== null ? (context.latestEvents.get(task.id) ?? null) : null;
     const persistedEvent = persistedRaw && persistedRaw.threadId === task.threadId ? normalizeProjectedEvent(persistedRaw) : null;
     const latestActivity = liveEvent ?? persistedEvent;
+    const livePlan = task.threadId !== null ? (context.livePlansByActorThread.get(`${task.id}\0${task.threadId}`) ?? null) : null;
+    const persistedPlanRaw = task.threadId !== null ? (context.latestPlans.get(task.id) ?? null) : null;
+    const persistedPlan = persistedPlanRaw && persistedPlanRaw.threadId === task.threadId ? persistedPlanRaw : null;
+    const planEvent = selectLatestPlanEvent(livePlan, persistedPlan);
     const completion = context.completions.get(task.id) ?? {
       taskId: task.id, projectId: null, lifecycle: { kind: 'open' as const }, completionHistory: [], predecessorTaskId: null,
     };
@@ -989,6 +1026,7 @@ export class ProjectDashboardReader {
       filteredOutboxCount: context.filteredOutboxCounts.get(task.id) ?? 0,
       openDecisions: context.openDecisionsByActor.get(task.id) ?? [],
       watchdog: context.watchdogStates.get(task.id) ?? null,
+      planEvent,
     });
   }
 
@@ -1041,6 +1079,7 @@ export class ProjectDashboardReader {
     const task = prefetchedTask !== undefined ? prefetchedTask : this.store.actors.findTask(taskId);
     if (!task) return [];
     const detailEvents: DashboardTimelineEntry[] = events.flatMap(raw => {
+      if (raw.kind === 'plan_update') return [];
       const event = dashboardEvent(raw);
       return event ? [{ ...event, id: 'event:' + event.key, phase: null }] : [];
     });
@@ -1082,12 +1121,14 @@ export class ProjectDashboardReader {
       const persistedDesc = this.store.actors.readExecutionEventsWindow(taskId, {
         beforeSeq: cursor?.execSeq ?? null,
         limit: fetchCount,
+        excludeKinds: ['plan_update'],
       });
       const eventsDesc: Array<{ entry: DashboardTimelineEntry; rawSeq: number | null; canonicalIndex: number | null }> = [];
       const seenKeys = new Set<string>();
       const liveByKey = new Map<string, VisibleExecution>();
       if (cursor === null && threadId !== null) {
         for (const live of this.execution.current(taskId, threadId)) {
+          if (live.kind === 'plan_update') continue;
           liveByKey.set(live.key, live);
         }
       }
@@ -1144,9 +1185,9 @@ export class ProjectDashboardReader {
     const archived = this.store.actors.readExecutionEvents(taskId)
       .filter(event => event.threadId !== threadId)
       .map(normalizeProjectedEvent);
-    const combined = archived.length
-      ? [...archived, ...observation.entries].map((event, index) => ({ ...event, seq: index + 1 }))
-      : observation.entries;
+    const combined = (archived.length ? [...archived, ...observation.entries] : observation.entries)
+      .filter(event => event.kind !== 'plan_update')
+      .map((event, index) => ({ ...event, seq: index + 1 }));
     const endIdx = cursor?.canonicalIndex !== undefined && cursor.canonicalIndex !== null
       ? Math.min(cursor.canonicalIndex, combined.length)
       : combined.length;
@@ -1655,6 +1696,7 @@ export class ProjectDashboardReader {
       }
 
       for (const raw of visibleEntries) {
+        if (raw.kind === 'plan_update') continue;
         const event = dashboardEvent(raw);
         if (!event) continue;
         timeline.push({

@@ -1,9 +1,17 @@
 import { z } from 'zod';
-import type { ExecutionEvent } from '../execution-events.js';
+import { createPlanUpdateEvent, type ExecutionEvent } from '../execution-events.js';
 
 const scopeSchema = z.object({ threadId: z.string(), turnId: z.string() });
 const deltaSchema = scopeSchema.extend({ itemId: z.string(), delta: z.string() });
 const errorSchema = scopeSchema.extend({ error: z.object({ message: z.string() }), willRetry: z.boolean() });
+const turnPlanUpdatedSchema = z.object({
+  threadId: z.string(),
+  turnId: z.string().nullish(),
+  explanation: z.string().nullish(),
+  plan: z.unknown().optional(),
+  steps: z.unknown().optional(),
+  entries: z.unknown().optional(),
+});
 const turnNotificationSchema = z.object({
   threadId: z.string(), turn: z.object({ id: z.string(), status: z.string(), error: z.object({ message: z.string() }).nullish() }),
 });
@@ -32,6 +40,18 @@ export function codexExecutionEvent(method: string, params: unknown): ExecutionE
     if (!parsed.success) return null;
     const { threadId, turnId, error, willRetry } = parsed.data;
     return { ...base, threadId, turnId, itemId: null, kind: 'error', label: willRetry ? '执行器正在重试' : '执行错误', text: error.message };
+  }
+  if (method === 'turn/plan/updated') {
+    const parsed = turnPlanUpdatedSchema.safeParse(params);
+    if (!parsed.success) return null;
+    const { threadId, turnId, explanation, plan, steps, entries } = parsed.data;
+    return createPlanUpdateEvent({
+      threadId,
+      turnId: turnId ?? null,
+      steps: plan ?? steps ?? entries,
+      explanation,
+      createdAt: base.createdAt,
+    });
   }
   if (method === 'turn/started' || method === 'turn/completed') {
     const parsed = turnNotificationSchema.safeParse(params);

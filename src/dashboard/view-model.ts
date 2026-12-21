@@ -7,6 +7,11 @@ import type {
   WatchdogStuckTool,
 } from '../domain.js';
 import { isWorkerSlotQueuedReason } from '../execution.js';
+import {
+  parseStoredExecutionPlan,
+  type PlanStepStatus,
+  type VisibleExecution,
+} from '../execution-events.js';
 import { NO_GROUP_SUPPRESSION_ERROR, WORKBENCH_APPROVAL_CHAT_ID, type Inbox, type MailboxAuditData, type MailboxStatus, type Outbox, type OutboxAuditData, type OutboxStatus } from '../storage/index.js';
 
 export type OperationalStatus = 'attention' | 'failed' | 'running' | 'idle' | 'completed';
@@ -682,5 +687,78 @@ export function deriveBusinessRollup(
     counts,
     note: '',
     ...(top.stall && (top.status === 'running' || top.status === 'idle') ? { stall: top.stall } : {}),
+  };
+}
+
+export interface ActorPlanStepView {
+  title: string;
+  status: PlanStepStatus;
+  startedAt: number | null;
+  updatedAt: number | null;
+}
+
+export interface ActorPlanView {
+  threadId: string;
+  turnId: string | null;
+  explanation: string | null;
+  steps: ActorPlanStepView[];
+  totalCount: number;
+  completedCount: number;
+  inProgressCount: number;
+  pendingCount: number;
+  skippedCount: number;
+  failedCount: number;
+  currentStepIndex: number | null;
+  currentStepTitle: string | null;
+  currentStepStartedAt: number | null;
+  updatedAt: number;
+  isAllCompleted: boolean;
+  hasActiveStep: boolean;
+  stalled: boolean;
+  stallLevel: WatchdogStallLevel | null;
+  stallLabel: string | null;
+  stallDetail: string | null;
+}
+
+export function deriveActorPlanView(
+  planEvent: VisibleExecution | null,
+  operational: ActorOperationalView,
+  currentTurnId: string | null,
+): ActorPlanView | null {
+  if (!planEvent) return null;
+  const plan = parseStoredExecutionPlan(planEvent.text);
+  if (!plan) return null;
+  const isAllCompleted = plan.totalCount > 0 && plan.pendingCount === 0 && plan.inProgressCount === 0 && plan.failedCount === 0;
+  const hasActiveStep = plan.currentStepIndex !== null;
+  const stall = operational.stall ?? null;
+  const isActiveStall = operational.status === 'running' && stall !== null && (stall.level === 'warn' || stall.level === 'hard_warn');
+  const matchesTurn = !currentTurnId || !planEvent.turnId || planEvent.turnId === currentTurnId;
+  const stalled = Boolean(isActiveStall && matchesTurn && (hasActiveStep || !isAllCompleted));
+  return {
+    threadId: planEvent.threadId,
+    turnId: planEvent.turnId,
+    explanation: plan.explanation ?? null,
+    steps: plan.steps.map(step => ({
+      title: step.title,
+      status: step.status,
+      startedAt: step.startedAt ?? null,
+      updatedAt: step.updatedAt ?? null,
+    })),
+    totalCount: plan.totalCount,
+    completedCount: plan.completedCount,
+    inProgressCount: plan.inProgressCount,
+    pendingCount: plan.pendingCount,
+    skippedCount: plan.skippedCount,
+    failedCount: plan.failedCount,
+    currentStepIndex: plan.currentStepIndex,
+    currentStepTitle: plan.currentStepTitle,
+    currentStepStartedAt: plan.currentStepStartedAt,
+    updatedAt: plan.updatedAt,
+    isAllCompleted,
+    hasActiveStep,
+    stalled,
+    stallLevel: stalled && stall ? stall.level : null,
+    stallLabel: stalled && stall ? stall.label : null,
+    stallDetail: stalled && stall ? stall.detail : null,
   };
 }

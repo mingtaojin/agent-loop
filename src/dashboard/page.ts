@@ -72,6 +72,8 @@ export const dashboardHtml = String.raw`<!doctype html>
       <span id="notice-right" class="tnum"></span>
     </div>
 
+    <section class="todo-dock" id="todo-dock" aria-label="实时任务进度" hidden></section>
+
     <div class="stream-scroll" id="stream-scroll">
       <div class="stream-col" id="output" aria-label="实时输出日志流" tabindex="0"></div>
     </div>

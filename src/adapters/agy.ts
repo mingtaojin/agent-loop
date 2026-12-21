@@ -26,7 +26,18 @@ import {
   type ReasoningEffort,
   type ResolvedAgyModelProfile,
 } from '../execution.js';
-import type { ExecutionEvent, ExecutionHistory } from '../execution-events.js';
+import {
+  buildStoredExecutionPlan,
+  createPlanUpdateEvent,
+  normalizeRawPlanSteps,
+  parseStoredExecutionPlan,
+  PLAN_EVENT_ITEM_ID,
+  planEventLabel,
+  serializeExecutionPlan,
+  type ExecutionEvent,
+  type ExecutionHistory,
+  type StoredExecutionPlan,
+} from '../execution-events.js';
 import type { Activity, ExecutionPort, ProjectRequest, TurnIdentity } from '../ports.js';
 import { coordinatorToolCallSchema, workerToolCallSchema, type ProjectRole } from '../tools.js';
 import { taskTitleInput, taskTitleInstructions, taskTitleOutputSchema } from '../task-title.js';
@@ -350,6 +361,8 @@ interface ActiveTurnState {
   sawServerActivity: boolean;
   turnStartEmitted: boolean;
   ackNotifiers: Set<(error?: Error) => void>;
+  planToolCallIds: Set<string>;
+  lastPlan: StoredExecutionPlan | null;
 }
 
 interface SessionEntry {
@@ -496,6 +509,146 @@ function mapToolEventText(update: Record<string, unknown>): string {
 
 function isTerminalToolStatus(status: unknown): boolean {
   return status === 'completed' || status === 'failed' || status === 'cancelled';
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isPlanToolName(name: unknown): boolean {
+  if (typeof name !== 'string') return false;
+  const trimmed = name.trim().toLowerCase();
+  if (!trimmed) return false;
+  return /(?:^|[:/.]|__)(?:update_steps|todo_write|todowrite|write_todos)$/.test(trimmed);
+}
+
+function parseRawInputObject(value: unknown): Record<string, unknown> | null {
+  if (isPlainRecord(value)) return value;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return isPlainRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function isPlanToolCallUpdate(
+  update: Record<string, unknown>,
+  rawInputObj: Record<string, unknown> | null,
+  knownPlanToolCallIds?: ReadonlySet<string>,
+): boolean {
+  if (isPlanToolName(update.name) || isPlanToolName(update.toolName) || isPlanToolName(update.title)) {
+    return true;
+  }
+  if (update.kind === 'plan') return true;
+  if (typeof update.toolCallId === 'string' && knownPlanToolCallIds?.has(update.toolCallId)) {
+    return true;
+  }
+  if (rawInputObj && (isPlanToolName(rawInputObj.name) || isPlanToolName(rawInputObj.tool))) {
+    return true;
+  }
+  return false;
+}
+
+function extractPlanCandidateFromUpdate(
+  update: Record<string, unknown>,
+  knownPlanToolCallIds?: ReadonlySet<string>,
+): { steps: unknown; explanation?: unknown } | null {
+  if (update.sessionUpdate === 'plan') {
+    const steps = update.entries ?? update.steps ?? update.plan;
+    if (steps === undefined) return null;
+    return { steps, explanation: update.explanation };
+  }
+  if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+    const rawInputObj = parseRawInputObject(update.rawInput);
+    if (!isPlanToolCallUpdate(update, rawInputObj, knownPlanToolCallIds)) return null;
+    const argsObj = parseRawInputObject(update.args);
+    const rawInputArgsObj = rawInputObj
+      ? (parseRawInputObject(rawInputObj.args) ?? parseRawInputObject(rawInputObj.arguments))
+      : null;
+    const sources = [argsObj, rawInputObj, rawInputArgsObj].filter((obj): obj is Record<string, unknown> => obj !== null);
+    let steps: unknown = undefined;
+    let explanation: unknown = undefined;
+    for (const source of sources) {
+      if (steps === undefined) {
+        const candidateSteps = source.steps ?? source.todos ?? source.plan ?? source.entries;
+        if (normalizeRawPlanSteps(candidateSteps) !== null) {
+          steps = candidateSteps;
+        }
+      }
+      if (explanation === undefined && typeof source.explanation === 'string' && source.explanation.trim().length > 0) {
+        explanation = source.explanation;
+      }
+    }
+    if (steps === undefined) return null;
+    return { steps, explanation };
+  }
+  return null;
+}
+
+function extractUpdateTimestamp(update: Record<string, unknown>, fallback: number): number {
+  if (typeof update.timestamp === 'number' && Number.isFinite(update.timestamp)) {
+    return Math.trunc(update.timestamp);
+  }
+  if (typeof update.createdAt === 'number' && Number.isFinite(update.createdAt)) {
+    return Math.trunc(update.createdAt);
+  }
+  return fallback;
+}
+
+function extractReplayedLatestPlan(
+  updates: readonly ReplayedUpdate[],
+  latestTurnNumber: number,
+  reconciledTurnId: string | null,
+): { turnId: string | null; plan: StoredExecutionPlan } | null {
+  let turnNumber = 0;
+  let inUserChunk = false;
+  let turnPlanToolCallIds = new Set<string>();
+  let latestPlan: StoredExecutionPlan | null = null;
+  let latestPlanTurnNumber = 0;
+  const fallbackTime = Date.now();
+
+  for (const update of updates) {
+    if (update.sessionUpdate === 'user_message_chunk') {
+      if (!inUserChunk) {
+        inUserChunk = true;
+        turnNumber += 1;
+        turnPlanToolCallIds = new Set<string>();
+      }
+      continue;
+    }
+    inUserChunk = false;
+
+    if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+      const rawInputObj = parseRawInputObject(update.rawInput);
+      if (
+        typeof update.toolCallId === 'string'
+        && update.toolCallId
+        && isPlanToolCallUpdate(update, rawInputObj, turnPlanToolCallIds)
+      ) {
+        turnPlanToolCallIds.add(update.toolCallId);
+      }
+    }
+
+    const candidate = extractPlanCandidateFromUpdate(update, turnPlanToolCallIds);
+    if (!candidate) continue;
+    const steps = normalizeRawPlanSteps(candidate.steps);
+    if (!steps) continue;
+    const explanation = typeof candidate.explanation === 'string' ? candidate.explanation : null;
+    const updatedAt = extractUpdateTimestamp(update, fallbackTime);
+    const previous = latestPlanTurnNumber === turnNumber ? latestPlan : null;
+    latestPlan = buildStoredExecutionPlan({ steps, explanation, updatedAt }, previous);
+    latestPlanTurnNumber = turnNumber;
+  }
+
+  if (!latestPlan) return null;
+  const turnId = latestTurnNumber > 0 && latestPlanTurnNumber === latestTurnNumber && reconciledTurnId
+    ? reconciledTurnId
+    : `reconciled:${latestPlanTurnNumber}`;
+  return { turnId, plan: latestPlan };
 }
 
 function resolveRequestedProfile(model: string, reasoningEffort: ReasoningEffort | undefined): ResolvedAgyModelProfile {
@@ -732,7 +885,7 @@ export function buildElicitationResponseContent(
 export function reconcileReplayedUpdates(
   sessionId: string,
   updates: readonly ReplayedUpdate[],
-): { snapshot: ExecutionSnapshot; outputs: AgentOutput[] } {
+): { snapshot: ExecutionSnapshot; outputs: AgentOutput[]; latestPlan: { turnId: string | null; plan: StoredExecutionPlan } | null } {
   const seenInputIds = new Set<string>();
   const userMessageIndices: number[] = [];
   let userTurnCount = 0;
@@ -773,6 +926,7 @@ export function reconcileReplayedUpdates(
         error: null,
       },
       outputs: [],
+      latestPlan: extractReplayedLatestPlan(updates, 0, null),
     };
   }
 
@@ -783,6 +937,7 @@ export function reconcileReplayedUpdates(
     .digest('hex')
     .slice(0, 16);
   const reconciledTurnId = `reconciled:${userTurnCount}:${digest}`;
+  const latestPlan = extractReplayedLatestPlan(updates, userTurnCount, reconciledTurnId);
 
   let lastFailedOrCancelledToolIndex = -1;
   let lastToolIndex = -1;
@@ -835,6 +990,7 @@ export function reconcileReplayedUpdates(
         error: 'Tool execution failed or was interrupted before turn completed',
       },
       outputs,
+      latestPlan,
     };
   }
 
@@ -865,6 +1021,7 @@ export function reconcileReplayedUpdates(
         error: null,
       },
       outputs,
+      latestPlan,
     };
   }
 
@@ -879,6 +1036,7 @@ export function reconcileReplayedUpdates(
       error: 'Persisted user input has no completed agent response',
     },
     outputs: [],
+    latestPlan,
   };
 }
 
@@ -1583,6 +1741,8 @@ export class AgyAppServer implements ExecutionPort {
       sawServerActivity: false,
       turnStartEmitted: false,
       ackNotifiers: new Set(),
+      planToolCallIds: new Set(),
+      lastPlan: null,
     };
     entry.untouched = false;
     entry.activeTurn = activeTurn;
@@ -2003,9 +2163,17 @@ export class AgyAppServer implements ExecutionPort {
         });
         return;
       }
+      case 'plan': {
+        this.maybeEmitPlanUpdate(sessionId, activeTurn, update);
+        return;
+      }
       case 'tool_call': {
         this.flushAssistantSegment(entry, activeTurn, false);
         const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : `${activeTurn.turnId}:tool:${activeTurn.segmentIndex}`;
+        const rawInputObj = parseRawInputObject(update.rawInput);
+        if (typeof update.toolCallId === 'string' && update.toolCallId && isPlanToolCallUpdate(update, rawInputObj, activeTurn.planToolCallIds)) {
+          activeTurn.planToolCallIds.add(update.toolCallId);
+        }
         const label = mapToolEventLabel(update);
         const text = mapToolEventText(update);
         this.emitEvent({
@@ -2028,10 +2196,15 @@ export class AgyAppServer implements ExecutionPort {
             createdAt: Date.now(),
           });
         }
+        this.maybeEmitPlanUpdate(sessionId, activeTurn, update);
         return;
       }
       case 'tool_call_update': {
         const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : null;
+        const rawInputObj = parseRawInputObject(update.rawInput);
+        if (toolCallId && isPlanToolCallUpdate(update, rawInputObj, activeTurn.planToolCallIds)) {
+          activeTurn.planToolCallIds.add(toolCallId);
+        }
         if (toolCallId && isTerminalToolStatus(update.status)) {
           this.emitEvent({
             threadId: sessionId,
@@ -2043,6 +2216,7 @@ export class AgyAppServer implements ExecutionPort {
             createdAt: Date.now(),
           });
         }
+        this.maybeEmitPlanUpdate(sessionId, activeTurn, update);
         return;
       }
       default:
@@ -2396,6 +2570,18 @@ export class AgyAppServer implements ExecutionPort {
           outputs: [...entry.outputs.values()],
         };
         entry.lastSnapshot = reconciledSnapshot;
+        if (reconciled.latestPlan) {
+          const { turnId, plan } = reconciled.latestPlan;
+          this.emitEvent({
+            threadId,
+            turnId,
+            itemId: PLAN_EVENT_ITEM_ID,
+            kind: 'plan_update',
+            label: planEventLabel(plan),
+            text: serializeExecutionPlan(plan),
+            createdAt: plan.updatedAt,
+          });
+        }
       }
     })();
 
@@ -2788,6 +2974,22 @@ export class AgyAppServer implements ExecutionPort {
 
   private requestKey(id: RpcId): string {
     return `${this.epoch}:${Buffer.from(JSON.stringify(id)).toString('base64url')}`;
+  }
+
+  private maybeEmitPlanUpdate(sessionId: string, activeTurn: ActiveTurnState, update: Record<string, unknown>): void {
+    const candidate = extractPlanCandidateFromUpdate(update, activeTurn.planToolCallIds);
+    if (!candidate) return;
+    const planEvent = createPlanUpdateEvent({
+      threadId: sessionId,
+      turnId: activeTurn.turnId,
+      steps: candidate.steps,
+      explanation: candidate.explanation,
+      createdAt: extractUpdateTimestamp(update, Date.now()),
+      previous: activeTurn.lastPlan,
+    });
+    if (!planEvent) return;
+    activeTurn.lastPlan = parseStoredExecutionPlan(planEvent.text) ?? activeTurn.lastPlan;
+    this.emitEvent(planEvent);
   }
 
   private emitEvent(event: ExecutionEvent): void {

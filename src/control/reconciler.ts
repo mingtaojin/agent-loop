@@ -169,9 +169,11 @@ export class ActorReconciler {
       task: Task;
       priority: WorkerSlotPriority;
       sortTime: number;
+      order: number;
     }>>();
 
-    for (const task of tasks) {
+    for (let index = 0; index < tasks.length; index++) {
+      const task = tasks[index]!;
       const route = this.resolveWorkerRouteFor(task, memberships);
       if (!route) continue;
       const key = executionRouteKey(route.backend, route.node);
@@ -214,7 +216,7 @@ export class ActorReconciler {
 
       const sortTime = queuedEntry && queuedEntry.routeKey === key ? queuedEntry.queuedAt : task.createdAt;
       const list = candidatesByRoute.get(key) ?? [];
-      list.push({ task, priority, sortTime });
+      list.push({ task, priority, sortTime, order: index });
       candidatesByRoute.set(key, list);
     }
 
@@ -231,7 +233,7 @@ export class ActorReconciler {
         const rightRank = right.priority === 'user_followup' ? 0 : 1;
         if (leftRank !== rightRank) return leftRank - rightRank;
         if (left.sortTime !== right.sortTime) return left.sortTime - right.sortTime;
-        return left.task.id.localeCompare(right.task.id);
+        return left.order - right.order;
       });
 
       const pendingUserCount = candidates.filter(candidate => candidate.priority === 'user_followup').length;
@@ -698,7 +700,7 @@ export class ActorReconciler {
 
   private prioritizeTickTasks(tasks: Task[]): Task[] {
     const memberships = this.store.actors.allMemberships();
-    const decorated = tasks.map(task => {
+    const decorated = tasks.map((task, order) => {
       const role = memberships.get(task.id)?.role;
       let tier = 4;
       let sortTime = task.createdAt;
@@ -716,12 +718,12 @@ export class ActorReconciler {
           sortTime = queued?.queuedAt ?? task.createdAt;
         }
       }
-      return { task, tier, sortTime };
+      return { task, tier, sortTime, order };
     });
     decorated.sort((left, right) => {
       if (left.tier !== right.tier) return left.tier - right.tier;
       if (left.sortTime !== right.sortTime) return left.sortTime - right.sortTime;
-      return left.task.id.localeCompare(right.task.id);
+      return left.order - right.order;
     });
     return decorated.map(entry => entry.task);
   }
