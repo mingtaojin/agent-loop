@@ -5,9 +5,16 @@ export const GITHUB_IGNORE_PATTERN_MAX_LENGTH = 256;
 export const GITHUB_COMMENT_FILTER_SCAN_CHARS = 4_096;
 
 const MAX_PATTERN_NESTING_DEPTH = 4;
-const MAX_PATTERN_QUANTIFIER_UPPER = 64;
-const MAX_PATTERN_UNBOUNDED_QUANTIFIERS = 6;
+const MAX_PATTERN_QUANTIFIER_UPPER = 32;
+const MAX_PATTERN_QUANTIFIER_SPAN = 16;
+const MAX_PATTERN_NON_SPACE_UNBOUNDED_PER_BRANCH = 1;
+const MAX_PATTERN_SPACE_UNBOUNDED_PER_BRANCH = 4;
 const COMPILED_PATTERN_CACHE_LIMIT = 512;
+
+const ALLOWED_ESCAPES = new Set([
+  '\\', '.', '^', '$', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/', '-',
+  's', 'S', 'd', 'D', 'w', 'W', 'b', 'B', 'n', 'r', 't',
+]);
 
 export interface GitHubCommentFilterRules {
   readonly ignoreAuthors: readonly string[];
@@ -27,37 +34,37 @@ interface ParsedQuantifier {
   readonly max: number | null;
   readonly unbounded: boolean;
   readonly repeatable: boolean;
+  readonly optional: boolean;
+}
+
+interface BranchMetrics {
+  nonSpaceUnbounded: number;
+  spaceUnbounded: number;
+  hasMandatoryNonSpaceSeparatorSinceLastUnbounded: boolean;
+  seenAnyUnbounded: boolean;
 }
 
 interface GroupFrame {
-  hasQuantifier: boolean;
-  hasUnboundedQuantifier: boolean;
+  branches: BranchMetrics[];
+  current: BranchMetrics;
   hasAlternation: boolean;
-  branches: BranchState[];
-  currentBranch: BranchState;
-  prevAtomUnbounded: boolean;
-  unboundedWildcardsInBranch: number;
 }
 
-interface BranchState {
-  literalOnly: boolean;
-  literalText: string;
-}
-
-function newBranch(): BranchState {
-  return { literalOnly: true, literalText: '' };
+function newBranchMetrics(): BranchMetrics {
+  return {
+    nonSpaceUnbounded: 0,
+    spaceUnbounded: 0,
+    hasMandatoryNonSpaceSeparatorSinceLastUnbounded: false,
+    seenAnyUnbounded: false,
+  };
 }
 
 function newGroupFrame(): GroupFrame {
-  const first = newBranch();
+  const first = newBranchMetrics();
   return {
-    hasQuantifier: false,
-    hasUnboundedQuantifier: false,
-    hasAlternation: false,
     branches: [first],
-    currentBranch: first,
-    prevAtomUnbounded: false,
-    unboundedWildcardsInBranch: 0,
+    current: first,
+    hasAlternation: false,
   };
 }
 
@@ -94,6 +101,9 @@ function parseQuantifierAt(pattern: string, start: number): ParsedQuantifier | {
     if (max !== null && min > max) {
       return { error: 'Pattern quantifier minimum exceeds maximum' };
     }
+    if (max !== null && max - min > MAX_PATTERN_QUANTIFIER_SPAN) {
+      return { error: `Pattern repetition range exceeds maximum span of ${MAX_PATTERN_QUANTIFIER_SPAN}` };
+    }
   } else {
     return null;
   }
@@ -102,44 +112,62 @@ function parseQuantifierAt(pattern: string, start: number): ParsedQuantifier | {
   }
   const unbounded = max === null;
   const repeatable = max === null || max > 1;
-  return { length: end - start, min, max, unbounded, repeatable };
+  return { length: end - start, min, max, unbounded, repeatable, optional: min === 0 };
 }
 
-function areRepeatedAlternationBranchesSafe(branches: readonly BranchState[]): boolean {
-  if (branches.length < 2) return true;
-  const literals: string[] = [];
-  for (const branch of branches) {
-    if (!branch.literalOnly || branch.literalText.length === 0) {
-      return false;
-    }
-    literals.push(branch.literalText.toLowerCase());
-  }
-  for (let i = 0; i < literals.length; i++) {
-    for (let j = i + 1; j < literals.length; j++) {
-      const left = literals[i]!;
-      const right = literals[j]!;
-      if (left === right || left.startsWith(right) || right.startsWith(left)) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-function skipCharacterClass(pattern: string, start: number): number {
+function scanCharacterClass(pattern: string, start: number): { end: number } | { error: string } {
   let i = start + 1;
   if (pattern[i] === '^') i += 1;
   if (pattern[i] === ']') i += 1;
   while (i < pattern.length) {
     const ch = pattern[i]!;
     if (ch === '\\') {
+      const next = pattern[i + 1];
+      if (!next) return { error: 'Trailing escape in character class' };
+      if (!ALLOWED_ESCAPES.has(next)) {
+        return { error: `Unsupported escape \\${next} in comment pattern` };
+      }
       i += 2;
       continue;
     }
-    if (ch === ']') return i + 1;
+    if (ch === ']') return { end: i + 1 };
     i += 1;
   }
-  return pattern.length;
+  return { error: 'Unterminated character class in comment pattern' };
+}
+
+function recordAtomQuantifier(
+  branch: BranchMetrics,
+  kind: 'space' | 'non_space',
+  quant: ParsedQuantifier | null,
+  mandatoryNonSpaceChar: boolean,
+): string | null {
+  if (quant && quant.unbounded) {
+    if (branch.seenAnyUnbounded && !branch.hasMandatoryNonSpaceSeparatorSinceLastUnbounded) {
+      return 'Unbounded quantifiers must be separated by a non-optional non-whitespace literal (ReDoS risk)';
+    }
+    if (kind === 'space') {
+      branch.spaceUnbounded += 1;
+      if (branch.spaceUnbounded > MAX_PATTERN_SPACE_UNBOUNDED_PER_BRANCH) {
+        return `Branch exceeds maximum of ${MAX_PATTERN_SPACE_UNBOUNDED_PER_BRANCH} unbounded whitespace quantifiers`;
+      }
+    } else {
+      branch.nonSpaceUnbounded += 1;
+      if (branch.nonSpaceUnbounded > MAX_PATTERN_NON_SPACE_UNBOUNDED_PER_BRANCH) {
+        return `Branch exceeds maximum of ${MAX_PATTERN_NON_SPACE_UNBOUNDED_PER_BRANCH} unbounded non-whitespace quantifier (ReDoS risk)`;
+      }
+    }
+    branch.seenAnyUnbounded = true;
+    branch.hasMandatoryNonSpaceSeparatorSinceLastUnbounded = false;
+    return null;
+  }
+
+  if (mandatoryNonSpaceChar && (!quant || !quant.optional)) {
+    if (branch.seenAnyUnbounded) {
+      branch.hasMandatoryNonSpaceSeparatorSinceLastUnbounded = true;
+    }
+  }
+  return null;
 }
 
 export function validateSafeCommentPattern(pattern: string): { ok: true } | { ok: false; reason: string } {
@@ -156,7 +184,6 @@ export function validateSafeCommentPattern(pattern: string): { ok: true } | { ok
   }
 
   const stack: GroupFrame[] = [newGroupFrame()];
-  let totalUnboundedQuantifiers = 0;
   let i = 0;
 
   while (i < pattern.length) {
@@ -172,79 +199,33 @@ export function validateSafeCommentPattern(pattern: string): { ok: true } | { ok
       if (next === 'k' && pattern[i + 2] === '<') {
         return { ok: false, reason: 'Named backreferences are disallowed in comment patterns' };
       }
-      let atomEnd = i + 2;
-      let isMetaClass = false;
-      if (next === 'u' && pattern[i + 2] === '{') {
-        const closeBrace = pattern.indexOf('}', i + 3);
-        atomEnd = closeBrace === -1 ? pattern.length : closeBrace + 1;
-      } else if (next === 'u') {
-        atomEnd = Math.min(pattern.length, i + 6);
-      } else if (next === 'x') {
-        atomEnd = Math.min(pattern.length, i + 4);
-      } else if (next === 'p' || next === 'P') {
-        const closeBrace = pattern.indexOf('}', i + 2);
-        atomEnd = closeBrace === -1 ? pattern.length : closeBrace + 1;
-        isMetaClass = true;
-      } else if ('dDsSwWbB'.includes(next)) {
-        isMetaClass = true;
+      if (!ALLOWED_ESCAPES.has(next)) {
+        return { ok: false, reason: `Unsupported escape \\${next} in comment pattern` };
       }
-
+      const atomEnd = i + 2;
       const quant = parseQuantifierAt(pattern, atomEnd);
       if (quant && 'error' in quant) return { ok: false, reason: quant.error };
-      if (quant) {
-        frame.hasQuantifier = true;
-        frame.currentBranch.literalOnly = false;
-        if (quant.unbounded) {
-          frame.hasUnboundedQuantifier = true;
-          totalUnboundedQuantifiers += 1;
-          if (totalUnboundedQuantifiers > MAX_PATTERN_UNBOUNDED_QUANTIFIERS) {
-            return { ok: false, reason: `Pattern exceeds maximum of ${MAX_PATTERN_UNBOUNDED_QUANTIFIERS} unbounded quantifiers` };
-          }
-          if (frame.prevAtomUnbounded) {
-            return { ok: false, reason: 'Adjacent unbounded quantifiers are disallowed (ReDoS risk)' };
-          }
-          frame.prevAtomUnbounded = true;
-        } else {
-          frame.prevAtomUnbounded = false;
-        }
-        i = atomEnd + quant.length;
-      } else {
-        if (isMetaClass) {
-          frame.currentBranch.literalOnly = false;
-        } else if (frame.currentBranch.literalOnly) {
-          frame.currentBranch.literalText += next;
-        }
-        frame.prevAtomUnbounded = false;
-        i = atomEnd;
-      }
+      const isSpaceEscape = next === 's';
+      const isMandatoryNonSpace = !isSpaceEscape && !'bB'.includes(next) && !'nrt'.includes(next);
+      const err = recordAtomQuantifier(
+        frame.current,
+        isSpaceEscape ? 'space' : 'non_space',
+        quant,
+        isMandatoryNonSpace,
+      );
+      if (err) return { ok: false, reason: err };
+      i = quant ? atomEnd + quant.length : atomEnd;
       continue;
     }
 
     if (ch === '[') {
-      const classEnd = skipCharacterClass(pattern, i);
-      frame.currentBranch.literalOnly = false;
-      const quant = parseQuantifierAt(pattern, classEnd);
+      const scanned = scanCharacterClass(pattern, i);
+      if ('error' in scanned) return { ok: false, reason: scanned.error };
+      const quant = parseQuantifierAt(pattern, scanned.end);
       if (quant && 'error' in quant) return { ok: false, reason: quant.error };
-      if (quant) {
-        frame.hasQuantifier = true;
-        if (quant.unbounded) {
-          frame.hasUnboundedQuantifier = true;
-          totalUnboundedQuantifiers += 1;
-          if (totalUnboundedQuantifiers > MAX_PATTERN_UNBOUNDED_QUANTIFIERS) {
-            return { ok: false, reason: `Pattern exceeds maximum of ${MAX_PATTERN_UNBOUNDED_QUANTIFIERS} unbounded quantifiers` };
-          }
-          if (frame.prevAtomUnbounded) {
-            return { ok: false, reason: 'Adjacent unbounded quantifiers are disallowed (ReDoS risk)' };
-          }
-          frame.prevAtomUnbounded = true;
-        } else {
-          frame.prevAtomUnbounded = false;
-        }
-        i = classEnd + quant.length;
-      } else {
-        frame.prevAtomUnbounded = false;
-        i = classEnd;
-      }
+      const err = recordAtomQuantifier(frame.current, 'non_space', quant, false);
+      if (err) return { ok: false, reason: err };
+      i = quant ? scanned.end + quant.length : scanned.end;
       continue;
     }
 
@@ -271,8 +252,6 @@ export function validateSafeCommentPattern(pattern: string): { ok: true } | { ok
           return { ok: false, reason: 'Unsupported inline group modifier in comment pattern' };
         }
       }
-      frame.currentBranch.literalOnly = false;
-      frame.prevAtomUnbounded = false;
       stack.push(newGroupFrame());
       i = nextPos;
       continue;
@@ -280,11 +259,9 @@ export function validateSafeCommentPattern(pattern: string): { ok: true } | { ok
 
     if (ch === '|') {
       frame.hasAlternation = true;
-      frame.prevAtomUnbounded = false;
-      frame.unboundedWildcardsInBranch = 0;
-      const next = newBranch();
-      frame.branches.push(next);
-      frame.currentBranch = next;
+      const nextBranch = newBranchMetrics();
+      frame.branches.push(nextBranch);
+      frame.current = nextBranch;
       i += 1;
       continue;
     }
@@ -297,82 +274,52 @@ export function validateSafeCommentPattern(pattern: string): { ok: true } | { ok
       const parent = stack[stack.length - 1]!;
       const quant = parseQuantifierAt(pattern, i + 1);
       if (quant && 'error' in quant) return { ok: false, reason: quant.error };
-
-      if (quant) {
-        if (quant.repeatable && closed.hasQuantifier) {
-          return { ok: false, reason: 'Nested quantifiers are disallowed in comment patterns (ReDoS risk)' };
-        }
-        if (quant.repeatable && closed.hasAlternation && !areRepeatedAlternationBranchesSafe(closed.branches)) {
-          return { ok: false, reason: 'Repeated ambiguous alternation is disallowed in comment patterns (ReDoS risk)' };
-        }
-        parent.hasQuantifier = true;
-        if (quant.unbounded) {
-          parent.hasUnboundedQuantifier = true;
-          totalUnboundedQuantifiers += 1;
-          if (totalUnboundedQuantifiers > MAX_PATTERN_UNBOUNDED_QUANTIFIERS) {
-            return { ok: false, reason: `Pattern exceeds maximum of ${MAX_PATTERN_UNBOUNDED_QUANTIFIERS} unbounded quantifiers` };
-          }
-          if (parent.prevAtomUnbounded) {
-            return { ok: false, reason: 'Adjacent unbounded quantifiers are disallowed (ReDoS risk)' };
-          }
-          parent.prevAtomUnbounded = true;
-        } else {
-          parent.prevAtomUnbounded = false;
-        }
-        i = i + 1 + quant.length;
-      } else {
-        parent.prevAtomUnbounded = false;
-        i += 1;
+      if (quant && quant.repeatable) {
+        return { ok: false, reason: 'Repeated groups are disallowed in comment patterns (ReDoS risk)' };
       }
 
-      if (closed.hasQuantifier) parent.hasQuantifier = true;
-      if (closed.hasUnboundedQuantifier) parent.hasUnboundedQuantifier = true;
+      const maxChildNonSpace = Math.max(...closed.branches.map(b => b.nonSpaceUnbounded));
+      const maxChildSpace = Math.max(...closed.branches.map(b => b.spaceUnbounded));
+      const anyChildUnbounded = closed.branches.some(b => b.seenAnyUnbounded);
+      const allChildSeparatedAtEnd = closed.branches.every(b => b.hasMandatoryNonSpaceSeparatorSinceLastUnbounded);
+
+      if (anyChildUnbounded) {
+        if (parent.current.seenAnyUnbounded && !parent.current.hasMandatoryNonSpaceSeparatorSinceLastUnbounded) {
+          return { ok: false, reason: 'Unbounded quantifiers must be separated by a non-optional non-whitespace literal (ReDoS risk)' };
+        }
+        parent.current.nonSpaceUnbounded += maxChildNonSpace;
+        parent.current.spaceUnbounded += maxChildSpace;
+        if (parent.current.nonSpaceUnbounded > MAX_PATTERN_NON_SPACE_UNBOUNDED_PER_BRANCH) {
+          return { ok: false, reason: `Branch exceeds maximum of ${MAX_PATTERN_NON_SPACE_UNBOUNDED_PER_BRANCH} unbounded non-whitespace quantifier (ReDoS risk)` };
+        }
+        if (parent.current.spaceUnbounded > MAX_PATTERN_SPACE_UNBOUNDED_PER_BRANCH) {
+          return { ok: false, reason: `Branch exceeds maximum of ${MAX_PATTERN_SPACE_UNBOUNDED_PER_BRANCH} unbounded whitespace quantifiers` };
+        }
+        parent.current.seenAnyUnbounded = true;
+        parent.current.hasMandatoryNonSpaceSeparatorSinceLastUnbounded = !quant?.optional && allChildSeparatedAtEnd;
+      }
+
+      i = quant ? i + 1 + quant.length : i + 1;
       continue;
     }
 
     if (ch === '^' || ch === '$') {
-      frame.currentBranch.literalOnly = false;
-      frame.prevAtomUnbounded = false;
       i += 1;
       continue;
     }
 
     const isWildcard = ch === '.';
-    if (isWildcard) {
-      frame.currentBranch.literalOnly = false;
-    }
+    const isWhitespaceLiteral = /\s/.test(ch);
     const quant = parseQuantifierAt(pattern, i + 1);
     if (quant && 'error' in quant) return { ok: false, reason: quant.error };
-    if (quant) {
-      frame.hasQuantifier = true;
-      frame.currentBranch.literalOnly = false;
-      if (quant.unbounded) {
-        frame.hasUnboundedQuantifier = true;
-        totalUnboundedQuantifiers += 1;
-        if (totalUnboundedQuantifiers > MAX_PATTERN_UNBOUNDED_QUANTIFIERS) {
-          return { ok: false, reason: `Pattern exceeds maximum of ${MAX_PATTERN_UNBOUNDED_QUANTIFIERS} unbounded quantifiers` };
-        }
-        if (frame.prevAtomUnbounded) {
-          return { ok: false, reason: 'Adjacent unbounded quantifiers are disallowed (ReDoS risk)' };
-        }
-        if (isWildcard) {
-          frame.unboundedWildcardsInBranch += 1;
-          if (frame.unboundedWildcardsInBranch > 1) {
-            return { ok: false, reason: 'Multiple unbounded wildcards in one branch are disallowed (ReDoS risk)' };
-          }
-        }
-        frame.prevAtomUnbounded = true;
-      } else {
-        frame.prevAtomUnbounded = false;
-      }
-      i = i + 1 + quant.length;
-    } else {
-      if (!isWildcard && frame.currentBranch.literalOnly) {
-        frame.currentBranch.literalText += ch;
-      }
-      frame.prevAtomUnbounded = false;
-      i += 1;
-    }
+    const err = recordAtomQuantifier(
+      frame.current,
+      isWhitespaceLiteral ? 'space' : 'non_space',
+      quant,
+      !isWildcard && !isWhitespaceLiteral,
+    );
+    if (err) return { ok: false, reason: err };
+    i = quant ? i + 1 + quant.length : i + 1;
   }
 
   return { ok: true };

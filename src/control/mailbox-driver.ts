@@ -22,7 +22,7 @@ const ISOLATED_AGENT_CATEGORIES = new Set([
   'native_request',
 ]);
 
-type BatchPartition = 'plain_text' | 'direct_worker_followup';
+type BatchPartition = 'plain_text' | 'direct_worker_followup' | 'worker_user';
 
 export function batchPartitionFor(input: Inbox, role: ProjectRole | null): BatchPartition | null {
   if (input.status !== 'pending') return null;
@@ -34,14 +34,14 @@ export function batchPartitionFor(input: Inbox, role: ProjectRole | null): Batch
   if (input.provenance.kind === 'user' && input.id.startsWith('dashboard:decision:')) {
     return null;
   }
-  if (role === 'worker' && input.provenance.kind === 'user' && input.id.startsWith('dashboard:')) {
-    return 'direct_worker_followup';
+  if (role === 'worker' && input.provenance.kind === 'user') {
+    return input.id.startsWith('dashboard:') ? 'direct_worker_followup' : 'worker_user';
   }
   return 'plain_text';
 }
 
 function batchHeaderText(count: number): string {
-  return `[Batched Mailbox Inputs: ${count} sequential text inputs delivered in original order. Process every item below without dropping any.]`;
+  return `\n[Batched Mailbox Inputs: ${count} sequential text inputs delivered in original order. Process every item below without dropping any.]`;
 }
 
 function batchItemHeaderText(position: number, total: number, inputId: string): string {
@@ -218,8 +218,10 @@ export class MailboxDriver {
           this.store.mailbox.markInput(input.id, 'uncertain', '上次投递结果无法核对');
           for (let tail = index + 1; tail < inputs.length; tail++) {
             const trailing = inputs[tail]!;
-            if (trailing.status !== 'delivering' || reconciledSeenIds!.has(trailing.id)) break;
-            this.store.mailbox.markInput(trailing.id, 'uncertain', '上次投递结果无法核对');
+            if (trailing.status !== 'delivering') break;
+            if (!reconciledSeenIds!.has(trailing.id)) {
+              this.store.mailbox.markInput(trailing.id, 'uncertain', '上次投递结果无法核对');
+            }
           }
         });
         break;

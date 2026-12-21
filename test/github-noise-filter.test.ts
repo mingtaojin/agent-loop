@@ -201,14 +201,19 @@ test('GitHub L1 filter drops bot authors case-insensitively and bounded comment 
 test('validateSafeCommentPattern and configSchema reject ReDoS constructs, invalid syntax, and oversize bounds while allowing safe patterns', () => {
   const safePatterns = [
     '^<!--\\s*codecov\\b',
+    '^<!--\\s*coverage-report\\s*-->',
     '^deploy preview for .+ ready',
     'this (?:pr|issue) has been automatically marked as stale',
+    '(?:automatically )?marked as stale',
     '^(?:lgtm|looks good to me)!?$',
     '\\[bot\\]\\s+summary\\s+#\\d{1,6}',
-    '(?:foo|bar)+',
   ];
   for (const pattern of safePatterns) {
     assert.equal(validateSafeCommentPattern(pattern).ok, true, `Expected safe pattern to pass: ${pattern}`);
+    const regex = new RegExp(pattern, 'i');
+    const start = performance.now();
+    regex.test(`${'a '.repeat(2_048)}!`);
+    assert.ok(performance.now() - start < 50, `Safe pattern took too long on adversarial input: ${pattern}`);
   }
 
   const dangerousPatterns = [
@@ -219,7 +224,19 @@ test('validateSafeCommentPattern and configSchema reject ReDoS constructs, inval
     '(a|aa)+$',
     '(a|a)+$',
     '(\\w|\\d)+$',
+    '(?:foo|bar)+',
     '(?:foo|foobar)+',
+    '(?:(?:a|aa))+x',
+    '^(?:\\u{1,})+$',
+    '^(?:\\p{1,})+$',
+    '^(?:\\x61|a)+$',
+    '^(?:\\u0061|a)+$',
+    '\\w+_?\\w+!',
+    '\\s*a?\\s*$',
+    '[\\s\\S]*x[\\s\\S]*y',
+    '[\\w\\W]+,[\\w\\W]+;',
+    '[a-z]+a[a-z]+a[a-z]+x',
+    'a{0,30}a{0,30}b',
     '.*.*foo$',
     '\\w+\\w+',
     'a+a+',

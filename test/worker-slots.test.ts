@@ -570,3 +570,42 @@ test('slot queueing does not interfere with P0-2 exponential backoff retries or 
   assert.equal(recovered.reason, null);
   assert.equal(fx.agyLocal.created.length, 2);
 });
+
+test('pause failure during interrupt still releases worker slot, and completing a queued worker clears stale queued reason', async t => {
+  const fx = await createSlotsFixture(t, { maxConcurrentWorkers: { agy: 1 } });
+
+  const w1 = await fx.dispatch('w-pause-err-1', 'Running worker', fx.agyLocalProfile);
+  const w2 = await fx.dispatch('w-pause-err-2', 'Queued worker 2', fx.agyLocalProfile);
+  const w3 = await fx.dispatch('w-pause-err-3', 'Queued worker 3 to complete', fx.agyLocalProfile);
+  await fx.loop.tick();
+
+  assert.equal(fx.loop.store.actors.task(w1).status, 'running');
+  assert.ok(isWorkerSlotQueuedReason(fx.loop.store.actors.task(w2).reason));
+  assert.ok(isWorkerSlotQueuedReason(fx.loop.store.actors.task(w3).reason));
+
+  await fx.loop.projectAction(fx.coordinatorId, {
+    action: 'complete_task',
+    requestId: 'complete-queued-w3',
+    taskId: w3,
+    outcome: 'terminated',
+    summary: 'Cancelled while queued.',
+    deliveryReferences: [],
+  });
+  await fx.loop.lanes.drain();
+  assert.equal(fx.loop.store.actors.task(w3).reason, null);
+
+  const origInterrupt = fx.agyLocal.interrupt.bind(fx.agyLocal);
+  let failInterruptOnce = true;
+  fx.agyLocal.interrupt = async input => {
+    if (failInterruptOnce) {
+      failInterruptOnce = false;
+      throw new Error('Transient interrupt RPC failure');
+    }
+    return origInterrupt(input);
+  };
+
+  await assert.rejects(() => fx.loop.control(w1, 'pause'), /Transient interrupt RPC failure/);
+  assert.equal(fx.loop.store.actors.task(w1).status, 'paused');
+  await fx.waitUntil(() => fx.loop.store.actors.task(w2).status === 'running', 'W2 wakes even when pause interrupt threw');
+});
+

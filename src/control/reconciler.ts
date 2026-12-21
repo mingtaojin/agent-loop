@@ -76,13 +76,27 @@ export class ActorReconciler {
     this.slots = new WorkerSlotScheduler(config);
   }
 
-  private resolveWorkerRoute(task: Task): ExecutionRoute | null {
-    if (this.store.actors.membership(task.id)?.role !== 'worker') return null;
+  private resolveWorkerRouteFor(
+    task: Task,
+    memberships?: ReadonlyMap<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }>,
+  ): ExecutionRoute | null {
+    const role = memberships ? memberships.get(task.id)?.role : this.store.actors.membership(task.id)?.role;
+    if (role !== 'worker') return null;
     if (task.threadId && task.threadBackend) {
       return this.prompts.threadRoute(task);
     }
     const profile = task.workerExecution?.profile ?? this.projects.executionProfile(task.id);
     return profile ? executionProfileRoute(profile) : null;
+  }
+
+  private resolveWorkerRoute(task: Task): ExecutionRoute | null {
+    return this.resolveWorkerRouteFor(task);
+  }
+
+  private clearStaleQueuedReason(task: Task): void {
+    if (!isWorkerSlotQueuedReason(task.reason)) return;
+    task.reason = null;
+    this.persist(task);
   }
 
   private workerSlotPriority(taskId: string): WorkerSlotPriority {
@@ -99,10 +113,7 @@ export class ActorReconciler {
     const pendingUserFollowUpTaskIds = new Set<string>();
 
     for (const candidate of tasks) {
-      if (memberships.get(candidate.id)?.role !== 'worker') continue;
-      const route = candidate.threadId && candidate.threadBackend
-        ? this.prompts.threadRoute(candidate)
-        : (candidate.workerExecution?.profile ? executionProfileRoute(candidate.workerExecution.profile) : null);
+      const route = this.resolveWorkerRouteFor(candidate, memberships);
       if (!route || executionRouteKey(route.backend, route.node) !== targetRouteKey) continue;
 
       if (candidate.status === 'running' && candidate.executionStatus === 'running') {
@@ -124,12 +135,7 @@ export class ActorReconciler {
     const tasks = this.store.actors.tasks();
     const memberships = this.store.actors.allMemberships();
     this.slots.pruneMissing(new Set(tasks.map(task => task.id)));
-    return this.slots.snapshot(tasks, memberships, task => {
-      if (memberships.get(task.id)?.role !== 'worker') return null;
-      if (task.threadId && task.threadBackend) return this.prompts.threadRoute(task);
-      const profile = task.workerExecution?.profile ?? this.projects.executionProfile(task.id);
-      return profile ? executionProfileRoute(profile) : null;
-    });
+    return this.slots.snapshot(tasks, memberships, task => this.resolveWorkerRouteFor(task, memberships));
   }
 
   needsSlotReleaseAdvance(taskId: string, route: ExecutionRoute): boolean {
@@ -166,10 +172,7 @@ export class ActorReconciler {
     }>>();
 
     for (const task of tasks) {
-      if (memberships.get(task.id)?.role !== 'worker') continue;
-      const route = task.threadId && task.threadBackend
-        ? this.prompts.threadRoute(task)
-        : (task.workerExecution?.profile ? executionProfileRoute(task.workerExecution.profile) : null);
+      const route = this.resolveWorkerRouteFor(task, memberships);
       if (!route) continue;
       const key = executionRouteKey(route.backend, route.node);
       if (routeKey !== undefined && key !== routeKey) continue;
@@ -436,6 +439,7 @@ export class ActorReconciler {
     try {
       if (this.threadReleaseDecision(task).kind === 'release') {
         this.slots.clearQueued(id);
+        this.clearStaleQueuedReason(task);
         await this.releaseTerminalThread(task);
         await this.outbox.flush(this.store.actors.task(id));
         return;
@@ -444,6 +448,7 @@ export class ActorReconciler {
       const completed = this.store.actors.isCompleted(id);
       if (completed && task.executionStatus !== 'running') {
         this.slots.clearQueued(id);
+        this.clearStaleQueuedReason(task);
         await this.outbox.flush(this.store.actors.task(id));
         return;
       }
@@ -513,6 +518,7 @@ export class ActorReconciler {
           task = this.store.actors.task(id);
           if (this.threadReleaseDecision(task).kind === 'release') {
             this.slots.clearQueued(id);
+            this.clearStaleQueuedReason(task);
             await this.releaseTerminalThread(task);
             await this.outbox.flush(this.store.actors.task(id));
             return;
@@ -554,9 +560,8 @@ export class ActorReconciler {
             persist: target => this.persist(target),
           });
           const postDrain = this.store.actors.task(id);
-          if (postDrain.executionStatus !== 'running' && isWorkerSlotQueuedReason(postDrain.reason)) {
-            postDrain.reason = null;
-            this.persist(postDrain);
+          if (postDrain.executionStatus !== 'running') {
+            this.clearStaleQueuedReason(postDrain);
           }
         }
       } catch (error) {
@@ -811,35 +816,41 @@ export class ActorReconciler {
   ): Promise<UncertainBarrierReleaseResult | undefined> {
     let releaseResult: UncertainBarrierReleaseResult | undefined;
     let pausedRouteKey: string | null = null;
-    await this.lanes.run(taskId, async () => {
-      const task = this.store.actors.task(taskId);
-      const wasRunningWorker = this.store.actors.membership(taskId)?.role === 'worker'
-        && task.status === 'running'
-        && task.executionStatus === 'running';
-      const route = wasRunningWorker ? this.resolveWorkerRoute(task) : null;
-      if (action === 'pause') {
-        this.slots.clearQueued(taskId);
-        await this.pause(task, options?.reason?.trim() || 'Operator paused');
-        if (route) pausedRouteKey = executionRouteKey(route.backend, route.node);
-      } else if (action === 'status') {
-        this.outbox.notify(task, `Task ${task.id}\n${task.status}\n${task.reason ?? ''}`, `status:${randomUUID()}`);
-        await this.outbox.flush(task);
-        return;
-      } else if (action === 'release_uncertain') {
-        const reason = options?.reason?.trim() || 'Operator released uncertain delivery barrier';
-        releaseResult = this.store.mailbox.releaseUncertainBarrier(task.id, reason);
-        if (releaseResult.releasedCount === 0) return;
-      } else if (['paused', 'failed'].includes(task.status)) {
-        task.status = task.threadId ? 'idle' : 'pending';
-        task.reason = null;
-        task.recovery = recoveryState();
-        this.persist(task);
-        for (const input of this.store.mailbox.inputs(task.id)) if (input.status === 'held') this.store.mailbox.markInput(input.id, 'pending');
+    try {
+      await this.lanes.run(taskId, async () => {
+        const task = this.store.actors.task(taskId);
+        const wasRunningWorker = this.store.actors.membership(taskId)?.role === 'worker'
+          && task.status === 'running'
+          && task.executionStatus === 'running';
+        const route = wasRunningWorker ? this.resolveWorkerRoute(task) : null;
+        if (action === 'pause') {
+          this.slots.clearQueued(taskId);
+          if (route) pausedRouteKey = executionRouteKey(route.backend, route.node);
+          await this.pause(task, options?.reason?.trim() || 'Operator paused');
+        } else if (action === 'status') {
+          this.outbox.notify(task, `Task ${task.id}\n${task.status}\n${task.reason ?? ''}`, `status:${randomUUID()}`);
+          await this.outbox.flush(task);
+          return;
+        } else if (action === 'release_uncertain') {
+          const reason = options?.reason?.trim() || 'Operator released uncertain delivery barrier';
+          releaseResult = this.store.mailbox.releaseUncertainBarrier(task.id, reason);
+          if (releaseResult.releasedCount === 0) return;
+        } else if (['paused', 'failed'].includes(task.status)) {
+          task.status = task.threadId ? 'idle' : 'pending';
+          task.reason = null;
+          task.recovery = recoveryState();
+          this.persist(task);
+          for (const input of this.store.mailbox.inputs(task.id)) if (input.status === 'held') this.store.mailbox.markInput(input.id, 'pending');
+        }
+        await this.advance(taskId);
+      });
+    } finally {
+      if (pausedRouteKey !== null) {
+        const after = this.store.actors.findTask(taskId);
+        if (!after || after.status !== 'running' || after.executionStatus !== 'running') {
+          this.scheduleQueuedWorkers(pausedRouteKey);
+        }
       }
-      await this.advance(taskId);
-    });
-    if (pausedRouteKey !== null) {
-      this.scheduleQueuedWorkers(pausedRouteKey);
     }
     return releaseResult;
   }

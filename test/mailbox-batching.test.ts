@@ -272,6 +272,7 @@ test('splits batch boundaries strictly in original order around attachments, spe
   assert.deepEqual(directBatch.additionalDeliveryIds, ['dashboard:w-follow-2']);
   const directBatchText = directBatch.input.map(p => p.kind === 'text' ? p.text : '').join('\n');
   assert.match(directBatchText, /工作台直连追问边界说明/);
+  assert.ok(directBatch.input[0]?.kind === 'text' && directBatch.input[0].text.startsWith('\n'));
   assert.equal(fx.loop.store.mailbox.input(worker.id, 'coord-msg-1')?.status, 'pending');
 
   fx.emitTurnEnd(fx.agy, worker.threadId, 'Answered both follow-ups.');
@@ -279,6 +280,31 @@ test('splits batch boundaries strictly in original order around attachments, spe
   assert.equal(fx.agy.starts.length, startsBeforeWorkerMix + 2);
   assert.equal(fx.agy.starts.at(-1)?.deliveryId, 'coord-msg-1');
   assert.equal(fx.agy.starts.at(-1)?.additionalDeliveryIds, undefined);
+
+  fx.emitTurnEnd(fx.agy, worker.threadId, 'Handled coordinator msg.');
+  await fx.loop.lanes.drain();
+
+  const legacyUserMsg = makeMessage('legacy-feishu-1', 'oc_legacy', 'Legacy user chat message');
+  fx.loop.store.mailbox.receive(worker.id, legacyUserMsg, 'user', { kind: 'user', message: legacyUserMsg });
+  fx.loop.store.mailbox.receive(
+    worker.id,
+    makeMessage('coord-msg-2', '', 'Second coordinator instruction'),
+    'source',
+    {
+      kind: 'agent_message',
+      projectId: 'mb',
+      fromTaskId: coordinatorId,
+      toTaskId: worker.id,
+      requestId: 'req-coord-2',
+      references: [],
+      sources: [],
+    },
+  );
+  await fx.loop.tick();
+  assert.equal(fx.agy.starts.length, startsBeforeWorkerMix + 3);
+  assert.equal(fx.agy.starts.at(-1)?.deliveryId, 'legacy-feishu-1');
+  assert.equal(fx.agy.starts.at(-1)?.additionalDeliveryIds, undefined);
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'coord-msg-2')?.status, 'pending');
 });
 
 test('uncertain batch preserves strict barrier and idempotently reconciles every batch ID via seenInputIds without duplicating or dropping', async t => {
@@ -356,12 +382,16 @@ test('uncertain batch preserves strict barrier and idempotently reconciles every
   assert.equal(fx.loop.store.mailbox.input(coordinatorId, 'p-2')?.status, 'dropped');
   assert.equal(fx.loop.store.mailbox.input(coordinatorId, 'p-3')?.status, 'dropped');
 
-  // Cross-check AGY replay parser contract with multi-ID batch header
   const encodedBatch = encodeURIComponent(JSON.stringify(['b-2', 'b-3']));
   const headerText = `[agent-loop-delivery:${encodeURIComponent('b-1')}]\n[agent-loop-batch:${encodedBatch}]`;
-  assert.deepEqual(extractDeliveryIdsFromText(headerText), ['b-1', 'b-2', 'b-3']);
+  const batchFirstBlock = fx.agy.starts[1]!.input[0]!;
+  assert.equal(batchFirstBlock.kind, 'text');
+  assert.ok(batchFirstBlock.text.startsWith('\n'));
+  const concatenatedWithoutExtraNewline = `${headerText}${batchFirstBlock.text}`;
+  assert.deepEqual(extractDeliveryIdsFromText(concatenatedWithoutExtraNewline), ['b-1', 'b-2', 'b-3']);
   const replayed = reconcileReplayedUpdates('sess-1', [
     { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: headerText } },
+    { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: batchFirstBlock.text } },
     { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done' } },
   ]);
   assert.deepEqual(replayed.snapshot.seenInputIds, ['b-1', 'b-2', 'b-3']);

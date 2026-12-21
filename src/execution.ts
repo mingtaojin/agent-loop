@@ -270,8 +270,9 @@ export function resolveWorkerSlotLimit(
   const configured = execution.maxConcurrentWorkers;
 
   if (configured !== undefined && typeof configured !== 'number') {
-    if (configured[canonicalRoute] !== undefined) return configured[canonicalRoute]!;
     if (configured[explicitRouteAlias] !== undefined) return configured[explicitRouteAlias]!;
+    const collidesWithRemoteNode = normalizedNode === DEFAULT_EXECUTION_NODE && Boolean(execution.nodes?.[canonicalRoute]);
+    if (!collidesWithRemoteNode && configured[canonicalRoute] !== undefined) return configured[canonicalRoute]!;
   }
   if (normalizedNode !== DEFAULT_EXECUTION_NODE) {
     const nodeLimit = execution.nodes?.[normalizedNode]?.maxConcurrentWorkers;
