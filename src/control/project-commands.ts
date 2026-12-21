@@ -65,14 +65,12 @@ function formatDecisionFeishuNotice(decision: ProjectDecision): string {
 }
 
 export interface ProjectCommandHost {
-  openGroup(taskId: string): Promise<string>;
   verifyGroup(taskId: string): Promise<void>;
 }
 
 export class ProjectCommandService {
   coordinatorTurnLimit = 64;
   private readonly projectLanes = new KeyedLaneQueue();
-  private readonly taskActionLanes = new KeyedLaneQueue();
   private closing = false;
 
   constructor(
@@ -314,7 +312,7 @@ export class ProjectCommandService {
         assertActive?.();
         const receipt = call.tool === 'send_agent_message'
           ? this.acceptAgentMessage(callerId, member, call.arguments)
-          : this.acceptGroupMessage(callerId, member.projectId, call.arguments);
+          : this.acceptGroupMessage(callerId, member, call.arguments);
         this.store.projects.saveReceipt(member.projectId, callerId, call.arguments.requestId, fingerprint, receipt, call.tool, null);
         return this.messageReceipt(receipt);
       });
@@ -352,11 +350,16 @@ export class ProjectCommandService {
     return { kind: 'agent' as const, inputId, fromTaskId: callerId, toTaskId: args.taskId };
   }
 
-  private acceptGroupMessage(callerId: string, projectId: string, args: Extract<ProjectToolCall, { tool: 'send_group_message' }>['arguments']) {
+  private acceptGroupMessage(
+    callerId: string,
+    member: { projectId: string; role: 'coordinator' | 'worker' },
+    args: Extract<ProjectToolCall, { tool: 'send_group_message' }>['arguments'],
+  ) {
+    if (member.role !== 'coordinator') throw new Error('Only the coordinator can send group messages');
     const task = this.store.actors.task(callerId);
-    if (!task.chatId) throw new Error('Task group is unavailable; use open_group first');
+    if (!task.chatId) throw new Error('Project group is unavailable');
     const outputId = this.store.outbox.enqueueGroupMessage(callerId, args.text, {
-      project_id: projectId, request_id: args.requestId, chat_id: task.chatId, generation: groupGeneration(this.store, callerId),
+      project_id: member.projectId, request_id: args.requestId, chat_id: task.chatId, generation: groupGeneration(this.store, callerId),
     });
     return { kind: 'group' as const, outputId, fromTaskId: callerId, chatId: task.chatId };
   }
@@ -403,7 +406,6 @@ export class ProjectCommandService {
           return { accepted: true, reminder: current };
         }
         if (action.action === 'record') return this.recordAcknowledgement(member.projectId, callerId, action.requestId);
-        if (action.action === 'open_group') return this.performOpenGroup(callerId, member, action);
         return old.value;
       }
       if (action.action === 'schedule_reminder' || action.action === 'cancel_reminder') {
@@ -435,12 +437,6 @@ export class ProjectCommandService {
         if (member.role !== 'coordinator') throw new Error('Only the coordinator can dispatch workers');
         return this.dispatchBusiness(callerId, member.projectId, action, fingerprint);
       }
-      if (action.action === 'open_group') {
-        this.store.projects.recordIntent(member.projectId, callerId, action.requestId, 'project_action', action.action, fingerprint);
-        const result = await this.performOpenGroup(callerId, member, action);
-        this.store.projects.saveReceipt(member.projectId, callerId, action.requestId, fingerprint, result, 'project_action', action.action);
-        return result;
-      }
       if (action.action === 'dispatch') {
         const prepared = this.prepareDirectDispatch(callerId, member, action);
         this.store.projects.recordIntent(member.projectId, callerId, action.requestId, 'project_action', action.action, fingerprint);
@@ -454,9 +450,7 @@ export class ProjectCommandService {
         return result;
       });
     };
-    return action.action === 'open_group'
-      ? this.taskActionLanes.run(JSON.stringify([member.projectId, callerId, action.requestId]), perform)
-      : this.projectLanes.run(member.projectId, perform);
+    return this.projectLanes.run(member.projectId, perform);
   }
 
   private businessSource(state: ProjectState, selector: BusinessSourceSelector): BusinessSource {
@@ -663,21 +657,6 @@ export class ProjectCommandService {
     return messages;
   }
 
-  private async performOpenGroup(
-    callerId: string,
-    member: { projectId: string; role: 'coordinator' | 'worker' },
-    action: Extract<ProjectAction, { action: 'open_group' }>,
-  ): Promise<{ taskId: string; chatId: string }> {
-    const state = this.store.projects.project(member.projectId);
-    if (!state) throw new Error('Project unavailable');
-    const targetTaskId = action.taskId ?? callerId;
-    if (member.role === 'worker' && targetTaskId !== callerId) throw new Error('Workers can only open their own group');
-    const target = this.store.actors.membership(targetTaskId);
-    if (!target || target.projectId !== state.id || target.role === 'coordinator') throw new Error('Target is not a worker in this project');
-    const chatId = await this.host.openGroup(targetTaskId);
-    return { taskId: targetTaskId, chatId };
-  }
-
   private prepareDirectDispatch(
     callerId: string,
     member: { projectId: string; role: 'coordinator' | 'worker' },
@@ -868,6 +847,6 @@ export class ProjectCommandService {
 
   async close(): Promise<void> {
     this.closing = true;
-    await Promise.allSettled([this.projectLanes.drain(), this.taskActionLanes.drain()]);
+    await Promise.allSettled([this.projectLanes.drain()]);
   }
 }

@@ -11,21 +11,10 @@ export function testProject(directory: string) {
   return projectConfigSchema.parse({ id: 'fixture', name: 'Fixture', directory, repositories: [] });
 }
 
-export async function openDirectGroup(loop: ControlPlaneRuntime, taskId: string): Promise<string> {
-  const member = loop.store.projects.membership(taskId);
-  assert.ok(member, 'Task must belong to a project before opening a group');
-  const project = loop.store.projects.project(member.projectId);
-  assert.ok(project, 'Project must exist before opening a group');
-  const opened = z.object({ chatId: z.string() }).parse(await loop.projectAction(project.coordinatorTaskId, {
-    action: 'open_group', requestId: `open-group-${taskId}`, taskId,
-  }));
-  return opened.chatId;
-}
-
 export async function dispatchWorker(
   loop: ControlPlaneRuntime,
   prompt: string,
-  options: { requestId?: string; issueId?: string; openGroup?: boolean } = {},
+  options: { requestId?: string; issueId?: string } = {},
 ): Promise<Task> {
   await loop.projects.ensure();
   await loop.tick();
@@ -42,7 +31,6 @@ export async function dispatchWorker(
     prompt,
     ...(options.issueId ? { issueId: options.issueId } : {}),
   }));
-  if (options.openGroup) await openDirectGroup(loop, receipt.taskId);
   await tickWithCoordinator(loop);
   return loop.store.actors.task(receipt.taskId);
 }
@@ -58,16 +46,6 @@ export async function tickWithCoordinator(loop: ControlPlaneRuntime) {
     if (!unsettled) break;
     await delay(2);
   }
-}
-
-export async function tickWithDirectGroups(loop: ControlPlaneRuntime) {
-  await tickWithCoordinator(loop);
-  for (const task of loop.tasks()) {
-    if (loop.store.projects.membership(task.id)?.role === 'worker' && !task.chatId) {
-      await openDirectGroup(loop, task.id);
-    }
-  }
-  await loop.tick();
 }
 
 export function workerGroupCount(loop: ControlPlaneRuntime, feishu: FeishuFake) {

@@ -1,6 +1,6 @@
 import { testExecution } from './test-config.js';
 import { SurfaceCodex, testProject, restoreSurface } from './coordinated-surfaces.js';
-import { dispatchWorker } from './coordinated-runtime.js';
+import { dispatchWorker, instructWorker } from './coordinated-runtime.js';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtemp, mkdir, rm, access } from 'node:fs/promises';
@@ -364,7 +364,7 @@ test('Interactive workbench UI enforces CSP/DOM safety, guards stale switches, p
   assert.ok(links.includes('https://github.com/org/repo/issues/42'));
 });
 
-test('group and dashboard titles share normalization while persisted dispatch prompt stays original', async t => {
+test('dashboard titles normalize dispatch prompts while persisted dispatch prompt stays original and workers open no Feishu groups', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-dashboard-title-'));
   const config = configSchema.parse({ execution: testExecution, dataDir: root, projects: [testProject(root)], feishu: { userOpenId: 'owner' } });
   const feishu = new FeishuFake();
@@ -381,7 +381,7 @@ test('group and dashboard titles share normalization while persisted dispatch pr
   ];
   const created = [];
   for (const [index, input] of cases.entries()) {
-    const worker = await dispatchWorker(loop, input.text, { requestId: `title-${index}`, openGroup: true });
+    const worker = await dispatchWorker(loop, input.text, { requestId: `title-${index}` });
     created.push({ worker, input });
   }
   const response = await fetch(dashboard.url + '/api/snapshot'); assert.equal(response.status, 200);
@@ -389,7 +389,8 @@ test('group and dashboard titles share normalization while persisted dispatch pr
   for (const { worker, input } of created) {
     const task = loop.store.actors.task(worker.id); assert.equal(task.source.kind, 'dispatch');
     if (task.source.kind === 'dispatch') assert.equal(task.source.prompt, input.text);
-    assert.equal(groupTitles.get(task.id), input.title.slice(0, 100));
+    assert.equal(task.chatId, null);
+    assert.equal(groupTitles.has(task.id), false);
     const projected = snapshot.tasks.find((item: { id: string }) => item.id === task.id); assert.ok(projected);
     assert.equal(projected.title, input.title.slice(0, 200));
   }
@@ -408,7 +409,9 @@ test('real adapter through transient feed to SSE streams partial text, tools and
   const initialCursor = loop.execution.cursor;
   await restoreSurface(loop, message('one', 'First task')); await loop.tick();
   await restoreSurface(loop, message('two', '<img src=x onerror=alert(1)>')); await loop.tick();
-  const [first, second] = loop.tasks().filter(task => task.source.kind === 'dispatch'); assert.ok(first?.threadId && first.chatId && second?.threadId);
+  const [first, second] = loop.tasks().filter(task => task.source.kind === 'dispatch'); assert.ok(first?.threadId && second?.threadId);
+  assert.equal(first.chatId, null);
+  assert.equal(second.chatId, null);
   assert.throws(() => new ControlPlaneStore(root), /已有 Agent Loop/);
   const initial = await (await fetch(dashboard.url + '/api/snapshot')).json();
   assert.equal(initial.tasks.length, 3);
@@ -425,7 +428,7 @@ test('real adapter through transient feed to SSE streams partial text, tools and
   assert.equal(before.some(event => event.kind === 'turn_end'), false);
   assert.equal(loop.store.actors.task(first.id).status, 'running');
   const resumeCursor = loop.execution.cursor;
-  await restoreSurface(loop, message('finish', 'finish', first.chatId, 'group')); await loop.tick();
+  await instructWorker(loop, first.id, 'finish-first', 'finish'); await loop.tick();
   const events = loop.execution.current(first.id);
   assert.equal(events.filter(event => event.kind === 'agent_message').length, 1);
   assert.equal(events.at(-1)?.kind, 'turn_end');
@@ -440,7 +443,12 @@ test('real adapter through transient feed to SSE streams partial text, tools and
   assert.ok(resumedEvents.length > 0);
   assert.ok(resumedEvents.every(event => event.seq > cursor && event.taskId === first.id));
   assert.equal(resumedEvents.at(-1)?.kind, 'turn_end');
-  assert.equal((await (await fetch(dashboard.url + '/api/tasks/' + first.id)).json()).outputs.some((row: { text: string }) => row.text === '正在检查运行状态，校验已完成。'), true);
+  const firstDetail = await (await fetch(dashboard.url + '/api/tasks/' + first.id)).json() as {
+    outputs: Array<{ text: string }>;
+    timeline: Array<{ text: string; kind?: string }>;
+  };
+  assert.equal(firstDetail.outputs.length, 0);
+  assert.equal(firstDetail.timeline.some(row => row.text === '正在检查运行状态，校验已完成。'), true);
   assert.equal(loop.store.actors.task(second.id).status, 'running');
 });
 

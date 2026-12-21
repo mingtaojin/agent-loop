@@ -2,12 +2,18 @@ import type { Config } from '../config.js';
 import { errorMessage, type ApprovalAction, type ExecutionSnapshot, type InterruptCardRecord, type Task } from '../domain.js';
 import type { FeishuPort, RunningActivity } from '../ports.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
-import type { ControlPlaneStore } from '../storage/index.js';
+import { WORKBENCH_APPROVAL_CHAT_ID, type ControlPlaneStore } from '../storage/index.js';
 import { assertGroupBinding, GroupManager, groupGeneration } from './group-manager.js';
 import type { ActorWakeup, RuntimeLifecycle } from './lanes.js';
 import type { OutboxDispatcher } from './outbox-dispatcher.js';
 import type { ProjectCommandService } from './project-commands.js';
 import type { PromptAssembler } from './prompt-assembler.js';
+
+function approvalPromptPreview(prompt: string, maxChars = 160): string {
+  const singleLine = prompt.replace(/\s+/g, ' ').trim();
+  if (singleLine.length <= maxChars) return singleLine;
+  return `${singleLine.slice(0, maxChars - 1)}…`;
+}
 
 export class InterruptManager {
   constructor(
@@ -63,7 +69,7 @@ export class InterruptManager {
     task: Task,
     snapshot: ExecutionSnapshot | RunningActivity,
     oldRequests: Set<string>,
-    status: string,
+    _status: string,
     persist: (task: Task) => void,
   ): Promise<void> {
     for (const request of snapshot.requests) {
@@ -107,38 +113,58 @@ export class InterruptManager {
     const openApprovals = approvals.filter(request =>
       !expiredKeys.has(JSON.stringify([request.id, request.connectionEpoch, request.threadId, request.turnId])));
     if (openApprovals.length && task.status !== 'paused') {
-      try {
-        task.chatId = await this.groups.open(task.id);
-        if (status === 'running') {
-          const turn = this.outbox.workerChatTurn(task, snapshot.threadId, snapshot.turnId);
-          if (turn) this.store.transaction(() => turn.start());
+      const membership = this.store.actors.membership(task.id);
+      if (membership?.role === 'coordinator') {
+        try {
+          task.chatId = await this.groups.open(task.id);
+          assertGroupBinding(this.store, task.id, task.chatId);
+          const generation = groupGeneration(this.store, task.id);
+          for (const request of openApprovals) {
+            this.store.outbox.enqueueApprovalCard({
+              actorId: task.id,
+              request,
+              chatId: task.chatId,
+              groupGeneration: generation,
+              ownerId: this.config.feishu.userOpenId,
+            });
+          }
+        } catch (error) {
+          task.chatId = this.store.actors.task(task.id).chatId;
+          this.reportProblem(`approval-group:${task.id}`, error);
         }
-        assertGroupBinding(this.store, task.id, task.chatId);
+      } else if (membership?.role === 'worker') {
         const generation = groupGeneration(this.store, task.id);
+        const coordinator = this.store.projects.routing(membership.projectId)?.coordinatorTaskId ?? null;
+        const businessTaskId = this.store.actors.businessTaskIdForActor(task.id);
+        const businessTitle = businessTaskId ? this.store.projects.findBusinessTask(businessTaskId)?.title ?? null : null;
+        const targetLabel = businessTitle ? `任务「${businessTitle}」（Worker ${task.id}）` : `Worker ${task.id}`;
+        let enqueuedReminder = false;
         for (const request of openApprovals) {
-          this.store.outbox.enqueueApprovalCard({
+          this.store.outbox.recordWorkbenchApprovalCard({
             actorId: task.id,
             request,
-            chatId: task.chatId,
             groupGeneration: generation,
             ownerId: this.config.feishu.userOpenId,
           });
-          const identity = `${request.connectionEpoch}:${request.id}:group:${generation}`;
-          const membership = this.store.actors.membership(task.id);
-          const coordinator = membership && membership.role !== 'coordinator'
-            ? this.store.projects.routing(membership.projectId)?.coordinatorTaskId
-            : null;
           if (coordinator) {
-            this.store.outbox.enqueue(
-              coordinator,
-              `任务 ${task.id} 需要点击审批，请打开任务群。\nhttps://applink.feishu.cn/client/chat/open?chatId=${encodeURIComponent(task.chatId)}`,
-              `approval-group:${task.id}:${identity}`,
-            );
+            const reminderKey = `approval-workbench:${task.id}:${request.connectionEpoch}:${request.id}`;
+            if (!this.store.outbox.hasOutput(coordinator, reminderKey)) {
+              const kindLabel = request.kind === 'permissions' ? '权限确认' : '执行审批';
+              const preview = approvalPromptPreview(request.prompt, 160);
+              const reminderText = preview
+                ? `[${kindLabel}] ${targetLabel} 需要审批，请前往 Agent Loop 工作台处理。\n摘要：${preview}`
+                : `[${kindLabel}] ${targetLabel} 需要审批，请前往 Agent Loop 工作台处理。`;
+              this.store.outbox.enqueue(coordinator, reminderText, reminderKey);
+              enqueuedReminder = true;
+            }
           }
         }
-      } catch (error) {
-        task.chatId = this.store.actors.task(task.id).chatId;
-        this.reportProblem(`approval-group:${task.id}`, error);
+        if (enqueuedReminder && coordinator) {
+          const coordinatorTask = this.store.actors.task(coordinator);
+          if (coordinatorTask.chatId && (this.lifecycle.isRunning() || !this.lifecycle.isStarted())) {
+            void this.wakeup.flush(coordinator).catch(error => this.reportProblem(coordinator, error));
+          }
+        }
       }
     }
   }
@@ -162,6 +188,9 @@ export class InterruptManager {
     }) ?? this.store.outbox.interruptCardForRequest(action.requestId, {
       actorId: task.id,
     });
+    if (channel !== 'dashboard' && card?.chatId === WORKBENCH_APPROVAL_CHAT_ID) {
+      throw new Error('Approval task association expired');
+    }
     if (card?.kind === 'native_approval' && card.messageId && action.messageId && card.messageId !== action.messageId) {
       throw new Error('Approval card identity expired');
     }

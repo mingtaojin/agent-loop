@@ -48,7 +48,6 @@ export class ControlPlaneRuntime {
   private readonly githubIngress: GitHubIngress;
   private readonly feishuIngress: FeishuIngress;
   private readonly timers: ReturnType<typeof setInterval>[] = [];
-  private readonly titleAbort = new AbortController();
   private running = false;
   private started = false;
   private stopping = false;
@@ -97,18 +96,13 @@ export class ControlPlaneRuntime {
     };
 
     this.execution = new LiveExecution(this.executionRouter, 8192, this.store);
-    this.groups = new GroupManager(
-      this.store,
-      ports.feishu,
-      task => this.prompts.groupTitle(task, () => this.stopping, this.titleAbort.signal),
-    );
+    this.groups = new GroupManager(this.store, ports.feishu);
     this.projects = new ProjectCommandService(config, this.store, {
-      openGroup: taskId => this.reconciler.openGroup(taskId),
       verifyGroup: taskId => this.groups.verify(taskId),
     });
     this.prompts = new PromptAssembler(config, this.store, this.executionRouter, this.projects, reportProblem);
     this.outbox = new OutboxDispatcher(
-      this.store, ports.feishu, this.groups, this.prompts, this.lanes, lifecycle, reportProblem,
+      this.store, ports.feishu, this.groups, this.prompts, reportProblem,
     );
     this.interrupts = new InterruptManager(
       config, this.store, ports.feishu, this.executionRouter, this.projects, this.groups, this.prompts, this.outbox, lifecycle, wakeup, reportProblem,
@@ -149,7 +143,6 @@ export class ControlPlaneRuntime {
         try { this.store.actors.recordExecutionEvent(taskId, route, event); }
         catch (error) { this.problem('execution-event:' + taskId, error); }
         this.execution.publish(taskId, event);
-        this.outbox.onWorkerEvent(taskId, event, threadId => this.reconciler.inspect(threadId));
         if (event.kind === 'turn_end' && !this.stopping && (this.running || !this.started)
           && (this.store.mailbox.hasInputs(taskId, { statuses: ['pending'] }) || this.reconciler.needsTurnEndAdvance(taskId))) {
           void this.lanes.run(taskId, () => this.reconciler.advance(taskId)).catch(error => this.problem(taskId, error));
@@ -280,7 +273,6 @@ export class ControlPlaneRuntime {
 
   private async closeService(): Promise<void> {
     this.stopping = true;
-    this.titleAbort.abort(new Error('Agent Loop is closing'));
     this.running = false;
     for (const timer of this.timers) clearInterval(timer);
     await this.starting?.catch(() => undefined);

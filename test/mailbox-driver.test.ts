@@ -7,7 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { promisify } from 'node:util';
 import { configSchema } from '../src/config.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
-import type { IncomingMessage } from '../src/domain.js';
+import type { IncomingMessage, PendingRequest } from '../src/domain.js';
 import type { ExecutionCapabilities } from '../src/execution.js';
 import { dispatchWorker, tickWithCoordinator } from './coordinated-runtime.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
@@ -71,9 +71,9 @@ async function createFixture(t: TestContext, options: { agyWorker?: boolean } = 
 
 test('uncertain delivery blocks later inputs until inspect confirms or operator calls release_uncertain', async t => {
   const fx = await createFixture(t);
-  const worker = await dispatchWorker(fx.loop, 'Initial prompt', { requestId: 'mb-w1', openGroup: true });
+  const worker = await dispatchWorker(fx.loop, 'Initial prompt', { requestId: 'mb-w1' });
   assert.ok(worker.threadId);
-  assert.ok(worker.chatId);
+  assert.equal(worker.chatId, null);
   fx.codex.complete(worker.threadId, 'First turn done.');
   await fx.loop.tick();
 
@@ -87,43 +87,64 @@ test('uncertain delivery blocks later inputs until inspect confirms or operator 
     }
     return originalStartTurn(input);
   };
-  await fx.loop.receive(fx.message('msg-uncertain', worker.chatId, 'Potentially lost follow-up'));
+  await fx.loop.workbench.sendWorkerMessage({
+    taskId: worker.id,
+    text: 'Potentially lost follow-up',
+    idempotencyKey: 'msg-uncertain',
+    mirrorToFeishu: false,
+    interruptCurrentTurn: false,
+  });
+  await fx.loop.lanes.drain();
   await fx.loop.tick();
 
-  assert.equal(fx.loop.store.mailbox.input(worker.id, 'msg-uncertain')?.status, 'uncertain');
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'dashboard:msg-uncertain')?.status, 'uncertain');
 
-  await fx.loop.receive(fx.message('msg-later', worker.chatId, 'Queued behind barrier'));
+  await fx.loop.workbench.sendWorkerMessage({
+    taskId: worker.id,
+    text: 'Queued behind barrier',
+    idempotencyKey: 'msg-later',
+    mirrorToFeishu: false,
+    interruptCurrentTurn: false,
+  });
+  await fx.loop.lanes.drain();
   await fx.loop.tick();
 
-  assert.equal(fx.loop.store.mailbox.input(worker.id, 'msg-uncertain')?.status, 'uncertain');
-  assert.equal(fx.loop.store.mailbox.input(worker.id, 'msg-later')?.status, 'pending');
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'dashboard:msg-uncertain')?.status, 'uncertain');
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'dashboard:msg-later')?.status, 'pending');
   assert.equal(fx.codex.starts.length, startsBefore);
 
   await fx.loop.control(worker.id, 'release_uncertain');
 
-  const released = fx.loop.store.mailbox.input(worker.id, 'msg-uncertain');
+  const released = fx.loop.store.mailbox.input(worker.id, 'dashboard:msg-uncertain');
   assert.equal(released?.status, 'dropped');
   assert.match(released?.error ?? '', /Operator released uncertain delivery barrier/);
-  assert.equal(fx.loop.store.mailbox.input(worker.id, 'msg-later')?.status, 'delivered');
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'dashboard:msg-later')?.status, 'delivered');
   assert.equal(fx.codex.starts.length, startsBefore + 1);
-  assert.equal(fx.codex.starts.at(-1)?.deliveryId, 'msg-later');
+  assert.equal(fx.codex.starts.at(-1)?.deliveryId, 'dashboard:msg-later');
 });
 
 test('Codex steer TurnChangedError race falls back to startTurn without dropping input', async t => {
   const fx = await createFixture(t);
-  const worker = await dispatchWorker(fx.loop, 'Long running task', { requestId: 'mb-w2', openGroup: true });
+  const worker = await dispatchWorker(fx.loop, 'Long running task', { requestId: 'mb-w2' });
   assert.ok(worker.threadId);
-  assert.ok(worker.chatId);
+  assert.equal(worker.chatId, null);
   assert.equal(fx.codex.snapshot(worker.threadId).status, 'running');
 
   const startsBefore = fx.codex.starts.length;
   fx.codex.raceOnSteer = true;
-  await fx.loop.receive(fx.message('msg-race', worker.chatId, 'Mid-turn clarification'));
+  await fx.loop.workbench.sendWorkerMessage({
+    taskId: worker.id,
+    text: 'Mid-turn clarification',
+    idempotencyKey: 'msg-race',
+    mirrorToFeishu: false,
+    interruptCurrentTurn: false,
+  });
+  await fx.loop.lanes.drain();
   await fx.loop.tick();
 
-  assert.equal(fx.loop.store.mailbox.input(worker.id, 'msg-race')?.status, 'delivered');
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'dashboard:msg-race')?.status, 'delivered');
   assert.equal(fx.codex.starts.length, startsBefore + 1);
-  assert.equal(fx.codex.starts.at(-1)?.deliveryId, 'msg-race');
+  assert.equal(fx.codex.starts.at(-1)?.deliveryId, 'dashboard:msg-race');
 });
 
 test('AGY backend without mid-turn steer queues pending input during active turn and starts turn on turn_end', async t => {
@@ -138,26 +159,28 @@ test('AGY backend without mid-turn steer queues pending input during active turn
     prompt: 'Run on AGY.',
     execution: fx.agyWorkerProfile,
   }) as { taskId: string };
-  await fx.loop.projectAction(coordinatorId, {
-    action: 'open_group',
-    requestId: 'agy-group-1',
-    taskId: receipt.taskId,
-  });
   await tickWithCoordinator(fx.loop);
 
   const worker = fx.loop.store.actors.task(receipt.taskId);
   assert.ok(worker.threadId);
-  assert.ok(worker.chatId);
+  assert.equal(worker.chatId, null);
   assert.ok(fx.agy);
   assert.equal(fx.agy.starts.length, 1);
   assert.equal(fx.agy.snapshot(worker.threadId).status, 'running');
 
-  await fx.loop.receive(fx.message('agy-queued', worker.chatId, 'Wait for turn_end'));
+  await fx.loop.workbench.sendWorkerMessage({
+    taskId: worker.id,
+    text: 'Wait for turn_end',
+    idempotencyKey: 'agy-queued',
+    mirrorToFeishu: false,
+    interruptCurrentTurn: false,
+  });
+  await fx.loop.lanes.drain();
   await fx.loop.tick();
 
   assert.equal(fx.agy.steers.length, 0);
   assert.equal(fx.agy.starts.length, 1);
-  assert.equal(fx.loop.store.mailbox.input(worker.id, 'agy-queued')?.status, 'pending');
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'dashboard:agy-queued')?.status, 'pending');
 
   const turnId = fx.agy.snapshot(worker.threadId).turnId!;
   fx.agy.complete(worker.threadId, 'AGY turn 1 done.');
@@ -174,33 +197,36 @@ test('AGY backend without mid-turn steer queues pending input during active turn
 
   assert.equal(fx.agy.steers.length, 0);
   assert.equal(fx.agy.starts.length, 2);
-  assert.equal(fx.agy.starts[1]?.deliveryId, 'agy-queued');
-  assert.equal(fx.loop.store.mailbox.input(worker.id, 'agy-queued')?.status, 'delivered');
+  assert.equal(fx.agy.starts[1]?.deliveryId, 'dashboard:agy-queued');
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'dashboard:agy-queued')?.status, 'delivered');
 });
 
-test('attachment download writes relational mailbox_attachments row and supports explicit retry after failure', async t => {
+test('coordinator project group attachment download writes relational mailbox_attachments row and supports explicit retry after failure', async t => {
   const fx = await createFixture(t);
-  const worker = await dispatchWorker(fx.loop, 'Inspect uploaded evidence', { requestId: 'mb-w4', openGroup: true });
-  assert.ok(worker.threadId);
-  assert.ok(worker.chatId);
-  fx.codex.complete(worker.threadId, 'Ready for file.');
+  await fx.loop.projects.ensure();
+  await fx.loop.tick();
+  const coordinatorId = fx.loop.store.projects.project('mb')!.coordinatorTaskId;
+  const coordinator = fx.loop.store.actors.task(coordinatorId);
+  assert.ok(coordinator.threadId);
+  assert.ok(coordinator.chatId);
+  fx.codex.complete(coordinator.threadId, 'Ready for file.');
   await fx.loop.tick();
 
   fx.feishu.resources.set('file-key-1', new TextEncoder().encode('stacktrace line 1\n'));
   fx.feishu.downloadFailures.add('file-key-1');
 
-  await fx.loop.receive(fx.message('msg-file', worker.chatId, 'Check attached log', [
+  await fx.loop.receive(fx.message('msg-file', coordinator.chatId, 'Check attached log', [
     { key: 'file-key-1', name: 'crash.log', kind: 'file' },
   ]));
   await fx.loop.tick();
 
-  assert.equal(fx.loop.store.mailbox.input(worker.id, 'msg-file')?.status, 'failed');
+  assert.equal(fx.loop.store.mailbox.input(coordinator.id, 'msg-file')?.status, 'failed');
   assert.equal(fx.loop.store.mailbox.attachmentDownload('msg-file', 'file-key-1'), null);
 
   fx.feishu.downloadFailures.delete('file-key-1');
-  await fx.loop.retryAttachment(worker.id, 'msg-file');
+  await fx.loop.retryAttachment(coordinator.id, 'msg-file');
 
-  assert.equal(fx.loop.store.mailbox.input(worker.id, 'msg-file')?.status, 'delivered');
+  assert.equal(fx.loop.store.mailbox.input(coordinator.id, 'msg-file')?.status, 'delivered');
   const saved = fx.loop.store.mailbox.attachmentDownload('msg-file', 'file-key-1');
   assert.ok(saved);
   assert.equal(saved.size, 'stacktrace line 1\n'.length);
@@ -209,11 +235,49 @@ test('attachment download writes relational mailbox_attachments row and supports
   assert.equal(metaTables.length, 0);
 });
 
+test('worker native question is answered via dashboard direct message without any Feishu group', async t => {
+  const fx = await createFixture(t);
+  const worker = await dispatchWorker(fx.loop, 'Ask a native question', { requestId: 'mb-q-1' });
+  assert.ok(worker.threadId);
+  assert.equal(worker.chatId, null);
+  const turnId = fx.codex.snapshot(worker.threadId).turnId!;
+
+  const question: PendingRequest = {
+    id: 'mb-question-1',
+    threadId: worker.threadId,
+    turnId,
+    connectionEpoch: 'fake-epoch',
+    kind: 'question',
+    prompt: 'Select target environment?',
+    method: 'item/tool/requestUserInput',
+    payload: { questions: [{ id: 'env', question: 'Select target environment?' }] },
+    isBlocking: true,
+  };
+  fx.codex.snapshot(worker.threadId).requests = [question];
+  await fx.loop.tick();
+
+  await fx.loop.workbench.sendWorkerMessage({
+    taskId: worker.id,
+    text: 'staging',
+    idempotencyKey: 'mb-q-reply-1',
+    mirrorToFeishu: false,
+    interruptCurrentTurn: false,
+  });
+  await fx.loop.lanes.drain();
+  await fx.loop.tick();
+
+  assert.equal(fx.codex.replies.length, 1);
+  assert.equal(fx.codex.replies[0]?.request.id, 'mb-question-1');
+  assert.equal(fx.codex.replies[0]?.text, 'staging');
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'dashboard:mb-q-reply-1')?.status, 'delivered');
+  assert.equal(fx.loop.store.actors.task(worker.id).chatId, null);
+});
+
 test('release_uncertain leaves failed actor untouched when no uncertain input exists and restores held inputs when releasing a barrier', async t => {
   const fx = await createFixture(t);
-  const worker = await dispatchWorker(fx.loop, 'Barrier edge cases', { requestId: 'mb-w5', openGroup: true });
+  const worker = await dispatchWorker(fx.loop, 'Barrier edge cases', { requestId: 'mb-w5' });
   assert.ok(worker.threadId);
-  assert.ok(worker.chatId);
+  assert.equal(worker.chatId, null);
   fx.codex.complete(worker.threadId, 'Done.');
   await fx.loop.tick();
 
@@ -227,9 +291,9 @@ test('release_uncertain leaves failed actor untouched when no uncertain input ex
   assert.equal(stillFailed.status, 'failed');
   assert.equal(stillFailed.reason, 'Directory mismatch');
 
-  fx.loop.store.mailbox.receive(worker.id, fx.message('msg-barrier', worker.chatId, 'Stuck input'));
+  fx.loop.store.mailbox.receive(worker.id, fx.message('msg-barrier', '', 'Stuck input'));
   fx.loop.store.mailbox.markInput('msg-barrier', 'uncertain', 'Lost transport ack');
-  fx.loop.store.mailbox.receive(worker.id, fx.message('msg-held', worker.chatId, 'Held follow-up'));
+  fx.loop.store.mailbox.receive(worker.id, fx.message('msg-held', '', 'Held follow-up'));
   fx.loop.store.mailbox.markInput('msg-held', 'held');
 
   await fx.loop.control(worker.id, 'release_uncertain');
@@ -240,11 +304,11 @@ test('release_uncertain leaves failed actor untouched when no uncertain input ex
 
 test('CLI release-uncertain drops uncertain barrier, restores held inputs, and requires --task-id while offline', async t => {
   const fx = await createFixture(t);
-  const worker = await dispatchWorker(fx.loop, 'CLI release barrier', { requestId: 'mb-w6', openGroup: true });
-  assert.ok(worker.chatId);
-  fx.loop.store.mailbox.receive(worker.id, fx.message('cli-uncertain', worker.chatId, 'Blocked'));
+  const worker = await dispatchWorker(fx.loop, 'CLI release barrier', { requestId: 'mb-w6' });
+  assert.equal(worker.chatId, null);
+  fx.loop.store.mailbox.receive(worker.id, fx.message('cli-uncertain', '', 'Blocked'));
   fx.loop.store.mailbox.markInput('cli-uncertain', 'uncertain', 'Timed out');
-  fx.loop.store.mailbox.receive(worker.id, fx.message('cli-held', worker.chatId, 'Waiting'));
+  fx.loop.store.mailbox.receive(worker.id, fx.message('cli-held', '', 'Waiting'));
   fx.loop.store.mailbox.markInput('cli-held', 'held');
   const broken = fx.loop.store.actors.task(worker.id);
   broken.status = 'failed';
@@ -297,10 +361,10 @@ test('CLI release-uncertain drops uncertain barrier, restores held inputs, and r
 
 test('CLI pause, resume, and retry-attachment complete offline operator control workflow', async t => {
   const fx = await createFixture(t);
-  const worker = await dispatchWorker(fx.loop, 'CLI operator controls', { requestId: 'mb-w7', openGroup: true });
-  assert.ok(worker.chatId);
-  fx.loop.store.mailbox.receive(worker.id, fx.message('cli-pending', worker.chatId, 'Hold me while paused'));
-  fx.loop.store.mailbox.receive(worker.id, fx.message('cli-failed-att', worker.chatId, 'Retry failed attachment'));
+  const worker = await dispatchWorker(fx.loop, 'CLI operator controls', { requestId: 'mb-w7' });
+  assert.equal(worker.chatId, null);
+  fx.loop.store.mailbox.receive(worker.id, fx.message('cli-pending', '', 'Hold me while paused'));
+  fx.loop.store.mailbox.receive(worker.id, fx.message('cli-failed-att', '', 'Retry failed attachment'));
   fx.loop.store.mailbox.markInput('cli-failed-att', 'failed', 'Download interrupted');
 
   const configPath = join(fx.root, 'cli-ops-config.json');
@@ -341,11 +405,11 @@ test('reconciler sweepBatch rotates urgent and worker running actors fairly with
   const fx = await createFixture(t);
   const workers = [];
   for (let i = 0; i < 6; i++) {
-    workers.push(await dispatchWorker(fx.loop, `Fairness worker ${i}`, { requestId: `fair-w-${i}`, openGroup: true }));
+    workers.push(await dispatchWorker(fx.loop, `Fairness worker ${i}`, { requestId: `fair-w-${i}` }));
   }
   for (let i = 0; i < 4; i++) {
     const w = workers[i]!;
-    fx.loop.store.mailbox.receive(w.id, fx.message(`urgent-msg-${i}`, w.chatId!, `Urgent ${i}`));
+    fx.loop.store.mailbox.receive(w.id, fx.message(`urgent-msg-${i}`, '', `Urgent ${i}`));
     fx.loop.store.mailbox.markInput(`urgent-msg-${i}`, 'uncertain', 'Keep urgent');
   }
   const observedThreads = new Set<string>();

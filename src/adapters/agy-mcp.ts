@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { z } from 'zod';
 import { errorMessage } from '../domain.js';
 import { isWildcardHost } from '../execution.js';
-import { coordinatorToolCallSchema, hostToolNames, toolDescription, workerToolCallSchema, type HostToolName, type ProjectRole } from '../tools.js';
+import { coordinatorToolCallSchema, hostToolNames, isHostToolNameForRole, toolDescription, workerToolCallSchema, type HostToolName, type ProjectRole } from '../tools.js';
 
 export const agyHostToolNames = hostToolNames;
 export type AgyMcpToolName = HostToolName;
@@ -87,11 +87,6 @@ function buildRoleHostTools(
 
 export const agyCoordinatorHostTools = buildRoleHostTools('coordinator', coordinatorToolCallSchema);
 export const agyWorkerHostTools = buildRoleHostTools('worker', workerToolCallSchema);
-const agyHostToolNameSet = new Set<string>(agyHostToolNames);
-
-function isHostToolName(name: string): name is AgyMcpToolName {
-  return agyHostToolNameSet.has(name);
-}
 
 function extractRequestToken(request: IncomingMessage): { token: string | null; mismatch: boolean } {
   let headerToken: string | null = null;
@@ -394,7 +389,7 @@ export class AgyMcpBridge {
       }
 
       const { name, arguments: toolArguments } = toolCall.data;
-      if (!isHostToolName(name)) {
+      if (!isHostToolNameForRole(binding.role, name)) {
         writeJson(response, 200, {
           jsonrpc: '2.0',
           id,

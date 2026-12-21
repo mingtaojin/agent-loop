@@ -10,7 +10,7 @@ import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { startDashboard } from '../src/dashboard/server.js';
 import type { PendingRequest } from '../src/domain.js';
 import type { ExecutionCapabilities } from '../src/execution.js';
-import { dispatchWorker, testProject } from './coordinated-runtime.js';
+import { dispatchWorker, testProject, workerGroupCount } from './coordinated-runtime.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
 import { testExecution } from './test-config.js';
 
@@ -108,19 +108,33 @@ function approvalRequest(threadId: string, turnId: string, overrides: Partial<Pe
   };
 }
 
-test('native approval from dashboard approves execution, closes Feishu card, supports idempotent replay, and rejects conflicting replay', async t => {
+test('worker native approval and permissions requests create zero Worker groups, post coordinator reminders, and complete approve/reject/idempotency/409 via dashboard API', async t => {
   const fx = await workbenchFixture(t);
-  const worker = await dispatchWorker(fx.loop, 'Run migration script', { requestId: 'wb-app-1', openGroup: true });
+  const coordTask = fx.loop.store.actors.task(fx.coordinatorTaskId);
+  assert.ok(coordTask.chatId);
+
+  const worker = await dispatchWorker(fx.loop, 'Run migration script', { requestId: 'wb-app-1' });
   assert.ok(worker.threadId);
+  assert.equal(worker.chatId, null);
   const turnId = fx.codex.snapshot(worker.threadId).turnId!;
 
   const req = approvalRequest(worker.threadId, turnId);
   fx.codex.snapshot(worker.threadId).requests = [req];
   await fx.loop.tick();
+  await fx.loop.lanes.drain();
 
-  assert.equal(fx.feishu.approvals.length, 1);
+  assert.equal(workerGroupCount(fx.loop, fx.feishu), 0);
+  assert.equal(fx.loop.store.actors.task(worker.id).chatId, null);
+  assert.equal(fx.feishu.approvals.length, 0);
+  assert.ok(
+    fx.feishu.sent.some(msg => msg.chatId === coordTask.chatId && msg.text.includes(worker.id) && msg.text.includes('Allow executing database migration?') && !msg.text.includes('applink.feishu.cn')),
+    'Coordinator project group must receive workbench approval reminder without applink',
+  );
   const openCard = fx.loop.store.outbox.interruptCardForRequest(req.id, { actorId: worker.id });
-  assert.ok(openCard?.cardId);
+  assert.ok(openCard);
+  assert.equal(openCard.chatId, 'dashboard');
+  assert.equal(openCard.cardId, null);
+  assert.equal(openCard.status, 'pending');
 
   const payload = {
     requestId: req.id,
@@ -139,14 +153,14 @@ test('native approval from dashboard approves execution, closes Feishu card, sup
   assert.equal(first.body.duplicate, false);
   assert.equal(first.body.decision, 'approve');
 
-  await waitFor(() => fx.codex.approvals.length === 1 && fx.feishu.cardUpdates.length >= 1, 3_000, 'approval resolution and card close');
+  await waitFor(() => fx.codex.approvals.length === 1, 3_000, 'worker approval resolution');
   await fx.loop.lanes.drain();
 
   assert.equal(fx.codex.approvals.length, 1);
   assert.equal(fx.codex.approvals[0]?.decision, 'approve');
   assert.equal(fx.codex.approvals[0]?.request.id, req.id);
-  const closedUpdate = fx.feishu.cardUpdates.find(update => update.cardId === openCard.cardId && update.closed === true);
-  assert.ok(closedUpdate, 'Feishu interrupt card must be closed when approved from dashboard');
+  assert.equal(fx.loop.store.outbox.interruptCard(openCard.id)?.status, 'confirmed');
+  assert.equal(fx.feishu.cardUpdates.length, 0);
 
   const replay = await postJson(
     `${fx.dashboard.url}/api/tasks/${worker.id}/approvals`,
@@ -173,32 +187,78 @@ test('native approval from dashboard approves execution, closes Feishu card, sup
     { 'Idempotency-Key': 'approve-key-2' },
   );
   assert.equal(otherKey.status, 409);
+
+  const permReq = approvalRequest(worker.threadId, turnId, {
+    id: 'req-perm-wb-1',
+    kind: 'permissions',
+    prompt: 'Allow elevated filesystem write?',
+    method: 'item/permissions/requestApproval',
+    payload: { scope: 'fs-write' },
+  });
+  fx.codex.snapshot(worker.threadId).requests = [permReq];
+  await fx.loop.tick();
+  await fx.loop.lanes.drain();
+
+  assert.equal(workerGroupCount(fx.loop, fx.feishu), 0);
+  assert.equal(fx.feishu.approvals.length, 0);
+  assert.ok(
+    fx.feishu.sent.some(msg => msg.chatId === coordTask.chatId && msg.text.includes('权限确认') && msg.text.includes('Allow elevated filesystem write?')),
+  );
+  const permCard = fx.loop.store.outbox.interruptCardForRequest(permReq.id, { actorId: worker.id });
+  assert.equal(permCard?.chatId, 'dashboard');
+  assert.equal(permCard?.cardId, null);
+
+  const [raceA, raceB] = await Promise.all([
+    postJson(
+      `${fx.dashboard.url}/api/tasks/${worker.id}/approvals`,
+      { requestId: permReq.id, threadId: permReq.threadId, turnId: permReq.turnId, epoch: permReq.connectionEpoch, decision: 'reject' },
+      { 'Idempotency-Key': 'perm-race-a' },
+    ),
+    postJson(
+      `${fx.dashboard.url}/api/tasks/${worker.id}/approvals`,
+      { requestId: permReq.id, threadId: permReq.threadId, turnId: permReq.turnId, epoch: permReq.connectionEpoch, decision: 'reject' },
+      { 'Idempotency-Key': 'perm-race-b' },
+    ),
+  ]);
+  const statuses = [raceA.status, raceB.status].sort((a, b) => a - b);
+  assert.deepEqual(statuses, [200, 409], 'Concurrent worker dashboard approvals must accept exactly one winner');
+
+  await waitFor(() => fx.codex.approvals.length === 2, 3_000, 'worker permissions rejection');
+  await fx.loop.lanes.drain();
+  assert.equal(fx.codex.approvals[1]?.decision, 'reject');
+  assert.equal(fx.codex.approvals[1]?.request.id, permReq.id);
+  assert.equal(fx.loop.store.outbox.interruptCard(permCard!.id)?.status, 'rejected');
+  assert.equal(workerGroupCount(fx.loop, fx.feishu), 0);
 });
 
-test('concurrent race between Feishu approval and dashboard approval allows exactly one winner and one respondApproval call', async t => {
+test('coordinator: concurrent race between Feishu approval and dashboard approval allows exactly one winner, closes Feishu card, and calls respondApproval once', async t => {
   const fx = await workbenchFixture(t);
-  const worker = await dispatchWorker(fx.loop, 'Race approval test', { requestId: 'wb-race-1', openGroup: true });
-  assert.ok(worker.threadId);
-  assert.ok(worker.chatId);
-  const turnId = fx.codex.snapshot(worker.threadId).turnId!;
+  const coord = fx.loop.store.actors.task(fx.coordinatorTaskId);
+  assert.ok(coord.threadId);
+  assert.ok(coord.chatId);
+  const turnId = fx.codex.snapshot(coord.threadId).turnId!;
 
-  const req = approvalRequest(worker.threadId, turnId, { id: 'req-race-1' });
-  fx.codex.snapshot(worker.threadId).requests = [req];
+  const req = approvalRequest(coord.threadId, turnId, { id: 'req-race-1' });
+  fx.codex.snapshot(coord.threadId).requests = [req];
   await fx.loop.tick();
+
+  assert.equal(fx.feishu.approvals.length, 1);
+  const openCard = fx.loop.store.outbox.interruptCardForRequest(req.id, { actorId: coord.id });
+  assert.ok(openCard?.cardId);
 
   const feishuPromise = fx.loop.approve({
     id: 'feishu-click-race',
-    taskId: worker.id,
+    taskId: coord.id,
     threadId: req.threadId,
     turnId: req.turnId,
     requestId: req.id,
     epoch: req.connectionEpoch,
     decision: 'approve',
-    chatId: worker.chatId,
+    chatId: coord.chatId,
     senderId: 'owner',
   });
   const dashboardPromise = postJson(
-    `${fx.dashboard.url}/api/tasks/${worker.id}/approvals`,
+    `${fx.dashboard.url}/api/tasks/${coord.id}/approvals`,
     {
       requestId: req.id,
       threadId: req.threadId,
@@ -223,22 +283,24 @@ test('concurrent race between Feishu approval and dashboard approval allows exac
     assert.match(String(feishuSettled.error), /Approval action was already received/);
   }
 
-  await waitFor(() => fx.codex.approvals.length === 1, 3_000, 'single execution approval');
+  await waitFor(() => fx.codex.approvals.length === 1 && fx.feishu.cardUpdates.length >= 1, 3_000, 'single execution approval and card close');
   await fx.loop.lanes.drain();
   await fx.loop.tick();
   assert.equal(fx.codex.approvals.length, 1);
+  assert.ok(fx.feishu.cardUpdates.some(update => update.cardId === openCard.cardId && update.closed === true));
 });
 
 test('actor control supports release_uncertain (idempotent), pause, and resume via HTTP API', async t => {
   const fx = await workbenchFixture(t);
-  const worker = await dispatchWorker(fx.loop, 'Barrier control worker', { requestId: 'wb-ctrl-1', openGroup: true });
+  const worker = await dispatchWorker(fx.loop, 'Barrier control worker', { requestId: 'wb-ctrl-1' });
   assert.ok(worker.threadId);
+  assert.equal(worker.chatId, null);
   fx.codex.complete(worker.threadId, 'initial complete');
   await fx.loop.tick();
 
   fx.loop.store.mailbox.receive(worker.id, {
     id: 'barrier-input-1',
-    chatId: worker.chatId!,
+    chatId: '',
     senderId: 'owner',
     chatType: 'group',
     text: 'Uncertain message',
@@ -249,7 +311,7 @@ test('actor control supports release_uncertain (idempotent), pause, and resume v
 
   fx.loop.store.mailbox.receive(worker.id, {
     id: 'followup-held-1',
-    chatId: worker.chatId!,
+    chatId: '',
     senderId: 'owner',
     chatType: 'group',
     text: 'Follow-up after barrier release',

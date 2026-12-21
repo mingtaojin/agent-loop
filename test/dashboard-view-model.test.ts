@@ -110,6 +110,69 @@ test('deriveActorOperational prioritizes pending requests and paused reasons as 
   assert.equal(nonFeishu.guidance?.destinations[0]?.url, null);
   assert.equal(nonFeishu.guidance?.destinations[0]?.cardId, 'card-local');
 
+  const workbenchWorkerWithCoord = deriveActorOperational(actorInput({
+    role: 'worker',
+    requests: [{ kind: 'approval', prompt: 'Approve worker command' }],
+    chatId: 'oc_legacy_worker_group',
+    coordinatorChatId: 'oc_project_coord_1',
+    interruptCards: [{ id: 'card-wb', requestId: 'r-wb', chatId: 'dashboard', cardId: null, status: 'pending', expiresAt: 200 }],
+    sourceUrl: 'https://github.com/org/repo/issues/99',
+  }));
+  assert.equal(workbenchWorkerWithCoord.status, 'attention');
+  assert.deepEqual(workbenchWorkerWithCoord.guidance?.destinations, [
+    {
+      kind: 'project-group',
+      label: '项目协调群',
+      target: 'oc_project_coord_1',
+      chatId: 'oc_project_coord_1',
+      url: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_project_coord_1',
+      cardId: null,
+      expiresAt: null,
+    },
+    {
+      kind: 'source-link',
+      label: '原始外部来源',
+      target: 'https://github.com/org/repo/issues/99',
+      chatId: null,
+      url: 'https://github.com/org/repo/issues/99',
+      cardId: null,
+      expiresAt: null,
+    },
+  ]);
+
+  const workbenchWorkerNoCoord = deriveActorOperational(actorInput({
+    role: 'worker',
+    requests: [{ kind: 'permissions', prompt: 'Approve local worker' }],
+    coordinatorChatId: null,
+    interruptCards: [{ id: 'card-wb-2', requestId: 'r-wb-2', chatId: 'dashboard', cardId: null, status: 'pending', expiresAt: 200 }],
+  }));
+  assert.deepEqual(workbenchWorkerNoCoord.guidance?.destinations, []);
+
+  const coordFeishuCard = deriveActorOperational(actorInput({
+    role: 'coordinator',
+    requests: [{ kind: 'approval', prompt: 'Approve coordinator command' }],
+    chatId: 'oc_project_coord_1',
+    interruptCards: [{
+      id: 'native:coord:1',
+      requestId: 'req-coord-1',
+      chatId: 'oc_project_coord_1',
+      cardId: 'IC-COORD-1',
+      status: 'pending',
+      expiresAt: 888888,
+    }],
+  }));
+  assert.deepEqual(coordFeishuCard.guidance?.destinations, [
+    {
+      kind: 'project-group',
+      label: '项目协调群 · 人工中断卡片',
+      target: 'oc_project_coord_1 · 卡片 IC-COORD-1',
+      chatId: 'oc_project_coord_1',
+      url: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_project_coord_1',
+      cardId: 'IC-COORD-1',
+      expiresAt: 888888,
+    },
+  ]);
+
   const paused = deriveActorOperational(actorInput({
     status: 'paused',
     executionStatus: 'interrupted',
