@@ -506,7 +506,6 @@ async function setupSingleBackendFixture(t: TestContext, backend: ExecutionBacke
     }),
   );
   const workerTaskId = z.object({ taskId: z.string() }).parse(dispatchResult).taskId;
-  await loop.projectAction(coordinatorTaskId, { action: 'open_group', requestId: `open-${backend}`, taskId: workerTaskId });
   await loop.tick();
 
   if (backend === 'codex') {
@@ -515,6 +514,7 @@ async function setupSingleBackendFixture(t: TestContext, backend: ExecutionBacke
     codex.complete(task.threadId, 'Initial done');
   }
   await tickUntil(loop, () => loop.store.actors.task(workerTaskId).status === 'idle');
+  assert.equal(loop.store.actors.task(workerTaskId).chatId, null, 'Worker must never create an independent Feishu group');
 
   return {
     root,
@@ -538,30 +538,19 @@ for (const backend of ['codex', 'agy'] as const) {
   test(`[${backend}] contract: delivery idempotency & unknown-outcome barrier blocks queued input until inspect reconciles seenInputIds`, async t => {
     const f = await setupSingleBackendFixture(t, backend);
     const worker = f.loop.store.actors.task(f.workerTaskId);
-    assert.ok(worker.threadId && worker.chatId);
+    assert.ok(worker.threadId);
+    assert.equal(worker.chatId, null);
 
-    const m1 = {
-      id: `msg-lost-${backend}`,
-      chatId: worker.chatId,
-      senderId: 'owner',
-      chatType: 'group' as const,
-      text: 'First follow-up whose ack gets lost',
-      attachments: [],
-      createdAt: Date.now(),
-    };
-    const m2 = {
-      id: `msg-queued-${backend}`,
-      chatId: worker.chatId,
-      senderId: 'owner',
-      chatType: 'group' as const,
-      text: 'Second follow-up queued behind unknown barrier',
-      attachments: [],
-      createdAt: Date.now() + 1,
-    };
+    const m1Key = `msg-lost-${backend}`;
+    const m2Key = `msg-queued-${backend}`;
+    const m1Id = `dashboard:${m1Key}`;
+    const m2Id = `dashboard:${m2Key}`;
+    const m1Text = 'First follow-up whose ack gets lost';
+    const m2Text = 'Second follow-up queued behind unknown barrier';
 
     if (backend === 'codex') {
       f.codex.loseInputAck = true;
-      f.codex.hideSeenInputIds.add(m1.id);
+      f.codex.hideSeenInputIds.add(m1Id);
     } else {
       f.agyHarness.dropOnNextPrompt = true;
       f.agyHarness.recordDroppedPromptToHistory = false;
@@ -571,29 +560,43 @@ for (const backend of ['codex', 'agy'] as const) {
       ? f.codex.starts.filter(s => s.threadId === worker.threadId).length
       : f.agyHarness.promptHistory.filter(p => p.sessionId === worker.threadId).length;
 
-    await f.loop.receive(m1);
-    assert.equal(f.loop.store.mailbox.input(f.workerTaskId, m1.id)?.status, 'uncertain');
+    await f.loop.workbench.sendWorkerMessage({
+      taskId: f.workerTaskId,
+      text: m1Text,
+      idempotencyKey: m1Key,
+      mirrorToFeishu: false,
+      interruptCurrentTurn: false,
+    });
+    await f.loop.lanes.drain();
+    assert.equal(f.loop.store.mailbox.input(f.workerTaskId, m1Id)?.status, 'uncertain');
 
     if (backend === 'agy') {
       await f.agy.recover();
     }
 
-    await f.loop.receive(m2);
+    await f.loop.workbench.sendWorkerMessage({
+      taskId: f.workerTaskId,
+      text: m2Text,
+      idempotencyKey: m2Key,
+      mirrorToFeishu: false,
+      interruptCurrentTurn: false,
+    });
+    await f.loop.lanes.drain();
     await f.loop.tick();
-    assert.equal(f.loop.store.mailbox.input(f.workerTaskId, m1.id)?.status, 'uncertain');
-    assert.equal(f.loop.store.mailbox.input(f.workerTaskId, m2.id)?.status, 'pending');
+    assert.equal(f.loop.store.mailbox.input(f.workerTaskId, m1Id)?.status, 'uncertain');
+    assert.equal(f.loop.store.mailbox.input(f.workerTaskId, m2Id)?.status, 'pending');
     const attemptsWhileBlocked = backend === 'codex'
       ? f.codex.starts.filter(s => s.threadId === worker.threadId).length
       : f.agyHarness.promptHistory.filter(p => p.sessionId === worker.threadId).length;
     assert.equal(attemptsWhileBlocked, attemptsBefore + 1, 'must not replay m1 or skip ahead to m2 while uncertain');
 
     if (backend === 'codex') {
-      f.codex.hideSeenInputIds.delete(m1.id);
+      f.codex.hideSeenInputIds.delete(m1Id);
       f.codex.complete(worker.threadId, 'm1 completed on server');
     } else {
       const session = f.agyHarness.sessions.get(worker.threadId)!;
       session.historyUpdates.push(
-        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: `[agent-loop-delivery:${m1.id}]\n${m1.text}` } },
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: `[agent-loop-delivery:${m1Id}]\n${m1Text}` } },
         { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'm1 reconciled' } },
       );
       f.agyHarness.disconnect('force fresh session/load');
@@ -601,18 +604,21 @@ for (const backend of ['codex', 'agy'] as const) {
     }
 
     await f.loop.tick();
-    assert.equal(f.loop.store.mailbox.input(f.workerTaskId, m1.id)?.status, 'delivered');
-    assert.equal(f.loop.store.mailbox.input(f.workerTaskId, m2.id)?.status, 'delivered');
+    await f.loop.lanes.drain();
+    assert.equal(f.loop.store.mailbox.input(f.workerTaskId, m1Id)?.status, 'delivered');
+    assert.equal(f.loop.store.mailbox.input(f.workerTaskId, m2Id)?.status, 'delivered');
     const attemptsAfterReconcile = backend === 'codex'
       ? f.codex.starts.filter(s => s.threadId === worker.threadId).length
       : f.agyHarness.promptHistory.filter(p => p.sessionId === worker.threadId).length;
     assert.equal(attemptsAfterReconcile, attemptsBefore + 2, 'exactly one attempt for m1 and one for m2');
   });
 
-  test(`[${backend}] contract: native approval suspends to Feishu card and lost confirmation transitions approval_actions and feishu_cards to terminal uncertain without replay`, async t => {
+  test(`[${backend}] contract: Worker native approval suspends to workbench card without creating a Worker group, and lost confirmation transitions to terminal uncertain without replay`, async t => {
     const f = await setupSingleBackendFixture(t, backend);
     const worker = f.loop.store.actors.task(f.workerTaskId);
-    assert.ok(worker.threadId && worker.chatId);
+    const coordinator = f.loop.store.actors.task(f.coordinatorTaskId);
+    assert.ok(worker.threadId && coordinator.chatId);
+    assert.equal(worker.chatId, null);
 
     if (backend === 'agy') {
       f.agyHarness.autoComplete = false;
@@ -621,14 +627,16 @@ for (const backend of ['codex', 'agy'] as const) {
       f.codex.respondApprovalOutcome = 'uncertain';
     }
 
-    await f.loop.receive({
-      id: `trigger-approval-${backend}`,
-      chatId: worker.chatId,
-      senderId: 'owner',
-      chatType: 'group',
+    await f.loop.workbench.sendWorkerMessage({
+      taskId: f.workerTaskId,
       text: 'Run command requiring approval',
-      attachments: [],
-      createdAt: Date.now(),
+      idempotencyKey: `trigger-approval-${backend}`,
+      mirrorToFeishu: false,
+      interruptCurrentTurn: false,
+    });
+    await waitFor(() => {
+      const current = f.loop.store.actors.task(f.workerTaskId);
+      return current.status === 'running' && current.turnId !== null;
     });
 
     const running = f.loop.store.actors.task(f.workerTaskId);
@@ -660,24 +668,28 @@ for (const backend of ['codex', 'agy'] as const) {
     }
 
     await f.loop.tick();
-    assert.equal(f.feishu.approvals.length, 1);
+    assert.equal(f.feishu.approvals.length, 0, 'Worker native approvals must not send Feishu approval cards');
+    assert.equal(f.loop.store.actors.task(f.workerTaskId).chatId, null, 'Worker native approvals must not create a Worker group');
+    assert.equal(f.feishu.groups.size, 1, 'Only the coordinator project group may exist');
+    assert.ok(
+      f.feishu.sent.some(msg => msg.chatId === coordinator.chatId && msg.text.includes(f.workerTaskId) && !msg.text.includes('applink.feishu.cn')),
+      'Coordinator group must receive a concise workbench approval reminder without applink',
+    );
     const pendingReq = f.loop.store.actors.task(f.workerTaskId).requests[0];
     assert.ok(pendingReq);
     const cardBefore = f.loop.store.outbox.interruptCardForRequest(pendingReq.id);
+    assert.equal(cardBefore?.chatId, 'dashboard');
+    assert.equal(cardBefore?.cardId, null);
     assert.equal(cardBefore?.status, 'pending');
 
-    await f.loop.approve({
-      id: `act-${backend}`,
+    await f.loop.workbench.respondApproval({
       taskId: f.workerTaskId,
+      requestId: pendingReq.id,
       threadId: running.threadId,
       turnId: pendingReq.turnId,
-      requestId: pendingReq.id,
-      decision: 'approve',
-      chatId: worker.chatId,
-      senderId: 'owner',
       epoch: pendingReq.connectionEpoch,
-      cardId: cardBefore?.cardId ?? undefined,
-      messageId: cardBefore?.messageId ?? undefined,
+      decision: 'approve',
+      idempotencyKey: `act-${backend}`,
     });
 
     await waitFor(() => f.loop.store.outbox.approvals(f.workerTaskId).some(item => item.status === 'uncertain'));
@@ -700,56 +712,51 @@ for (const backend of ['codex', 'agy'] as const) {
   test(`[${backend}] contract: turn-end vs new-message race obeys backend steer capability`, async t => {
     const f = await setupSingleBackendFixture(t, backend);
     const worker = f.loop.store.actors.task(f.workerTaskId);
-    assert.ok(worker.threadId && worker.chatId);
+    assert.ok(worker.threadId);
+    assert.equal(worker.chatId, null);
 
     if (backend === 'codex') {
-      await f.loop.receive({
-        id: 'codex-race-turn-1',
-        chatId: worker.chatId,
-        senderId: 'owner',
-        chatType: 'group',
+      await f.loop.workbench.sendWorkerMessage({
+        taskId: f.workerTaskId,
         text: 'Start active work',
-        attachments: [],
-        createdAt: Date.now(),
+        idempotencyKey: 'codex-race-turn-1',
+        mirrorToFeishu: false,
+      interruptCurrentTurn: false,
       });
+      await waitFor(() => f.loop.store.mailbox.input(f.workerTaskId, 'dashboard:codex-race-turn-1')?.status === 'delivered');
       const startsBefore = f.codex.starts.filter(s => s.threadId === worker.threadId).length;
       f.codex.raceOnSteer = true;
 
-      await f.loop.receive({
-        id: 'codex-race-turn-2',
-        chatId: worker.chatId,
-        senderId: 'owner',
-        chatType: 'group',
+      await f.loop.workbench.sendWorkerMessage({
+        taskId: f.workerTaskId,
         text: 'Message arriving right as turn ends',
-        attachments: [],
-        createdAt: Date.now() + 1,
+        idempotencyKey: 'codex-race-turn-2',
+        mirrorToFeishu: false,
+      interruptCurrentTurn: false,
       });
-      assert.equal(f.loop.store.mailbox.input(f.workerTaskId, 'codex-race-turn-2')?.status, 'delivered');
+      await waitFor(() => f.loop.store.mailbox.input(f.workerTaskId, 'dashboard:codex-race-turn-2')?.status === 'delivered');
       assert.equal(f.codex.starts.filter(s => s.threadId === worker.threadId).length, startsBefore + 1);
     } else {
       f.agyHarness.autoComplete = false;
-      await f.loop.receive({
-        id: 'agy-race-turn-1',
-        chatId: worker.chatId,
-        senderId: 'owner',
-        chatType: 'group',
+      await f.loop.workbench.sendWorkerMessage({
+        taskId: f.workerTaskId,
         text: 'Long running turn',
-        attachments: [],
-        createdAt: Date.now(),
+        idempotencyKey: 'agy-race-turn-1',
+        mirrorToFeishu: false,
+      interruptCurrentTurn: false,
       });
       await waitFor(() => f.agyHarness.activePrompts.has(worker.threadId!));
       const promptsDuringTurn1 = f.agyHarness.promptHistory.filter(p => p.sessionId === worker.threadId).length;
 
-      await f.loop.receive({
-        id: 'agy-race-turn-2',
-        chatId: worker.chatId,
-        senderId: 'owner',
-        chatType: 'group',
+      await f.loop.workbench.sendWorkerMessage({
+        taskId: f.workerTaskId,
         text: 'Queued mid-turn follow-up',
-        attachments: [],
-        createdAt: Date.now() + 1,
+        idempotencyKey: 'agy-race-turn-2',
+        mirrorToFeishu: false,
+      interruptCurrentTurn: false,
       });
-      assert.equal(f.loop.store.mailbox.input(f.workerTaskId, 'agy-race-turn-2')?.status, 'pending');
+      await f.loop.tick();
+      assert.equal(f.loop.store.mailbox.input(f.workerTaskId, 'dashboard:agy-race-turn-2')?.status, 'pending');
       assert.equal(
         f.agyHarness.promptHistory.filter(p => p.sessionId === worker.threadId).length,
         promptsDuringTurn1,
@@ -758,7 +765,7 @@ for (const backend of ['codex', 'agy'] as const) {
 
       f.agyHarness.autoComplete = true;
       f.agyHarness.activePrompts.get(worker.threadId)!.complete('end_turn');
-      await waitFor(() => f.loop.store.mailbox.input(f.workerTaskId, 'agy-race-turn-2')?.status === 'delivered');
+      await waitFor(() => f.loop.store.mailbox.input(f.workerTaskId, 'dashboard:agy-race-turn-2')?.status === 'delivered');
       assert.equal(
         f.agyHarness.promptHistory.filter(p => p.sessionId === worker.threadId).length,
         promptsDuringTurn1 + 1,
@@ -766,45 +773,88 @@ for (const backend of ['codex', 'agy'] as const) {
     }
   });
 
-  test(`[${backend}] contract: stale turn and rotated connectionEpoch are fenced through full ControlPlaneRuntime`, async t => {
+  test(`[${backend}] contract: stale turn and rotated connectionEpoch are fenced for coordinator send_group_message and Worker send_agent_message`, async t => {
     const f = await setupSingleBackendFixture(t, backend);
+    const coordinator = f.loop.store.actors.task(f.coordinatorTaskId);
     const worker = f.loop.store.actors.task(f.workerTaskId);
-    assert.ok(worker.threadId && worker.chatId);
+    assert.ok(coordinator.threadId && coordinator.chatId && worker.threadId);
+    assert.equal(worker.chatId, null);
+
+    if (backend === 'codex') {
+      f.codex.complete(coordinator.threadId, 'Coordinator ready');
+    }
+    await tickUntil(f.loop, () => f.loop.store.actors.task(f.coordinatorTaskId).status === 'idle');
 
     if (backend === 'agy') {
       f.agyHarness.autoComplete = false;
     }
 
     await f.loop.receive({
-      id: `fence-turn-1-${backend}`,
-      chatId: worker.chatId,
+      id: `fence-coord-turn-1-${backend}`,
+      chatId: coordinator.chatId,
       senderId: 'owner',
       chatType: 'group',
-      text: 'Execute tool during active turn',
+      text: 'Execute coordinator tool during active turn',
       attachments: [],
       createdAt: Date.now(),
     });
+    await f.loop.workbench.sendWorkerMessage({
+      taskId: f.workerTaskId,
+      text: 'Execute worker agent message during active turn',
+      idempotencyKey: `fence-worker-turn-1-${backend}`,
+      mirrorToFeishu: false,
+      interruptCurrentTurn: false,
+    });
+    await waitFor(() => {
+      const c = f.loop.store.actors.task(f.coordinatorTaskId);
+      const w = f.loop.store.actors.task(f.workerTaskId);
+      return c.status === 'running' && c.turnId !== null && w.status === 'running' && w.turnId !== null;
+    });
 
-    const running = f.loop.store.actors.task(f.workerTaskId);
-    assert.ok(running.threadId && running.turnId);
-    const activeTurnId = running.turnId;
+    const runningCoord = f.loop.store.actors.task(f.coordinatorTaskId);
+    const runningWorker = f.loop.store.actors.task(f.workerTaskId);
+    assert.ok(runningCoord.threadId && runningCoord.turnId && runningWorker.threadId && runningWorker.turnId);
+    const activeCoordTurnId = runningCoord.turnId;
 
     if (backend === 'codex') {
       assert.ok(f.codex.projectHandler);
       const liveEpoch = f.codex.epoch;
       const ok = await f.codex.projectHandler({
-        threadId: running.threadId,
-        turnId: activeTurnId,
+        threadId: runningCoord.threadId,
+        turnId: activeCoordTurnId,
         callId: 'call-live',
         connectionEpoch: liveEpoch,
-        call: { tool: 'send_group_message', arguments: { requestId: 'gm-live-codex', text: 'Active message' } },
+        call: { tool: 'send_group_message', arguments: { requestId: 'gm-live-codex', text: 'Active coordinator message' } },
       });
       assert.equal((ok as { accepted?: boolean }).accepted, true);
 
+      const workerAgentOk = await f.codex.projectHandler({
+        threadId: runningWorker.threadId,
+        turnId: runningWorker.turnId,
+        callId: 'call-worker-agent',
+        connectionEpoch: liveEpoch,
+        call: {
+          tool: 'send_agent_message',
+          arguments: { requestId: 'am-live-codex', taskId: f.coordinatorTaskId, text: 'Worker progress summary' },
+        },
+      });
+      assert.equal((workerAgentOk as { accepted?: boolean }).accepted, true);
+
       await assert.rejects(
         f.codex.projectHandler({
-          threadId: running.threadId,
-          turnId: activeTurnId,
+          threadId: runningWorker.threadId,
+          turnId: runningWorker.turnId,
+          callId: 'call-worker-group-forbidden',
+          connectionEpoch: liveEpoch,
+          call: { tool: 'send_group_message', arguments: { requestId: 'gm-worker-forbid', text: 'Forbidden worker post' } },
+        }),
+        z.ZodError,
+      );
+
+      await assert.rejects(
+        f.codex.projectHandler({
+          threadId: runningCoord.threadId,
+          turnId: activeCoordTurnId,
           callId: 'call-stale-epoch',
           connectionEpoch: 'codex-epoch-stale',
           call: { tool: 'send_group_message', arguments: { requestId: 'gm-stale-epoch', text: 'Forged epoch' } },
@@ -812,11 +862,11 @@ for (const backend of ['codex', 'agy'] as const) {
         /original active task turn/,
       );
 
-      f.codex.complete(running.threadId, 'Turn 1 complete');
+      f.codex.complete(runningCoord.threadId, 'Turn 1 complete');
       await assert.rejects(
         f.codex.projectHandler({
-          threadId: running.threadId,
-          turnId: activeTurnId,
+          threadId: runningCoord.threadId,
+          turnId: activeCoordTurnId,
           callId: 'call-late-turn',
           connectionEpoch: liveEpoch,
           call: { tool: 'send_group_message', arguments: { requestId: 'gm-late', text: 'Too late' } },
@@ -824,65 +874,91 @@ for (const backend of ['codex', 'agy'] as const) {
         /original active task turn/,
       );
     } else {
-      await waitFor(() => f.agyHarness.activePrompts.has(running.threadId!));
-      const mcp = f.agyHarness.sessions.get(running.threadId)!.mcpServers[0]!;
-      const post = async (reqId: string, url = mcp.url, auth = mcp.headers[0]!.value) => {
+      await waitFor(() => f.agyHarness.activePrompts.has(runningCoord.threadId!) && f.agyHarness.activePrompts.has(runningWorker.threadId!));
+      const coordMcp = f.agyHarness.sessions.get(runningCoord.threadId)!.mcpServers[0]!;
+      const workerMcp = f.agyHarness.sessions.get(runningWorker.threadId)!.mcpServers[0]!;
+      const postTool = async (
+        name: string,
+        args: Record<string, unknown>,
+        url = coordMcp.url,
+        auth = coordMcp.headers[0]!.value,
+      ) => {
         const res = await fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: auth },
           body: JSON.stringify({
             jsonrpc: '2.0',
-            id: reqId,
+            id: String(args.requestId ?? name),
             method: 'tools/call',
-            params: { name: 'send_group_message', arguments: { requestId: reqId, text: 'Active agy msg' } },
+            params: { name, arguments: args },
           }),
         });
         return { status: res.status, body: (await res.json()) as { result?: { isError?: boolean; content?: { text: string }[] } } };
       };
 
-      const ok = await post('gm-live-agy');
+      const ok = await postTool('send_group_message', { requestId: 'gm-live-agy', text: 'Active coordinator agy msg' });
       assert.equal(ok.status, 200);
       assert.equal(ok.body.result?.isError, false);
 
-      f.agyHarness.activePrompts.get(running.threadId)!.complete('end_turn');
-      await waitFor(() => !f.agyHarness.activePrompts.has(running.threadId!));
-      const afterEnd = await post('gm-after-end-agy');
+      const workerAgentOk = await postTool(
+        'send_agent_message',
+        { requestId: 'am-live-agy', taskId: f.coordinatorTaskId, text: 'Worker progress summary' },
+        workerMcp.url,
+        workerMcp.headers[0]!.value,
+      );
+      assert.equal(workerAgentOk.status, 200);
+      assert.equal(workerAgentOk.body.result?.isError, false);
+
+      const workerGroupRejected = await postTool(
+        'send_group_message',
+        { requestId: 'gm-worker-forbid-agy', text: 'Forbidden worker post' },
+        workerMcp.url,
+        workerMcp.headers[0]!.value,
+      );
+      assert.equal(workerGroupRejected.status, 200);
+      assert.equal(workerGroupRejected.body.result?.isError, true);
+      assert.match(workerGroupRejected.body.result?.content?.[0]?.text ?? '', /Unsupported host tool: send_group_message/);
+      f.agyHarness.activePrompts.get(runningWorker.threadId)!.complete('end_turn');
+
+      f.agyHarness.activePrompts.get(runningCoord.threadId)!.complete('end_turn');
+      await waitFor(() => !f.agyHarness.activePrompts.has(runningCoord.threadId!));
+      const afterEnd = await postTool('send_group_message', { requestId: 'gm-after-end-agy', text: 'Late coordinator msg' });
       assert.equal(afterEnd.status, 200);
       assert.equal(afterEnd.body.result?.isError, true);
       assert.match(afterEnd.body.result?.content?.[0]?.text ?? '', /inactive turn/i);
 
-      const staleBinding = await f.agy.mcpBridge.issueSessionServer({
-        threadId: running.threadId,
-        taskId: f.workerTaskId,
-        connectionEpoch: 'stale-epoch-xyz',
-      });
       f.agyHarness.disconnect('rotate epoch');
       await f.agy.recover();
-      const oldTokenRes = await post('gm-old-tok');
+      const oldTokenRes = await postTool('send_group_message', { requestId: 'gm-old-tok', text: 'Old token' });
       assert.equal(oldTokenRes.status, 403);
 
       await f.loop.tick();
       await f.loop.receive({
-        id: 'fence-turn-2-agy',
-        chatId: worker.chatId,
+        id: 'fence-coord-turn-2-agy',
+        chatId: coordinator.chatId,
         senderId: 'owner',
         chatType: 'group',
-        text: 'Second turn',
+        text: 'Second coordinator turn',
         attachments: [],
         createdAt: Date.now() + 2,
       });
-      await waitFor(() => f.agyHarness.activePrompts.has(running.threadId!));
+      await waitFor(() => f.agyHarness.activePrompts.has(runningCoord.threadId!));
       const forgedStale = await f.agy.mcpBridge.issueSessionServer({
-        threadId: running.threadId,
-        taskId: f.workerTaskId,
+        threadId: runningCoord.threadId,
+        taskId: f.coordinatorTaskId,
+        role: 'coordinator',
         connectionEpoch: 'stale-epoch-xyz',
       });
-      const staleRes = await post('gm-stale-epoch-agy', forgedStale.config.url, forgedStale.config.headers[0]!.value);
+      const staleRes = await postTool(
+        'send_group_message',
+        { requestId: 'gm-stale-epoch-agy', text: 'Stale epoch' },
+        forgedStale.config.url,
+        forgedStale.config.headers[0]!.value,
+      );
       assert.equal(staleRes.status, 200);
       assert.equal(staleRes.body.result?.isError, true);
       assert.match(staleRes.body.result?.content?.[0]?.text ?? '', /stale or closed connection epoch/i);
-      f.agyHarness.activePrompts.get(running.threadId)!.complete('end_turn');
-      void staleBinding;
+      f.agyHarness.activePrompts.get(runningCoord.threadId)!.complete('end_turn');
     }
   });
 }
@@ -932,7 +1008,6 @@ test('contract: disconnect/restart state reconciliation & backend fault isolatio
     execution: codexWorkerProfile,
   })).taskId;
 
-  await loop.projectAction(coordId, { action: 'open_group', requestId: 'open-agy', taskId: agyWorkerId });
   await tickUntil(loop, () => loop.store.actors.task(agyWorkerId).status === 'idle');
 
   codex.inspectError = new UncertainOperationError('codex daemon offline');
@@ -949,17 +1024,16 @@ test('contract: disconnect/restart state reconciliation & backend fault isolatio
   await loop.recover();
 
   const agyWorker = loop.store.actors.task(agyWorkerId);
-  assert.ok(agyWorker.chatId && agyWorker.threadId);
-  await loop.receive({
-    id: 'agy-while-codex-offline',
-    chatId: agyWorker.chatId,
-    senderId: 'owner',
-    chatType: 'group',
+  assert.ok(agyWorker.threadId);
+  assert.equal(agyWorker.chatId, null);
+  await loop.workbench.sendWorkerMessage({
+    taskId: agyWorkerId,
     text: 'Continue agy work even though codex is offline',
-    attachments: [],
-    createdAt: Date.now(),
+    idempotencyKey: 'agy-while-codex-offline',
+    mirrorToFeishu: false,
+    interruptCurrentTurn: false,
   });
-  await waitFor(() => loop.store.mailbox.input(agyWorkerId, 'agy-while-codex-offline')?.status === 'delivered');
+  await waitFor(() => loop.store.mailbox.input(agyWorkerId, 'dashboard:agy-while-codex-offline')?.status === 'delivered');
   await tickUntil(loop, () => loop.store.actors.task(agyWorkerId).status === 'idle');
   const codexWorkerAfterFault = loop.store.actors.task(codexWorkerId);
   assert.equal(codexWorkerAfterFault.executionStatus, 'unknown');
@@ -1228,7 +1302,6 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
     prompt: 'Historical codex worker task.',
     execution: codexWorkerProfile,
   })).taskId;
-  await loop.projectAction(coordId, { action: 'open_group', requestId: 'open-legacy', taskId: legacyWorkerId });
   await loop.tick();
   const legacyBefore = loop.store.actors.task(legacyWorkerId);
   assert.ok(legacyBefore.threadId && legacyBefore.turnId);
@@ -1263,7 +1336,6 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
     prompt: 'New agy worker task.',
     execution: agyWorkerProfile,
   })).taskId;
-  await loop.projectAction(coordId, { action: 'open_group', requestId: 'open-agy-worker', taskId: agyWorkerId });
 
   await loop.projectCall(coordId, {
     tool: 'send_agent_message',
@@ -1421,7 +1493,6 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
     prompt: 'Start on codex then migrate to agy.',
     execution: codexWorkerProfile,
   })).taskId;
-  await loop.projectAction(coordId, { action: 'open_group', requestId: 'open-mig', taskId: workerId });
   await loop.tick();
 
   const runningWorker = loop.store.actors.task(workerId);
@@ -1502,8 +1573,8 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
     turnId: 'turn-1',
     requestId: 'req-1',
     decision: 'approve' as const,
-    chatId: withReq.chatId!,
-    senderId: 'owner',
+    chatId: 'dashboard',
+    senderId: 'dashboard:operator:mig',
     epoch: codex.epoch,
   };
   loop.store.outbox.queueApproval(fakeAction);
@@ -1520,7 +1591,7 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
 
   loop.store.mailbox.receive(workerId, {
     id: 'unknown-inflight-block',
-    chatId: withReq.chatId!,
+    chatId: '',
     senderId: 'owner',
     chatType: 'group',
     text: 'Uncertain msg',

@@ -47,9 +47,14 @@ export function defaultExecutionCapabilities(backend: ExecutionBackend): Executi
 }
 
 export const AGY_PROMPT_GUIDANCE = 'The orchestrator provides project_action, send_agent_message, and send_group_message directly as MCP tools; invoke them directly rather than shell fallback scripts. Do not create background daemon schedules that outlive the current turn.';
+export const AGY_WORKER_PROMPT_GUIDANCE = 'The orchestrator provides project_action and send_agent_message directly as MCP tools; invoke them directly rather than shell fallback scripts. Do not create background daemon schedules that outlive the current turn.';
 
-export function executionBackendPromptGuidance(backend: ExecutionBackend): string | undefined {
-  return backend === 'agy' ? AGY_PROMPT_GUIDANCE : undefined;
+export function executionBackendPromptGuidance(
+  backend: ExecutionBackend,
+  role: ExecutionRole = 'coordinator',
+): string | undefined {
+  if (backend !== 'agy') return undefined;
+  return role === 'worker' ? AGY_WORKER_PROMPT_GUIDANCE : AGY_PROMPT_GUIDANCE;
 }
 
 export const daemonSettingsSchema = z.object({

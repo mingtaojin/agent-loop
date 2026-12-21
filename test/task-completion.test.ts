@@ -58,7 +58,8 @@ test('complete_task is idempotent, rejects conflicting retries, and records hist
 
 test('completed Worker reopens automatically on continuation input and supports predecessor dispatch', async t => {
   const f = await fixture(t);
-  const worker = await dispatchWorker(f.loop, 'Finish phase one.', { openGroup: true });
+  const worker = await dispatchWorker(f.loop, 'Finish phase one.');
+  assert.equal(worker.chatId, null);
   const threadId = f.loop.store.actors.task(worker.id).threadId!;
   f.codex.complete(threadId, 'Done phase one.');
   await f.loop.tick();
@@ -162,7 +163,8 @@ test('idle completed Workers (delivered and terminated) release their session im
   assert.ok(coordinatorThreadId);
 
   for (const outcome of ['delivered', 'terminated'] as const) {
-    const worker = await dispatchWorker(f.loop, `Deliver ${outcome} work.`, { openGroup: true });
+    const worker = await dispatchWorker(f.loop, `Deliver ${outcome} work.`);
+    assert.equal(worker.chatId, null);
     const threadId = f.loop.store.actors.task(worker.id).threadId!;
     f.codex.complete(threadId, `Finished ${outcome}.`);
     await f.loop.tick();
@@ -229,7 +231,8 @@ test('running Worker marked complete_task is not released mid-turn and releases 
 
 test('transient releaseThread error records diagnostic without faulting completed Worker, retries on tick, and tolerates idempotent complete_task retry', async t => {
   const f = await fixture(t);
-  const worker = await dispatchWorker(f.loop, 'Finish cleanly.', { openGroup: true });
+  const worker = await dispatchWorker(f.loop, 'Finish cleanly.');
+  assert.equal(worker.chatId, null);
   const threadId = f.loop.store.actors.task(worker.id).threadId!;
   f.codex.complete(threadId, 'Done.');
   await f.loop.tick();
@@ -271,7 +274,8 @@ test('transient releaseThread error records diagnostic without faulting complete
 
 test('paused Worker with held continuation input releases session on complete_task and resumes on same threadId', async t => {
   const f = await fixture(t);
-  const worker = await dispatchWorker(f.loop, 'Initial work.', { openGroup: true });
+  const worker = await dispatchWorker(f.loop, 'Initial work.');
+  assert.equal(worker.chatId, null);
   const threadId = f.loop.store.actors.task(worker.id).threadId!;
   f.codex.complete(threadId, 'Initial done.');
   await f.loop.tick();
@@ -280,7 +284,7 @@ test('paused Worker with held continuation input releases session on complete_ta
   await f.loop.control(worker.id, 'pause');
   f.loop.store.mailbox.receive(worker.id, {
     id: 'held-after-pause',
-    chatId: f.loop.store.actors.task(worker.id).chatId!,
+    chatId: '',
     senderId: 'owner',
     chatType: 'group',
     text: 'Wait until resumed.',

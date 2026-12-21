@@ -110,6 +110,7 @@ export interface ExecutionPort extends ExecutionHistoryPort {
   readonly backend?: ExecutionBackend;
   readonly capabilities?: ExecutionCapabilities;
   readonly promptGuidance?: string;
+  promptGuidanceForRole?(role: ProjectRole): string;
   readonly titleTimeoutMs?: number;
   summarizeTitle?(input: { taskId: string; cwd: string; text: string; signal?: AbortSignal }): Promise<string>;
   setObservationResetHandler?(handler: () => void): void;

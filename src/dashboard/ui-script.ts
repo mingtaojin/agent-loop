@@ -2186,6 +2186,10 @@ function buildDecisionGate(decision, projectId) {
   return sec;
 }
 
+function hasFeishuApprovalCard(actor) {
+  return Boolean(actor && (actor.role === 'coordinator' || isCoordinatorActorId(actor.id)) && actor.chatId);
+}
+
 function buildApprovalGate(actor, req) {
   const gateKey = 'approval:' + actor.id + ':' + req.id;
   const resolved = localResolvedGates.get(gateKey);
@@ -2228,7 +2232,11 @@ function buildApprovalGate(actor, req) {
   actions.append(approveBtn, rejectBtn);
   const hint = node('span', 'gate-hint');
   if (interactive) {
-    hint.textContent = busy ? '正在提交审批…' : '幂等提交 · 同步关闭飞书侧卡片';
+    hint.textContent = busy
+      ? '正在提交审批…'
+      : hasFeishuApprovalCard(actor)
+        ? '幂等提交 · 同步关闭飞书侧卡片'
+        : '幂等提交 · 直接驱动底层执行器';
   } else {
     hint.append(node('span', '', '只读模式 · 写操作已禁用'));
     appendReadonlyLinks(hint, actor);
@@ -2421,23 +2429,27 @@ async function submitApproval(actor, req, decision, gateKey, titleLabel) {
       decision,
     }, 'approval');
 
+    const feishuSynced = hasFeishuApprovalCard(actor);
     if (res.ok) {
       localResolvedGates.set(gateKey, {
         label: titleLabel,
-        text: decision === 'approve' ? '已批准执行，飞书侧卡片已同步收敛' : '已拒绝执行，飞书侧卡片已同步关闭',
+        text: feishuSynced
+          ? (decision === 'approve' ? '已批准执行，飞书侧卡片已同步收敛' : '已拒绝执行，飞书侧卡片已同步关闭')
+          : (decision === 'approve' ? '已批准执行，控制平面已提交至底层执行器' : '已拒绝执行，已通知底层执行器'),
         meta: (decision === 'approve' ? '已批准' : '已拒绝') + ' · ' + formatClock(Date.now()),
       });
       ++resolvedGatesRevision;
       showToast(decision === 'approve' ? '已批准执行' : '已拒绝执行');
       await refreshActiveAfterWrite();
     } else if (res.status === 409) {
+      const conflictMsg = feishuSynced ? '该审批已由飞书或其他端处理，已同步最新状态' : '该审批已被处理，已同步最新状态';
       localResolvedGates.set(gateKey, {
         label: titleLabel,
-        text: '该审批已由飞书或其他端处理，已同步最新状态',
+        text: conflictMsg,
         meta: '409 已收敛 · ' + formatClock(Date.now()),
       });
       ++resolvedGatesRevision;
-      showToast('该审批已由飞书或其他端处理，已同步最新状态');
+      showToast(conflictMsg);
       await refreshActiveAfterWrite();
     } else {
       showToast((res.data && res.data.error) || ('审批提交失败 · HTTP ' + res.status));
@@ -3285,7 +3297,7 @@ function buildWorkerComposerTarget(opts) {
   const workerId = opts.workerId;
   const workerCard = opts.workerCard || null;
   const workerDisplayName = actorDisplayName(workerId, workerCard?.title, opts.contextWorkers);
-  const canMirrorFeishu = Boolean(workerCard && workerCard.chatId);
+  const canMirrorFeishu = false;
   const status = workerCard?.status || '';
   let statusNote = '';
   let statusWarn = false;
@@ -3298,9 +3310,7 @@ function buildWorkerComposerTarget(opts) {
   }
   const label = opts.hasOpenDecisions
     ? '直连追问细节 · 不影响待拍板卡片（正式拍板请点上方卡片）'
-    : canMirrorFeishu
-      ? '直连追问细节 · 已绑独立任务群'
-      : '直连追问细节 · 仅工作台直连（不建飞书群）';
+    : '直连追问细节 · 仅工作台通道';
   return {
     mode: 'worker',
     draftKey: 'actor:' + workerId,
@@ -3569,32 +3579,42 @@ function renderComposer() {
     feedback.textContent = errorText || '';
     setClass(feedback, 'is-error', Boolean(errorText));
   }
-  if (mirrorChk) {
-    if (!target.canMirrorFeishu) {
+  if (target.mode === 'worker') {
+    if (mirrorWrap) {
+      mirrorWrap.hidden = true;
+      mirrorWrap.title = '';
+    }
+    if (mirrorChk) {
       mirrorChk.disabled = true;
       mirrorChk.checked = false;
-      setClass(mirrorWrap, 'is-disabled', true);
-      if (mirrorLabel) {
-        mirrorLabel.textContent = target.mode === 'worker'
-          ? '该 Worker 未建飞书群 · 仅工作台直连'
-          : '未绑定飞书群 · 仅工作台直连';
-      }
-      if (mirrorWrap) {
-        mirrorWrap.title = target.mode === 'worker'
-          ? '该 Worker 未绑定独立飞书任务群，直连追问不会误发到协调者项目群'
-          : '当前目标未绑定飞书群，仅通过工作台直连';
-      }
-    } else {
-      mirrorChk.disabled = !canEdit;
-      mirrorChk.checked = mirrorChecked;
-      setClass(mirrorWrap, 'is-disabled', !canEdit);
-      if (mirrorLabel) {
-        mirrorLabel.textContent = target.mode === 'worker' ? '同步到该 Worker 任务群' : '同步飞书群';
-      }
-      if (mirrorWrap) {
-        mirrorWrap.title = target.mode === 'worker'
-          ? '勾选后将追问同步到该 Worker 自己的飞书任务群（不发往协调者项目群）'
-          : '勾选后将消息同步到项目协调群';
+    }
+    setClass(mirrorWrap, 'is-disabled', true);
+    if (mirrorLabel) {
+      mirrorLabel.textContent = '';
+    }
+  } else {
+    if (mirrorWrap) mirrorWrap.hidden = false;
+    if (mirrorChk) {
+      if (!target.canMirrorFeishu) {
+        mirrorChk.disabled = true;
+        mirrorChk.checked = false;
+        setClass(mirrorWrap, 'is-disabled', true);
+        if (mirrorLabel) {
+          mirrorLabel.textContent = '未绑定飞书群 · 仅工作台直连';
+        }
+        if (mirrorWrap) {
+          mirrorWrap.title = '当前目标未绑定飞书群，仅通过工作台直连';
+        }
+      } else {
+        mirrorChk.disabled = !canEdit;
+        mirrorChk.checked = mirrorChecked;
+        setClass(mirrorWrap, 'is-disabled', !canEdit);
+        if (mirrorLabel) {
+          mirrorLabel.textContent = '同步飞书群';
+        }
+        if (mirrorWrap) {
+          mirrorWrap.title = '勾选后将消息同步到项目协调群';
+        }
       }
     }
   }
@@ -3625,9 +3645,10 @@ async function submitComposer() {
   const text = (state.text || '').trim();
   if (!text) return;
 
+  const isWorkerTarget = target.mode === 'worker';
   const mirrorChk = $('mirror-chk');
   let mirrorToFeishu = false;
-  if (target.canMirrorFeishu) {
+  if (!isWorkerTarget && target.canMirrorFeishu) {
     mirrorToFeishu = (renderedComposerKey === draftKey && mirrorChk)
       ? Boolean(mirrorChk.checked)
       : state.mirrorToFeishu;
@@ -3636,7 +3657,6 @@ async function submitComposer() {
   const interruptOn = Boolean(state.interruptCurrentTurn);
   const submittedViewCacheKey = currentViewCacheKey();
   const submittedScope = activeView?.kind === 'business' ? selectedScope : null;
-  const isWorkerTarget = target.mode === 'worker';
   const affectedKeys = new Set();
   if (submittedViewCacheKey) affectedKeys.add(submittedViewCacheKey);
   if (isWorkerTarget && target.taskId) {
@@ -3683,12 +3703,8 @@ async function submitComposer() {
       let toastMsg;
       if (isWorkerTarget) {
         toastMsg = interrupted
-          ? (mirrored
-              ? ('已打断当前回合并直发给 ' + target.workerDisplayName + '（已同步任务群）')
-              : ('已打断当前回合并直发给 ' + target.workerDisplayName))
-          : (mirrored
-              ? ('已直发给 ' + target.workerDisplayName + ' 并同步至任务群')
-              : ('已直发给 ' + target.workerDisplayName));
+          ? ('已打断当前回合并直发给 ' + target.workerDisplayName)
+          : ('已直发给 ' + target.workerDisplayName);
       } else {
         toastMsg = interrupted
           ? (mirrored ? '已打断当前回合并同步至飞书群' : '已打断当前回合并发送')
@@ -3835,7 +3851,9 @@ function renderInspector() {
       ['执行身份', actorExecutionIdentityText(fullFocus) || '—'],
       ['Thread ID', fullFocus.threadId || '—'],
       ['Turn ID', fullFocus.turnId || '—'],
-      ['飞书群 ID', fullFocus.chatId || '无专属群'],
+      ...(fullFocus.role === 'coordinator'
+        ? [['项目飞书群', fullFocus.chatId || '未绑定']]
+        : (fullFocus.chatId ? [['历史飞书群 ID', fullFocus.chatId]] : [])),
       ...(srcUrl ? [['外部来源', srcUrl, srcUrl]] : []),
     ]));
   } else {

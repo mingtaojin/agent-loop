@@ -19,8 +19,12 @@ import {
 } from '../src/domain.js';
 import {
   coordinatorActionSchema,
+  coordinatorHostToolNames,
+  coordinatorToolCallSchema,
   projectActionSchema,
   workerActionSchema,
+  workerHostToolNames,
+  workerToolCallSchema,
   type ProjectAction,
 } from '../src/tools.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
@@ -186,7 +190,6 @@ test('project actions are discriminated strict shapes with role-scoped coordinat
       action: 'resolve_decision', requestId: 'dec-res', decisionId: decisionIdSchema.parse('decision:0123456789abcdef01234567'),
       outcome: 'resolved', selectedOptionId: 'a', note: 'Owner picked canary.',
     },
-    { action: 'open_group', requestId: 'grp', taskId: 'worker-1' },
     { action: 'record', requestId: 'n', key: 'decision', text: 'CSV.', expectedVersion: 0 },
   ];
   for (const action of actions) {
@@ -194,8 +197,19 @@ test('project actions are discriminated strict shapes with role-scoped coordinat
     assert.deepEqual(coordinatorActionSchema.parse(action), action);
   }
   assert.deepEqual(projectActionSchema.parse({ action: 'dispatch', execution: testExecution.worker, requestId: 'd', prompt: 'Investigate.' }), actions[3]);
-  assert.deepEqual(workerActionSchema.parse({ action: 'open_group', requestId: 'self-grp' }), { action: 'open_group', requestId: 'self-grp' });
-  assert.equal(coordinatorActionSchema.safeParse({ action: 'open_group', requestId: 'self-grp' }).success, false);
+  for (const retiredOpenGroup of [
+    { action: 'open_group', requestId: 'grp', taskId: 'worker-1' },
+    { action: 'open_group', requestId: 'self-grp' },
+  ]) {
+    assert.equal(projectActionSchema.safeParse(retiredOpenGroup).success, false);
+    assert.equal(coordinatorActionSchema.safeParse(retiredOpenGroup).success, false);
+    assert.equal(workerActionSchema.safeParse(retiredOpenGroup).success, false);
+  }
+  const groupCall = { tool: 'send_group_message', arguments: { requestId: 'grp-msg', text: 'Update owner.' } };
+  assert.equal(coordinatorToolCallSchema.safeParse(groupCall).success, true);
+  assert.equal(workerToolCallSchema.safeParse(groupCall).success, false);
+  assert.deepEqual(coordinatorHostToolNames, ['project_action', 'send_agent_message', 'send_group_message']);
+  assert.deepEqual(workerHostToolNames, ['project_action', 'send_agent_message']);
   assert.deepEqual(workerActionSchema.parse({ action: 'record', requestId: 'n', key: 'note', text: 'Local.', expectedVersion: 0, scope: { kind: 'task', taskId: 'worker-1' } }),
     { action: 'record', requestId: 'n', key: 'note', text: 'Local.', expectedVersion: 0, scope: { kind: 'task', taskId: 'worker-1' } });
   for (const scope of [{ kind: 'project' }, { kind: 'coordinator' }]) {
@@ -234,6 +248,8 @@ test('project actions reject blank or oversized payloads, retired actions and in
     { action: 'record', requestId: 'n', key: 'decision', text: 'CSV.', expectedVersion: 0.5 },
     { action: 'record', requestId: 'n', key: 'decision', text: 'CSV.', expectedVersion: Number.MAX_SAFE_INTEGER + 1 },
     { action: 'open_group', requestId: ' ' },
+    { action: 'open_group', requestId: 'grp', taskId: 'worker-1' },
+    { action: 'open_group', requestId: 'self-grp' },
     { action: 'cleanup_artifacts', requestId: 'r', taskId: 'w', scopeIds: [] },
     { action: 'list_reminders' },
     { action: 'control', requestId: 'r', taskId: 'w', operation: 'pause' },

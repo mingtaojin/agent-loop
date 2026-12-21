@@ -1,5 +1,5 @@
 import type { BusinessTask, Task } from '../domain.js';
-import { NO_GROUP_SUPPRESSION_ERROR, type Inbox, type MailboxAuditData, type MailboxStatus, type Outbox, type OutboxAuditData, type OutboxStatus } from '../storage/index.js';
+import { NO_GROUP_SUPPRESSION_ERROR, WORKBENCH_APPROVAL_CHAT_ID, type Inbox, type MailboxAuditData, type MailboxStatus, type Outbox, type OutboxAuditData, type OutboxStatus } from '../storage/index.js';
 
 export type OperationalStatus = 'attention' | 'failed' | 'running' | 'idle' | 'completed';
 export type OperationalLane = 'urgent' | 'active' | 'idle' | 'archived';
@@ -330,16 +330,31 @@ function buildDestinations(input: ActorOperationalInput, preferInterruptCard: bo
   const openCard = preferInterruptCard ? input.interruptCards?.[0] ?? null : null;
 
   if (openCard) {
-    const cardRef = openCard.cardId ?? openCard.id;
-    destinations.push({
-      kind: 'task-group',
-      label: '任务群 · 人工中断卡片',
-      target: `${openCard.chatId} · 卡片 ${cardRef}`,
-      chatId: openCard.chatId,
-      url: feishuAppLink(openCard.chatId),
-      cardId: cardRef,
-      expiresAt: openCard.expiresAt,
-    });
+    if (openCard.chatId === WORKBENCH_APPROVAL_CHAT_ID) {
+      if (input.role !== 'coordinator' && input.coordinatorChatId) {
+        destinations.push({
+          kind: 'project-group',
+          label: '项目协调群',
+          target: input.coordinatorChatId,
+          chatId: input.coordinatorChatId,
+          url: feishuAppLink(input.coordinatorChatId),
+          cardId: null,
+          expiresAt: null,
+        });
+      }
+    } else {
+      const cardRef = openCard.cardId ?? openCard.id;
+      const isCoordinator = input.role === 'coordinator';
+      destinations.push({
+        kind: isCoordinator ? 'project-group' : 'task-group',
+        label: isCoordinator ? '项目协调群 · 人工中断卡片' : '任务群 · 人工中断卡片',
+        target: `${openCard.chatId} · 卡片 ${cardRef}`,
+        chatId: openCard.chatId,
+        url: feishuAppLink(openCard.chatId),
+        cardId: cardRef,
+        expiresAt: openCard.expiresAt,
+      });
+    }
   } else if (input.chatId) {
     const isCoordinator = input.role === 'coordinator';
     destinations.push({

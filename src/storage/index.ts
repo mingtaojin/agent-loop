@@ -1,7 +1,7 @@
 import { ControlPlaneDatabase, diagnosticRetentionLimit, REQUIRED_TABLES, SCHEMA_VERSION, type DiagnosticEntry, type RuntimeHeartbeat } from './database.js';
 import { ActorRepository, executionEventRetentionLimit, type ArchivedThreadRecord, type BackfillFailureState, type BackfillState, type CreateCoordinatorInput, type CreateWorkerInput, type DurableOperation, type SavedMigrationRecord } from './actor-repo.js';
 import { MailboxRepository, type ActorDeliveryAlertCounts, type DownloadedAttachmentRecord, type Inbox, type InboxFilter, type MailboxAuditData, type MailboxOrigin, type MailboxStatus, type NextActorReminder, type UncertainBarrierReleaseResult } from './mailbox-repo.js';
-import { NO_GROUP_SUPPRESSION_ERROR, OutboxRepository, type ApprovalActionRow, type GroupDelivery, type Outbox, type OutboxAuditData, type OutboxKind, type OutboxStatus, type WorkerDelivery } from './outbox-repo.js';
+import { NO_GROUP_SUPPRESSION_ERROR, OutboxRepository, WORKBENCH_APPROVAL_CHAT_ID, type ApprovalActionRow, type GroupDelivery, type Outbox, type OutboxAuditData, type OutboxKind, type OutboxStatus, type WorkerDelivery } from './outbox-repo.js';
 import { ProjectRepository, type ActionReceipt, type ActiveTrackedIssue, type CreateDecisionInput, type DashboardProjectMeta, type ProjectIssueRef, type ResolveDecisionInput } from './project-repo.js';
 
 export {
@@ -15,6 +15,7 @@ export {
   ProjectRepository,
   REQUIRED_TABLES,
   SCHEMA_VERSION,
+  WORKBENCH_APPROVAL_CHAT_ID,
   type ActionReceipt,
   type ActiveTrackedIssue,
   type ActorDeliveryAlertCounts,

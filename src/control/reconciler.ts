@@ -5,7 +5,7 @@ import { errorMessage, isContinuationProvenance, type ExecutionSnapshot, type Ta
 import { TaskGroupUnavailable, type FeishuPort, type RunningActivity, type TurnIdentity } from '../ports.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
 import type { ControlPlaneStore, UncertainBarrierReleaseResult } from '../storage/index.js';
-import { assertGroupBinding, type GroupManager } from './group-manager.js';
+import type { GroupManager } from './group-manager.js';
 import type { InterruptManager } from './interrupt-manager.js';
 import type { KeyedLaneQueue, RuntimeLifecycle } from './lanes.js';
 import type { MailboxDriver } from './mailbox-driver.js';
@@ -116,28 +116,6 @@ export class ActorReconciler {
     }
     this.persist(task);
     this.reportProblem(task.id, error);
-  }
-
-  async openGroup(taskId: string): Promise<string> {
-    let chatId = '';
-    await this.lanes.run(taskId, async () => {
-      const previous = this.store.actors.task(taskId);
-      let activeTurnId = previous.executionStatus === 'running' ? previous.turnId : null;
-      if (!previous.chatId && previous.threadId && activeTurnId) {
-        const snapshot = await this.observation(previous);
-        this.outbox.publishWorkerSnapshot(previous, snapshot);
-        activeTurnId = ('kind' in snapshot ? snapshot.kind : snapshot.status) === 'running' ? snapshot.turnId : null;
-      }
-      chatId = await this.groups.open(taskId);
-      const task = this.store.actors.task(taskId);
-      if (task.threadId && activeTurnId && activeTurnId !== task.lastHandledTurnId) {
-        const turn = this.outbox.workerChatTurn(task, task.threadId, activeTurnId);
-        if (turn) this.store.transaction(() => turn.start());
-      }
-      await this.outbox.flush(task);
-      assertGroupBinding(this.store, taskId, chatId);
-    });
-    return chatId;
   }
 
   private reopenOnInput(taskId: string): boolean {
@@ -320,7 +298,6 @@ export class ActorReconciler {
     const waitingForRequest = task.requests.length > 0;
     const oldRequests = new Set(task.requests.map(request => `${request.connectionEpoch}:${request.id}`));
     task.requests = snapshot.requests;
-    this.outbox.publishWorkerSnapshot(task, snapshot);
     const processOutputs = !('kind' in snapshot) && (snapshot.turnId !== previousTurnId || previousStatus !== status);
     for (const output of processOutputs ? snapshot.outputs : []) {
       if (output.threadId !== task.threadId) throw new Error('Agent output thread identity changed');
@@ -452,7 +429,7 @@ export class ActorReconciler {
         }
         this.prompts.requireMember(current);
         await mkdir(current.contextDirectory, { recursive: true, mode: 0o700 });
-        if (current.chatId) {
+        if (current.chatId && this.store.actors.membership(task.id)?.role === 'coordinator') {
           try { await this.feishu.verifyGroup(current.chatId); }
           catch (error) {
             if (error instanceof TaskGroupUnavailable) this.groups.retire(current);
@@ -488,11 +465,6 @@ export class ActorReconciler {
       const snapshot = await this.inspect(task.threadId);
       if (snapshot.status === 'running' && snapshot.turnId) {
         await this.executionRouter.interrupt({ threadId: task.threadId, turnId: snapshot.turnId });
-        if (this.outbox.workerChatTurn(task, task.threadId, snapshot.turnId)) {
-          this.outbox.publishWorkerSnapshot(task, await this.inspect(task.threadId));
-        }
-      } else {
-        this.outbox.publishWorkerSnapshot(task, snapshot);
       }
     }
   }

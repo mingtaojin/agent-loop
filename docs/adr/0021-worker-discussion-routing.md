@@ -4,6 +4,8 @@ status: accepted
 
 # Worker discussion routing
 
+> **部分取代说明**：本 ADR 中关于 Worker 飞书任务群内本地讨论与路由的约定已被 [ADR 0030](0030-retire-worker-task-groups.md) 取代；Worker 现不再拥有飞书任务群，相关交互收敛至工作台与项目协调者。
+
 本 ADR 细化并取代 ADR 0017 中 Worker report 统一进入协调者 Thread 的路由约定。
 
 2026-11-14，项目所有者确认 Worker 在自己的任务群使用 grill-with-docs 与项目所有者讨论。中间问题和讨论留在 Worker 群。2026-11-20，项目所有者要求所有发给协调者的 Worker 汇报都由用户明确发起。

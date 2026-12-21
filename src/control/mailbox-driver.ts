@@ -143,13 +143,20 @@ export class MailboxDriver {
         continue;
       }
       const snapshot = await helpers.observation(task);
-      this.outbox.publishWorkerSnapshot(task, snapshot);
+      const member = this.store.actors.membership(task.id);
       const agentSender = input.provenance.kind === 'agent_message' ? input.provenance.fromTaskId : null;
       const agentQuestion = agentSender !== null && this.store.actors.membership(agentSender)?.role === 'coordinator';
+      const isDashboardUserInput = input.provenance.kind === 'user'
+        && input.id.startsWith('dashboard:')
+        && input.provenance.message.chatId === '';
       const userQuestion = input.provenance.kind === 'user'
         && (
-          (task.chatId !== null && input.provenance.message.chatId === task.chatId)
-          || (task.chatId === null && input.id.startsWith('dashboard:') && input.provenance.message.chatId === '')
+          member?.role === 'worker'
+            ? isDashboardUserInput
+            : (
+              (task.chatId !== null && input.provenance.message.chatId === task.chatId)
+              || (task.chatId === null && isDashboardUserInput)
+            )
         );
       const questions = userQuestion || agentQuestion ? snapshot.requests.filter(request => request.kind === 'question') : [];
       const isRunning = ('kind' in snapshot ? snapshot.kind : snapshot.status) === 'running' && Boolean(snapshot.turnId);
@@ -191,7 +198,6 @@ export class MailboxDriver {
             } catch (error) {
               if (!(error instanceof TurnChangedError)) throw error;
               current = await helpers.inspect(threadId);
-              this.outbox.publishWorkerSnapshot(task, current);
               if (current.seenInputIds.includes(input.id)) {
                 this.store.transaction(() => {
                   this.store.mailbox.markInput(input.id, 'delivered');
@@ -216,7 +222,6 @@ export class MailboxDriver {
           }
         }
         this.store.transaction(() => {
-          this.outbox.workerChatTurn(task, threadId, task.turnId)?.start();
           this.store.mailbox.markInput(input.id, 'delivered');
           if (instructionsUpdate) this.prompts.markInstructionsDelivered(task.id, instructionsUpdate.hash);
           task.status = 'running';

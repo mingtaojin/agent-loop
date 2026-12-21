@@ -26,10 +26,11 @@ export class GroupManager {
   constructor(
     private readonly store: ControlPlaneStore,
     private readonly transport: FeishuPort,
-    private readonly titleForTask?: (task: Task) => Promise<string>,
   ) {}
 
   async open(taskId: string): Promise<string> {
+    const member = this.store.actors.membership(taskId);
+    if (member?.role !== 'coordinator') throw new Error('Feishu groups are only supported for project coordinators');
     const running = this.lanes.get(taskId);
     if (running) return running;
     const operation = this.ensure(taskId);
@@ -39,7 +40,7 @@ export class GroupManager {
 
   async verify(taskId: string): Promise<void> {
     const task = this.store.actors.task(taskId);
-    if (!task.chatId) throw new Error('Task group is unavailable; use open_group first');
+    if (!task.chatId) throw new Error('Project group is unavailable');
     const generation = groupGeneration(this.store, taskId);
     await this.transport.verifyGroup(task.chatId);
     assertGroupBinding(this.store, taskId, task.chatId);
@@ -61,6 +62,8 @@ export class GroupManager {
   }
 
   private async ensure(taskId: string): Promise<string> {
+    const member = this.store.actors.membership(taskId);
+    if (member?.role !== 'coordinator') throw new Error('Feishu groups are only supported for project coordinators');
     let task = this.store.actors.task(taskId);
     if (task.chatId) {
       const chatId = task.chatId, generation = groupGeneration(this.store, taskId);
@@ -82,11 +85,8 @@ export class GroupManager {
     if (!previous) this.store.actors.beginOperation(operationId, taskId, kind, startedAt);
     else if (previous.error === 'rejected') this.store.actors.retryRejectedOperation(operationId);
     const { title: sourceTitle, url } = presentTaskSource(task.source, 100);
-    const member = this.store.actors.membership(taskId);
-    const name = member ? this.store.projects.project(member.projectId)?.name ?? member.projectId : sourceTitle;
-    const title = member?.role === 'coordinator'
-      ? (/协调者$/.test(name) ? name : `${name} 项目协调者`)
-      : this.titleForTask ? await this.titleForTask(task) : sourceTitle;
+    const name = this.store.projects.project(member.projectId)?.name ?? member.projectId ?? sourceTitle;
+    const title = /协调者$/.test(name) ? name : `${name} 项目协调者`;
     let chatId: string;
     try {
       chatId = previous?.status === 'confirmed' && previous.result !== null
@@ -113,16 +113,12 @@ export class GroupManager {
       throw error;
     }
     assertGroupBinding(this.store, taskId, null, generation);
-    task = this.store.actors.task(taskId);
     this.store.transaction(() => {
       this.store.outbox.dropPendingNonApprovalOutputs(taskId, '新任务群不补发历史');
       this.store.actors.bindGroup(taskId, chatId, startedAt);
-      const summary = this.store.actors.lastFinalSummary(taskId);
       this.store.outbox.enqueue(
         taskId,
-        member?.role === 'coordinator'
-          ? `项目协调入口已建立。\n${title}\n你可以在本群直接交办 Bug、新需求，补充文字、截图和日志。协调者负责派发和监督 Worker。`
-          : `任务对话已建立。\n${title}\n当前状态：${task.status}${task.reason ? `，${task.reason}` : ''}。\n${summary ? `当前摘要：${summary.slice(0, 1500)}\n` : ''}请在本群继续交流。`,
+        `项目协调入口已建立。\n${title}\n你可以在本群直接交办 Bug、新需求，补充文字、截图和日志。协调者负责派发和监督 Worker。`,
         `welcome:group:${generation}`,
       );
     });

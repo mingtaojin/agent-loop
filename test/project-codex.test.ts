@@ -143,6 +143,7 @@ test('project tools register only on new formal threads after a handler is insta
   await f.create('worker');
   f.server.setProjectHandler(async () => ({ ok: true }));
   await f.server.inspect(original, 'Updated coordinator instructions');
+  await f.create('coordinator');
   await f.create();
   await f.create('worker');
   const rows = await f.records();
@@ -151,7 +152,8 @@ test('project tools register only on new formal threads after a handler is insta
     [],
     [],
     ['project_action', 'send_agent_message', 'send_group_message'],
-    ['project_action', 'send_agent_message', 'send_group_message'],
+    ['project_action', 'send_agent_message'],
+    ['project_action', 'send_agent_message'],
   ]);
   const resumed = rows.find(row => row.method === 'thread/resume');
   assert.ok(resumed);
@@ -195,21 +197,19 @@ test('coordinator and worker threads receive distinct role-scoped dynamic tool s
   assert.deepEqual(workerProjectTool.inputSchema, expectedWorker);
   assert.notDeepEqual(workerProjectTool.inputSchema, coordinatorProjectTool.inputSchema);
 
+  assert.deepEqual(coordinatorTools.map(tool => tool.name), ['project_action', 'send_agent_message', 'send_group_message']);
+  assert.deepEqual(workerTools.map(tool => tool.name), ['project_action', 'send_agent_message']);
+
   const coordinatorActions = actionBranches(coordinatorProjectTool.inputSchema);
   const workerActions = actionBranches(workerProjectTool.inputSchema);
   assert.deepEqual(coordinatorActions.map(item => item.name).sort(), [
     'cancel_reminder', 'complete_task', 'dispatch',
-    'open_group', 'record', 'request_decision', 'resolve_decision',
+    'record', 'request_decision', 'resolve_decision',
     'schedule_reminder', 'set_business_task_lifecycle', 'status',
   ]);
   assert.deepEqual(workerActions.map(item => item.name).sort(), [
-    'cancel_reminder', 'open_group', 'record', 'schedule_reminder', 'status',
+    'cancel_reminder', 'record', 'schedule_reminder', 'status',
   ]);
-
-  const coordinatorOpenGroup = coordinatorActions.find(item => item.name === 'open_group')?.branch;
-  const workerOpenGroup = workerActions.find(item => item.name === 'open_group')?.branch;
-  assert.equal(coordinatorOpenGroup?.required?.includes('taskId'), true);
-  assert.equal(Boolean(workerOpenGroup?.required?.includes('taskId')), false);
 
   const dispatchBranch = coordinatorActions.find(item => item.name === 'dispatch')?.branch;
   const dispatchProps = dispatchBranch?.properties as Record<string, { description?: string }> | undefined;
@@ -220,11 +220,12 @@ test('coordinator and worker threads receive distinct role-scoped dynamic tool s
 
   const workerSerialized = JSON.stringify(workerTools);
   const coordinatorSerialized = JSON.stringify(coordinatorTools);
+  assert.equal(workerSerialized.includes('"send_group_message"'), false, 'Worker tools must not expose send_group_message');
   for (const coordinatorOnly of ['dispatch', 'set_business_task_lifecycle', 'complete_task', 'request_decision', 'resolve_decision']) {
     assert.equal(workerSerialized.includes(`"${coordinatorOnly}"`), false, `Worker schema leaked coordinator action ${coordinatorOnly}`);
   }
   for (const retired of [
-    'ensure_workspace', 'release_workspace', 'rotate', 'control', 'list_reminders',
+    'open_group', 'ensure_workspace', 'release_workspace', 'rotate', 'control', 'list_reminders',
     'claim_intake', 'unassigned_intakes', 'allocate_artifacts', 'register_artifact', 'cleanup_artifacts',
     'create_business_task', 'assign_business_task', 'plan_group_cleanup', 'confirm_group_cleanup', 'apply_group_cleanup',
   ]) {
@@ -237,14 +238,16 @@ test('coordinator and worker threads receive distinct role-scoped dynamic tool s
     `Expected worker dynamicTools payload (${workerSerialized.length}B) to be much smaller than coordinator (${coordinatorSerialized.length}B)`);
 });
 
-test('worker thread opens its own group without taskId and rejects every coordinator-only action', async t => {
+test('worker thread records task facts without a Feishu group and rejects open_group, send_group_message, and coordinator-only actions', async t => {
   const f = await adapter(t, {
     callsByThread: {
       'thread-1': [
         { rpcId: 'coord-dispatch', arguments: { action: 'dispatch', requestId: 'spawn-worker', prompt: 'Handle worker task.', execution: testExecution.worker } },
       ],
       'thread-2': [
+        { rpcId: 'worker-status', arguments: { action: 'status' } },
         { rpcId: 'worker-open-group', arguments: { action: 'open_group', requestId: 'open-own-group' } },
+        { rpcId: 'worker-group-msg', tool: 'send_group_message', arguments: { requestId: 'forbid-group-msg', text: 'Should not post' } },
         { rpcId: 'worker-dispatch', arguments: { action: 'dispatch', requestId: 'forbid-dispatch', prompt: 'Nested worker', execution: testExecution.worker } },
         { rpcId: 'worker-complete', arguments: { action: 'complete_task', requestId: 'forbid-complete', taskId: 'target-task', outcome: 'delivered', summary: 'Done', deliveryReferences: [] } },
         { rpcId: 'worker-lifecycle', arguments: { action: 'set_business_task_lifecycle', requestId: 'forbid-lifecycle', businessTaskId: 'bt-1', expectedVersion: 1, lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Done' } } },
@@ -252,7 +255,7 @@ test('worker thread opens its own group without taskId and rejects every coordin
         { rpcId: 'worker-resolve-decision', arguments: { action: 'resolve_decision', requestId: 'forbid-res-dec', decisionId: 'decision:0123456789abcdef01234567', outcome: 'dismissed', note: 'No' } },
       ],
     },
-    expectedRepliesByThread: { 'thread-1': 1, 'thread-2': 6 },
+    expectedRepliesByThread: { 'thread-1': 1, 'thread-2': 8 },
   });
   const directory = await realpath(f.root);
   const dataDir = join(directory, 'runtime-data');
@@ -274,16 +277,18 @@ test('worker thread opens its own group without taskId and rejects every coordin
   await loop.tick();
   await f.results(1);
   await loop.tick();
-  await f.results(7);
+  await f.results(9);
 
   const wire = await f.records();
   const starts = wire.filter(row => row.method === 'thread/start').map(row => toolsSchema.parse(row.params).dynamicTools);
   assert.equal(starts.length, 2);
+  assert.deepEqual(starts[0]?.map(tool => tool.name), ['project_action', 'send_agent_message', 'send_group_message']);
+  assert.deepEqual(starts[1]?.map(tool => tool.name), ['project_action', 'send_agent_message']);
   const coordTool = starts[0]?.find(tool => tool.name === 'project_action');
   const workerTool = starts[1]?.find(tool => tool.name === 'project_action');
   assert.ok(coordTool && workerTool);
-  assert.equal(actionBranches(coordTool.inputSchema).length, 10);
-  assert.equal(actionBranches(workerTool.inputSchema).length, 5);
+  assert.equal(actionBranches(coordTool.inputSchema).length, 9);
+  assert.equal(actionBranches(workerTool.inputSchema).length, 4);
 
   const project = loop.store.projects.project('app');
   assert.ok(project);
@@ -291,7 +296,8 @@ test('worker thread opens its own group without taskId and rejects every coordin
   const workerMember = project.members.find(member => member.role === 'worker');
   assert.ok(workerMember);
   const workerTask = loop.store.actors.task(workerMember.taskId);
-  assert.ok(workerTask.chatId);
+  assert.equal(workerTask.chatId, null);
+  assert.equal(feishu.groups.size, 1);
 
   const replyFor = (rpcId: string) => {
     const row = wire.find(entry => !entry.method && entry.id === rpcId);
@@ -299,14 +305,9 @@ test('worker thread opens its own group without taskId and rejects every coordin
     return toolResultSchema.parse(row.result);
   };
 
-  const openGroupReply = replyFor('worker-open-group');
-  assert.equal(openGroupReply.success, true);
-  assert.deepEqual(JSON.parse(openGroupReply.contentItems[0]?.text ?? 'null'), {
-    taskId: workerMember.taskId,
-    chatId: workerTask.chatId,
-  });
+  assert.equal(replyFor('worker-status').success, true);
 
-  for (const forbiddenId of ['worker-dispatch', 'worker-complete', 'worker-lifecycle', 'worker-request-decision', 'worker-resolve-decision']) {
+  for (const forbiddenId of ['worker-open-group', 'worker-group-msg', 'worker-dispatch', 'worker-complete', 'worker-lifecycle', 'worker-request-decision', 'worker-resolve-decision']) {
     const rejected = replyFor(forbiddenId);
     assert.equal(rejected.success, false, `Expected ${forbiddenId} to be rejected for worker`);
   }
@@ -349,7 +350,6 @@ const coordinatorValidActions = [
   { action: 'complete_task', requestId: 'complete-1', taskId: 'task-1', outcome: 'delivered', summary: 'Completed.', deliveryReferences: ['commit:abc'] },
   { action: 'request_decision', requestId: 'dec-req-1', title: 'Choose storage', summary: 'Compare SQLite vs file.', options: [{ id: 'sqlite', label: 'SQLite', recommended: true }, { id: 'file', label: 'JSON file' }] },
   { action: 'resolve_decision', requestId: 'dec-res-1', decisionId: 'decision:0123456789abcdef01234567', outcome: 'resolved', selectedOptionId: 'sqlite', note: 'User confirmed SQLite.' },
-  { action: 'open_group', requestId: 'open-worker', taskId: 'task-1' },
   { action: 'record', requestId: 'record-1', key: 'decision', text: 'Confirmed scope', expectedVersion: 0 },
 ];
 
@@ -368,21 +368,37 @@ test('every coordinator project action reaches only its handler with validated c
   assert.deepEqual(replies.map(reply => JSON.parse(reply.contentItems[0]?.text ?? 'null')), coordinatorValidActions.map((action, index) => ({ accepted: action.action, callId: 'call-' + index })));
 });
 
-test('worker thread accepts self open_group and rejects coordinator-only actions at adapter ingress before handler', async t => {
-  const calls = [
-    { rpcId: 'allow-open', arguments: { action: 'open_group', requestId: 'open-self' } },
-    { rpcId: 'forbid-dispatch', arguments: { action: 'dispatch', execution: testExecution.worker, requestId: 'forbid-d', prompt: 'Nope' } },
-  ];
-  const f = await adapter(t, { calls, expectedReplies: 2 });
+test('codex adapter ingress rejects open_group for both roles and send_group_message for worker before reaching handler', async t => {
+  const f = await adapter(t, {
+    callsByThread: {
+      'thread-1': [
+        { rpcId: 'coord-status', arguments: { action: 'status' } },
+        { rpcId: 'coord-open-group', arguments: { action: 'open_group', requestId: 'open-from-coord', taskId: 'task-1' } },
+      ],
+      'thread-2': [
+        { rpcId: 'worker-status', arguments: { action: 'status' } },
+        { rpcId: 'worker-open-group', arguments: { action: 'open_group', requestId: 'open-from-worker' } },
+        { rpcId: 'worker-group-msg', tool: 'send_group_message', arguments: { requestId: 'forbid-gm', text: 'Worker group post' } },
+        { rpcId: 'worker-dispatch', arguments: { action: 'dispatch', execution: testExecution.worker, requestId: 'forbid-d', prompt: 'Nope' } },
+      ],
+    },
+    expectedRepliesByThread: { 'thread-1': 2, 'thread-2': 4 },
+  });
   const handled: ProjectRequest[] = [];
   f.server.setProjectHandler(async request => { handled.push(request); return { accepted: true }; });
-  await f.start(undefined, 'worker');
+  await f.start(undefined, 'coordinator');
   await f.results(2);
+  await f.start(undefined, 'worker');
+  await f.results(6);
   const rows = await f.records();
   const replyFor = (id: string) => toolResultSchema.parse(rows.find(row => row.id === id && !row.method)?.result);
-  assert.equal(replyFor('allow-open').success, true);
-  assert.equal(replyFor('forbid-dispatch').success, false);
-  assert.equal(handled.length, 1, 'adapter ingress must reject coordinator-only action on worker thread before invoking handler');
+  assert.equal(replyFor('coord-status').success, true);
+  assert.equal(replyFor('coord-open-group').success, false);
+  assert.equal(replyFor('worker-status').success, true);
+  assert.equal(replyFor('worker-open-group').success, false);
+  assert.equal(replyFor('worker-group-msg').success, false);
+  assert.equal(replyFor('worker-dispatch').success, false);
+  assert.equal(handled.length, 2, 'adapter ingress must reject disallowed tools/actions before invoking projectHandler');
 });
 
 const invalidCalls = [
@@ -585,15 +601,15 @@ test('activity returns no delivery evidence and refuses terminal or unproven tur
   assert.equal((await f.server.inspect(threadId)).status, 'interrupted');
 });
 
-test('both named message tools validate independent schemas and preserve authenticated call identity', async t => {
+test('both named message tools validate independent schemas for coordinator and preserve authenticated call identity', async t => {
   const calls = [
-    { tool: 'send_agent_message', arguments: { requestId: 'proof', taskId: 'coordinator', text: 'Verified evidence.', references: ['run:71'] } },
+    { tool: 'send_agent_message', arguments: { requestId: 'proof', taskId: 'worker-1', text: 'Verified evidence.', references: ['run:71'] } },
     { tool: 'send_group_message', arguments: { requestId: 'human-update', text: 'The run passed.' } },
   ];
   const f = await adapter(t, { calls, expectedReplies: calls.length });
   const requests: ProjectRequest[] = [];
   f.server.setProjectHandler(async request => { requests.push(request); return { accepted: true, tool: request.call.tool }; });
-  const active = await f.start();
+  const active = await f.start(undefined, 'coordinator');
   assert.ok((await f.results(calls.length)).every(reply => reply.success));
   assert.deepEqual(requests.map(request => request.call), calls);
   assert.ok(requests.every(request => request.threadId === active.threadId && request.turnId === active.turnId && request.connectionEpoch));
@@ -607,11 +623,11 @@ for (const [tool, args] of [
 ] as const) test(`${tool} rejects invalid message arguments ${args.requestId} before the handler`, async t => {
   const f = await adapter(t, { calls: [{ tool, arguments: args }] });
   let called = false; f.server.setProjectHandler(async () => { called = true; });
-  await f.start(); assert.equal((await f.results())[0]?.success, false); assert.equal(called, false);
+  await f.start(undefined, 'coordinator'); assert.equal((await f.results())[0]?.success, false); assert.equal(called, false);
 });
 
 for (const action of [
-  'send', 'report', 'deliver_result', 'announce',
+  'open_group', 'send', 'report', 'deliver_result', 'announce',
   'release_workspace', 'rotate', 'control', 'list_reminders',
   'claim_intake', 'unassigned_intakes', 'allocate_artifacts', 'register_artifact', 'cleanup_artifacts',
   'create_business_task', 'assign_business_task',
@@ -619,5 +635,5 @@ for (const action of [
 ]) test(`retired action ${action} is rejected by native ingress`, async t => {
   const f = await adapter(t, { calls: [{ arguments: { action, requestId: 'old', taskId: 'worker', text: 'Old command' } }] });
   let called = false; f.server.setProjectHandler(async () => { called = true; });
-  await f.start(); assert.equal((await f.results())[0]?.success, false); assert.equal(called, false);
+  await f.start(undefined, 'coordinator'); assert.equal((await f.results())[0]?.success, false); assert.equal(called, false);
 });

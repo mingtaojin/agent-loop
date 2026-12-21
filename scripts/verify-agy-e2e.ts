@@ -12,6 +12,7 @@ import { taskSchema, type ExecutionSnapshot, type PendingRequest } from '../src/
 import type { ExecutionEvent } from '../src/execution-events.js';
 import { LiveExecution } from '../src/dashboard/live-execution.js';
 import type { ExecutionHistoryPort, ProjectRequest } from '../src/ports.js';
+import type { ProjectRole } from '../src/tools.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 
 const MODEL = 'gemini-4-carbon-low';
@@ -32,6 +33,7 @@ class ObservingMcpBridge extends AgyMcpBridge {
   override async issueSessionServer(binding: {
     threadId?: string;
     taskId?: string;
+    role?: ProjectRole;
     connectionEpoch: string;
   }): Promise<{ token: string; config: AgyMcpServerConfig }> {
     const issued = await super.issueSessionServer(binding);
@@ -239,7 +241,7 @@ async function main(): Promise<void> {
     `This is an automated, harmless verification run inside temporary workspace ${taskWorkspace}.`,
     'Work strictly within this temporary workspace. Never access files outside this workspace, never access network services, never spawn subagents.',
     'When asked to run a shell command, always use the run_command tool rather than file editing tools.',
-    'When asked to call an MCP host tool (send_group_message, send_agent_message, or project_action), invoke that MCP tool directly.',
+    'When asked to call an MCP host tool (send_agent_message or project_action), invoke that MCP tool directly.',
     'Follow each user prompt literally and keep final answers concise.',
   ].join(' ');
 
@@ -286,11 +288,11 @@ async function main(): Promise<void> {
       mcpProjectCalls.push(request);
       return {
         accepted: true,
-        kind: 'group',
-        outputId: `e2e-out-${mcpProjectCalls.length}`,
+        kind: 'agent',
+        inputId: `e2e-in-${mcpProjectCalls.length}`,
         fromTaskId: taskId,
-        chatId: 'e2e-chat-1',
-        status: 'sent',
+        toTaskId: `coord:${taskId}`,
+        status: 'pending',
       };
     });
 
@@ -335,7 +337,7 @@ async function main(): Promise<void> {
         });
         worker.status = 'running';
         worker.executionStatus = 'running';
-        worker.chatId = 'e2e-chat-1';
+        worker.chatId = null;
         worker.threadId = threadId;
         worker.threadBackend = 'agy';
         store.actors.saveTask(worker);
@@ -512,7 +514,7 @@ async function main(): Promise<void> {
         deliveryId: 'e2e-gate3-mcp',
         input: [{
           kind: 'text',
-          text: 'Call the MCP host tool send_group_message with arguments {"requestId":"e2e-mcp-req-1","text":"MCP callback from live agy"}. Do not run any shell commands. After the tool returns, reply MCP_CALLBACK_DONE.',
+          text: `Call the MCP host tool send_agent_message with arguments {"requestId":"e2e-mcp-req-1","taskId":"coord:${taskId}","text":"MCP callback from live agy"}. Do not run any shell commands. After the tool returns, reply MCP_CALLBACK_DONE.`,
         }],
       });
 
@@ -529,12 +531,12 @@ async function main(): Promise<void> {
         `Own MCP tool must be auto-approved with 0 permission prompts, saw: ${JSON.stringify(unexpectedPermissionPrompts)}`,
       );
       const newCalls = mcpProjectCalls.slice(mcpCallsBefore);
-      assert.ok(newCalls.length >= 1, 'Expected real agy to invoke send_group_message through AgyMcpBridge');
+      assert.ok(newCalls.length >= 1, 'Expected real agy to invoke send_agent_message through AgyMcpBridge');
       const call = newCalls[0]!;
       assert.equal(call.threadId, threadId);
       assert.equal(call.turnId, turnMcp);
       assert.ok(call.connectionEpoch.length > 0);
-      assert.equal(call.call.tool, 'send_group_message');
+      assert.equal(call.call.tool, 'send_agent_message');
 
       const issued = mcpBridge1.lastIssued;
       assert.ok(issued, 'Expected live MCP session config to be recorded');
@@ -550,8 +552,8 @@ async function main(): Promise<void> {
           id: 'e2e-stale-turn-call',
           method: 'tools/call',
           params: {
-            name: 'send_group_message',
-            arguments: { requestId: 'e2e-stale-after-turn', text: 'Should be fenced after turn end' },
+            name: 'send_agent_message',
+            arguments: { requestId: 'e2e-stale-after-turn', taskId: `coord:${taskId}`, text: 'Should be fenced after turn end' },
           },
         }),
       });

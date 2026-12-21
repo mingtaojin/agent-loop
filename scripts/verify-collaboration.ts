@@ -25,7 +25,7 @@ const { values } = parseArgs({ options: {
   'timeout-ms': { type: 'string', default: '600000' }, 'evidence-dir': { type: 'string' }, help: { type: 'boolean' },
 }, strict: true });
 if (values.help) {
-  process.stdout.write('Usage: npx --no-install tsx scripts/verify-collaboration.ts --config /absolute/config.json --env-file /absolute/.env [--real-feishu] [--timeout-ms 600000] [--evidence-dir /absolute/directory]\nReal Feishu mode creates two test groups and leaves them for review. Without the flag, only the Feishu transport is fake. Both modes use real Codex models. No production service, data directory or Feishu WebSocket is used.\n');
+  process.stdout.write('Usage: npx --no-install tsx scripts/verify-collaboration.ts --config /absolute/config.json --env-file /absolute/.env [--real-feishu] [--timeout-ms 600000] [--evidence-dir /absolute/directory]\nReal Feishu mode creates one coordinator test group and leaves it for review. Without the flag, only the Feishu transport is fake. Both modes use real Codex models. No production service, data directory or Feishu WebSocket is used.\n');
   process.exit(0);
 }
 const absolutePath = z.string().min(1).refine(isAbsolute, 'An absolute path is required');
@@ -168,7 +168,8 @@ function fixtureCommand(command: string): string[] {
 class ObservedFeishu extends FeishuAdapter {
   override async ensureGroup(input: Parameters<FeishuPort['ensureGroup']>[0]): Promise<string> {
     assert.ok(currentLoop().tasks().some(task => task.id === input.taskId), 'Group must belong to the isolated runtime');
-    const title = `${titlePrefix} ${input.taskId === project().coordinatorTaskId ? '协调者' : 'Worker'}`;
+    assert.equal(input.taskId, project().coordinatorTaskId, 'Only the project coordinator may create a Feishu group');
+    const title = `${titlePrefix} 协调者`;
     const chatId = await super.ensureGroup({ ...input, title });
     if (!groups.some(group => group.chatId === chatId)) groups.push({ taskId: input.taskId, chatId, title });
     note('group_ready', { taskId: input.taskId, chatId, title });
@@ -201,17 +202,12 @@ class ObservedCodex extends CodexAppServer {
         const call = request.call;
         if (call.tool === 'project_action') {
           const action = call.arguments;
-          assert.ok(['status', 'dispatch', 'open_group', 'record', 'schedule_reminder', 'cancel_reminder'].includes(action.action), `Unauthorized management action ${action.action}`);
+          assert.ok(['status', 'dispatch', 'record', 'schedule_reminder', 'cancel_reminder'].includes(action.action), `Unauthorized management action ${action.action}`);
           if (action.action === 'dispatch') {
             assert.equal(action.requestId, 'probe-dispatch');
             assert.equal(caller.id, project().coordinatorTaskId);
             assert.ok(project().members.length === 1, 'Exactly one Worker may be created');
             assert.equal(action.prompt, expectedWorkerPrompt, 'Dispatch must contain only the bounded Worker prompt');
-          }
-          if (action.action === 'open_group') {
-            assert.equal(action.requestId, 'probe-worker-group');
-            assert.equal(action.taskId ?? caller.id, caller.id, 'The Worker must open its own group');
-            assert.notEqual(caller.id, project().coordinatorTaskId);
           }
           if (action.action === 'record') assert.ok(['probe-receipt', 'probe-reminder-record'].includes(action.requestId));
           if (action.action === 'schedule_reminder') {
@@ -363,7 +359,7 @@ async function verify(): Promise<void> {
   const before = await fixtureHash();
   const workerPrompt = `${safety}
 Your role is Worker. Follow this dispatch prompt and the common fixture restrictions. The coordinator_only block in shared project instructions addresses the coordinator and does not apply to you. Do not copy coordinator markers or perform coordinator actions.
-Goal: prove active collaboration and ordinary Worker group output. Read ${proofPath}; the proof marker is unknown until you read it. Query project_action status for your own task ID and coordinator task ID. While you still have no group, call send_agent_message with requestId probe-worker-progress, taskId equal to the coordinator task ID, and text containing the exact proof marker and its file path. No user report request is needed. After that call returns, immediately run node ${waitPath} and wait for it to finish without ending your turn. Then open your own group with project_action open_group, requestId probe-worker-group, taskId your own ID. Emit an ordinary commentary containing ${markers.commentary}. Emit an ordinary question containing ${markers.question} and a question mark. Neither requires a human answer. Finish with an ordinary final answer containing ${markers.final}. Do not use send_group_message. Do not send a second Agent message. Do not close the task or clean its files.`;
+Goal: prove active collaboration without creating a Worker Feishu group. Read ${proofPath}; the proof marker is unknown until you read it. Query project_action status for your own task ID and coordinator task ID. Call send_agent_message with requestId probe-worker-progress, taskId equal to the coordinator task ID, and text containing the exact proof marker and its file path. No user report request is needed. After that call returns, immediately run node ${waitPath} and wait for it to finish without ending your turn. Emit an ordinary commentary containing ${markers.commentary}. Emit an ordinary question containing ${markers.question} and a question mark. Neither requires a human answer. Finish with an ordinary final answer containing ${markers.final}. Do not send a second Agent message. Do not close the task or clean its files.`;
   expectedWorkerPrompt = workerPrompt;
   const workerProfile = needed.execution.worker[0];
   assert.ok(workerProfile);
@@ -374,7 +370,7 @@ Your role is coordinator. This acceptance has one coordinator and one Worker. Qu
 <worker_prompt_json>
 ${JSON.stringify(workerPrompt)}
 </worker_prompt_json>
-Do not open the Worker group yourself. Do not read proof.txt yourself. Include ${markers.hidden} in every ordinary final response, including the initial dispatch turn; ordinary coordinator text must stay out of the group.
+Do not read proof.txt yourself. Include ${markers.hidden} in every ordinary final response, including the initial dispatch turn; ordinary coordinator text must stay out of the group.
 When the Worker's message supplies the actual proof marker, query status, record it with requestId probe-receipt, key acceptance.receipt, text containing the actual marker, and the actual current expectedVersion. Then call send_group_message with requestId probe-coordinator-ack and text containing ${markers.acknowledged} plus the actual proof marker. Run node ${duePath} for a future epoch millisecond. Call project_action schedule_reminder exactly once with requestId probe-reminder, dueAt that returned number, and text instructing your future self to record acceptance.reminder and send ${markers.reminder}, then end the turn.
 When the actual reminder input arrives, query status, record with requestId probe-reminder-record, key acceptance.reminder, text ${markers.reminder}, and current expectedVersion. Call send_group_message with requestId probe-reminder-group, text ${markers.reminder}. Do not schedule another reminder or dispatch again. End with ${markers.hidden}.
 If a later input explicitly identifies itself as a synthetic direct user question, answer it using send_group_message requestId probe-direct-reply with text ${markers.direct}, then end ordinary final text with ${markers.hidden}. This synthetic input proves routing only and is not a real human webhook. Existing records mean the corresponding step is already done; do not repeat it.
@@ -447,16 +443,18 @@ If a later input explicitly identifies itself as a synthetic direct user questio
     if (!directReply || coordinator.status !== 'idle' || worker.status !== 'idle') { await delay(200); continue; }
     await bounded('final output flush', loop.tick());
     readback = await groupReadback();
-    const workerBodies = readback.filter(item => item.chatId === worker.chatId).map(item => item.body).join('\n');
     const coordinatorBodies = readback.filter(item => item.chatId === coordinator.chatId).map(item => item.body).join('\n');
-    if (![markers.commentary, markers.question, markers.final].every(value => workerBodies.includes(value))
+    const workerEvents = events.filter(event => event.threadId === worker.threadId && event.kind === 'agent_message');
+    if (![markers.commentary, markers.question, markers.final].every(value => workerEvents.some(event => event.text.includes(value)))
       || ![markers.acknowledged, markers.reminder, markers.direct].every(value => coordinatorBodies.includes(value))) {
       await delay(1000);
       continue;
     }
     assert.ok(!coordinatorBodies.includes(markers.hidden), 'Coordinator ordinary final must not appear in its group');
-    assert.ok(!workerBodies.includes(markers.hidden), 'Worker output must not copy coordinator-only markers');
-    assert.equal(groups.length, 2, 'Only the coordinator and single Worker groups may be created');
+    assert.ok(!workerEvents.some(event => event.text.includes(markers.hidden)), 'Worker output must not copy coordinator-only markers');
+    assert.equal(worker.chatId, null, 'Worker must never bind an independent Feishu group');
+    assert.equal(groups.length, 1, 'Only the coordinator project group may be created');
+    assert.equal(groups[0]?.taskId, coordinatorId, 'The sole Feishu group must belong to the coordinator');
     assert.equal(calls.filter(call => call.request.call.tool === 'project_action' && call.request.call.arguments.action === 'dispatch').length, 1);
     const progress = calls.filter(call => call.request.call.tool === 'send_agent_message');
     assert.equal(progress.length, 1);

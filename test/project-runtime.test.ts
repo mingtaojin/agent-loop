@@ -59,13 +59,11 @@ function projectIssue(number: number, repository = 'example/frontend', changes: 
 }
 
 async function requestReport(f: Awaited<ReturnType<typeof fixture>>, taskId: string, messageId: string): Promise<string> {
-  const worker = await f.openGroup(taskId);
-  assert.ok(worker.chatId);
-  await f.loop.receive(f.message(messageId, '请汇报给协调者。', worker.chatId));
+  await f.sendDirectWorker(taskId, messageId, '请汇报给协调者。');
   return messageId;
 }
 
-test('delegated workers and secondWorkers stay group-less until the coordinator opens one without replaying history', async t => {
+test('delegated workers stay permanently group-less and retired group tools are rejected', async t => {
   const f = await fixture(t, { secondProject: true }); await f.initialize();
   const worker = await f.dispatch('lazy-worker', 'Investigate the requested change.');
   await f.dispatch('lazy-secondWorker', 'Verify independently.', { role: 'worker' });
@@ -73,7 +71,7 @@ test('delegated workers and secondWorkers stay group-less until the coordinator 
   assert.ok(worker.threadId);
   const snapshot = f.codex.snapshot(worker.threadId);
   assert.ok(snapshot.turnId);
-  snapshot.outputs.push({ id: 'private-progress', threadId: worker.threadId, turnId: snapshot.turnId, phase: 'progress', text: 'Draft before the group opened.' });
+  snapshot.outputs.push({ id: 'private-progress', threadId: worker.threadId, turnId: snapshot.turnId, phase: 'progress', text: 'Draft before completion.' });
   snapshot.requests = [{ id: 'clarify', threadId: worker.threadId, turnId: snapshot.turnId, kind: 'question',
     prompt: 'Which behavior is intended?', method: 'item/tool/requestUserInput', payload: {}, isBlocking: true, connectionEpoch: 'live' }];
   await f.loop.tick();
@@ -84,60 +82,70 @@ test('delegated workers and secondWorkers stay group-less until the coordinator 
   f.codex.complete(worker.threadId, null);
   snapshot.outputs.push({ id: 'worker-final', threadId: worker.threadId, turnId: snapshot.turnId, phase: 'final', text: 'Current investigation summary.' });
   await f.loop.tick();
-  assert.ok(f.loop.store.outbox.outputs(worker.id).every(output => output.status === 'dropped'));
-  const opened = await f.openGroup(worker.id);
-  assert.ok(opened.chatId);
-  const sent = f.feishu.sent.filter(output => output.chatId === opened.chatId);
-  assert.equal(sent.length, 1);
-  assert.match(sent[0]!.text, /当前摘要：Current investigation summary/);
-  assert.ok(!sent.some(output => output.text === 'Which behavior is intended?'));
-  await f.openGroup(worker.id);
-  await f.openGroup(worker.id, 'another-open'); await f.restart(); await f.loop.tick();
-  assert.equal(f.feishu.groups.size, 3);
-  assert.equal(f.feishu.sent.filter(output => output.chatId === opened.chatId).length, 1);
-  await f.loop.projectAction(worker.id, { action: 'open_group', requestId: 'self-reuse', taskId: worker.id });
-  await assert.rejects(f.loop.projectAction(f.coordinator('docs').id, { action: 'open_group', requestId: 'foreign', taskId: worker.id }), /not a worker/);
-  await assert.rejects(f.loop.projectAction(f.coordinator().id, { action: 'open_group', requestId: 'self', taskId: f.coordinator().id }), /not a worker/);
-});
-
-test('approval group creation retries after an unknown result and a dissolved group recreates with a fresh generation', async t => {
-  const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('native-lazy', 'Wait for native approval.'); assert.ok(worker.threadId);
-  const snapshot = f.codex.snapshot(worker.threadId); assert.ok(snapshot.turnId);
-  const request: PendingRequest = { id: 'approval', kind: 'approval', threadId: worker.threadId, turnId: snapshot.turnId,
-    prompt: 'Allow this operation?', method: 'item/commandExecution/requestApproval', payload: {}, isBlocking: true, connectionEpoch: 'live' };
-  snapshot.requests = [request];
-  f.feishu.loseGroupAck = true;
-  await f.loop.tick();
   assert.equal(f.loop.store.actors.task(worker.id).chatId, null);
-  assert.equal(f.loop.store.actors.task(worker.id).requests.length, 1);
-  assert.notEqual(f.loop.store.actors.task(worker.id).status, 'failed');
-  await f.loop.tick();
-  const first = f.loop.store.actors.task(worker.id); assert.ok(first.chatId);
-  assert.equal(f.feishu.approvals.length, 1);
-  assert.equal(f.feishu.approvals[0]?.request.id, request.id);
-  await f.loop.tick();
-  const notice = f.feishu.sent.filter(output => output.chatId === f.coordinator().chatId && output.text.includes('需要点击审批'));
-  assert.equal(notice.length, 1);
-  await f.loop.tick(); assert.equal(f.feishu.approvals.length, 1);
-  await f.feishu.dissolveGroup(first.chatId);
-  await f.restart();
-  const recreated = f.loop.store.actors.task(worker.id); assert.ok(recreated.chatId);
-  assert.notEqual(recreated.chatId, first.chatId);
-  assert.equal(groupGeneration(f.loop.store, worker.id), 1);
-  assert.equal(f.feishu.approvals.length, 2);
-  assert.equal(recreated.threadId, first.threadId);
-  assert.notEqual(recreated.status, 'failed');
-  await assert.rejects(f.loop.approve({ id: 'old-click', taskId: worker.id, chatId: first.chatId, senderId: 'owner',
-    threadId: request.threadId, turnId: request.turnId, requestId: request.id, epoch: request.connectionEpoch, decision: 'approve' }), /association expired/);
+  assert.equal(f.loop.store.actors.lastFinalSummary(worker.id), 'Current investigation summary.');
+  assert.ok(f.loop.store.outbox.outputs(worker.id).every(output => output.status === 'dropped'));
+  assert.equal(f.feishu.sent.some(output => output.text.includes('Current investigation summary')), false);
+  await f.restart(); await f.loop.tick();
+  assert.equal(f.feishu.groups.size, 2);
+  assert.equal(f.loop.store.actors.task(worker.id).chatId, null);
+  await assert.rejects(f.loop.projectAction(worker.id, { action: 'open_group', requestId: 'self-reuse', taskId: worker.id } as never));
+  await assert.rejects(f.loop.projectAction(f.coordinator('docs').id, { action: 'open_group', requestId: 'foreign', taskId: worker.id } as never));
+  await assert.rejects(f.loop.projectAction(f.coordinator().id, { action: 'open_group', requestId: 'self', taskId: f.coordinator().id } as never));
+  await assert.rejects(f.loop.projectCall(worker.id, { tool: 'send_group_message', arguments: { requestId: 'worker-group', text: 'Nope' } } as never));
+  await assert.rejects(new GroupManager(f.loop.store, f.feishu).open(worker.id), /coordinators/);
 });
 
-test('approval notices use the current group when retirement races with old-group verification', async t => {
+test('coordinator approval survives dissolved project group with fresh generation while worker approval stays in workbench without opening a group', async t => {
   const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('verification-retirement', 'Wait for approval.');
-  const current = await f.openGroup(worker.id); assert.ok(current.chatId && current.threadId);
-  const snapshot = f.codex.snapshot(current.threadId); assert.ok(snapshot.turnId);
-  snapshot.requests = [{ id: 'approval', kind: 'approval', threadId: current.threadId, turnId: snapshot.turnId,
+  const coordinator = f.coordinator(); assert.ok(coordinator.threadId && coordinator.chatId);
+  const coordSnap = f.codex.snapshot(coordinator.threadId); assert.ok(coordSnap.turnId);
+  const coordRequest: PendingRequest = { id: 'coord-approval', kind: 'approval', threadId: coordinator.threadId, turnId: coordSnap.turnId,
+    prompt: 'Allow coordinator operation?', method: 'item/commandExecution/requestApproval', payload: {}, isBlocking: true, connectionEpoch: 'live' };
+  coordSnap.requests = [coordRequest];
+  await f.loop.tick();
+  const firstChatId = coordinator.chatId;
+  assert.equal(f.feishu.approvals.length, 1);
+  assert.equal(f.feishu.approvals[0]?.request.id, coordRequest.id);
+  assert.equal(f.feishu.approvals[0]?.chatId, firstChatId);
+  await f.loop.tick(); assert.equal(f.feishu.approvals.length, 1);
+
+  await f.feishu.dissolveGroup(firstChatId);
+  await f.restart();
+  const recreated = f.coordinator(); assert.ok(recreated.chatId);
+  assert.notEqual(recreated.chatId, firstChatId);
+  assert.equal(groupGeneration(f.loop.store, coordinator.id), 1);
+  assert.equal(f.feishu.approvals.length, 2);
+  assert.equal(f.feishu.approvals[1]?.chatId, recreated.chatId);
+  assert.equal(recreated.threadId, coordinator.threadId);
+  assert.notEqual(recreated.status, 'failed');
+  await assert.rejects(f.loop.approve({ id: 'old-click', taskId: coordinator.id, chatId: firstChatId, senderId: 'owner',
+    threadId: coordRequest.threadId, turnId: coordRequest.turnId, requestId: coordRequest.id, epoch: coordRequest.connectionEpoch, decision: 'approve' }), /association expired/);
+  coordSnap.requests = [];
+
+  const groupsBeforeWorker = f.feishu.groups.size;
+  const worker = await f.dispatch('native-workbench', 'Wait for native approval.'); assert.ok(worker.threadId);
+  const workerSnap = f.codex.snapshot(worker.threadId); assert.ok(workerSnap.turnId);
+  workerSnap.requests = [{ id: 'worker-approval', kind: 'approval', threadId: worker.threadId, turnId: workerSnap.turnId,
+    prompt: 'Allow worker operation?', method: 'item/commandExecution/requestApproval', payload: {}, isBlocking: true, connectionEpoch: 'live' }];
+  await f.loop.tick(); await f.loop.tick();
+  assert.equal(f.loop.store.actors.task(worker.id).chatId, null);
+  assert.equal(f.feishu.groups.size, groupsBeforeWorker);
+  assert.equal(f.feishu.approvals.length, 2);
+  const cards = f.loop.store.outbox.openInterruptCardsForActor(worker.id);
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0]?.chatId, 'dashboard');
+  const notices = f.feishu.sent.filter(output => output.chatId === recreated.chatId && output.text.includes('需要审批'));
+  assert.equal(notices.length, 1);
+  assert.doesNotMatch(notices[0]!.text, /applink\.feishu\.cn/);
+});
+
+test('coordinator approval targets replacement project group when retirement races with old-group verification', async t => {
+  const f = await fixture(t); await f.initialize();
+  const coordinator = f.coordinator(); assert.ok(coordinator.chatId && coordinator.threadId);
+  const currentChatId = coordinator.chatId;
+  const snapshot = f.codex.snapshot(coordinator.threadId); assert.ok(snapshot.turnId);
+  snapshot.requests = [{ id: 'approval', kind: 'approval', threadId: coordinator.threadId, turnId: snapshot.turnId,
     prompt: 'Allow?', method: 'item/commandExecution/requestApproval', payload: {}, isBlocking: true, connectionEpoch: 'live' }];
   let entered = () => {}, release = () => {}, once = true;
   const started = new Promise<void>(resolve => { entered = resolve; });
@@ -145,88 +153,95 @@ test('approval notices use the current group when retirement races with old-grou
   const verify = f.feishu.verifyGroup.bind(f.feishu);
   f.feishu.verifyGroup = async chatId => {
     await verify(chatId);
-    if (chatId === current.chatId && once) { once = false; entered(); await held; }
+    if (chatId === currentChatId && once) { once = false; entered(); await held; }
   };
   const observing = f.loop.tick(); await started;
-  await f.feishu.dissolveGroup(current.chatId);
-  retireTaskGroup(f.loop.store, worker.id, current.chatId);
+  await f.feishu.dissolveGroup(currentChatId);
+  retireTaskGroup(f.loop.store, coordinator.id, currentChatId);
   release(); await observing; await f.loop.tick(); await f.loop.tick();
-  const replacement = f.loop.store.actors.task(worker.id); assert.ok(replacement.chatId);
-  assert.notEqual(replacement.chatId, current.chatId);
+  const replacement = f.coordinator(); assert.ok(replacement.chatId);
+  assert.notEqual(replacement.chatId, currentChatId);
   assert.equal(f.feishu.approvals.at(-1)?.chatId, replacement.chatId);
-  const notices = f.feishu.sent.filter(output => output.chatId === f.coordinator().chatId && output.text.includes('需要点击审批'));
-  assert.equal(notices.length, 1);
-  assert.ok(notices[0]?.text.includes(encodeURIComponent(replacement.chatId)));
-  assert.ok(!notices[0]?.text.includes(encodeURIComponent(current.chatId)));
 });
 
-test('a replacement Worker group ignores late messages from an older finished turn', async t => {
+test('a replacement coordinator group ignores late messages from an older finished turn', async t => {
   const f = await fixture(t);
   await f.initialize();
-  const worker = await f.dispatch('late-event', 'Discuss scope');
-  assert.ok(worker.threadId);
-  const group = await f.openGroup(worker.id);
-  await f.loop.tick();
-  assert.ok(group.chatId);
-  const oldTurnId = f.codex.snapshot(worker.threadId).turnId;
+  const coordinator = f.coordinator();
+  assert.ok(coordinator.threadId && coordinator.chatId);
+  const oldChatId = coordinator.chatId;
+  const oldTurnId = f.codex.snapshot(coordinator.threadId).turnId;
   assert.ok(oldTurnId);
   for (const next of ['second', 'third']) {
-    f.codex.complete(worker.threadId, 'Summary');
+    f.codex.complete(coordinator.threadId, 'Summary');
     await f.loop.tick();
-    await f.loop.receive(f.message(next, 'Continue', group.chatId));
+    await f.loop.receive(f.message(next, 'Continue', oldChatId));
     await f.loop.tick();
   }
-  await f.feishu.dissolveGroup(group.chatId);
+  await f.feishu.dissolveGroup(oldChatId);
   await f.restart();
-  const replacement = await f.openGroup(worker.id, 'reopen');
+  assert.equal(f.coordinator().chatId, null);
+  await new GroupManager(f.loop.store, f.feishu).open(coordinator.id);
+  await f.loop.tick();
+  const replacement = f.coordinator();
+  assert.ok(replacement.chatId && replacement.chatId !== oldChatId);
   const sent = f.feishu.sent.length;
-  f.codex.onEvent?.({ threadId: worker.threadId, turnId: oldTurnId, itemId: 'late',
+  f.codex.onEvent?.({ threadId: coordinator.threadId, turnId: oldTurnId, itemId: 'late',
     kind: 'agent_message', createdAt: Date.now(), label: 'Agent', text: 'Old discussion' });
   await f.loop.tick();
   assert.deepEqual(f.feishu.sent.slice(sent).filter(message => message.chatId === replacement.chatId), []);
 });
 
-test('a manually dissolved direct-worker group stays absent through recovery and can be reopened explicitly', async t => {
+test('a manually dissolved coordinator project group stays absent through recovery and can be reopened cleanly while preserving thread identity', async t => {
   const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('manual-dissolve', 'Continue the same task.');
-  const opened = await f.openGroup(worker.id); assert.ok(opened.chatId);
-  await f.feishu.dissolveGroup(opened.chatId);
+  const coordinator = f.coordinator(); assert.ok(coordinator.chatId && coordinator.threadId);
+  const oldChatId = coordinator.chatId;
+  await f.feishu.dissolveGroup(oldChatId);
   await f.restart();
-  const recovered = f.loop.store.actors.task(worker.id);
+  const recovered = f.coordinator();
   assert.equal(recovered.chatId, null);
-  assert.equal(recovered.threadId, worker.threadId);
+  assert.equal(recovered.threadId, coordinator.threadId);
   assert.notEqual(recovered.status, 'failed');
-  await f.loop.tick(); assert.equal(f.loop.store.actors.task(worker.id).chatId, null);
-  const reopened = await f.openGroup(worker.id, 'reopen-explicit');
-  assert.ok(reopened.chatId);
-  assert.notEqual(reopened.chatId, opened.chatId);
+  await f.loop.tick(); assert.equal(f.coordinator().chatId, null);
+  const reopenedChatId = await new GroupManager(f.loop.store, f.feishu).open(coordinator.id);
+  assert.ok(reopenedChatId);
+  assert.notEqual(reopenedChatId, oldChatId);
+  assert.equal(f.coordinator().chatId, reopenedChatId);
+  assert.equal(groupGeneration(f.loop.store, coordinator.id), 1);
 });
 
 test('definitive create rejection permits retry but a reconciliation read failure cannot authorize a new group', async t => {
-  const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('creation-retry', 'Keep the same native task.');
+  const f = await fixture(t, { secondProject: true }); await f.initialize();
+  const appCoord = f.coordinator('app');
+  const docsCoord = f.coordinator('docs');
+  assert.ok(appCoord.chatId && docsCoord.chatId);
+  retireTaskGroup(f.loop.store, appCoord.id, appCoord.chatId);
   const ensure = f.feishu.ensureGroup.bind(f.feishu);
+  const groups = new GroupManager(f.loop.store, f.feishu);
   f.feishu.ensureGroup = async () => { throw new GroupCreationRejected(232017, 'denied'); };
-  await assert.rejects(f.openGroup(worker.id), /denied/);
+  await assert.rejects(groups.open(appCoord.id), /denied/);
   f.feishu.ensureGroup = async input => { assert.equal(input.reconcileOnly, false); return ensure(input); };
-  const opened = await f.openGroup(worker.id); assert.ok(opened.chatId);
-  const another = await f.dispatch('reconciliation-retry', 'Another task.');
+  const reopened = await groups.open(appCoord.id); assert.ok(reopened);
+
+  retireTaskGroup(f.loop.store, docsCoord.id, docsCoord.chatId);
   f.feishu.loseGroupAck = true;
   f.feishu.ensureGroup = ensure;
-  await assert.rejects(f.openGroup(another.id), /acknowledgement/);
+  await assert.rejects(groups.open(docsCoord.id), /acknowledgement/);
   f.feishu.ensureGroup = async input => { assert.equal(input.reconcileOnly, true); throw new FeishuApiError(99991672, 'list denied'); };
-  await assert.rejects(f.openGroup(another.id), /list denied/);
-  const groups = new GroupManager(f.loop.store, f.feishu);
+  await assert.rejects(groups.open(docsCoord.id), /list denied/);
   f.feishu.ensureGroup = async input => { assert.equal(input.reconcileOnly, true); return ensure(input); };
-  await groups.open(another.id);
-  assert.equal(f.feishu.groups.size, 3);
+  const reconciledChatId = await groups.open(docsCoord.id);
+  assert.ok(reconciledChatId && reconciledChatId !== docsCoord.chatId);
+  assert.equal(f.feishu.groups.size, 4);
 });
 
 test('an interrupted retry after a rejected group create must reconcile before another create', async t => {
-  const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('rejected-create-crash', 'Create safely.');
+  const f = await fixture(t);
+  await f.loop.projects.ensure();
+  const coordinator = f.coordinator();
+  assert.equal(coordinator.chatId, null);
   f.feishu.ensureGroup = async () => { throw new GroupCreationRejected(232017, 'known no-create'); };
-  await assert.rejects(new GroupManager(f.loop.store, f.feishu).open(worker.id), /known no-create/);
+  await assert.rejects(new GroupManager(f.loop.store, f.feishu).open(coordinator.id), /known no-create/);
   await f.loop.close();
   const child = join(f.root, 'group-crash-child.mjs');
   await writeFile(child, `
@@ -241,7 +256,7 @@ test('an interrupted retry after a rejected group create must reconcile before a
     };
     await new GroupManager(store, transport).open(process.argv[3]);
   `);
-  await assert.rejects(promisify(execFile)(process.execPath, ['--import', 'tsx', child, f.root, worker.id]), error => {
+  await assert.rejects(promisify(execFile)(process.execPath, ['--import', 'tsx', child, f.root, coordinator.id]), error => {
     const failure = z.object({ code: z.literal(42), stdout: z.string() }).parse(error);
     const trace = z.object({ reconcileOnly: z.literal(false), operation: z.object({ status: z.literal('attempting'), error: z.null() }) });
     trace.parse(JSON.parse(failure.stdout));
@@ -249,70 +264,71 @@ test('an interrupted retry after a rejected group create must reconcile before a
   });
   const recovered = new ControlPlaneStore(f.root);
   try {
-    assert.equal(recovered.actors.operation(`${worker.id}:group`)?.status, 'attempting');
-    assert.equal(recovered.actors.operation(`${worker.id}:group`)?.error, null);
+    assert.equal(recovered.actors.operation(`${coordinator.id}:group`)?.status, 'attempting');
+    assert.equal(recovered.actors.operation(`${coordinator.id}:group`)?.error, null);
     f.feishu.ensureGroup = async input => { assert.equal(input.reconcileOnly, true); throw new Error('unknown result remains unresolved'); };
-    await assert.rejects(new GroupManager(recovered, f.feishu).open(worker.id), /unknown result/);
+    await assert.rejects(new GroupManager(recovered, f.feishu).open(coordinator.id), /unknown result/);
   } finally { recovered.close(); }
 });
 
-test('approval cards rejected before delivery remain pending and native requests survive no-group recovery', async t => {
+test('approval cards rejected before delivery remain pending and native requests survive recovery', async t => {
   const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('approval-card-retry', 'Ask for approval.'); assert.ok(worker.threadId);
-  const snapshot = f.codex.snapshot(worker.threadId); assert.ok(snapshot.turnId);
-  snapshot.requests = [{ id: 'permission', kind: 'permissions', threadId: worker.threadId, turnId: snapshot.turnId,
+  const coordinator = f.coordinator(); assert.ok(coordinator.threadId);
+  const snapshot = f.codex.snapshot(coordinator.threadId); assert.ok(snapshot.turnId);
+  snapshot.requests = [{ id: 'permission', kind: 'permissions', threadId: coordinator.threadId, turnId: snapshot.turnId,
     prompt: 'Allow?', method: 'item/permissions/requestApproval', payload: {}, isBlocking: true, connectionEpoch: 'live' }];
   const send = f.feishu.sendApproval.bind(f.feishu);
   f.feishu.sendApproval = async () => { throw new FeishuApiError(99991672, 'denied'); };
   await f.loop.tick();
-  assert.ok(f.loop.store.outbox.outputs(worker.id).some(output => output.status === 'pending' && output.kind === 'approval_card' && output.interrupt_card_id !== null));
-  assert.equal(f.loop.store.actors.task(worker.id).requests.length, 1);
+  assert.ok(f.loop.store.outbox.outputs(coordinator.id).some(output => output.status === 'pending' && output.kind === 'approval_card' && output.interrupt_card_id !== null));
+  assert.equal(f.loop.store.actors.task(coordinator.id).requests.length, 1);
   f.feishu.sendApproval = send;
   await f.restart();
   assert.equal(f.feishu.approvals.length, 1);
-  assert.equal(f.loop.store.actors.task(worker.id).requests.length, 1);
+  assert.equal(f.loop.store.actors.task(coordinator.id).requests.length, 1);
 });
 
 test('uncertain approval cards retry the same delivery identity without replaying ordinary uncertain outputs', async t => {
   const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('uncertain-approval', 'Ask for approval.'); assert.ok(worker.threadId);
-  const snapshot = f.codex.snapshot(worker.threadId); assert.ok(snapshot.turnId);
-  snapshot.requests = [{ id: 'approval', kind: 'approval', threadId: worker.threadId, turnId: snapshot.turnId,
+  const coordinator = f.coordinator(); assert.ok(coordinator.threadId);
+  const snapshot = f.codex.snapshot(coordinator.threadId); assert.ok(snapshot.turnId);
+  snapshot.requests = [{ id: 'approval', kind: 'approval', threadId: coordinator.threadId, turnId: snapshot.turnId,
     prompt: 'Allow?', method: 'item/commandExecution/requestApproval', payload: {}, isBlocking: true, connectionEpoch: 'live' }];
   const send = f.feishu.sendApproval.bind(f.feishu);
   const identities: string[] = [];
   f.feishu.sendApproval = async input => { identities.push(input.id); throw new Error('connection lost before delivery'); };
   await f.loop.tick();
-  const pending = f.loop.store.outbox.outputs(worker.id).find(output => output.status === 'uncertain'); assert.ok(pending?.interrupt_card_id);
+  const pending = f.loop.store.outbox.outputs(coordinator.id).find(output => output.status === 'uncertain'); assert.ok(pending?.interrupt_card_id);
   const card = f.loop.store.outbox.interruptCard(pending.interrupt_card_id); assert.ok(card?.lastAttemptAt);
   await f.loop.tick(); assert.equal(identities.length, 1, 'unknown native delivery is rate limited');
   f.loop.store.outbox.recordApprovalAttempt(card.id, 0);
-  const ordinary = f.loop.store.outbox.enqueue(worker.id, 'Unknown ordinary message', 'ordinary-uncertain');
+  const ordinary = f.loop.store.outbox.enqueue(coordinator.id, 'Unknown ordinary message', 'ordinary-uncertain');
   f.loop.store.outbox.markOutput(ordinary, 'uncertain');
   f.feishu.sendApproval = async input => { identities.push(input.id); return send(input); };
   await f.restart();
   assert.deepEqual(identities, [pending.id, pending.id]);
   assert.equal(f.feishu.approvals.length, 1);
-  assert.equal(f.loop.store.outbox.outputs(worker.id).find(output => output.id === ordinary)?.status, 'uncertain');
+  assert.equal(f.loop.store.outbox.outputs(coordinator.id).find(output => output.id === ordinary)?.status, 'uncertain');
 });
 
 test('group creation records its history window before verification so early offline messages are recovered', async t => {
-  const f = await fixture(t); await f.initialize();
-  const worker = await f.dispatch('early-history', 'Keep early owner messages.');
+  const f = await fixture(t);
+  await f.loop.projects.ensure();
+  const coordinator = f.coordinator();
   const verify = f.feishu.verifyGroup.bind(f.feishu);
   let started = 0;
   f.feishu.verifyGroup = async chatId => {
-    if (chatId.includes(worker.id)) {
-      const op = f.loop.store.actors.operation(`${worker.id}:group`); assert.ok(op);
+    if (chatId.includes(coordinator.id)) {
+      const op = f.loop.store.actors.operation(`${coordinator.id}:group`); assert.ok(op);
       started = op.startedAt;
       f.feishu.offline = [f.message('early-owner', 'Early offline supplement', chatId)];
     }
     return verify(chatId);
   };
-  await f.openGroup(worker.id);
-  assert.equal(f.loop.store.actors.backfillState(worker.id, 0).cursorMs, started);
+  await f.loop.tick();
+  assert.equal(f.loop.store.actors.backfillState(coordinator.id, 0).cursorMs, started);
   await f.restart();
-  assert.ok(f.loop.store.mailbox.inputs(worker.id).some(input => input.id === 'early-owner'));
+  assert.ok(f.loop.store.mailbox.inputs(coordinator.id).some(input => input.id === 'early-owner'));
 });
 
 async function fixture(t: TestContext, options: {
@@ -384,9 +400,17 @@ async function fixture(t: TestContext, options: {
       assert.equal(task.chatId, null);
       return task;
     },
-    async openGroup(taskId: string, requestId = `open:${taskId}`) {
-      await loop.projectAction(coordinator().id, { action: 'open_group', taskId, requestId });
-      return loop.store.actors.task(taskId);
+    async sendDirectWorker(taskId: string, idempotencyKey: string, text: string) {
+      const result = await loop.workbench.sendWorkerMessage({
+        taskId,
+        idempotencyKey,
+        text,
+        mirrorToFeishu: false,
+        interruptCurrentTurn: false,
+      });
+      await loop.lanes.drain();
+      await loop.tick();
+      return result;
     },
     async idleCoordinator(projectId = 'app') {
       const task = coordinator(projectId); assert.ok(task.threadId);
@@ -709,19 +733,19 @@ test('a final investigation reply stays local and an explicit report wakes the c
   assert.equal(f.loop.store.actors.task(worker.id).status, 'idle');
 });
 
-test('Worker group input is delivered once without writing any coordinator notification', async t => {
+test('Worker workbench direct input is delivered once without writing any coordinator notification', async t => {
   const f = await fixture(t); await f.initialize();
-  const dispatched = await f.dispatch('owner-atomic', 'Investigate requirements.');
-  const worker = await f.openGroup(dispatched.id); assert.ok(worker.chatId);
-  const message = f.message('atomic-decision', 'Keep partial exports.', worker.chatId);
+  const worker = await f.dispatch('owner-atomic', 'Investigate requirements.');
   const receive = f.loop.store.mailbox.receive.bind(f.loop.store.mailbox);
   f.loop.store.mailbox.receive = (...args) => {
     if (args[0] === f.coordinator().id) throw new Error('Injected notification failure');
     return receive(...args);
   };
-  await f.loop.receive(message); await f.loop.receive(message);
-  assert.equal(f.loop.store.mailbox.inputs(worker.id).filter(input => input.id === message.id).length, 1);
-  assert.equal(f.codex.steers.filter(input => input.deliveryId === message.id).length, 1);
+  const first = await f.sendDirectWorker(worker.id, 'atomic-decision', 'Keep partial exports.');
+  const duplicate = await f.sendDirectWorker(worker.id, 'atomic-decision', 'Keep partial exports.');
+  assert.equal(duplicate.duplicate, true);
+  assert.equal(f.loop.store.mailbox.inputs(worker.id).filter(input => input.id === first.inputId).length, 1);
+  assert.equal(f.codex.steers.filter(input => input.deliveryId === first.inputId).length, 1);
   assert.equal(f.events(f.coordinator().id, 'owner_input').length, 0);
 });
 
@@ -816,8 +840,6 @@ test('scoped records retain same-key identities, caller defaults and explicit co
 test('record writes enqueue no turn and actual inputs receive only current task context', async t => {
   const f = await fixture(t); await f.initialize();
   const a = await f.dispatch('context-a', 'Task A.'); const b = await f.dispatch('context-b', 'Task B.');
-  const aOpened = await f.openGroup(a.id); const bOpened = await f.openGroup(b.id);
-  assert.ok(aOpened.chatId && bOpened.chatId);
   const beforeB = f.loop.projects.context(b.id);
   const starts = f.codex.starts.length, steers = f.codex.steers.length;
   const instructions = f.loop.projects.instructions(b.id);
@@ -826,15 +848,15 @@ test('record writes enqueue no turn and actual inputs receive only current task 
   assert.equal(f.codex.starts.length, starts); assert.equal(f.codex.steers.length, steers);
   assert.equal(f.loop.projects.context(b.id), beforeB);
   assert.equal(f.loop.projects.instructions(b.id), instructions);
-  await f.loop.receive(f.message('context-input-a', 'Continue A.', aOpened.chatId));
-  await f.loop.receive(f.message('context-input-b', 'Continue B.', bOpened.chatId));
-  assert.match(f.codex.steers.find(input => input.deliveryId === 'context-input-a')?.additionalContext ?? '', /A_DYNAMIC_RECORD/);
-  assert.equal(f.codex.steers.find(input => input.deliveryId === 'context-input-b')?.additionalContext, beforeB);
+  const inputA = await f.sendDirectWorker(a.id, 'context-input-a', 'Continue A.');
+  const inputB = await f.sendDirectWorker(b.id, 'context-input-b', 'Continue B.');
+  assert.match(f.codex.steers.find(input => input.deliveryId === inputA.inputId)?.additionalContext ?? '', /A_DYNAMIC_RECORD/);
+  assert.equal(f.codex.steers.find(input => input.deliveryId === inputB.inputId)?.additionalContext, beforeB);
   assert.ok(f.codex.instructionUpdates.every(update => !update.instructions.includes('A_DYNAMIC_RECORD')));
   await f.loop.projectAction(f.coordinator().id, { action: 'record', requestId: 'shared-context', key: 'rule', text: 'SHARED_DYNAMIC_RULE', expectedVersion: 1, scope: { kind: 'project' } });
   f.codex.complete(a.threadId!, null); await f.loop.tick();
-  await f.loop.receive(f.message('context-new-turn', 'Next task input.', aOpened.chatId));
-  const started = f.codex.starts.find(input => input.deliveryId === 'context-new-turn');
+  const nextTurn = await f.sendDirectWorker(a.id, 'context-new-turn', 'Next task input.');
+  const started = f.codex.starts.find(input => input.deliveryId === nextTurn.inputId);
   assert.match(started?.additionalContext ?? '', /A_DYNAMIC_RECORD/);
   assert.match(started?.additionalContext ?? '', /SHARED_DYNAMIC_RULE/);
   assert.doesNotMatch(JSON.stringify(started?.input), /DYNAMIC_RECORD|DYNAMIC_RULE/);
@@ -843,7 +865,7 @@ test('record writes enqueue no turn and actual inputs receive only current task 
 test('running observation preserves approval identity and full inspection still reconciles unknown deliveries and startup', async t => {
   const f = await fixture(t); await f.initialize();
   const worker = await f.dispatch('activity-worker', 'Work continuously.');
-  const opened = await f.openGroup(worker.id); assert.ok(opened.chatId && opened.threadId);
+  assert.ok(worker.threadId);
   const inspect = f.codex.inspect.bind(f.codex); let fullReads = 0;
   f.codex.inspect = async (...args) => { if (args[0] === worker.threadId) fullReads++; return inspect(...args); };
   f.codex.activity = async threadId => {
@@ -851,61 +873,67 @@ test('running observation preserves approval identity and full inspection still 
     if (snapshot.status !== 'running' || !snapshot.turnId) return { kind: 'reconcile' };
     return { kind: 'running', threadId, turnId: snapshot.turnId, connectionEpoch: 'fake-epoch', requests: snapshot.requests, outputs: [] };
   };
-  const snapshot = f.codex.snapshot(opened.threadId); assert.ok(snapshot.turnId);
-  snapshot.requests = [{ id: 'activity-approval', threadId: opened.threadId, turnId: snapshot.turnId, kind: 'approval',
+  const snapshot = f.codex.snapshot(worker.threadId); assert.ok(snapshot.turnId);
+  snapshot.requests = [{ id: 'activity-approval', threadId: worker.threadId, turnId: snapshot.turnId, kind: 'approval',
     prompt: 'Approve this operation?', method: 'item/commandExecution/requestApproval', payload: {}, isBlocking: true, connectionEpoch: 'fake-epoch' }];
   await f.loop.tick();
   assert.equal(fullReads, 0); assert.equal(f.loop.store.actors.task(worker.id).requests[0]?.id, 'activity-approval');
   assert.equal(f.codex.approvals.length, 0);
   snapshot.requests = [];
   f.codex.loseInputAck = true;
-  await f.loop.receive(f.message('activity-lost-input', 'Continue once.', opened.chatId));
-  assert.equal(f.loop.store.mailbox.inputs(worker.id).find(input => input.id === 'activity-lost-input')?.status, 'uncertain');
+  const lost = await f.loop.workbench.sendWorkerMessage({
+    taskId: worker.id,
+    idempotencyKey: 'activity-lost-input',
+    text: 'Continue once.',
+    mirrorToFeishu: false,
+    interruptCurrentTurn: false,
+  });
+  await f.loop.lanes.drain();
+  assert.equal(f.loop.store.mailbox.inputs(worker.id).find(input => input.id === lost.inputId)?.status, 'uncertain');
   assert.equal(fullReads, 0);
   await f.loop.tick();
   assert.ok(fullReads > 0);
-  assert.equal(f.loop.store.mailbox.inputs(worker.id).find(input => input.id === 'activity-lost-input')?.status, 'delivered');
-  assert.equal(f.codex.steers.filter(input => input.deliveryId === 'activity-lost-input').length, 1);
+  assert.equal(f.loop.store.mailbox.inputs(worker.id).find(input => input.id === lost.inputId)?.status, 'delivered');
+  assert.equal(f.codex.steers.filter(input => input.deliveryId === lost.inputId).length, 1);
   fullReads = 0; await f.restart();
   assert.ok(fullReads > 0);
   assert.equal(f.loop.store.actors.task(worker.id).threadId, worker.threadId);
 });
 
-for (const role of ['worker', 'worker'] as const) for (const grouped of [false, true]) for (const running of [false, true]) {
-  test(`${role} final reply stays local with grouped=${grouped} and coordinator running=${running}`, async t => {
+for (const running of [false, true]) {
+  test(`worker final reply stays local and leaves Feishu silent with coordinator running=${running}`, async t => {
     const f = await fixture(t); await f.initialize();
-    const delegated = await f.dispatch('local-final', 'Discuss the current findings.', { role });
-    const worker = grouped ? await f.openGroup(delegated.id) : delegated;
+    const worker = await f.dispatch('local-final', 'Discuss the current findings.', { role: 'worker' });
     if (!running) await f.idleCoordinator();
     const coordinator = f.coordinator();
-    const starts = f.codex.starts.length, steers = f.codex.steers.length;
-    const result = `${role} discussion reply. Further investigation remains open.`;
+    const starts = f.codex.starts.length, steers = f.codex.steers.length, feishuSent = f.feishu.sent.length;
+    const result = 'worker discussion reply. Further investigation remains open.';
     f.codex.complete(worker.threadId!, result);
     await f.loop.tick(); await f.loop.tick();
     assert.equal(f.events(coordinator.id, 'final_answer').length, 0);
     assert.equal(f.codex.starts.length, starts); assert.equal(f.codex.steers.length, steers);
     assert.equal(f.loop.store.actors.lastFinalSummary(worker.id), result);
     assert.equal(f.loop.store.actors.task(worker.id).status, 'idle');
-    const outgoing = f.loop.store.outbox.outputs(worker.id).filter(output => output.text === result);
-    assert.equal(outgoing.length, 1); assert.equal(outgoing[0]?.status, grouped ? 'sent' : 'dropped');
-    assert.equal(f.feishu.sent.filter(output => output.chatId === worker.chatId && output.text === result).length, grouped ? 1 : 0);
+    assert.equal(f.loop.store.actors.task(worker.id).chatId, null);
+    assert.equal(f.loop.store.outbox.outputs(worker.id).length, 0);
+    assert.equal(f.feishu.sent.length, feishuSent);
     assert.equal(f.messages(coordinator.id).length, 0);
   });
 }
 
-for (const running of [false, true]) test(`Worker group messages stay local with Worker running=${running}`, async t => {
+for (const running of [false, true]) test(`Worker workbench direct messages stay local with Worker running=${running}`, async t => {
   const f = await fixture(t); await f.initialize();
-  const delegated = await f.dispatch('local-message', 'Discuss the contract.');
-  const worker = await f.openGroup(delegated.id);
+  const worker = await f.dispatch('local-message', 'Discuss the contract.');
   if (!running) { f.codex.complete(worker.threadId!, null); await f.loop.tick(); }
   const starts = f.codex.starts.length, steers = f.codex.steers.length;
-  const message = f.message('discussion-only', '继续讨论，不实施。', worker.chatId!);
-  await f.loop.receive(message); await f.loop.tick();
+  const sent = await f.sendDirectWorker(worker.id, 'discussion-only', '继续讨论，不实施。');
   assert.equal(f.events(f.coordinator().id, 'owner_input').length, 0);
   assert.equal(f.codex.starts.length, starts + (running ? 0 : 1));
   assert.equal(f.codex.steers.length, steers + (running ? 1 : 0));
   assert.equal(f.loop.store.actors.task(worker.id).threadId, worker.threadId);
-  assert.deepEqual(f.loop.store.mailbox.inputs(worker.id).find(input => input.id === message.id)?.provenance, { kind: 'user', message });
+  const saved = f.loop.store.mailbox.inputs(worker.id).find(input => input.id === sent.inputId);
+  assert.equal(saved?.provenance.kind, 'user');
+  assert.equal(saved?.message.text, '继续讨论，不实施。');
 });
 
 for (const kind of ['result', 'question', 'update'] as const) for (const running of [false, true]) {
@@ -984,8 +1012,10 @@ test('current reporting and event guidance reaches new and resumed Worker, secon
   const worker = await f.dispatch('guidance-worker', 'Discuss scope.');
   const secondWorker = await f.dispatch('guidance-secondWorker', 'Verify the result.', { role: 'worker' });
   const assertWorkerGuidance = (instructions: string) => {
-    for (const requirement of ['send_agent_message', 'send_group_message', 'Coordinator taskId:', 'open_group', 'requestId'])
+    for (const requirement of ['send_agent_message', 'Coordinator taskId:', 'requestId'])
       assert.ok(instructions.includes(requirement), requirement);
+    assert.ok(!instructions.includes('send_group_message'), 'Worker instructions must not mention send_group_message');
+    assert.ok(!instructions.includes('open_group'), 'Worker instructions must not mention open_group');
     assert.ok(!instructions.includes('Worker reports to the coordinator require an explicit request'));
   };
   for (const role of ['worker', 'worker']) {
@@ -993,12 +1023,15 @@ test('current reporting and event guidance reaches new and resumed Worker, secon
     assertWorkerGuidance(created.instructions);
   }
   assert.ok(f.codex.created[0]?.instructions.includes('send_group_message'));
+  assert.ok(!f.codex.created[0]?.instructions.includes('open_group'));
   await f.restart();
   for (const task of [worker, secondWorker]) {
     const update = f.codex.instructionUpdates.filter(input => input.threadId === task.threadId).at(-1); assert.ok(update);
     assertWorkerGuidance(update.instructions);
   }
-  assert.ok(f.codex.instructionUpdates.filter(input => input.threadId === f.coordinator().threadId).at(-1)?.instructions.includes('send_group_message'));
+  const coordUpdate = f.codex.instructionUpdates.filter(input => input.threadId === f.coordinator().threadId).at(-1);
+  assert.ok(coordUpdate?.instructions.includes('send_group_message'));
+  assert.ok(!coordUpdate?.instructions.includes('open_group'));
 });
 
 test('project polling and task instructions retain routing without reading full project history', async t => {
@@ -1095,17 +1128,18 @@ test('message references preserve actual owner provenance and reject forged sour
   const worker = await f.dispatch('source-worker', 'Discuss scope.');
   const sibling = await f.dispatch('source-sibling', 'Independent work.');
   const foreign = await f.dispatch('source-foreign', 'Another project.', { callerId: f.coordinator('docs').id });
-  const grouped = await f.openGroup(worker.id);
-  const owner = f.message('actual-owner-decision', 'Only investigate, do not implement.', grouped.chatId!);
+  const coordinator = f.coordinator();
+  assert.ok(coordinator.chatId);
+  const owner = f.message('actual-owner-decision', 'Only investigate, do not implement.', coordinator.chatId);
   await f.loop.receive(owner);
   const reference = { messageId: owner.id, chatId: owner.chatId, senderId: owner.senderId };
   const references = [reference];
-  const command: ProjectToolCall = { tool: 'send_agent_message', arguments: { requestId: 'source-proof', taskId: f.coordinator().id, text: 'User restricted this to investigation.', references } };
-  const receipt = agentReceipt.parse(await nativeMessage(f, worker.id, command));
-  const input = f.loop.store.mailbox.input(f.coordinator().id, receipt.inputId); assert.ok(input);
-  assert.deepEqual(input.provenance, { kind: 'agent_message', projectId: 'app', fromTaskId: worker.id, toTaskId: f.coordinator().id, requestId: 'source-proof', references: [], sources: [owner] });
+  const command: ProjectToolCall = { tool: 'send_agent_message', arguments: { requestId: 'source-proof', taskId: worker.id, text: 'User restricted this to investigation.', references } };
+  const receipt = agentReceipt.parse(await nativeMessage(f, coordinator.id, command));
+  const input = f.loop.store.mailbox.input(worker.id, receipt.inputId); assert.ok(input);
+  assert.deepEqual(input.provenance, { kind: 'agent_message', projectId: 'app', fromTaskId: coordinator.id, toTaskId: worker.id, requestId: 'source-proof', references: [], sources: [owner] });
   for (const invalid of [{ ...reference, senderId: 'forged' }, { ...reference, chatId: 'other-group' }, { ...reference, messageId: 'missing' }])
-    await assert.rejects(nativeMessage(f, worker.id, { tool: 'send_agent_message', arguments: { ...command.arguments, requestId: JSON.stringify(invalid), references: [invalid] } }), /actual saved input/);
+    await assert.rejects(nativeMessage(f, coordinator.id, { tool: 'send_agent_message', arguments: { ...command.arguments, requestId: JSON.stringify(invalid), references: [invalid] } }), /actual saved input/);
   for (const target of [worker.id, sibling.id, foreign.id, f.coordinator('docs').id])
     await assert.rejects(nativeMessage(f, worker.id, { tool: 'send_agent_message', arguments: { requestId: `forbidden:${target}`, taskId: target, text: 'Cannot route here.' } }), /coordinator.*Workers/);
   await assert.rejects(f.loop.projects.call(worker.id, { tool: 'send_agent_message', arguments: { requestId: 'spoof', taskId: f.coordinator().id, text: 'Spoof', fromTaskId: sibling.id } }));
@@ -1118,22 +1152,21 @@ test('message references preserve actual owner provenance and reject forged sour
     arguments: { requestId: 'exact-limit', taskId: f.coordinator().id, text: 'x'.repeat(agentMessageMaxChars) },
   }));
   assert.ok(boundaryReceipt.inputId);
-  const page = z.object({ items: z.array(z.unknown()) }).parse(await f.loop.projectAction(worker.id, { action: 'status', section: 'messages' }));
-  assert.ok(JSON.stringify(page).includes('actual-owner-decision'));
+  const page = z.object({ items: z.array(z.unknown()) }).parse(await f.loop.projectAction(coordinator.id, { action: 'status', section: 'messages' }));
+  assert.ok(JSON.stringify(page).includes(owner.id));
   assert.ok(!JSON.stringify(page).includes(foreign.id));
 });
 
-test('Worker and coordinator concurrently open the same Worker group and replay against the current binding', async t => {
-  const f = await fixture(t); await f.initialize(); const worker = await f.dispatch('self-group', 'Discuss with owner.');
-  const own: ProjectAction = { action: 'open_group', requestId: 'self-open', taskId: worker.id };
-  const [a, b] = await Promise.all([nativeWorkerAction(f, worker.id, own), f.loop.projectAction(f.coordinator().id, { ...own, requestId: 'coordinator-open' })]);
-  assert.deepEqual(a, b); const old = f.loop.store.actors.task(worker.id).chatId; assert.ok(old);
-  assert.equal([...f.feishu.groups.values()].filter(chat => chat === old).length, 1);
-  retireTaskGroup(f.loop.store, worker.id, old);
-  const replacement = z.object({ chatId: z.string() }).parse(await nativeWorkerAction(f, worker.id, own));
-  assert.notEqual(replacement.chatId, old);
-  assert.equal(replacement.chatId, f.loop.store.actors.task(worker.id).chatId);
-  await assert.rejects(nativeWorkerAction(f, worker.id, { ...own, requestId: 'coordinator-group', taskId: f.coordinator().id }), /own group/);
+test('open_group is rejected for both roles and send_group_message is rejected for Workers', async t => {
+  const f = await fixture(t); await f.initialize();
+  const worker = await f.dispatch('retired-tools-worker', 'Stay group-less.');
+  const openAction = { action: 'open_group', requestId: 'self-open', taskId: worker.id } as never;
+  await assert.rejects(nativeWorkerAction(f, worker.id, openAction));
+  await assert.rejects(f.loop.projectAction(f.coordinator().id, { action: 'open_group', requestId: 'coord-open', taskId: worker.id } as never));
+  await assert.rejects(nativeMessage(f, worker.id, { tool: 'send_group_message', arguments: { requestId: 'worker-grp', text: 'Forbidden' } } as never));
+  await assert.rejects(f.loop.projectCall(worker.id, { tool: 'send_group_message', arguments: { requestId: 'worker-grp-2', text: 'Forbidden' } } as never));
+  assert.equal(f.loop.store.actors.task(worker.id).chatId, null);
+  assert.equal(f.feishu.groups.size, 1);
 });
 
 test('explicit group receipts track actual sends, preserve uncertainty and pin accepted destinations', async t => {
@@ -1185,7 +1218,8 @@ test('immediate dispatch then message starts the original Worker with its assign
   const worker = f.loop.store.actors.task(taskId); assert.ok(worker.threadId);
   const creation = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${taskId}.`)); assert.ok(creation);
   assert.ok(creation.instructions.includes(prompt));
-  assert.match(creation.instructions, /send_agent_message.*send_group_message/);
+  assert.match(creation.instructions, /send_agent_message/);
+  assert.doesNotMatch(creation.instructions, /send_group_message|open_group/);
   assert.equal(f.codex.starts.filter(entry => entry.threadId === worker.threadId).length, 1);
 });
 
@@ -1434,7 +1468,6 @@ test('content-hash drift detection refreshes only the affected coordinator on ov
   const appCoord = f.coordinator('app');
   const docsCoord = f.coordinator('docs');
   const appWorker = await f.dispatch('drift-worker', 'Keep working independently.', { callerId: appCoord.id });
-  await f.openGroup(appWorker.id);
 
   const hashOf = (taskId: string) => f.loop.store.actors.deliveredInstructionsHash(taskId);
   const inputText = (input: { kind: string; text?: string }[]) => input.map(item => item.kind === 'text' ? (item.text ?? '') : '').join('\n');
@@ -1442,8 +1475,14 @@ test('content-hash drift detection refreshes only the affected coordinator on ov
     const task = f.loop.store.actors.task(taskId);
     f.codex.complete(task.threadId!, null);
     await f.loop.tick();
-    await f.loop.receive(f.message(deliveryId, text, task.chatId!));
-    const started = f.codex.starts.find(entry => entry.deliveryId === deliveryId);
+    let expectedDeliveryId = deliveryId;
+    if (task.chatId) {
+      await f.loop.receive(f.message(deliveryId, text, task.chatId));
+    } else {
+      const sent = await f.sendDirectWorker(taskId, deliveryId, text);
+      expectedDeliveryId = sent.inputId;
+    }
+    const started = f.codex.starts.find(entry => entry.deliveryId === expectedDeliveryId);
     assert.ok(started);
     return started;
   };
