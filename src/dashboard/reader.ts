@@ -15,7 +15,17 @@ import {
   type NextReminderSummary,
   type OutboxDisposition,
 } from './view-model.js';
-import { presentTaskSource, type BusinessTask, type PendingRequest, type ProjectDecision, type ProjectState, type Task, type TaskCompletionLedger } from '../domain.js';
+import {
+  presentTaskSource,
+  type BusinessTask,
+  type PendingRequest,
+  type ProjectDecision,
+  type ProjectState,
+  type Task,
+  type TaskCompletionLedger,
+  type WatchdogStallState,
+  type WatchdogStatusSource,
+} from '../domain.js';
 import { normalizeExecutionNode } from '../execution.js';
 import type { VisibleExecution } from '../execution-events.js';
 import type { ActorDeliveryAlertCounts, ControlPlaneStore, DashboardProjectMeta, DiagnosticEntry, Inbox, NextActorReminder, Outbox, ProjectIssueRef } from '../storage/index.js';
@@ -195,6 +205,7 @@ export interface ProjectTaskCard {
   interruptCards: InterruptCardSummary[];
   openDecisions: ProjectDecision[];
   nextReminder: NextReminderSummary | null;
+  watchdog: WatchdogStallState | null;
   operational: ActorOperationalView;
 }
 
@@ -225,6 +236,7 @@ export interface BusinessWorkerRow {
   updatedAt: number;
   threadNode?: string | null;
   execution: DashboardExecutionIdentity | null;
+  watchdog: WatchdogStallState | null;
   operational: ActorOperationalView;
 }
 
@@ -267,7 +279,7 @@ function businessWorker(task: ProjectTaskCard): BusinessWorkerRow {
   return {
     id: task.id, title: compactText(task.title), role: 'worker', status: task.status, executionStatus: task.executionStatus,
     formalCompletion: task.lifecycle.kind === 'completed' ? task.lifecycle.outcome : 'open', summary, updatedAt: task.updatedAt,
-    threadNode: task.threadNode, execution: task.execution, operational: task.operational,
+    threadNode: task.threadNode, execution: task.execution, watchdog: task.watchdog, operational: task.operational,
   };
 }
 
@@ -397,7 +409,13 @@ function compactOperational(
   keepGuidance: boolean,
 ): ActorOperationalView {
   if (!keepGuidance || !op.guidance) {
-    return { status: op.status, subLabel: op.subLabel, rank: op.rank, guidance: null };
+    return {
+      status: op.status,
+      subLabel: op.subLabel,
+      rank: op.rank,
+      guidance: null,
+      ...(op.stall ? { stall: op.stall } : {}),
+    };
   }
   return {
     status: op.status,
@@ -408,6 +426,7 @@ function compactOperational(
       headline: compactText(op.guidance.headline),
       prompt: compactText(op.guidance.prompt),
     },
+    ...(op.stall ? { stall: op.stall } : {}),
   };
 }
 
@@ -492,6 +511,7 @@ interface DashboardContext {
   interruptCards: Map<string, InterruptCardSummary[]>;
   nextReminders: Map<string, NextActorReminder>;
   taskTitles: Map<string, string>;
+  watchdogStates: ReadonlyMap<string, WatchdogStallState>;
 }
 
 interface TitleLookup {
@@ -516,7 +536,11 @@ function isBeforeBusinessCursor(entry: BusinessTimelineEntry, cursor: BusinessHi
 }
 
 export class ProjectDashboardReader {
-  constructor(private readonly store: ControlPlaneStore, private readonly execution = new LiveExecution()) {}
+  constructor(
+    private readonly store: ControlPlaneStore,
+    private readonly execution = new LiveExecution(),
+    private readonly watchdog?: WatchdogStatusSource,
+  ) {}
 
   private createTitleLookup(initial?: Map<string, string>): TitleLookup {
     const cache = new Map<string, string>(initial);
@@ -583,10 +607,11 @@ export class ProjectDashboardReader {
     for (const task of tasks) {
       taskTitles.set(task.id, presentTaskSource(task.source, 200).title);
     }
+    const watchdogStates = this.watchdog?.snapshot() ?? new Map<string, WatchdogStallState>();
     return {
       tasks, projects, issueRefs, ownership, coordinatorChatIds, deliveryAlerts, filteredOutboxCounts,
       openDecisionsByActor, openDecisionsByBusinessTask, completions, latestEvents, liveLatestByActorThread,
-      interruptCards, nextReminders, taskTitles,
+      interruptCards, nextReminders, taskTitles, watchdogStates,
     };
   }
 
@@ -625,6 +650,7 @@ export class ProjectDashboardReader {
     const openDecisions = projectId && role === 'coordinator'
       ? this.store.projects.listDecisions(projectId, { statuses: ['open'] })
       : [];
+    const watchdog = this.watchdog?.get(task.id) ?? null;
     const card = this.assembleCard(task, {
       projectId,
       role,
@@ -639,6 +665,7 @@ export class ProjectDashboardReader {
       failedInputCount,
       filteredOutboxCount,
       openDecisions,
+      watchdog,
     });
     return { card, ownership };
   }
@@ -843,6 +870,7 @@ export class ProjectDashboardReader {
       failedInputCount: number;
       filteredOutboxCount: number;
       openDecisions: ProjectDecision[];
+      watchdog: WatchdogStallState | null;
     },
   ): ProjectTaskCard {
     const visibleActivity = params.latestActivity ? dashboardEvent(params.latestActivity) : null;
@@ -884,6 +912,7 @@ export class ProjectDashboardReader {
       uncertainBarrierCount: params.uncertainBarrierCount,
       openDecisionCount: params.openDecisions.length,
       firstOpenDecisionTitle: params.openDecisions[0]?.title ?? null,
+      watchdog: params.watchdog,
     });
     return {
       completion: params.completion.lifecycle,
@@ -922,6 +951,7 @@ export class ProjectDashboardReader {
       interruptCards: params.interruptCards,
       openDecisions: params.openDecisions,
       nextReminder: params.nextReminder,
+      watchdog: params.watchdog,
       operational,
     };
   }
@@ -958,6 +988,7 @@ export class ProjectDashboardReader {
       failedInputCount: alerts?.failedInputCount ?? 0,
       filteredOutboxCount: context.filteredOutboxCounts.get(task.id) ?? 0,
       openDecisions: context.openDecisionsByActor.get(task.id) ?? [],
+      watchdog: context.watchdogStates.get(task.id) ?? null,
     });
   }
 
