@@ -32,6 +32,18 @@ export const watchdogConfigSchema = z.strictObject({
 });
 export type WatchdogConfig = z.infer<typeof watchdogConfigSchema>;
 
+export const mailboxBatchConfigSchema = z.strictObject({
+  enabled: z.boolean().default(true),
+  maxItems: z.number().int().min(1).max(50).default(6),
+  maxChars: z.number().int().min(1_024).max(131_072).default(24_576),
+});
+export type MailboxBatchConfig = z.infer<typeof mailboxBatchConfigSchema>;
+
+export const mailboxConfigSchema = z.strictObject({
+  batch: mailboxBatchConfigSchema.prefault({}),
+});
+export type MailboxConfig = z.infer<typeof mailboxConfigSchema>;
+
 export const configSchema = z.strictObject({
   dataDir: z.string().min(1).default('./data'),
   dashboard: z.strictObject({
@@ -59,6 +71,7 @@ export const configSchema = z.strictObject({
     retryDelayMs: positiveMilliseconds.default(1000),
     maxRetryDelayMs: positiveMilliseconds.default(60_000),
   }).default({ maxAttempts: 3, retryDelayMs: 1000, maxRetryDelayMs: 60_000 }),
+  mailbox: mailboxConfigSchema.prefault({}),
   watchdog: watchdogConfigSchema.prefault({}),
   github: z.strictObject({
     tokenEnv: environmentName.default('GITHUB_TOKEN'),
@@ -204,6 +217,7 @@ export function applyReloadableConfig(target: Config, next: Config): void {
     throw new Error('execution.nodes changed; restart Agent Loop to register remote execution nodes');
   }
   target.execution = next.execution;
+  target.mailbox = next.mailbox;
   target.watchdog = next.watchdog;
   applyGlobalCoordinatorPromptPath(target, next.engineering?.coordinatorPromptPath);
   const nextProjects = new Map(next.projects.map(project => [project.id, project]));
@@ -270,6 +284,7 @@ export class ExecutionConfigWatcher {
 
       if (globalValid) {
         this.target.execution = next.execution;
+        this.target.mailbox = next.mailbox;
         this.target.watchdog = next.watchdog;
         applyGlobalCoordinatorPromptPath(this.target, nextGlobalPromptPath);
       }

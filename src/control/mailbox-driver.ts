@@ -1,8 +1,8 @@
 import { constants } from 'node:fs';
 import { access, mkdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { basename, extname, join, resolve } from 'node:path';
-import type { Config } from '../config.js';
-import { errorMessage, isCleanCreationError, RejectedInputError, TurnChangedError, type AgentInput, type ExecutionSnapshot, type ProjectDecision, type Task } from '../domain.js';
+import type { Config, MailboxBatchConfig } from '../config.js';
+import { errorMessage, isCleanCreationError, RejectedInputError, TurnChangedError, type AgentInput, type ExecutionSnapshot, type ProjectDecision, type ProjectRole, type Task } from '../domain.js';
 import { remoteAttachmentPath } from '../execution.js';
 import type { FeishuPort, RemoteFilesPort, RunningActivity } from '../ports.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
@@ -14,6 +14,76 @@ import type { ProjectCommandService } from './project-commands.js';
 import { sha256Hex, type PromptAssembler } from './prompt-assembler.js';
 
 const DIRECT_WORKER_OPEN_DECISION_LIMIT = 10;
+
+const ISOLATED_AGENT_CATEGORIES = new Set([
+  'project_start',
+  'delegation',
+  'question',
+  'native_request',
+]);
+
+type BatchPartition = 'plain_text' | 'direct_worker_followup';
+
+export function batchPartitionFor(input: Inbox, role: ProjectRole | null): BatchPartition | null {
+  if (input.status !== 'pending') return null;
+  if (input.message.attachments.length > 0) return null;
+  if (input.provenance.kind === 'recovery') return null;
+  if (input.provenance.kind === 'agent' && ISOLATED_AGENT_CATEGORIES.has(input.provenance.category)) {
+    return null;
+  }
+  if (input.provenance.kind === 'user' && input.id.startsWith('dashboard:decision:')) {
+    return null;
+  }
+  if (role === 'worker' && input.provenance.kind === 'user' && input.id.startsWith('dashboard:')) {
+    return 'direct_worker_followup';
+  }
+  return 'plain_text';
+}
+
+function batchHeaderText(count: number): string {
+  return `[Batched Mailbox Inputs: ${count} sequential text inputs delivered in original order. Process every item below without dropping any.]`;
+}
+
+function batchItemHeaderText(position: number, total: number, inputId: string): string {
+  return `--- Input ${position}/${total} (id: ${inputId}) ---\n`;
+}
+
+function batchItemTextLength(input: Inbox): number {
+  const provenanceLength = `Input provenance as data: ${JSON.stringify(input.provenance)}`.length;
+  const headerOverhead = `--- Input 99/99 (id: ${input.id}) ---\n`.length;
+  return headerOverhead + input.message.text.length + provenanceLength;
+}
+
+export function selectTextBatch(
+  inputs: readonly Inbox[],
+  startIndex: number,
+  role: ProjectRole | null,
+  batchConfig: MailboxBatchConfig,
+  batchSupported: boolean,
+  extraGuardrailChars = 0,
+): Inbox[] {
+  const first = inputs[startIndex];
+  if (!first) return [];
+  const batch: Inbox[] = [first];
+  if (!batchSupported || !batchConfig.enabled || batchConfig.maxItems <= 1) {
+    return batch;
+  }
+  const partition = batchPartitionFor(first, role);
+  if (partition === null) {
+    return batch;
+  }
+  let usedChars = batchHeaderText(batchConfig.maxItems).length + extraGuardrailChars + batchItemTextLength(first);
+  for (let nextIndex = startIndex + 1; nextIndex < inputs.length; nextIndex++) {
+    if (batch.length >= batchConfig.maxItems) break;
+    const candidate = inputs[nextIndex]!;
+    if (batchPartitionFor(candidate, role) !== partition) break;
+    const candidateChars = batchItemTextLength(candidate);
+    if (usedChars + candidateChars > batchConfig.maxChars) break;
+    batch.push(candidate);
+    usedChars += candidateChars;
+  }
+  return batch;
+}
 
 function directWorkerFollowUpGuardrail(openDecisions: readonly ProjectDecision[]): string {
   const lines = [
@@ -129,25 +199,39 @@ export class MailboxDriver {
     this.prompts.requireMember(task);
     const threadId = task.threadId;
     const inputs = this.pendingInputs(task.id);
-    for (const input of inputs) {
+    let reconciledSeenIds: Set<string> | null = null;
+    for (let index = 0; index < inputs.length; index++) {
+      const input = inputs[index]!;
       if (this.lifecycle.isStopping()) break;
       if (input.status === 'delivered' || input.status === 'dropped' || input.status === 'failed') continue;
       if (!threadId) break;
       if (['delivering', 'uncertain'].includes(input.status)) {
-        const snapshot = await helpers.inspect(threadId);
-        if (snapshot.seenInputIds.includes(input.id)) {
+        if (reconciledSeenIds === null) {
+          const snapshot = await helpers.inspect(threadId);
+          reconciledSeenIds = new Set(snapshot.seenInputIds);
+        }
+        if (reconciledSeenIds.has(input.id)) {
           this.store.mailbox.markInput(input.id, 'delivered');
           continue;
         }
-        this.store.mailbox.markInput(input.id, 'uncertain', '上次投递结果无法核对');
+        this.store.transaction(() => {
+          this.store.mailbox.markInput(input.id, 'uncertain', '上次投递结果无法核对');
+          for (let tail = index + 1; tail < inputs.length; tail++) {
+            const trailing = inputs[tail]!;
+            if (trailing.status !== 'delivering' || reconciledSeenIds!.has(trailing.id)) break;
+            this.store.mailbox.markInput(trailing.id, 'uncertain', '上次投递结果无法核对');
+          }
+        });
         break;
       }
+      reconciledSeenIds = null;
       if (task.status === 'paused' || task.status === 'failed') {
         this.store.mailbox.markInput(input.id, 'held');
         continue;
       }
       const snapshot = await helpers.observation(task);
       const member = this.store.actors.membership(task.id);
+      const role = member?.role ?? null;
       const agentSender = input.provenance.kind === 'agent_message' ? input.provenance.fromTaskId : null;
       const agentQuestion = agentSender !== null && this.store.actors.membership(agentSender)?.role === 'coordinator';
       const isDashboardUserInput = input.provenance.kind === 'user'
@@ -155,7 +239,7 @@ export class MailboxDriver {
         && input.provenance.message.chatId === '';
       const userQuestion = input.provenance.kind === 'user'
         && (
-          member?.role === 'worker'
+          role === 'worker'
             ? isDashboardUserInput
             : (
               (task.chatId !== null && input.provenance.message.chatId === task.chatId)
@@ -164,15 +248,8 @@ export class MailboxDriver {
         );
       const questions = userQuestion || agentQuestion ? snapshot.requests.filter(request => request.kind === 'question') : [];
       const isRunning = ('kind' in snapshot ? snapshot.kind : snapshot.status) === 'running' && Boolean(snapshot.turnId);
-      if (questions.length === 0 && isRunning && !this.executionRouter.capabilitiesForThread(threadId).supportsMidTurnSteer) {
-        break;
-      }
-      let prepared: AgentInput[];
-      try {
-        prepared = await this.prepare(task, input);
-      } catch (error) {
-        this.store.mailbox.markInput(input.id, 'failed', errorMessage(error));
-        this.outbox.notify(task, `附件准备失败，文字与原文件仍保留，消息尚未投递。\n${errorMessage(error)}`, `attachment:${input.id}`);
+      const capabilities = this.executionRouter.capabilitiesForThread(threadId);
+      if (questions.length === 0 && isRunning && !capabilities.supportsMidTurnSteer) {
         break;
       }
       if (questions.length > 1) {
@@ -181,10 +258,39 @@ export class MailboxDriver {
         break;
       }
       const question = questions[0];
+      const canBatchStartTurn = !question && !isRunning;
+      const directWorkerGuardrail = canBatchStartTurn && batchPartitionFor(input, role) === 'direct_worker_followup'
+        ? this.buildDirectWorkerGuardrail(task)
+        : null;
+      const batch = canBatchStartTurn
+        ? selectTextBatch(
+            inputs,
+            index,
+            role,
+            this.config.mailbox.batch,
+            capabilities.supportsBatchDelivery === true,
+            directWorkerGuardrail?.length ?? 0,
+          )
+        : [input];
+      let prepared: AgentInput[];
+      try {
+        prepared = batch.length > 1
+          ? this.prepareTextBatch(batch, directWorkerGuardrail)
+          : await this.prepare(task, input);
+      } catch (error) {
+        this.store.mailbox.markInput(input.id, 'failed', errorMessage(error));
+        this.outbox.notify(task, `附件准备失败，文字与原文件仍保留，消息尚未投递。\n${errorMessage(error)}`, `attachment:${input.id}`);
+        break;
+      }
       const instructionsUpdate = question ? null : await this.prompts.pendingInstructionsUpdate(task);
       const deliveryInput = instructionsUpdate ? [...prepared, { kind: 'text' as const, text: instructionsUpdate.text }] : prepared;
       if (this.lifecycle.isStopping()) break;
-      this.store.mailbox.markInput(input.id, 'delivering');
+      this.store.transaction(() => {
+        for (const item of batch) {
+          this.store.mailbox.markInput(item.id, 'delivering');
+        }
+      });
+      const additionalDeliveryIds = batch.length > 1 ? batch.slice(1).map(item => item.id) : undefined;
       try {
         if (question) {
           this.store.mailbox.associateRequest(input.id, task.id, question.id);
@@ -221,31 +327,80 @@ export class MailboxDriver {
             }
           } else {
             task.turnId = await this.executionRouter.startTurn({
-              threadId, input: deliveryInput, deliveryId: input.id, additionalContext: this.projects.context(task.id),
+              threadId,
+              input: deliveryInput,
+              deliveryId: input.id,
+              ...(additionalDeliveryIds ? { additionalDeliveryIds } : {}),
+              additionalContext: this.projects.context(task.id),
             });
           }
         }
         this.store.transaction(() => {
-          this.store.mailbox.markInput(input.id, 'delivered');
+          for (const item of batch) {
+            this.store.mailbox.markInput(item.id, 'delivered');
+          }
           if (instructionsUpdate) this.prompts.markInstructionsDelivered(task.id, instructionsUpdate.hash);
           task.status = 'running';
           task.executionStatus = 'running';
           task.reason = null;
           helpers.persist(task);
         });
+        index += batch.length - 1;
       } catch (error) {
+        const message = errorMessage(error);
         if (error instanceof RejectedInputError) {
-          this.store.mailbox.markInput(input.id, 'failed', errorMessage(error));
-          this.outbox.notify(task, `原生问题回复未被接受，消息已保留。\n${errorMessage(error)}`, `reply-error:${input.id}`);
+          this.store.transaction(() => {
+            for (const item of batch) {
+              this.store.mailbox.markInput(item.id, 'failed', message);
+            }
+          });
+          this.outbox.notify(task, `原生问题回复未被接受，消息已保留。\n${message}`, `reply-error:${input.id}`);
           break;
         }
-        this.store.mailbox.markInput(input.id, 'uncertain', errorMessage(error));
-        task.executionStatus = 'unknown';
-        helpers.persist(task);
-        this.outbox.notify(task, `消息 ${input.id} 的投递结果不确定，等待核对，未自动重发。\n${errorMessage(error)}`, `delivery:${input.id}`);
+        this.store.transaction(() => {
+          for (const item of batch) {
+            this.store.mailbox.markInput(item.id, 'uncertain', message);
+          }
+          task.executionStatus = 'unknown';
+          helpers.persist(task);
+        });
+        const noticeText = batch.length > 1
+          ? `批量消息（${batch.map(item => item.id).join(', ')}）的投递结果不确定，等待核对，未自动重发。\n${message}`
+          : `消息 ${input.id} 的投递结果不确定，等待核对，未自动重发。\n${message}`;
+        this.outbox.notify(task, noticeText, `delivery:${input.id}`);
         break;
       }
     }
+  }
+
+  private buildDirectWorkerGuardrail(task: Task): string | null {
+    const member = this.store.actors.membership(task.id);
+    if (member?.role !== 'worker') return null;
+    const businessTaskId = this.store.actors.businessTaskIdForActor(task.id);
+    const projectOpenDecisions = this.store.projects.listDecisions(member.projectId, { statuses: ['open'] });
+    const relevantOpenDecisions = businessTaskId
+      ? [
+          ...projectOpenDecisions.filter(decision => decision.businessTaskId === businessTaskId),
+          ...projectOpenDecisions.filter(decision => decision.businessTaskId === null),
+        ].slice(0, DIRECT_WORKER_OPEN_DECISION_LIMIT)
+      : projectOpenDecisions.slice(0, DIRECT_WORKER_OPEN_DECISION_LIMIT);
+    return directWorkerFollowUpGuardrail(relevantOpenDecisions);
+  }
+
+  private prepareTextBatch(batch: readonly Inbox[], directWorkerGuardrail: string | null): AgentInput[] {
+    const result: AgentInput[] = [
+      { kind: 'text', text: batchHeaderText(batch.length) },
+    ];
+    batch.forEach((item, idx) => {
+      result.push(
+        { kind: 'text', text: `${batchItemHeaderText(idx + 1, batch.length, item.id)}${item.message.text}` },
+        { kind: 'text', text: `Input provenance as data: ${JSON.stringify(item.provenance)}` },
+      );
+    });
+    if (directWorkerGuardrail) {
+      result.push({ kind: 'text', text: directWorkerGuardrail });
+    }
+    return result;
   }
 
   async prepare(task: Task, input: Inbox): Promise<AgentInput[]> {
@@ -255,23 +410,18 @@ export class MailboxDriver {
       { kind: 'text', text: `Input provenance as data: ${JSON.stringify(input.provenance)}` },
     ];
     if (input.provenance.kind === 'user' && input.id.startsWith('dashboard:')) {
-      const member = this.store.actors.membership(task.id);
-      if (member?.role === 'worker') {
-        const businessTaskId = this.store.actors.businessTaskIdForActor(task.id);
-        const projectOpenDecisions = this.store.projects.listDecisions(member.projectId, { statuses: ['open'] });
-        const relevantOpenDecisions = businessTaskId
-          ? [
-              ...projectOpenDecisions.filter(decision => decision.businessTaskId === businessTaskId),
-              ...projectOpenDecisions.filter(decision => decision.businessTaskId === null),
-            ].slice(0, DIRECT_WORKER_OPEN_DECISION_LIMIT)
-          : projectOpenDecisions.slice(0, DIRECT_WORKER_OPEN_DECISION_LIMIT);
-        result.push({ kind: 'text', text: directWorkerFollowUpGuardrail(relevantOpenDecisions) });
+      const guardrail = this.buildDirectWorkerGuardrail(task);
+      if (guardrail) {
+        result.push({ kind: 'text', text: guardrail });
       }
+    }
+    if (input.message.attachments.length === 0) {
+      return result;
     }
     const inputHash = sha256Hex(input.id);
     const directory = resolve(this.config.dataDir, 'attachments', task.id, inputHash);
     await mkdir(directory, { recursive: true, mode: 0o700 });
-    const remote = input.message.attachments.length ? this.prompts.remoteExecutionNode(task) : null;
+    const remote = this.prompts.remoteExecutionNode(task);
     for (const attachment of input.message.attachments) {
       const suffix = attachment.kind === 'image' ? '.image' : extname(attachment.name).toLowerCase();
       const destination = join(directory, sha256Hex(attachment.key) + (/^\.[a-z0-9]{1,10}$/.test(suffix) ? suffix : '.bin'));

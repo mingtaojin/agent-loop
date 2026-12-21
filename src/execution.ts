@@ -17,6 +17,7 @@ export interface ExecutionCapabilities {
   readonly supportsNativeQuestions: boolean;
   readonly supportsStatelessTitle: boolean;
   readonly ownsCanonicalHistory: boolean;
+  readonly supportsBatchDelivery?: boolean;
 }
 
 export const defaultCapabilitiesByBackend: Readonly<Record<ExecutionBackend, ExecutionCapabilities>> = {
@@ -27,6 +28,7 @@ export const defaultCapabilitiesByBackend: Readonly<Record<ExecutionBackend, Exe
     supportsNativeQuestions: true,
     supportsStatelessTitle: true,
     ownsCanonicalHistory: true,
+    supportsBatchDelivery: true,
   },
   agy: {
     backend: 'agy',
@@ -35,6 +37,7 @@ export const defaultCapabilitiesByBackend: Readonly<Record<ExecutionBackend, Exe
     supportsNativeQuestions: true,
     supportsStatelessTitle: true,
     ownsCanonicalHistory: false,
+    supportsBatchDelivery: true,
   },
 };
 
