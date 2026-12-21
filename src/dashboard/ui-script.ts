@@ -134,9 +134,13 @@ let sidebarDataKey = null;
 let sidebarSelectedKey = null;
 let topbarRenderKey = null;
 let scopeRenderKey = null;
+let todoDockRenderKey = null;
 let streamRenderKey = null;
 let activeSnapshotSig = null;
 let toastTimer = null;
+
+const livePlans = new Map();
+const todoExpandedOverrides = new Map();
 
 let liveFlushRafId = 0;
 let pendingLiveActorEvents = [];
@@ -547,11 +551,16 @@ function resolveFullWorkerCard(worker, byId) {
   const workerHasThreadNode = typeof worker.threadNode === 'string' && worker.threadNode.trim().length > 0;
   const needThreadFallback = !fullHasThreadNode && workerHasThreadNode;
   const needExecFallback = !full.execution && Boolean(worker.execution);
-  if (!needThreadFallback && !needExecFallback) return full;
+  const needPlanFallback = Boolean(
+    worker.currentPlan
+    && (!full.currentPlan || (worker.currentPlan.updatedAt || 0) > (full.currentPlan.updatedAt || 0)),
+  );
+  if (!needThreadFallback && !needExecFallback && !needPlanFallback) return full;
   return {
     ...full,
     ...(needThreadFallback ? { threadNode: worker.threadNode } : {}),
     ...(needExecFallback ? { execution: worker.execution } : {}),
+    ...(needPlanFallback ? { currentPlan: worker.currentPlan } : {}),
   };
 }
 
@@ -894,7 +903,8 @@ function computeSnapshotTargetSignature() {
     const workerSigs = (biz.workers || []).map(row => {
       const full = resolveFullWorkerCard(row, byId);
       const reqIds = (full.pendingRequests || []).map(r => r.id).join(',');
-      return [row.id, full.status, full.executionStatus, full.formalCompletion || full.lifecycle?.kind || '', reqIds, full.uncertainBarrierCount || 0, full.threadNode || '', full.execution?.node || '', full.updatedAt || 0].join(':');
+      const planSig = full.currentPlan ? [full.currentPlan.turnId || '', full.currentPlan.updatedAt || 0, full.currentPlan.completedCount, full.currentPlan.totalCount, full.currentPlan.stalled ? 1 : 0].join('/') : '';
+      return [row.id, full.status, full.executionStatus, full.formalCompletion || full.lifecycle?.kind || '', reqIds, full.uncertainBarrierCount || 0, full.threadNode || '', full.execution?.node || '', planSig, full.updatedAt || 0].join(':');
     });
     const coordReqs = (coord?.pendingRequests || []).map(r => r.id).join(',');
     const bizDecisions = (biz.openDecisions || []).map(d => d.id + ':' + d.updatedAt).join(',');
@@ -907,7 +917,8 @@ function computeSnapshotTargetSignature() {
   const projDecisionSig = activeView.kind === 'coordinator'
     ? (snapshot.decisions || []).filter(d => d.projectId === activeView.projectId).map(d => d.id + ':' + d.updatedAt).join(',')
     : '';
-  return JSON.stringify([actor.id, actor.threadId || '', actor.threadNode || '', actor.execution?.node || '', actor.status, actor.executionStatus, reqIds, decisionSig, projDecisionSig, actor.uncertainBarrierCount || 0, actor.updatedAt || 0]);
+  const planSig = actor.currentPlan ? [actor.currentPlan.turnId || '', actor.currentPlan.updatedAt || 0, actor.currentPlan.completedCount, actor.currentPlan.totalCount, actor.currentPlan.stalled ? 1 : 0].join('/') : '';
+  return JSON.stringify([actor.id, actor.threadId || '', actor.threadNode || '', actor.execution?.node || '', actor.status, actor.executionStatus, reqIds, decisionSig, projDecisionSig, actor.uncertainBarrierCount || 0, planSig, actor.updatedAt || 0]);
 }
 
 function renderNotice() {
@@ -1116,6 +1127,421 @@ function stallSignature(stall) {
   return [stall.level, stall.kind, stall.sinceAt, stall.label];
 }
 
+const PLAN_STEP_STATUSES = new Set(['pending', 'in_progress', 'done', 'skipped', 'failed']);
+
+function parseLivePlanEvent(rawEvent) {
+  if (!rawEvent || typeof rawEvent.text !== 'string') return null;
+  let parsed = null;
+  try {
+    parsed = JSON.parse(rawEvent.text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.steps) || parsed.steps.length === 0) return null;
+  const steps = [];
+  let completedCount = 0;
+  let inProgressCount = 0;
+  let pendingCount = 0;
+  let skippedCount = 0;
+  let failedCount = 0;
+  let currentStepIndex = null;
+  const updatedAt = typeof parsed.updatedAt === 'number' && Number.isFinite(parsed.updatedAt)
+    ? Math.trunc(parsed.updatedAt)
+    : (typeof rawEvent.createdAt === 'number' && Number.isFinite(rawEvent.createdAt) ? Math.trunc(rawEvent.createdAt) : Date.now());
+  for (let idx = 0; idx < parsed.steps.length; idx++) {
+    const rawStep = parsed.steps[idx];
+    if (!rawStep || typeof rawStep !== 'object' || typeof rawStep.title !== 'string' || !rawStep.title.trim()) continue;
+    const status = PLAN_STEP_STATUSES.has(rawStep.status) ? rawStep.status : 'pending';
+    const startedAt = typeof rawStep.startedAt === 'number' && Number.isFinite(rawStep.startedAt) ? Math.trunc(rawStep.startedAt) : null;
+    const stepUpdatedAt = typeof rawStep.updatedAt === 'number' && Number.isFinite(rawStep.updatedAt) ? Math.trunc(rawStep.updatedAt) : null;
+    const stepIndex = steps.length;
+    steps.push({ title: rawStep.title, status, startedAt, updatedAt: stepUpdatedAt });
+    if (status === 'done') completedCount++;
+    else if (status === 'in_progress') {
+      inProgressCount++;
+      if (currentStepIndex === null) currentStepIndex = stepIndex;
+    } else if (status === 'pending') pendingCount++;
+    else if (status === 'skipped') skippedCount++;
+    else if (status === 'failed') failedCount++;
+  }
+  if (steps.length === 0) return null;
+  const totalCount = steps.length;
+  const currentStep = currentStepIndex !== null ? steps[currentStepIndex] : null;
+  const isAllCompleted = totalCount > 0 && pendingCount === 0 && inProgressCount === 0 && failedCount === 0;
+  const hasActiveStep = currentStepIndex !== null;
+  const threadId = typeof rawEvent.threadId === 'string' ? rawEvent.threadId : '';
+  const turnId = rawEvent.turnId ?? null;
+  return {
+    threadId,
+    turnId,
+    plan: {
+      threadId,
+      turnId,
+      explanation: typeof parsed.explanation === 'string' ? parsed.explanation : null,
+      steps,
+      totalCount,
+      completedCount,
+      inProgressCount,
+      pendingCount,
+      skippedCount,
+      failedCount,
+      currentStepIndex,
+      currentStepTitle: currentStep ? currentStep.title : null,
+      currentStepStartedAt: currentStep ? (currentStep.startedAt ?? updatedAt) : null,
+      updatedAt,
+      isAllCompleted,
+      hasActiveStep,
+      stalled: false,
+      stallLevel: null,
+      stallLabel: null,
+      stallDetail: null,
+    },
+  };
+}
+
+function resolveActorPlan(actor, nowMs) {
+  if (!actor) return null;
+  const persisted = actor.currentPlan && Array.isArray(actor.currentPlan.steps) && actor.currentPlan.steps.length > 0
+    ? actor.currentPlan
+    : null;
+  const liveEntry = actor.id ? livePlans.get(actor.id) : null;
+  const actorThread = actor.threadId || persisted?.threadId || null;
+  const liveValid = Boolean(
+    liveEntry
+    && liveEntry.plan
+    && (!actorThread || !liveEntry.threadId || liveEntry.threadId === actorThread),
+  );
+  let chosen = persisted;
+  if (liveValid) {
+    if (!persisted) {
+      chosen = liveEntry.plan;
+    } else if (!persisted.threadId || !liveEntry.threadId || persisted.threadId === liveEntry.threadId) {
+      const liveTs = typeof liveEntry.plan.updatedAt === 'number' ? liveEntry.plan.updatedAt : 0;
+      const persistedTs = typeof persisted.updatedAt === 'number' ? persisted.updatedAt : 0;
+      const persistedMatchesCurrentTurn = Boolean(actor.turnId && persisted.turnId === actor.turnId);
+      const liveMatchesCurrentTurn = Boolean(actor.turnId && liveEntry.turnId === actor.turnId);
+      if (liveMatchesCurrentTurn && !persistedMatchesCurrentTurn) {
+        chosen = liveEntry.plan;
+      } else if (persistedMatchesCurrentTurn && !liveMatchesCurrentTurn) {
+        chosen = persisted;
+      } else if (liveTs > persistedTs) {
+        chosen = liveEntry.plan;
+      }
+    }
+  }
+  if (!chosen || !Array.isArray(chosen.steps) || chosen.steps.length === 0) return null;
+  const op = fallbackActorOperational(actor);
+  const actorStall = resolveActorStall(actor, nowMs);
+  const matchesTurn = !actor.turnId
+    || !chosen.turnId
+    || chosen.turnId === actor.turnId
+    || String(chosen.turnId).startsWith('reconciled:');
+  const hasActiveStep = Boolean(chosen.hasActiveStep || chosen.currentStepIndex !== null);
+  const isAllCompleted = Boolean(chosen.isAllCompleted);
+  const liveStallActive = Boolean(
+    op.status === 'running'
+    && actorStall?.isActiveWarn
+    && matchesTurn
+    && (hasActiveStep || !isAllCompleted),
+  );
+  let effectiveStall = null;
+  if (liveStallActive) {
+    effectiveStall = {
+      level: actorStall.level,
+      isHard: actorStall.isHard,
+      label: actorStall.label,
+      detail: actorStall.detail,
+      tooltip: actorStall.tooltip,
+    };
+  } else if (chosen.stalled && op.status === 'running' && matchesTurn && (hasActiveStep || !isAllCompleted)) {
+    const level = chosen.stallLevel || 'warn';
+    const label = chosen.stallLabel || (level === 'hard_warn' ? '严重卡顿' : '疑似卡顿');
+    effectiveStall = {
+      level,
+      isHard: level === 'hard_warn',
+      label,
+      detail: chosen.stallDetail || '',
+      tooltip: chosen.stallDetail || label,
+    };
+  }
+  return {
+    ...chosen,
+    hasActiveStep,
+    isAllCompleted,
+    stalled: Boolean(effectiveStall),
+    stallLevel: effectiveStall ? effectiveStall.level : null,
+    stallLabel: effectiveStall ? effectiveStall.label : null,
+    stallDetail: effectiveStall ? effectiveStall.detail : null,
+    effectiveStall,
+  };
+}
+
+function planSignature(plan, stall) {
+  if (!plan) return null;
+  const st = stall !== undefined ? stall : (plan.effectiveStall || null);
+  return [
+    plan.threadId || '',
+    plan.turnId || '',
+    plan.updatedAt || 0,
+    plan.completedCount,
+    plan.totalCount,
+    plan.currentStepIndex,
+    (plan.steps || []).map(s => s.status + ':' + s.title).join('|'),
+    st ? (st.level + ':' + st.label) : '',
+  ];
+}
+
+function resolveSidebarPlanBadge(actor, nowMs) {
+  if (!actor) return null;
+  const op = fallbackActorOperational(actor);
+  if (op.status === 'completed') return null;
+  const plan = resolveActorPlan(actor, nowMs);
+  if (!plan) return null;
+  if (op.status !== 'running' && plan.isAllCompleted) return null;
+  const text = plan.completedCount + '/' + plan.totalCount;
+  const stalled = Boolean(plan.effectiveStall);
+  const isHard = Boolean(plan.effectiveStall?.isHard);
+  const parts = ['任务步骤 ' + text];
+  if (plan.currentStepTitle) parts.push('当前：' + plan.currentStepTitle);
+  else if (plan.isAllCompleted) parts.push('全部完成');
+  if (plan.effectiveStall) parts.push(plan.effectiveStall.tooltip);
+  return {
+    text,
+    stalled,
+    isHard,
+    title: parts.join(' · '),
+  };
+}
+
+function pickBestPlannedWorker(workers, primaryWorker, nowMs) {
+  let best = null;
+  let bestRank = -1;
+  let bestTs = -1;
+  for (const w of workers) {
+    const plan = resolveActorPlan(w, nowMs);
+    if (!plan) continue;
+    const op = fallbackActorOperational(w);
+    const isRunning = op.status === 'running';
+    let rank = 0;
+    if (isRunning && plan.effectiveStall) rank = plan.effectiveStall.isHard ? 5 : 4;
+    else if (isRunning && plan.hasActiveStep) rank = 3;
+    else if (isRunning) rank = 2;
+    else if (primaryWorker && w.id === primaryWorker.id) rank = 1;
+    const ts = plan.updatedAt || w.updatedAt || 0;
+    if (rank > bestRank || (rank === bestRank && ts > bestTs)) {
+      best = { worker: w, plan };
+      bestRank = rank;
+      bestTs = ts;
+    }
+  }
+  return best;
+}
+
+function resolveBusinessSidebarPlanBadge(biz, byId, nowMs) {
+  if (!biz || biz.lifecycle?.kind === 'historical') return null;
+  const fullWorkers = (biz.workers || []).map(w => resolveFullWorkerCard(w, byId)).filter(Boolean);
+  if (fullWorkers.length === 0) return null;
+  const primary = resolveBusinessPrimaryWorker(biz, byId);
+  const best = pickBestPlannedWorker(fullWorkers, primary, nowMs);
+  if (!best) return null;
+  return resolveSidebarPlanBadge(best.worker, nowMs);
+}
+
+function resolveTodoDockTarget(nowMs) {
+  if (!activeView) return null;
+  if (activeView.kind === 'coordinator' || activeView.kind === 'task') {
+    const actor = currentActorCard();
+    const plan = resolveActorPlan(actor, nowMs);
+    if (!actor || !plan) return null;
+    return { actor, ownerLabel: '', plan };
+  }
+  if (activeView.kind === 'business') {
+    const byId = taskMap();
+    const biz = currentBusinessCard();
+    if (!biz) return null;
+    const workers = (businessDetail?.workers || biz.workers || [])
+      .map(w => resolveFullWorkerCard(w, byId))
+      .filter(Boolean);
+    if (selectedScope === 'coordinator') {
+      const coord = businessDetail?.coordinator || (biz.owner?.taskId ? byId.get(biz.owner.taskId) : null);
+      const plan = resolveActorPlan(coord, nowMs);
+      if (!coord || !plan) return null;
+      return { actor: coord, ownerLabel: '协调者', plan };
+    }
+    if (selectedScope !== 'all') {
+      const target = workers.find(w => w.id === selectedScope) || byId.get(selectedScope) || null;
+      const fullTarget = resolveFullWorkerCard(target, byId);
+      const plan = resolveActorPlan(fullTarget, nowMs);
+      if (!fullTarget || !plan) return null;
+      const ownerLabel = workers.length > 1 ? actorDisplayName(fullTarget.id, fullTarget.title, workers) : '';
+      return { actor: fullTarget, ownerLabel, plan };
+    }
+    const primary = resolveBusinessPrimaryWorker(biz, byId);
+    const best = pickBestPlannedWorker(workers, primary, nowMs);
+    if (!best) return null;
+    const ownerLabel = workers.length > 1 ? actorDisplayName(best.worker.id, best.worker.title, workers) : '';
+    return { actor: best.worker, ownerLabel, plan: best.plan };
+  }
+  return null;
+}
+
+const TODO_STEP_ICONS = {
+  done: '✓',
+  in_progress: '●',
+  pending: '○',
+  skipped: '⊘',
+  failed: '✕',
+};
+
+function renderTodoDock(force) {
+  const dock = $('todo-dock');
+  if (!dock) return;
+  const nowMs = currentLiveNowMs();
+  const target = resolveTodoDockTarget(nowMs);
+  if (!target || !target.plan) {
+    dock.hidden = true;
+    dock.replaceChildren();
+    todoDockRenderKey = null;
+    return;
+  }
+
+  const plan = target.plan;
+  const effectiveStall = plan.effectiveStall || null;
+  const op = fallbackActorOperational(target.actor);
+  const isRunning = op.status === 'running';
+  const defaultExpanded = Boolean(isRunning && plan.hasActiveStep && !plan.isAllCompleted);
+  const overrideKey = target.actor.id + ':' + (plan.threadId || '') + ':' + (plan.turnId || '') + ':' + (defaultExpanded ? 'open' : 'closed');
+  const expanded = todoExpandedOverrides.has(overrideKey)
+    ? Boolean(todoExpandedOverrides.get(overrideKey))
+    : defaultExpanded;
+  const activeElapsed = plan.hasActiveStep && typeof plan.currentStepStartedAt === 'number'
+    ? formatDurationMs(Math.max(0, nowMs - plan.currentStepStartedAt))
+    : '';
+
+  const nextKey = JSON.stringify([
+    target.actor.id,
+    target.ownerLabel,
+    expanded,
+    isRunning,
+    activeElapsed,
+    planSignature(plan, effectiveStall),
+  ]);
+  if (!force && nextKey === todoDockRenderKey) return;
+  todoDockRenderKey = nextKey;
+  dock.hidden = false;
+
+  const cardClasses = ['todo-card', expanded ? 'is-expanded' : 'is-collapsed'];
+  if (effectiveStall) {
+    cardClasses.push(effectiveStall.isHard ? 'is-stalled-hard' : 'is-stalled');
+  } else if (plan.isAllCompleted) {
+    cardClasses.push('is-done');
+  }
+  const card = node('div', cardClasses.join(' '));
+  card.dataset.actorId = target.actor.id;
+
+  const head = node('button', 'todo-head');
+  head.type = 'button';
+  if (typeof head.setAttribute === 'function') {
+    head.setAttribute('aria-expanded', String(expanded));
+  }
+  head.addEventListener('click', () => {
+    if (todoExpandedOverrides.size >= 200 && !todoExpandedOverrides.has(overrideKey)) {
+      const oldestKey = todoExpandedOverrides.keys().next().value;
+      if (oldestKey !== undefined) todoExpandedOverrides.delete(oldestKey);
+    }
+    todoExpandedOverrides.set(overrideKey, !expanded);
+    renderTodoDock(true);
+  });
+
+  const headLeft = node('span', 'todo-head-left');
+  const dotCls = effectiveStall
+    ? ('dot running ' + (effectiveStall.isHard ? 'stalled-hard' : 'stalled'))
+    : plan.isAllCompleted
+      ? 'dot green'
+      : isRunning
+        ? 'dot running pulse'
+        : 'dot idle';
+  headLeft.append(node('span', dotCls));
+  headLeft.append(node('span', 'todo-title', '任务步骤'));
+  if (target.ownerLabel) {
+    headLeft.append(node('span', 'todo-owner-tag', target.ownerLabel));
+  }
+  headLeft.append(node('span', 'todo-count tnum', plan.completedCount + '/' + plan.totalCount));
+
+  const progress = node('progress', 'todo-progress');
+  progress.max = plan.totalCount;
+  progress.value = plan.completedCount;
+  if (typeof progress.setAttribute === 'function') {
+    progress.setAttribute('max', String(plan.totalCount));
+    progress.setAttribute('value', String(plan.completedCount));
+  }
+  headLeft.append(progress);
+
+  const summary = node('span', 'todo-active-summary');
+  if (plan.hasActiveStep && plan.currentStepTitle) {
+    summary.append(node('span', '', plan.currentStepTitle));
+    if (activeElapsed) {
+      summary.append(node('span', 'todo-active-elapsed tnum', activeElapsed));
+    }
+    summary.title = plan.currentStepTitle;
+  } else if (plan.isAllCompleted) {
+    summary.textContent = '全部完成';
+  } else if (plan.failedCount > 0) {
+    summary.textContent = plan.failedCount + ' 项失败';
+  } else {
+    summary.textContent = '待继续';
+  }
+  headLeft.append(summary);
+
+  const headRight = node('span', 'todo-head-right');
+  if (effectiveStall) {
+    const pill = node('span', 'todo-stall-pill' + (effectiveStall.isHard ? ' hard' : ''), effectiveStall.label);
+    pill.title = effectiveStall.tooltip;
+    headRight.append(pill);
+  }
+  headRight.append(node('span', 'todo-chevron', expanded ? '▾' : '▸'));
+  head.append(headLeft, headRight);
+  card.append(head);
+
+  if (expanded) {
+    const list = node('ol', 'todo-list');
+    for (let i = 0; i < plan.steps.length; i++) {
+      const step = plan.steps[i];
+      const isStepStalled = Boolean(step.status === 'in_progress' && effectiveStall);
+      const stepClasses = ['todo-step', 'status-' + step.status];
+      if (isStepStalled) {
+        stepClasses.push('todo-step-stalled');
+        if (effectiveStall.isHard) stepClasses.push('todo-step-stalled-hard');
+      }
+      const li = node('li', stepClasses.join(' '));
+      li.append(
+        node('span', 'todo-step-icon', TODO_STEP_ICONS[step.status] || '○'),
+        node('span', 'todo-step-title', step.title),
+      );
+      if (step.status === 'in_progress') {
+        const stepStart = typeof step.startedAt === 'number' ? step.startedAt : plan.currentStepStartedAt;
+        const stepElapsed = typeof stepStart === 'number' ? formatDurationMs(Math.max(0, nowMs - stepStart)) : '';
+        const metaParts = [];
+        if (stepElapsed) metaParts.push(stepElapsed);
+        if (isStepStalled) metaParts.push(effectiveStall.label);
+        if (metaParts.length > 0) {
+          const metaEl = node('span', 'todo-step-meta tnum', metaParts.join(' · '));
+          if (isStepStalled) metaEl.title = effectiveStall.tooltip;
+          li.append(metaEl);
+        }
+      } else if (step.status === 'failed') {
+        li.append(node('span', 'todo-step-meta', '失败'));
+      } else if (step.status === 'skipped') {
+        li.append(node('span', 'todo-step-meta', '已跳过'));
+      }
+      list.append(li);
+    }
+    card.append(list);
+  }
+
+  dock.replaceChildren(card);
+}
+
 function buildSidebarNavRow(options) {
   const btn = node(
     'button',
@@ -1143,7 +1569,16 @@ function buildSidebarNavRow(options) {
   const rightCls = options.metaRightClass ? ('nav-meta-right ' + options.metaRightClass) : 'nav-meta-right';
   const right = node('span', rightCls, options.metaRight || '');
   if (options.metaRightTitle) right.title = options.metaRightTitle;
-  meta.append(right);
+  if (options.planBadge) {
+    const rightGroup = node('span', 'nav-meta-right-group');
+    const badgeCls = 'nav-plan-badge tnum' + (options.planBadge.stalled ? (options.planBadge.isHard ? ' stalled-hard' : ' stalled') : '');
+    const badge = node('span', badgeCls, options.planBadge.text);
+    if (options.planBadge.title) badge.title = options.planBadge.title;
+    rightGroup.append(badge, right);
+    meta.append(rightGroup);
+  } else {
+    meta.append(right);
+  }
 
   btn.append(top, meta);
   btn.addEventListener('click', options.onClick);
@@ -1288,24 +1723,30 @@ function renderSidebar(force) {
       const c = byId.get(p.coordinatorTaskId);
       const op = fallbackActorOperational(c);
       const st = resolveActorStall(c, nowMs);
-      return [p.id, p.name, p.coordinatorTaskId, op.status, op.subLabel, actorUrgentCount(c), stallSignature(st)];
+      const pb = resolveSidebarPlanBadge(c, nowMs);
+      return [p.id, p.name, p.coordinatorTaskId, op.status, op.subLabel, actorUrgentCount(c), stallSignature(st), pb ? [pb.text, pb.stalled, pb.isHard] : null];
     }),
-    [urgentBiz, runningBiz, idleBiz, archivedBiz].map(list => list.map(({ biz, rollup }) => [
-      biz.id, biz.title, biz.version, rollup.status, rollup.subLabel, (biz.workers || []).length, businessUrgentCount(biz, byId), (biz.openDecisions || []).length,
-      stallSignature(resolveBusinessStall(biz, byId, nowMs)),
-      (biz.workers || []).map(w => {
-        const full = resolveFullWorkerCard(w, byId);
-        const op = fallbackActorOperational(full);
-        const ni = resolveWorkerNodeInfo(full);
-        const st = resolveActorStall(full, nowMs);
-        return [full.id, full.title, op.status, op.subLabel, ni?.node || '', ni?.source || '', stallSignature(st)];
-      }),
-    ])),
+    [urgentBiz, runningBiz, idleBiz, archivedBiz].map(list => list.map(({ biz, rollup }) => {
+      const pb = resolveBusinessSidebarPlanBadge(biz, byId, nowMs);
+      return [
+        biz.id, biz.title, biz.version, rollup.status, rollup.subLabel, (biz.workers || []).length, businessUrgentCount(biz, byId), (biz.openDecisions || []).length,
+        stallSignature(resolveBusinessStall(biz, byId, nowMs)),
+        pb ? [pb.text, pb.stalled, pb.isHard] : null,
+        (biz.workers || []).map(w => {
+          const full = resolveFullWorkerCard(w, byId);
+          const op = fallbackActorOperational(full);
+          const ni = resolveWorkerNodeInfo(full);
+          const st = resolveActorStall(full, nowMs);
+          return [full.id, full.title, op.status, op.subLabel, ni?.node || '', ni?.source || '', stallSignature(st)];
+        }),
+      ];
+    })),
     unassoc.map(w => {
       const op = fallbackActorOperational(w);
       const ni = resolveWorkerNodeInfo(w);
       const st = resolveActorStall(w, nowMs);
-      return [w.id, w.title, op.status, op.subLabel, actorUrgentCount(w), ni?.node || '', ni?.source || '', stallSignature(st)];
+      const pb = resolveSidebarPlanBadge(w, nowMs);
+      return [w.id, w.title, op.status, op.subLabel, actorUrgentCount(w), ni?.node || '', ni?.source || '', stallSignature(st), pb ? [pb.text, pb.stalled, pb.isHard] : null];
     }),
   ]);
 
@@ -1348,6 +1789,7 @@ function renderSidebar(force) {
             ? (coordStall.isHard ? 'nav-flag-stall-hard' : 'nav-flag-stall')
             : '',
         metaRightTitle: coordWarn ? coordStall.tooltip : '',
+        planBadge: resolveSidebarPlanBadge(coord, nowMs),
         onClick: () => { void selectCoordinator(project.id); },
       }));
     }
@@ -1405,6 +1847,7 @@ function renderSidebar(force) {
         metaRight: rightText,
         metaRightClass: rightClass,
         metaRightTitle: rightTitle,
+        planBadge: resolveBusinessSidebarPlanBadge(biz, byId, nowMs),
         onClick: () => { void selectBusinessTask(biz.id); },
       }));
     }
@@ -1445,6 +1888,7 @@ function renderSidebar(force) {
                 ? 'nav-flag-ok'
                 : '',
         metaRightTitle: isWarn ? wStall.tooltip : '',
+        planBadge: resolveSidebarPlanBadge(worker, nowMs),
         onClick: () => { void selectTask(worker.id); },
       }));
     }
@@ -1735,6 +2179,7 @@ function setBusinessScope(nextScope) {
   syncSidebarSelectionInPlace($('sidebar-list'));
   renderTopbar(false);
   renderScopeBar(true);
+  renderTodoDock(true);
   renderStream(true);
   renderComposer();
   refreshDecisionGateHints();
@@ -4019,6 +4464,7 @@ function renderInspector() {
         : '底层透视与投递审计';
   }
 
+  const insNowMs = currentLiveNowMs();
   const stateSec = node('section', 'ins-section');
   stateSec.append(node('div', 'ins-sec-title', '底层三态与执行身份'));
   if (biz && !focusActor) {
@@ -4034,11 +4480,16 @@ function renderInspector() {
       const full = resolveFullWorkerCard(w, byId);
       const nodeInfo = resolveWorkerNodeInfo(full);
       const comp = full.formalCompletion || (full.lifecycle?.kind === 'completed' ? full.lifecycle.outcome : 'open');
+      const wPlan = resolveActorPlan(full, insNowMs);
+      const wPlanSummary = wPlan
+        ? (wPlan.completedCount + '/' + wPlan.totalCount + (wPlan.currentStepTitle ? (' · 当前步骤 ' + wPlan.currentStepTitle) : (wPlan.isAllCompleted ? ' · 全部完成' : '')))
+        : null;
       stateSec.append(buildMetaDl([
         ['Worker', (full.title || full.id) + ' (' + full.id + ')'],
         ...(nodeInfo ? [['运行节点', nodeInfo.summary]] : []),
         ['执行身份', actorExecutionIdentityText(full) || '—'],
         ['底层三态', (full.status || '—') + ' / ' + (full.executionStatus || '—') + ' / ' + comp],
+        ...(wPlanSummary ? [['任务步骤', wPlanSummary]] : []),
         ['Thread', full.threadId || '—'],
       ]));
     }
@@ -4047,6 +4498,10 @@ function renderInspector() {
     const nodeInfo = resolveWorkerNodeInfo(fullFocus);
     const comp = fullFocus.formalCompletion || (fullFocus.lifecycle?.kind === 'completed' ? fullFocus.lifecycle.outcome : 'open');
     const srcUrl = safeHttpUrl(fullFocus.sourceUrl);
+    const focusPlan = resolveActorPlan(fullFocus, insNowMs);
+    const focusPlanSummary = focusPlan
+      ? (focusPlan.completedCount + '/' + focusPlan.totalCount + (focusPlan.currentStepTitle ? (' · 当前步骤 ' + focusPlan.currentStepTitle) : (focusPlan.isAllCompleted ? ' · 全部完成' : '')))
+      : null;
     stateSec.append(buildMetaDl([
       ['Actor ID', fullFocus.id],
       ['任务状态', RAW_TASK_LABELS[fullFocus.status] || fullFocus.status || '—'],
@@ -4054,6 +4509,7 @@ function renderInspector() {
       ['正式完工', RAW_COMP_LABELS[comp] || comp],
       ...(nodeInfo ? [['运行节点', nodeInfo.summary]] : []),
       ['执行身份', actorExecutionIdentityText(fullFocus) || '—'],
+      ...(focusPlanSummary ? [['任务步骤', focusPlanSummary]] : []),
       ['Thread ID', fullFocus.threadId || '—'],
       ['Turn ID', fullFocus.turnId || '—'],
       ...(fullFocus.role === 'coordinator'
@@ -4066,7 +4522,6 @@ function renderInspector() {
   }
   frag.append(stateSec);
 
-  const insNowMs = currentLiveNowMs();
   const watchdogEntries = [];
   if (focusActor) {
     const fullFocus = resolveFullWorkerCard(focusActor, byId) || focusActor;
@@ -4654,7 +5109,9 @@ function resetViewStateForSwitch() {
   ++streamRevision;
   streamRenderKey = null;
   scopeRenderKey = null;
+  todoDockRenderKey = null;
   topbarRenderKey = null;
+  renderTodoDock(false);
 }
 
 function patchNarrativeNodeInPlace(paraEl, ev, isLive) {
@@ -4870,7 +5327,18 @@ function mergeActorLiveEvent(rawEvent) {
   if (!rawEvent || rawEvent.kind === 'tool_output') return;
   const expectedTaskId = activeActorId();
   if (!expectedTaskId || rawEvent.taskId !== expectedTaskId) return;
-  if ((rawEvent.threadId || null) !== (actorDetail?.threadId || null)) return;
+  const expectedThreadId = actorDetail?.threadId ?? currentActorCard()?.threadId ?? null;
+  if ((rawEvent.threadId || null) !== expectedThreadId) return;
+  if (rawEvent.kind === 'plan_update') {
+    const parsed = parseLivePlanEvent(rawEvent);
+    if (parsed) {
+      livePlans.set(rawEvent.taskId, parsed);
+      renderTodoDock(false);
+      renderSidebar(false);
+      if (inspectorOpen) renderInspector();
+    }
+    return;
+  }
 
   const next = normalizeActorEvent({ ...rawEvent, id: 'event:' + rawEvent.key });
   const existingIdx = actorEventIndexById.get(next.id);
@@ -4910,6 +5378,18 @@ function mergeBusinessLiveEvent(rawEvent) {
     if (belongsToOtherBiz) return;
   }
   const workerCard = detailWorkers.find(w => w.id === rawEvent.taskId) || snapshotCard;
+  if (rawEvent.kind === 'plan_update') {
+    const expectedWorkerThread = workerCard?.threadId || null;
+    if (expectedWorkerThread && rawEvent.threadId && rawEvent.threadId !== expectedWorkerThread) return;
+    const parsed = parseLivePlanEvent(rawEvent);
+    if (parsed) {
+      livePlans.set(rawEvent.taskId, parsed);
+      renderTodoDock(false);
+      renderSidebar(false);
+      if (inspectorOpen) renderInspector();
+    }
+    return;
+  }
   const actorTitle = workerCard?.title || rawEvent.taskId;
   const entryId = 'exec:' + rawEvent.taskId + ':' + rawEvent.threadId + ':' + rawEvent.key;
   const nextEntry = {
@@ -5191,6 +5671,7 @@ async function fetchActorDetail(taskId, token, backgroundOnly, preserveLoadedHis
   renderNotice();
   renderTopbar(false);
   renderScopeBar(false);
+  renderTodoDock(false);
   renderStream(dataChanged && !backgroundOnly);
   if (backgroundOnly && dataChanged) renderStream(false);
   renderComposer();
@@ -5301,12 +5782,14 @@ async function connectActor(taskId, recovering) {
     ++streamRevision;
     streamRenderKey = null;
     scopeRenderKey = null;
+    todoDockRenderKey = null;
     topbarRenderKey = null;
 
     renderSidebar(false);
     renderTopbar(true);
     renderScopeBar(true);
     renderNotice();
+    renderTodoDock(true);
     renderStream(true);
     if (!followingBottom) {
       const scroller = $('stream-scroll');
@@ -5351,6 +5834,7 @@ async function connectActor(taskId, recovering) {
   renderTopbar(true);
   renderScopeBar(true);
   renderNotice();
+  renderTodoDock(true);
   renderStream(true);
   renderComposer();
   renderConnection();
@@ -5442,6 +5926,7 @@ async function fetchBusinessDetail(businessTaskId, token, backgroundOnly, preser
   renderNotice();
   renderTopbar(false);
   renderScopeBar(false);
+  renderTodoDock(false);
   renderStream(dataChanged && !backgroundOnly);
   if (backgroundOnly && dataChanged) renderStream(false);
   renderComposer();
@@ -5541,12 +6026,14 @@ async function connectBusiness(businessTaskId, recovering, initialScope) {
     ++streamRevision;
     streamRenderKey = null;
     scopeRenderKey = null;
+    todoDockRenderKey = null;
     topbarRenderKey = null;
 
     renderSidebar(false);
     renderTopbar(true);
     renderScopeBar(true);
     renderNotice();
+    renderTodoDock(true);
     renderStream(true);
     if (!followingBottom) {
       const scroller = $('stream-scroll');
@@ -5576,6 +6063,7 @@ async function connectBusiness(businessTaskId, recovering, initialScope) {
   renderTopbar(true);
   renderScopeBar(true);
   renderNotice();
+  renderTodoDock(true);
   renderStream(true);
   renderComposer();
   renderConnection();
@@ -5638,6 +6126,7 @@ function renderAll(force) {
   renderTopbar(force);
   renderScopeBar(force);
   renderNotice();
+  renderTodoDock(force);
   renderStream(force);
   renderComposer();
   renderConnection();
@@ -5660,6 +6149,7 @@ async function refresh() {
       }
       snapshotReceivedAt = Date.now();
       renderRuntime();
+      renderTodoDock(false);
       if (activeView && !detailLoading && needsDetail && Date.now() >= detailRetryAt) {
         if (activeView.kind === 'business') await connectBusiness(activeView.businessTaskId, true);
         else await connectActor(activeView.taskId, true);
@@ -5693,6 +6183,7 @@ async function refresh() {
     renderRuntime();
     renderSidebar(false);
     renderTopbar(false);
+    renderTodoDock(false);
     renderComposer();
 
     if (activeView?.kind === 'business') {

@@ -1,6 +1,15 @@
 import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { defaultExecutionCapabilities, isSupportedExecutionBackend } from '../execution.js';
-import { executionKey, type ExecutionEvent, type VisibleExecution } from '../execution-events.js';
+import {
+  executionKey,
+  mergeStoredExecutionPlan,
+  parseStoredExecutionPlan,
+  planEventLabel,
+  sameExecutionPlanSteps,
+  serializeExecutionPlan,
+  type ExecutionEvent,
+  type VisibleExecution,
+} from '../execution-events.js';
 import type { ExecutionHistoryPort } from '../ports.js';
 import type { ControlPlaneStore } from '../storage/index.js';
 
@@ -31,6 +40,8 @@ export class LiveExecution {
   private floor = 0;
   private evictedGap = false;
   private readonly items = new Map<string, LiveItem>();
+  private readonly plans = new Map<string, VisibleExecution>();
+  private planRev = 0;
   private readonly changes: ExecutionChange[] = [];
   private readonly listeners = new Set<(change: ExecutionChange | { cursor: string; event: null }) => void>();
   constructor(private readonly history?: ExecutionHistoryPort, private readonly capacity = 4096, private store?: ControlPlaneStore) {}
@@ -50,11 +61,75 @@ export class LiveExecution {
     }
   }
   reset(): void {
-    this.epoch = randomUUID(); this.sequence = 0; this.floor = 0; this.evictedGap = false; this.items.clear(); this.changes.length = 0;
+    this.epoch = randomUUID(); this.sequence = 0; this.floor = 0; this.evictedGap = false; this.items.clear(); this.plans.clear(); this.planRev++; this.changes.length = 0;
     this.notify({ cursor: this.cursor, event: null });
   }
   publish(taskId: string, event: ExecutionEvent): void {
     if (event.kind === 'tool_output') return;
+    if (event.kind === 'plan_update') {
+      const incoming = parseStoredExecutionPlan(event.text);
+      if (!incoming) return;
+      const planMapKey = `${taskId}\0${event.threadId}`;
+      const prevPlanEvent = this.plans.get(planMapKey);
+      const isReconciled = Boolean(event.turnId?.startsWith('reconciled:'));
+      const sameTurnOrReconciled = Boolean(
+        prevPlanEvent && (prevPlanEvent.turnId === event.turnId || isReconciled),
+      );
+      let effectiveTurnId = event.turnId;
+      let effectiveText: string;
+      let effectiveLabel: string;
+      if (prevPlanEvent && sameTurnOrReconciled) {
+        const prevPlan = parseStoredExecutionPlan(prevPlanEvent.text);
+        if (
+          isReconciled
+          && !prevPlanEvent.turnId?.startsWith('reconciled:')
+          && prevPlan
+          && sameExecutionPlanSteps(prevPlan, incoming)
+        ) {
+          effectiveTurnId = prevPlanEvent.turnId;
+          effectiveText = prevPlanEvent.text;
+          effectiveLabel = prevPlanEvent.label;
+        } else if (prevPlanEvent.text === event.text && prevPlanEvent.turnId === event.turnId) {
+          effectiveText = prevPlanEvent.text;
+          effectiveLabel = prevPlanEvent.label;
+        } else {
+          const merged = mergeStoredExecutionPlan(prevPlan, incoming);
+          effectiveText = serializeExecutionPlan(merged);
+          effectiveLabel = planEventLabel(merged);
+        }
+      } else {
+        effectiveText = serializeExecutionPlan(incoming);
+        effectiveLabel = planEventLabel(incoming);
+      }
+      const effectiveEvent: ExecutionEvent = {
+        ...event,
+        turnId: effectiveTurnId,
+        text: effectiveText,
+        label: effectiveLabel,
+      };
+      const key = executionKey(effectiveEvent);
+      const item: VisibleExecution = {
+        ...effectiveEvent,
+        key,
+        taskId,
+        seq: ++this.sequence,
+      };
+      if (
+        !prevPlanEvent
+        || prevPlanEvent.turnId !== item.turnId
+        || prevPlanEvent.text !== item.text
+        || prevPlanEvent.label !== item.label
+      ) {
+        this.plans.set(planMapKey, item);
+        this.planRev++;
+      }
+      this.remember(key, { kind: 'snapshot', event: item, streamText: effectiveText });
+      const change = { cursor: this.cursor, event: item };
+      this.changes.push(change);
+      while (this.changes.length > this.capacity) this.floor = Math.max(this.floor, this.changes.shift()!.event.seq);
+      this.notify(change);
+      return;
+    }
     const key = executionKey(event), local = this.items.get(key), previous = local?.kind === 'snapshot' ? local.event : undefined;
     if ((event.kind === 'agent_delta' || event.kind === 'agent_start') && (previous?.kind === 'agent_message' || (local?.kind === 'gap' && local.terminal))) return;
     const safeText = event.kind === 'tool_start' || event.kind === 'tool_end' ? event.text.split('\n', 1)[0]! : event.text;
@@ -96,16 +171,32 @@ export class LiveExecution {
     return isSupportedExecutionBackend(backend) ? defaultExecutionCapabilities(backend).ownsCanonicalHistory : true;
   }
   latestLive(taskId: string, threadId: string | null): VisibleExecution | null {
-    return this.changes.findLast(change => change.event.taskId === taskId && change.event.threadId === threadId)?.event ?? null;
+    return this.changes.findLast(change => change.event.taskId === taskId && change.event.threadId === threadId && change.event.kind !== 'plan_update')?.event ?? null;
   }
   latestLiveByActorThread(): Map<string, VisibleExecution> {
     const map = new Map<string, VisibleExecution>();
     for (let index = this.changes.length - 1; index >= 0; index--) {
       const event = this.changes[index]!.event;
+      if (event.kind === 'plan_update') continue;
       const key = `${event.taskId}\0${event.threadId}`;
       if (!map.has(key)) map.set(key, event);
     }
     return map;
+  }
+  planRevision(): number {
+    return this.planRev;
+  }
+  latestLivePlan(taskId: string, threadId: string | null): VisibleExecution | null {
+    if (threadId === null) return null;
+    return this.plans.get(`${taskId}\0${threadId}`) ?? null;
+  }
+  latestLivePlansByActorThread(): Map<string, VisibleExecution> {
+    return new Map(this.plans);
+  }
+  latestPlan(taskId: string, threadId: string | null, store?: ControlPlaneStore): VisibleExecution | null {
+    const live = this.latestLivePlan(taskId, threadId);
+    if (live) return live;
+    return (store ?? this.store)?.actors.latestPlanEvent(taskId, threadId) ?? null;
   }
   latestPublished(taskId: string, threadId: string | null, store?: ControlPlaneStore): VisibleExecution | null {
     const live = this.latestLive(taskId, threadId);

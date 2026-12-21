@@ -162,6 +162,7 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
   interface CachedReadModel extends ReturnType<ProjectDashboardReader['overview']> {
     version: number;
     cursor: string;
+    planRevision: number;
     watchdogRevision: number;
     heartbeat: RuntimeHeartbeat | null;
     diagnostics: DiagnosticEntry[];
@@ -209,14 +210,21 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
   const buildCachedModel = (view: 'full' | 'workbench'): CachedReadModel => {
     const db = readStore();
     const version = db?.dataVersion() ?? 0;
+    const planRevision = execution.planRevision();
     const watchdogRevision = options.watchdog?.revision() ?? 0;
     const existing = view === 'workbench' ? workbenchReadModelCache : fullReadModelCache;
-    if (existing && existing.version === version && existing.cursor === execution.cursor && existing.watchdogRevision === watchdogRevision) return existing;
+    if (view === 'workbench') {
+      if (existing && existing.version === version && existing.planRevision === planRevision && existing.watchdogRevision === watchdogRevision) {
+        return existing;
+      }
+    } else if (existing && existing.version === version && existing.cursor === execution.cursor && existing.planRevision === planRevision && existing.watchdogRevision === watchdogRevision) {
+      return existing;
+    }
     const empty = { tasks: [], projects: [], businessTasks: [], unassociatedWorkers: [], decisions: [] };
     const overview = !db
       ? empty
       : view === 'workbench'
-        ? (fullReadModelCache && fullReadModelCache.version === version && fullReadModelCache.cursor === execution.cursor && fullReadModelCache.watchdogRevision === watchdogRevision
+        ? (fullReadModelCache && fullReadModelCache.version === version && fullReadModelCache.cursor === execution.cursor && fullReadModelCache.planRevision === planRevision && fullReadModelCache.watchdogRevision === watchdogRevision
             ? toWorkbenchOverview(fullReadModelCache)
             : readerFor(db).workbenchOverview())
         : readerFor(db).overview();
@@ -224,14 +232,18 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
     const heartbeat = db?.heartbeat() ?? null;
     const interactiveFlag = options.commands ? '1' : '0';
     const hbKey = heartbeat ? `${heartbeat.pid}:${heartbeat.status}:${heartbeat.lastSeenAt}` : 'none';
+    const etagBase = view === 'workbench'
+      ? `${version}:${writeGeneration}:plan-${planRevision}:${watchdogRevision}:${hbKey}:${interactiveFlag}`
+      : `${version}:${writeGeneration}:${execution.cursor}:${planRevision}:${watchdogRevision}:${hbKey}:${interactiveFlag}`;
     const next: CachedReadModel = {
       version,
       cursor: execution.cursor,
+      planRevision,
       watchdogRevision,
       heartbeat,
       ...overview,
       diagnostics,
-      etagBase: `${version}:${writeGeneration}:${execution.cursor}:${watchdogRevision}:${hbKey}:${interactiveFlag}`,
+      etagBase,
     };
     if (view === 'workbench') workbenchReadModelCache = next;
     else fullReadModelCache = next;
