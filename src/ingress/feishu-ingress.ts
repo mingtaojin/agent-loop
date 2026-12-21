@@ -49,7 +49,7 @@ export class FeishuIngress {
     if (message.senderId !== this.config.feishu.userOpenId) return;
     if (message.chatType === 'p2p') return;
     const task = this.store.actors.taskForChat(message.chatId);
-    if (!task || !this.receiveOwner(task, message)) return;
+    if (!task || this.store.actors.membership(task.id)?.role !== 'coordinator' || !this.receiveOwner(task, message)) return;
     if (this.lifecycle.isRunning() || !this.lifecycle.isStarted()) {
       await this.wakeup.advance(task.id);
     }
@@ -62,7 +62,9 @@ export class FeishuIngress {
   async backfill(): Promise<void> {
     if (this.backfilling) return this.backfilling;
     const work = Promise.all(
-      this.store.actors.tasks().filter(task => task.chatId).map(task => this.backfillTask(task)),
+      this.store.actors.tasks()
+        .filter(task => task.chatId && this.store.actors.membership(task.id)?.role === 'coordinator')
+        .map(task => this.backfillTask(task)),
     ).then(() => undefined);
     this.backfilling = work;
     try { await work; } finally { if (this.backfilling === work) this.backfilling = null; }

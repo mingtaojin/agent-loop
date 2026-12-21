@@ -1,5 +1,5 @@
 import { testExecution } from '../test/test-config.js';
-import { dispatchWorker, testProject } from '../test/coordinated-runtime.js';
+import { testProject } from '../test/coordinated-runtime.js';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
@@ -73,10 +73,11 @@ const recordSchema = z.object({ direction: z.enum(['request', 'event']), method:
 const inputSchema = z.object({ threadId: z.string(), input: z.array(z.object({ type: z.literal('text'), text: z.string() })) });
 const refSchema = z.object({ messageId: z.string(), name: z.string(), path: z.string() });
 try {
-  const initial = await dispatchWorker(loop,
-    'This is an isolated read-only image-input test. Wait for the image message, then inspect both saved PNG files.',
-    { requestId: 'image-start', openGroup: true });
-  await settled(initial.id);
+  await loop.projects.ensure();
+  await loop.tick();
+  const projectState = loop.store.projects.project('fixture');
+  assert.ok(projectState, 'Project state must be initialized');
+  const initial = await settled(projectState.coordinatorTaskId);
   assert.ok(initial.chatId);
   await loop.receive(message('image-start',
     'Use your image viewing tool to inspect both saved PNG files referenced in this message. '
@@ -95,12 +96,11 @@ try {
   const rows = (await readFile(protocolPath, 'utf8')).trim().split('\n').filter(Boolean).map(line => recordSchema.parse(JSON.parse(line)));
   const allTurns = rows.filter(row => row.direction === 'request' && ['turn/start', 'turn/steer'].includes(row.method ?? '')).map(row => inputSchema.parse(row.params));
   const turns = allTurns.filter(turn => turn.threadId === first.threadId || turn.input.some(item => item.text.startsWith('Image attachment as data: ')));
-  assert.equal(turns.length, 4, 'Selector, initial formal input, text follow-up and image follow-up');
+  assert.equal(turns.length, 3, 'Initial image input, text follow-up and image follow-up');
   const references = turns.map(turn => turn.input.flatMap(item => item.text.startsWith('Image attachment as data: ')
     ? [refSchema.parse(JSON.parse(item.text.slice('Image attachment as data: '.length).split('\n')[0] ?? ''))] : []));
-  assert.deepEqual(references.map(refs => refs.length), [2, 2, 0, 1]);
-  assert.deepEqual(references[0], references[1]);
-  const formalRefs = references[1]; assert.ok(formalRefs);
+  assert.deepEqual(references.map(refs => refs.length), [2, 0, 1]);
+  const formalRefs = references[0]; assert.ok(formalRefs);
   for (const [index, ref] of formalRefs.entries()) assert.deepEqual(await readFile(ref.path), originals[index]);
   const imageViews = rows.filter(row => row.direction === 'event' && row.method === 'item/completed').flatMap(row => {
     const parsed = z.object({ item: z.object({ type: z.string() }).passthrough() }).safeParse(row.params);

@@ -105,7 +105,7 @@ test('group-less worker direct follow-up (idle, completed reopen, pending) creat
     createdAt: Date.now(),
   });
 
-  const worker = await dispatchWorker(fx.loop, '分析 Redis 缓存击穿链路', { requestId: 'dw-1', openGroup: false });
+  const worker = await dispatchWorker(fx.loop, '分析 Redis 缓存击穿链路', { requestId: 'dw-1' });
   fx.loop.store.projects.assignBusinessTask(fx.projectId, biz.id, worker.id, fx.coordinatorTaskId);
   assert.ok(worker.threadId);
   assert.equal(worker.chatId, null);
@@ -271,95 +271,71 @@ test('group-less worker direct follow-up (idle, completed reopen, pending) creat
   assert.equal(fx.feishu.groups.size, groupsBefore);
 });
 
-test('worker with its own Feishu group mirrors only to its own chatId when mirrorToFeishu=true, skips when false/omitted, and does not backfill loop', async t => {
+test('neither group-less Workers nor legacy Workers with historical chat_id ever mirror direct workbench messages to Feishu', async t => {
   const fx = await directWorkerFixture(t);
   const coordTask = fx.loop.store.actors.task(fx.coordinatorTaskId);
   assert.ok(coordTask.chatId);
 
-  const worker = await dispatchWorker(fx.loop, '有独立群的 Worker 任务', { requestId: 'dw-grp-1', openGroup: true });
-  assert.ok(worker.threadId && worker.chatId);
-  assert.notEqual(worker.chatId, coordTask.chatId);
-  fx.codex.complete(worker.threadId, '初始任务完成');
+  const grouplessWorker = await dispatchWorker(fx.loop, '无群 Worker 镜像隔离测试', { requestId: 'dw-nomirror-1' });
+  assert.ok(grouplessWorker.threadId);
+  assert.equal(grouplessWorker.chatId, null);
+  fx.codex.complete(grouplessWorker.threadId, '初始完成');
   await fx.loop.tick();
 
-  const sentBeforeDefault = fx.feishu.sent.length;
-  const noMirrorDefault = await postJson(
-    `${fx.dashboard.url}/api/tasks/${worker.id}/messages`,
-    { text: '默认不镜像到飞书群' },
-    { 'Idempotency-Key': 'dw-grp-nomirror-default' },
+  const sentBeforeGroupless = fx.feishu.sent.length;
+  const grouplessRes = await postJson(
+    `${fx.dashboard.url}/api/tasks/${grouplessWorker.id}/messages`,
+    { text: '兼容传入 mirrorToFeishu=true 的无群 Worker 消息', mirrorToFeishu: true },
+    { 'Idempotency-Key': 'dw-nomirror-groupless-1' },
   );
-  assert.equal(noMirrorDefault.status, 200);
-  assert.equal(noMirrorDefault.body.mirrored, false);
+  assert.equal(grouplessRes.status, 200);
+  assert.equal(grouplessRes.body.accepted, true);
+  assert.equal(grouplessRes.body.mirrored, false);
   await waitFor(
-    () => fx.loop.store.mailbox.input(worker.id, 'dashboard:dw-grp-nomirror-default')?.status === 'delivered',
+    () => fx.loop.store.mailbox.input(grouplessWorker.id, 'dashboard:dw-nomirror-groupless-1')?.status === 'delivered',
     3_000,
-    'delivery without default mirror',
+    'delivery to group-less worker with mirrorToFeishu=true',
   );
   await fx.loop.lanes.drain();
-  assert.equal(
-    fx.feishu.sent.slice(sentBeforeDefault).some(msg => msg.text.includes('[工作台 -> Worker]')),
-    false,
-    'default mirrorToFeishu=false must not send mirror',
-  );
+  assert.equal(fx.feishu.sent.length, sentBeforeGroupless, 'group-less Worker must send zero Feishu messages');
 
-  fx.codex.complete(worker.threadId, '回复1');
+  const legacyWorker = await dispatchWorker(fx.loop, '带历史 chat_id 的旧 Worker', { requestId: 'dw-grp-1' });
+  assert.ok(legacyWorker.threadId);
+  fx.loop.store.actors.bindGroup(legacyWorker.id, 'oc_legacy_worker_group', Date.now());
+  assert.equal(fx.loop.store.actors.task(legacyWorker.id).chatId, 'oc_legacy_worker_group');
+  fx.codex.complete(legacyWorker.threadId, '初始任务完成');
   await fx.loop.tick();
 
-  const sentBeforeExplicitFalse = fx.feishu.sent.length;
-  const noMirrorFalse = await postJson(
-    `${fx.dashboard.url}/api/tasks/${worker.id}/messages`,
-    { text: '显式关闭镜像', mirrorToFeishu: false },
-    { 'Idempotency-Key': 'dw-grp-nomirror-false' },
-  );
-  assert.equal(noMirrorFalse.status, 200);
-  assert.equal(noMirrorFalse.body.mirrored, false);
-  await waitFor(
-    () => fx.loop.store.mailbox.input(worker.id, 'dashboard:dw-grp-nomirror-false')?.status === 'delivered',
-    3_000,
-    'delivery with mirrorToFeishu=false',
-  );
-  await fx.loop.lanes.drain();
-  assert.equal(
-    fx.feishu.sent.slice(sentBeforeExplicitFalse).some(msg => msg.text.includes('[工作台 -> Worker]')),
-    false,
-  );
-
-  fx.codex.complete(worker.threadId, '回复2');
-  await fx.loop.tick();
-
-  const sentBeforeMirror = fx.feishu.sent.length;
-  const withMirror = await postJson(
-    `${fx.dashboard.url}/api/tasks/${worker.id}/messages`,
-    { text: '同步到 Worker 自己的任务群', mirrorToFeishu: true },
+  const sentBeforeLegacy = fx.feishu.sent.length;
+  const groupsBeforeLegacy = fx.feishu.groups.size;
+  const legacyRes = await postJson(
+    `${fx.dashboard.url}/api/tasks/${legacyWorker.id}/messages`,
+    { text: '历史带 chat_id Worker 也不得镜像到任何飞书群', mirrorToFeishu: true },
     { 'Idempotency-Key': 'dw-grp-mirror-1' },
   );
-  assert.equal(withMirror.status, 200);
-  assert.equal(withMirror.body.mirrored, true);
+  assert.equal(legacyRes.status, 200);
+  assert.equal(legacyRes.body.accepted, true);
+  assert.equal(legacyRes.body.mirrored, false);
 
   await waitFor(
-    () => fx.feishu.sent.slice(sentBeforeMirror).some(msg => msg.chatId === worker.chatId && msg.text.includes('[工作台 -> Worker]') && msg.text.includes('同步到 Worker 自己的任务群')),
+    () => fx.loop.store.mailbox.input(legacyWorker.id, 'dashboard:dw-grp-mirror-1')?.status === 'delivered',
     3_000,
-    'mirror sent to worker own Feishu group',
+    'delivery to legacy worker with mirrorToFeishu=true',
   );
   await fx.loop.lanes.drain();
 
-  const mirrorMessages = fx.feishu.sent.slice(sentBeforeMirror).filter(msg => msg.text.includes('[工作台 -> Worker]'));
-  assert.equal(mirrorMessages.length, 1);
-  assert.equal(mirrorMessages[0]?.chatId, worker.chatId);
-  assert.notEqual(mirrorMessages[0]?.chatId, coordTask.chatId, 'must never leak mirror to coordinator chat');
-
-  fx.feishu.offline.push({
-    id: 'om-worker-bot-mirror-1',
-    chatId: worker.chatId,
-    senderId: 'bot:app',
-    chatType: 'group',
-    text: mirrorMessages[0]!.text,
-    attachments: [],
-    createdAt: Date.now(),
-  });
-  const mailboxCountBefore = fx.loop.store.mailbox.inputs(worker.id).length;
-  await fx.loop.recover();
-  assert.equal(fx.loop.store.mailbox.inputs(worker.id).length, mailboxCountBefore, 'backfill must not re-ingest bot mirror');
+  assert.equal(fx.feishu.sent.length, sentBeforeLegacy, 'legacy Worker must never send any Feishu mirror message');
+  assert.equal(fx.feishu.groups.size, groupsBeforeLegacy);
+  assert.equal(
+    fx.feishu.sent.some(msg => msg.chatId === coordTask.chatId && msg.text.includes('历史带 chat_id Worker')),
+    false,
+    'must never leak worker direct message to coordinator chat',
+  );
+  assert.equal(
+    fx.loop.store.outbox.outputs(legacyWorker.id).some(out => out.text.includes('历史带 chat_id Worker')),
+    false,
+    'must not enqueue any Feishu outbox mirror row for Worker',
+  );
 });
 
 test('direct worker follow-up keeps open decisions untouched, warns worker of relevant open decisions, and leaves formal resolution to coordinator', async t => {
@@ -376,7 +352,7 @@ test('direct worker follow-up keeps open decisions untouched, warns worker of re
     kind: 'coordinator-goal', coordinatorTaskId: fx.coordinatorTaskId, version: 2, key: 'biz-b', text: '前端埋点重构', createdAt: Date.now(),
   });
   assert.notEqual(bizA.id, bizB.id);
-  const worker = await dispatchWorker(fx.loop, '执行索引评估', { requestId: 'dw-dec-worker', openGroup: false });
+  const worker = await dispatchWorker(fx.loop, '执行索引评估', { requestId: 'dw-dec-worker' });
   fx.loop.store.projects.assignBusinessTask(fx.projectId, bizA.id, worker.id, fx.coordinatorTaskId);
   assert.ok(worker.threadId);
   fx.codex.complete(worker.threadId, '评估完成，列出两种索引方案。');
@@ -461,8 +437,9 @@ test('direct worker follow-up keeps open decisions untouched, warns worker of re
 
 test('idempotent replay returns duplicate=true even when open decisions change between retries, and conflicting text returns 409', async t => {
   const fx = await directWorkerFixture(t);
-  const worker = await dispatchWorker(fx.loop, '有群 Worker 幂等测试', { requestId: 'dw-idem-w1', openGroup: true });
-  assert.ok(worker.threadId && worker.chatId);
+  const worker = await dispatchWorker(fx.loop, 'Worker 幂等测试', { requestId: 'dw-idem-w1' });
+  assert.ok(worker.threadId);
+  assert.equal(worker.chatId, null);
   fx.codex.complete(worker.threadId, 'ready');
   await fx.loop.tick();
 
@@ -473,7 +450,7 @@ test('idempotent replay returns duplicate=true even when open decisions change b
   );
   assert.equal(first.status, 200);
   assert.equal(first.body.duplicate, false);
-  assert.equal(first.body.mirrored, true);
+  assert.equal(first.body.mirrored, false);
 
   await waitFor(
     () => fx.loop.store.mailbox.input(worker.id, 'dashboard:dw-idem-key-1')?.status === 'delivered',
@@ -515,7 +492,7 @@ test('idempotent replay returns duplicate=true even when open decisions change b
   assert.equal(conflict.status, 409);
   assert.equal(fx.loop.store.mailbox.inputs(worker.id).length, mailboxCountBefore);
 
-  const otherWorker = await dispatchWorker(fx.loop, '另一 Worker 跨会话幂等冲突测试', { requestId: 'dw-idem-w2', openGroup: false });
+  const otherWorker = await dispatchWorker(fx.loop, '另一 Worker 跨会话幂等冲突测试', { requestId: 'dw-idem-w2' });
   assert.ok(otherWorker.threadId);
   fx.codex.complete(otherWorker.threadId, 'ready');
   await fx.loop.tick();
@@ -539,7 +516,7 @@ test('status, role, project enablement, input validation, read-only dashboard, a
   assert.equal(roRes.status, 405);
 
   const fx = await directWorkerFixture(t);
-  const worker = await dispatchWorker(fx.loop, '边界校验 Worker', { requestId: 'dw-val-w1', openGroup: false });
+  const worker = await dispatchWorker(fx.loop, '边界校验 Worker', { requestId: 'dw-val-w1' });
   assert.ok(worker.threadId);
   fx.codex.complete(worker.threadId, 'ready');
   await fx.loop.tick();
@@ -663,7 +640,7 @@ test('non-steer worker respects interruptCurrentTurn=false queuing and cleanly i
       ownsCanonicalHistory: true,
     },
   });
-  const worker = await dispatchWorker(fx.loop, '长耗时非 steer Worker', { requestId: 'dw-int-w1', openGroup: false });
+  const worker = await dispatchWorker(fx.loop, '长耗时非 steer Worker', { requestId: 'dw-int-w1' });
   assert.ok(worker.threadId);
   assert.equal(fx.codex.snapshot(worker.threadId).status, 'running');
   const firstTurnId = fx.codex.snapshot(worker.threadId).turnId!;
@@ -715,9 +692,9 @@ test('non-steer worker respects interruptCurrentTurn=false queuing and cleanly i
   assert.equal(latestWorker.recovery.lastError, null);
 });
 
-test('group-less worker native question is answered by direct dashboard message while preserving Feishu chat isolation', async t => {
+test('dashboard direct message answers native questions on both group-less Workers and legacy Workers with historical chat_id while rejecting non-dashboard and mismatched inputs', async t => {
   const fx = await directWorkerFixture(t);
-  const worker = await dispatchWorker(fx.loop, '需要原生问答的无群 Worker', { requestId: 'dw-q-w1', openGroup: false });
+  const worker = await dispatchWorker(fx.loop, '需要原生问答的无群 Worker', { requestId: 'dw-q-w1' });
   assert.ok(worker.threadId);
   assert.equal(worker.chatId, null);
   const turnId = fx.codex.snapshot(worker.threadId).turnId!;
@@ -775,13 +752,14 @@ test('group-less worker native question is answered by direct dashboard message 
   assert.equal(fx.codex.replies[0]?.text, '使用 staging 环境即可');
   assert.equal(fx.loop.store.mailbox.input(worker.id, 'dashboard:dw-q-answer-1')?.status, 'delivered');
 
-  const groupedWorker = await dispatchWorker(fx.loop, '有群 Worker 原生问答隔离测试', { requestId: 'dw-q-w2', openGroup: true });
-  assert.ok(groupedWorker.threadId && groupedWorker.chatId);
-  const groupedTurnId = fx.codex.snapshot(groupedWorker.threadId).turnId!;
-  const groupedReq: PendingRequest = {
+  const legacyWorker = await dispatchWorker(fx.loop, '带历史 chat_id 的 Worker 原生问答测试', { requestId: 'dw-q-w2' });
+  assert.ok(legacyWorker.threadId);
+  fx.loop.store.actors.bindGroup(legacyWorker.id, 'oc_legacy_q_group', Date.now());
+  const legacyTurnId = fx.codex.snapshot(legacyWorker.threadId).turnId!;
+  const legacyReq: PendingRequest = {
     id: 'req-q-2',
-    threadId: groupedWorker.threadId,
-    turnId: groupedTurnId,
+    threadId: legacyWorker.threadId,
+    turnId: legacyTurnId,
     connectionEpoch: 'fake-epoch',
     kind: 'question',
     prompt: '确认分支名称？',
@@ -789,19 +767,44 @@ test('group-less worker native question is answered by direct dashboard message 
     payload: { questions: [{ id: 'branch', question: '分支名？' }] },
     isBlocking: true,
   };
-  fx.codex.snapshot(groupedWorker.threadId).requests = [groupedReq];
+  fx.codex.snapshot(legacyWorker.threadId).requests = [legacyReq];
   await fx.loop.tick();
 
   const repliesBefore = fx.codex.replies.length;
-  fx.loop.store.mailbox.receive(groupedWorker.id, {
+  fx.loop.store.mailbox.receive(legacyWorker.id, {
     id: 'dashboard:wrong-chat',
     chatId: 'oc_other_chat',
     senderId: 'owner',
     chatType: 'group',
     text: 'release/v1',
     attachments: [],
-    createdAt: Date.now(),
+    createdAt: Date.now() - 20,
+  }, 'user');
+  fx.loop.store.mailbox.receive(legacyWorker.id, {
+    id: 'feishu-legacy-group-reply',
+    chatId: 'oc_legacy_q_group',
+    senderId: 'owner',
+    chatType: 'group',
+    text: 'release/v2',
+    attachments: [],
+    createdAt: Date.now() - 10,
   }, 'user');
   await fx.loop.tick();
-  assert.equal(fx.codex.replies.length, repliesBefore, 'mismatched chatId must not answer grouped worker native question');
+  assert.equal(fx.codex.replies.length, repliesBefore, 'mismatched chatId and non-dashboard Feishu inputs must not answer legacy worker native question');
+
+  const legacyReplyRes = await postJson(
+    `${fx.dashboard.url}/api/tasks/${legacyWorker.id}/messages`,
+    { text: 'release/v3', mirrorToFeishu: false },
+    { 'Idempotency-Key': 'dw-q-legacy-answer-1' },
+  );
+  assert.equal(legacyReplyRes.status, 200);
+  await waitFor(
+    () => fx.codex.replies.length === repliesBefore + 1,
+    3_000,
+    'native question reply from direct dashboard message on legacy worker',
+  );
+  await fx.loop.lanes.drain();
+  assert.equal(fx.codex.replies.at(-1)?.request.id, 'req-q-2');
+  assert.equal(fx.codex.replies.at(-1)?.text, 'release/v3');
+  assert.equal(fx.loop.store.mailbox.input(legacyWorker.id, 'dashboard:dw-q-legacy-answer-1')?.status, 'delivered');
 });

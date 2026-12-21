@@ -10,6 +10,7 @@ import { configSchema } from '../src/config.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import type { ExecutionProfile } from '../src/execution.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
+import { instructWorker } from './coordinated-runtime.js';
 import type { ExecutionPort } from '../src/ports.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 
@@ -109,12 +110,10 @@ test('saved Worker pair remains fixed across multiple turns, pause and explicit 
   const f = await fixture(t);
   const worker = await dispatch(f, workerB);
   assert.ok(worker.threadId);
+  assert.equal(worker.chatId, null);
   f.config.execution.worker = [workerA];
-  await f.loop.projectAction(f.coordinatorTask.id, { action: 'open_group', requestId: 'open', taskId: worker.id });
-  const opened = f.loop.store.actors.task(worker.id);
-  assert.ok(opened.chatId);
   f.codex.complete(worker.threadId, null); await f.loop.tick();
-  await f.loop.receive({ id: 'second-turn', chatId: opened.chatId, senderId: 'owner', chatType: 'group', text: 'Continue the same task.', attachments: [], createdAt: Date.now() });
+  await instructWorker(f.loop, worker.id, 'second-turn', 'Continue the same task.');
   assert.equal(f.codex.starts.filter(call => call.threadId === worker.threadId).length, 2);
   await f.loop.control(worker.id, 'pause');
   await f.loop.migrateExecution({ taskId: worker.id, targetProfile: workerA, requestId: 'explicit-migrate-1', actor: 'operator:test' });

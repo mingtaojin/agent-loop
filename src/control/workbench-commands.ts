@@ -454,15 +454,21 @@ export class WorkbenchCommandService implements WorkbenchCommands {
         throw new WorkbenchCommandError(409, '该 Worker 当前处于执行失败状态，请先恢复运行后再发送追问');
       }
 
-      const inserted = this.store.mailbox.receive(input.taskId, {
+      const directMessage = {
         id: inputId,
-        chatId: worker.chatId ?? '',
+        chatId: '',
         senderId: this.config.feishu.userOpenId,
-        chatType: 'group',
+        chatType: 'group' as const,
         text: input.text,
         attachments: [],
         createdAt: Date.now(),
-      }, 'user');
+      };
+      const inserted = this.store.mailbox.receive(
+        input.taskId,
+        directMessage,
+        'user',
+        { kind: 'user', message: directMessage },
+      );
 
       const savedInput = this.store.mailbox.input(input.taskId, inputId);
       if (!savedInput) {
@@ -470,16 +476,6 @@ export class WorkbenchCommandService implements WorkbenchCommands {
           throw new WorkbenchCommandError(409, 'Idempotency-Key 已被其他会话占用');
         }
         throw new WorkbenchCommandError(503, '消息入队失败');
-      }
-
-      let mirrored = false;
-      if (input.mirrorToFeishu && worker.chatId) {
-        this.store.outbox.enqueue(
-          input.taskId,
-          `[工作台 -> Worker]\n${input.text}`,
-          'dashboard-mirror:' + input.idempotencyKey,
-        );
-        mirrored = true;
       }
 
       const interrupted = input.interruptCurrentTurn
@@ -496,7 +492,7 @@ export class WorkbenchCommandService implements WorkbenchCommands {
         inputId,
         status: savedInput.status,
         interrupted,
-        mirrored,
+        mirrored: false,
       };
     });
 

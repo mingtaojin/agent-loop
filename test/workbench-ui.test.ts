@@ -102,6 +102,8 @@ async function createWorkbenchHarness(options?: {
   withBarrier?: boolean;
   withoutApproval?: boolean;
   coordMessages?: Record<string, unknown>[];
+  coordChatId?: string | null;
+  coordPendingRequest?: Record<string, unknown>;
   decisions?: Record<string, unknown>[];
   worker1ChatId?: string | null;
   worker2ChatId?: string | null;
@@ -133,6 +135,9 @@ async function createWorkbenchHarness(options?: {
   const openDecisions = () => decisionsState.filter(d => d.status === 'open');
   const openBizDecisions = (bizId: string) => openDecisions().filter(d => d.businessTaskId === bizId);
 
+  const coordPendingRequests = options?.coordPendingRequest ? [options.coordPendingRequest] : [];
+  const coordChatId = options?.coordChatId !== undefined ? options.coordChatId : 'oc_coord';
+
   const buildCoord = () => {
     const open = openDecisions();
     return {
@@ -144,9 +149,9 @@ async function createWorkbenchHarness(options?: {
       executionStatus: 'running',
       threadId: 'thr-coord',
       turnId: 'turn-c1',
-      chatId: 'oc_coord',
+      chatId: coordChatId,
       updatedAt: 1000,
-      pendingRequests: [],
+      pendingRequests: coordPendingRequests.slice(),
       openDecisions: open,
       uncertainBarrierCount: 0,
       filteredOutboxCount: 0,
@@ -158,9 +163,9 @@ async function createWorkbenchHarness(options?: {
         executionStatus: 'running',
         formalCompletion: 'open',
         reason: null,
-        requests: [],
+        requests: coordPendingRequests.map(r => ({ kind: String(r.kind ?? 'approval'), prompt: String(r.prompt ?? '') })),
         recovery: { attempts: 0, lastError: null },
-        chatId: 'oc_coord',
+        chatId: coordChatId,
         openDecisionCount: open.length,
         firstOpenDecisionTitle: typeof open[0]?.title === 'string' ? open[0].title : null,
       }),
@@ -326,11 +331,12 @@ async function createWorkbenchHarness(options?: {
         posts.push({ url, headers: init.headers ?? {}, body });
         if (url.endsWith('/approvals')) {
           const status = options?.approvalStatus ?? 200;
+          const targetId = decodeURIComponent(url.slice('/api/tasks/'.length).replace(/\/approvals$/, ''));
+          if (targetId === 'coord-1') coordPendingRequests.length = 0;
+          else w1.pendingRequests = [];
           if (status === 200) {
-            w1.pendingRequests = [];
-            return { ok: true, status: 200, json: async () => ({ accepted: true, duplicate: false, taskId: 'worker-1', requestId: body.requestId, decision: body.decision, status: 'running' }) };
+            return { ok: true, status: 200, json: async () => ({ accepted: true, duplicate: false, taskId: targetId, requestId: body.requestId, decision: body.decision, status: 'running' }) };
           }
-          w1.pendingRequests = [];
           return { ok: false, status, json: async () => ({ error: '审批请求已失效或被其他端处理' }) };
         }
         if (url.endsWith('/control')) {
@@ -590,6 +596,11 @@ test('inline approval gate posts to /api/tasks/:id/approvals with Idempotency-Ke
   const wb = await createWorkbenchHarness({ interactive: true, approvalStatus: 200 });
   await runInContext('selectBusinessTask("biz-rt60")', wb.context);
 
+  const workerGate = wb.getEl('output').descendants().find(el => el.classList.contains('kind-approval'));
+  assert.ok(workerGate);
+  const workerHint = workerGate.descendants().find(el => el.classList.contains('gate-hint'));
+  assert.equal(workerHint?.textContent, '幂等提交 · 直接驱动底层执行器');
+
   const approveBtn = wb.getEl('output').descendants().find(el => el.dataset.gateAction === 'approve');
   assert.ok(approveBtn);
   assert.equal(approveBtn.disabled, false);
@@ -608,7 +619,7 @@ test('inline approval gate posts to /api/tasks/:id/approvals with Idempotency-Ke
     epoch: 'epoch-9',
     decision: 'approve',
   });
-  assert.match(wb.getEl('output').innerText, /已批准执行/);
+  assert.match(wb.getEl('output').innerText, /已批准执行，控制平面已提交至底层执行器/);
 
   const wbConflict = await createWorkbenchHarness({ interactive: true, approvalStatus: 409 });
   await runInContext('selectBusinessTask("biz-rt60")', wbConflict.context);
@@ -618,8 +629,47 @@ test('inline approval gate posts to /api/tasks/:id/approvals with Idempotency-Ke
   await new Promise<void>(resolve => setImmediate(resolve));
   await new Promise<void>(resolve => setImmediate(resolve));
 
-  assert.match(wbConflict.getEl('toast').textContent, /飞书或其他端处理/);
-  assert.match(wbConflict.getEl('output').innerText, /已同步最新状态/);
+  assert.equal(wbConflict.getEl('toast').textContent, '该审批已被处理，已同步最新状态');
+  assert.match(wbConflict.getEl('output').innerText, /该审批已被处理，已同步最新状态/);
+  assert.doesNotMatch(wbConflict.getEl('toast').textContent, /飞书/);
+
+  const wbReject = await createWorkbenchHarness({ interactive: true, approvalStatus: 200 });
+  await runInContext('selectBusinessTask("biz-rt60")', wbReject.context);
+  const rejectBtn = wbReject.getEl('output').descendants().find(el => el.dataset.gateAction === 'reject');
+  assert.ok(rejectBtn);
+  rejectBtn.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.match(wbReject.getEl('output').innerText, /已拒绝执行，已通知底层执行器/);
+
+  const coordReq = {
+    id: 'req-coord-88',
+    kind: 'approval',
+    prompt: 'Allow coordinator action',
+    threadId: 'thr-coord',
+    turnId: 'turn-c1',
+    connectionEpoch: 'epoch-c1',
+    isBlocking: true,
+  };
+  const wbCoordFeishu = await createWorkbenchHarness({ interactive: true, approvalStatus: 200, coordPendingRequest: coordReq });
+  const coordGate = wbCoordFeishu.getEl('output').descendants().find(el => el.classList.contains('kind-approval'));
+  assert.ok(coordGate);
+  assert.equal(coordGate.descendants().find(el => el.classList.contains('gate-hint'))?.textContent, '幂等提交 · 同步关闭飞书侧卡片');
+  coordGate.descendants().find(el => el.dataset.gateAction === 'approve')!.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.match(wbCoordFeishu.getEl('output').innerText, /已批准执行，飞书侧卡片已同步收敛/);
+
+  const wbCoordConflict = await createWorkbenchHarness({ interactive: true, approvalStatus: 409, coordPendingRequest: coordReq });
+  wbCoordConflict.getEl('output').descendants().find(el => el.dataset.gateAction === 'approve')!.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(wbCoordConflict.getEl('toast').textContent, '该审批已由飞书或其他端处理，已同步最新状态');
+  assert.match(wbCoordConflict.getEl('output').innerText, /该审批已由飞书或其他端处理，已同步最新状态/);
+
+  const wbCoordNoGroup = await createWorkbenchHarness({ interactive: true, approvalStatus: 200, coordChatId: null, coordPendingRequest: coordReq });
+  const coordNoGroupGate = wbCoordNoGroup.getEl('output').descendants().find(el => el.classList.contains('kind-approval'));
+  assert.equal(coordNoGroupGate?.descendants().find(el => el.classList.contains('gate-hint'))?.textContent, '幂等提交 · 直接驱动底层执行器');
 
   const wbReadonly = await createWorkbenchHarness({ interactive: false });
   await runInContext('selectBusinessTask("biz-rt60")', wbReadonly.context);
@@ -1869,6 +1919,10 @@ test('direct worker chat switches target from sidebar sub-worker and scope tab, 
   assert.equal(wb.getEl('composer-target-pill').title, '直发 回归单测');
   assert.equal(wb.getEl('composer-target-pill').classList.contains('mode-worker'), true);
   assert.equal(wb.getEl('composer-box').classList.contains('mode-worker'), true);
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, true);
+  assert.equal(wb.getEl('mirror-chk').disabled, true);
+  assert.equal(wb.getEl('mirror-chk').checked, false);
+  assert.equal(wb.getEl('composer-scope-hint').textContent, '直连追问细节 · 仅工作台通道');
   assert.match(wb.getEl('composer-input').placeholder, /向 回归单测 追问细节/);
   assert.equal(wb.getEl('composer-switch-coord').hidden, false);
   assert.equal(wb.getEl('composer-switch-coord').textContent, '切回发给协调者');
@@ -1889,13 +1943,16 @@ test('direct worker chat switches target from sidebar sub-worker and scope tab, 
     interruptCurrentTurn: false,
   });
   assert.equal('businessTaskId' in workerPost.body, false);
-  assert.match(wb.getEl('toast').textContent, /已直发给 回归单测/);
+  assert.equal(wb.getEl('toast').textContent, '已直发给 回归单测');
 
   wb.getEl('composer-switch-coord').click();
   assert.equal(wb.getEl('composer-target-pill').textContent, '发给项目协调者');
   assert.equal(wb.getEl('composer-target-pill').classList.contains('mode-coordinator'), true);
   assert.equal(wb.getEl('composer-box').classList.contains('mode-worker'), false);
   assert.equal(wb.getEl('composer-switch-coord').hidden, true);
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, false);
+  assert.equal(wb.getEl('mirror-chk').disabled, false);
+  assert.equal(wb.getEl('mirror-chk').checked, true);
 
   wb.getEl('composer-input').value = '调整总体验收顺序';
   wb.getEl('composer-input').dispatch('input');
@@ -1915,6 +1972,7 @@ test('direct worker chat switches target from sidebar sub-worker and scope tab, 
   w2Tab.click();
   assert.equal(wb.getEl('composer-target-pill').textContent, '直发 回归单测');
   assert.equal(wb.getEl('composer-switch-coord').hidden, false);
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, true);
 
   const soloRow = wb.getEl('sidebar-list').descendants().find(el => el.dataset.selectActor === 'worker-solo');
   assert.ok(soloRow);
@@ -1925,6 +1983,10 @@ test('direct worker chat switches target from sidebar sub-worker and scope tab, 
   assert.equal(wb.getEl('composer-target-pill').textContent, '直发 独立诊断');
   assert.equal(wb.getEl('composer-switch-coord').hidden, false);
   assert.equal(wb.getEl('composer-switch-coord').textContent, '切到项目协调者');
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, true);
+  assert.equal(wb.getEl('mirror-chk').disabled, true);
+  assert.equal(wb.getEl('mirror-chk').checked, false);
+  assert.equal(wb.getEl('composer-scope-hint').textContent, '直连追问细节 · 仅工作台通道');
 
   wb.getEl('composer-input').value = '把采样日志再贴一段';
   wb.getEl('composer-input').dispatch('input');
@@ -1932,6 +1994,7 @@ test('direct worker chat switches target from sidebar sub-worker and scope tab, 
   await new Promise<void>(resolve => setImmediate(resolve));
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(wb.posts.at(-1)?.url, '/api/tasks/worker-solo/messages');
+  assert.equal(wb.posts.at(-1)?.body.mirrorToFeishu, false);
   assert.equal('businessTaskId' in (wb.posts.at(-1)?.body ?? {}), false);
 
   wb.getEl('composer-switch-coord').click();
@@ -1939,9 +2002,12 @@ test('direct worker chat switches target from sidebar sub-worker and scope tab, 
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(wb.getEl('composer-target-pill').textContent, '发给项目协调者');
   assert.equal(wb.getEl('composer-switch-coord').hidden, true);
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, false);
+  assert.equal(wb.getEl('mirror-chk').disabled, false);
+  assert.equal(wb.getEl('mirror-chk').checked, true);
 });
 
-test('group-less worker disables mirror-chk without corrupting open decision card options, and surfaces paused status note & 409 error', async () => {
+test('worker hides mirror-opt-wrap without corrupting open decision card options, and surfaces paused status note & 409 error', async () => {
   const wb = await createWorkbenchHarness({
     workerMessageStatus: 409,
     workerMessageError: '该 Worker 已暂停，请先恢复运行后再发送追问',
@@ -1971,10 +2037,11 @@ test('group-less worker disables mirror-chk without corrupting open decision car
   w1Tab.click();
   await new Promise<void>(resolve => setImmediate(resolve));
 
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, true);
   assert.equal(wb.getEl('mirror-chk').disabled, true);
   assert.equal(wb.getEl('mirror-chk').checked, false);
   assert.equal(wb.getEl('mirror-opt-wrap').classList.contains('is-disabled'), true);
-  assert.match(wb.getEl('mirror-chk-label').textContent, /未建飞书群 · 仅工作台直连/);
+  assert.doesNotMatch(wb.getEl('mirror-chk-label').textContent, /未建飞书群/);
   assert.match(wb.getEl('composer-scope-hint').textContent, /不影响待拍板卡片/);
   assert.match(wb.getEl('composer-status-note').textContent, /当前已暂停/);
   assert.equal(wb.getEl('composer-status-note').classList.contains('is-warn'), true);
@@ -2012,43 +2079,73 @@ test('group-less worker disables mirror-chk without corrupting open decision car
   assert.equal(decisionPost.body.interruptCurrentTurn, false);
 });
 
-test('worker with independent Feishu task group enables mirror-chk and honors toggle on direct messages', async () => {
-  const wb = await createWorkbenchHarness({ worker2ChatId: 'oc_worker_group' });
+test('legacy worker with historical chatId still hides mirror-opt-wrap, sends mirrorToFeishu=false, restores coordinator toggle on switch back, and shows role-accurate inspector group rows', async () => {
+  const wb = await createWorkbenchHarness({ worker2ChatId: 'oc_worker_group', withoutApproval: true });
+
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, false);
+  assert.equal(wb.getEl('mirror-chk').disabled, false);
+  assert.equal(wb.getEl('mirror-chk').checked, true);
+  wb.getEl('mirror-chk').checked = false;
+  wb.getEl('mirror-chk').dispatch('change');
+
+  wb.getEl('tb-inspect-btn').click();
+  assert.match(wb.getEl('ins-body').innerText, /项目飞书群\noc_coord/);
+  assert.doesNotMatch(wb.getEl('ins-body').innerText, /历史飞书群 ID/);
 
   const bizRow2 = wb.getEl('sidebar-list').descendants().find(el => el.dataset.selectBusiness === 'biz-rt60');
   assert.ok(bizRow2);
   bizRow2.click();
   await new Promise<void>(resolve => setImmediate(resolve));
   await new Promise<void>(resolve => setImmediate(resolve));
+
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, false);
+  assert.equal(wb.getEl('mirror-chk').disabled, false);
+  assert.equal(wb.getEl('mirror-chk').checked, true);
+
   const w2Tab = wb.getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'worker-2');
   assert.ok(w2Tab);
   w2Tab.click();
   await new Promise<void>(resolve => setImmediate(resolve));
 
-  assert.equal(wb.getEl('mirror-chk').disabled, false);
-  assert.equal(wb.getEl('mirror-chk').checked, true);
-  assert.equal(wb.getEl('mirror-opt-wrap').classList.contains('is-disabled'), false);
-  assert.equal(wb.getEl('mirror-chk-label').textContent, '同步到该 Worker 任务群');
-  assert.match(wb.getEl('composer-scope-hint').textContent, /已绑独立任务群/);
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, true);
+  assert.equal(wb.getEl('mirror-chk').disabled, true);
+  assert.equal(wb.getEl('mirror-chk').checked, false);
+  assert.equal(wb.getEl('mirror-opt-wrap').classList.contains('is-disabled'), true);
+  assert.equal(wb.getEl('composer-scope-hint').textContent, '直连追问细节 · 仅工作台通道');
+  assert.doesNotMatch(wb.getEl('composer-scope-hint').textContent, /已绑独立任务群|未建飞书群/);
 
-  wb.getEl('composer-input').value = '同步群内说明';
-  wb.getEl('composer-input').dispatch('input');
-  wb.getEl('composer-send').click();
-  await new Promise<void>(resolve => setImmediate(resolve));
-  await new Promise<void>(resolve => setImmediate(resolve));
-  assert.equal(wb.posts.at(-1)?.url, '/api/tasks/worker-2/messages');
-  assert.equal(wb.posts.at(-1)?.body.mirrorToFeishu, true);
-  assert.match(wb.getEl('toast').textContent, /已直发给 回归单测 并同步至任务群/);
+  assert.match(wb.getEl('ins-body').innerText, /历史飞书群 ID\noc_worker_group/);
 
-  wb.getEl('mirror-chk').checked = false;
-  wb.getEl('mirror-chk').dispatch('change');
-  wb.getEl('composer-input').value = '仅工作台私下确认';
+  const w1Tab = wb.getEl('scope-tabs').descendants().find(el => el.dataset.scope === 'worker-1');
+  assert.ok(w1Tab);
+  w1Tab.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.doesNotMatch(wb.getEl('ins-body').innerText, /飞书群/);
+
+  w2Tab.click();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  wb.getEl('composer-input').value = '历史 Worker 追问仅走工作台';
   wb.getEl('composer-input').dispatch('input');
   wb.getEl('composer-send').click();
   await new Promise<void>(resolve => setImmediate(resolve));
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(wb.posts.at(-1)?.url, '/api/tasks/worker-2/messages');
   assert.equal(wb.posts.at(-1)?.body.mirrorToFeishu, false);
+  assert.equal(wb.getEl('toast').textContent, '已直发给 回归单测');
+  assert.doesNotMatch(wb.getEl('toast').textContent, /任务群/);
+
+  wb.getEl('composer-switch-coord').click();
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, false);
+  assert.equal(wb.getEl('mirror-chk').disabled, false);
+  assert.equal(wb.getEl('mirror-chk').checked, true);
+  assert.equal(wb.getEl('mirror-chk-label').textContent, '同步飞书群');
+
+  await runInContext('selectCoordinator("proj-1")', wb.context);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(wb.getEl('mirror-opt-wrap').hidden, false);
+  assert.equal(wb.getEl('mirror-chk').disabled, false);
+  assert.equal(wb.getEl('mirror-chk').checked, false);
 });
 
 test('business timeline filters worker-targeted user_input out of coordinator tab and displays target tag in aggregated stream', async () => {

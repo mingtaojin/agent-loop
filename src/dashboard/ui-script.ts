@@ -1023,6 +1023,99 @@ function syncProjectFilterOptions() {
   }
 }
 
+function currentLiveNowMs() {
+  if (!snapshot) return Date.now();
+  const base = typeof snapshot.now === 'number' && Number.isFinite(snapshot.now) ? snapshot.now : Date.now();
+  const elapsed = snapshotReceivedAt > 0 ? Math.max(0, Date.now() - snapshotReceivedAt) : 0;
+  return base + elapsed;
+}
+
+function formatStallMinutes(ms) {
+  const safeMs = Math.max(0, Math.floor(ms || 0));
+  if (safeMs < 60000) return Math.max(1, Math.floor(safeMs / 1000)) + 's';
+  const mins = Math.floor(safeMs / 60000);
+  if (mins < 60) return mins + 'm';
+  const hours = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem > 0 ? (hours + 'h' + rem + 'm') : (hours + 'h');
+}
+
+function buildStallTooltip(raw, durText) {
+  const levelText = raw.level === 'hard_warn' ? '严重卡顿' : raw.level === 'interrupted' ? '超时已中断' : '疑似卡顿';
+  const parts = ['Watchdog · ' + levelText];
+  if (raw.kind === 'stuck_tool' && raw.stuckTool) {
+    const cmd = raw.stuckTool.text ? ('：' + raw.stuckTool.text) : '';
+    parts.push('未结束工具「' + raw.stuckTool.label + '」' + cmd + '（已持续 ' + durText + '）');
+  } else {
+    parts.push('持续无进展 ' + durText);
+  }
+  if (raw.lastActivityAt) parts.push('最近活动 ' + formatClock(raw.lastActivityAt));
+  if (raw.detail || raw.message) parts.push(raw.detail || raw.message);
+  return parts.join(' · ');
+}
+
+function resolveActorStall(actor, nowMs) {
+  if (!actor) return null;
+  const raw = actor.operational?.stall || actor.watchdog || null;
+  if (!raw || !raw.level) return null;
+  const isActiveWarn = raw.level === 'warn' || raw.level === 'hard_warn';
+  const isHard = raw.level === 'hard_warn';
+  const baseIdle = typeof raw.idleMs === 'number' && Number.isFinite(raw.idleMs) ? raw.idleMs : 0;
+  const liveIdleMs = isActiveWarn && typeof raw.sinceAt === 'number' && Number.isFinite(raw.sinceAt)
+    ? Math.max(baseIdle, Math.max(0, nowMs - raw.sinceAt))
+    : baseIdle;
+  const dur = formatStallMinutes(liveIdleMs);
+  const label = raw.level === 'interrupted'
+    ? '超时已中断'
+    : (isHard ? '严重卡顿' : '疑似卡顿') + ' · ' + dur;
+  return {
+    level: raw.level,
+    kind: raw.kind || 'inactivity',
+    isActiveWarn,
+    isHard,
+    sinceAt: raw.sinceAt || 0,
+    lastActivityAt: raw.lastActivityAt || 0,
+    idleMs: liveIdleMs,
+    durationText: dur,
+    label,
+    detail: raw.detail || raw.message || '',
+    tooltip: buildStallTooltip(raw, dur),
+    stuckTool: raw.stuckTool || null,
+    interruptedAt: raw.interruptedAt || null,
+  };
+}
+
+function stallRank(stall) {
+  if (!stall) return 0;
+  if (stall.level === 'hard_warn') return 3;
+  if (stall.level === 'warn') return 2;
+  if (stall.level === 'interrupted') return 1;
+  return 0;
+}
+
+function resolveBusinessStall(biz, byId, nowMs) {
+  if (!biz) return null;
+  let best = null;
+  for (const w of biz.workers || []) {
+    const full = resolveFullWorkerCard(w, byId);
+    const candidate = resolveActorStall(full, nowMs);
+    if (!candidate) continue;
+    const cRank = stallRank(candidate);
+    const bRank = stallRank(best);
+    if (!best || cRank > bRank || (cRank === bRank && candidate.idleMs > best.idleMs)) {
+      best = candidate;
+    }
+  }
+  if (best) return best;
+  const rollupStall = biz.rollup?.stall || null;
+  return rollupStall ? resolveActorStall({ operational: { stall: rollupStall } }, nowMs) : null;
+}
+
+function stallSignature(stall) {
+  if (!stall) return null;
+  return [stall.level, stall.kind, stall.sinceAt, stall.label];
+}
+
 function buildSidebarNavRow(options) {
   const btn = node(
     'button',
@@ -1037,7 +1130,9 @@ function buildSidebarNavRow(options) {
   if (options.projectId) btn.dataset.projectId = options.projectId;
 
   const top = node('div', 'nav-row-top');
-  const dot = node('span', 'dot ' + options.dot + (options.dot === 'running' ? ' pulse' : ''));
+  const dotClass = String(options.dot || '');
+  const isRunningDot = dotClass === 'running' || dotClass.startsWith('running ');
+  const dot = node('span', 'dot ' + dotClass + (isRunningDot ? ' pulse' : ''));
   const title = node('span', 'nav-title', options.title);
   title.title = options.title;
   top.append(dot, title);
@@ -1047,6 +1142,7 @@ function buildSidebarNavRow(options) {
   meta.append(node('span', 'nav-meta-left', options.metaLeft || ''));
   const rightCls = options.metaRightClass ? ('nav-meta-right ' + options.metaRightClass) : 'nav-meta-right';
   const right = node('span', rightCls, options.metaRight || '');
+  if (options.metaRightTitle) right.title = options.metaRightTitle;
   meta.append(right);
 
   btn.append(top, meta);
@@ -1142,6 +1238,7 @@ function renderSidebar(force) {
   if (!container || !snapshot) return;
 
   const byId = taskMap();
+  const nowMs = currentLiveNowMs();
   const projects = projectsList().filter(p => !projectFilter || p.id === projectFilter);
   const allBiz = businessTasksList().filter(b => !projectFilter || b.projectId === projectFilter);
   const unassoc = unassociatedWorkersList().filter(w => !projectFilter || w.projectId === projectFilter);
@@ -1190,21 +1287,25 @@ function renderSidebar(force) {
     projects.map(p => {
       const c = byId.get(p.coordinatorTaskId);
       const op = fallbackActorOperational(c);
-      return [p.id, p.name, p.coordinatorTaskId, op.status, op.subLabel, actorUrgentCount(c)];
+      const st = resolveActorStall(c, nowMs);
+      return [p.id, p.name, p.coordinatorTaskId, op.status, op.subLabel, actorUrgentCount(c), stallSignature(st)];
     }),
     [urgentBiz, runningBiz, idleBiz, archivedBiz].map(list => list.map(({ biz, rollup }) => [
       biz.id, biz.title, biz.version, rollup.status, rollup.subLabel, (biz.workers || []).length, businessUrgentCount(biz, byId), (biz.openDecisions || []).length,
+      stallSignature(resolveBusinessStall(biz, byId, nowMs)),
       (biz.workers || []).map(w => {
         const full = resolveFullWorkerCard(w, byId);
         const op = fallbackActorOperational(full);
         const ni = resolveWorkerNodeInfo(full);
-        return [full.id, full.title, op.status, op.subLabel, ni?.node || '', ni?.source || ''];
+        const st = resolveActorStall(full, nowMs);
+        return [full.id, full.title, op.status, op.subLabel, ni?.node || '', ni?.source || '', stallSignature(st)];
       }),
     ])),
     unassoc.map(w => {
       const op = fallbackActorOperational(w);
       const ni = resolveWorkerNodeInfo(w);
-      return [w.id, w.title, op.status, op.subLabel, actorUrgentCount(w), ni?.node || '', ni?.source || ''];
+      const st = resolveActorStall(w, nowMs);
+      return [w.id, w.title, op.status, op.subLabel, actorUrgentCount(w), ni?.node || '', ni?.source || '', stallSignature(st)];
     }),
   ]);
 
@@ -1222,6 +1323,8 @@ function renderSidebar(force) {
       const coord = byId.get(project.coordinatorTaskId);
       const op = fallbackActorOperational(coord);
       const urgent = actorUrgentCount(coord);
+      const coordStall = resolveActorStall(coord, nowMs);
+      const coordWarn = Boolean(urgent === 0 && op.status === 'running' && coordStall?.isActiveWarn);
       const selected = activeView?.kind === 'coordinator' && activeView.projectId === project.id;
       const label = projects.length === 1 ? '项目协调者' : '项目协调者 · ' + project.name;
       frag.append(buildSidebarNavRow({
@@ -1231,11 +1334,20 @@ function renderSidebar(force) {
         dataVal: project.id,
         actorId: project.coordinatorTaskId,
         projectId: project.id,
-        dot: op.status,
+        dot: coordWarn ? ('running ' + (coordStall.isHard ? 'stalled-hard' : 'stalled')) : op.status,
         title: label,
-        metaLeft: op.subLabel + (snapshotStale ? ' · 最后已知' : ''),
-        metaRight: urgent > 0 ? urgent + ' 待处理' : (coord?.chatId ? '飞书同步' : '本地会话'),
-        metaRightClass: urgent > 0 ? 'nav-flag-warn' : '',
+        metaLeft: (coordWarn ? '推进中' : op.subLabel) + (snapshotStale ? ' · 最后已知' : ''),
+        metaRight: urgent > 0
+          ? urgent + ' 待处理'
+          : coordWarn
+            ? coordStall.label
+            : (coord?.chatId ? '飞书同步' : '本地会话'),
+        metaRightClass: urgent > 0
+          ? 'nav-flag-warn'
+          : coordWarn
+            ? (coordStall.isHard ? 'nav-flag-stall-hard' : 'nav-flag-stall')
+            : '',
+        metaRightTitle: coordWarn ? coordStall.tooltip : '',
         onClick: () => { void selectCoordinator(project.id); },
       }));
     }
@@ -1255,8 +1367,11 @@ function renderSidebar(force) {
       const urgent = businessUrgentCount(biz, byId);
       const bizDecisionCount = (biz.openDecisions || []).filter(d => !d.status || d.status === 'open').length;
       const runningWorkers = bizWorkers.filter(w => fallbackActorOperational(byId.get(w.id) || w).status === 'running').length;
+      const bizStall = resolveBusinessStall(biz, byId, nowMs);
       let rightText = rollup.subLabel || relativeTime(biz.updatedAt);
       let rightClass = '';
+      let rightTitle = '';
+      let dotClass = rollup.status;
       if (rollup.status === 'failed') {
         rightText = '失败/阻塞';
         rightClass = 'nav-flag-err';
@@ -1266,8 +1381,15 @@ function renderSidebar(force) {
           : urgent + ' 待处理';
         rightClass = 'nav-flag-warn';
       } else if (rollup.status === 'running') {
-        rightText = runningWorkers > 1 ? (runningWorkers + ' 运行中') : '推进中';
-        rightClass = 'nav-flag-ok';
+        if (bizStall?.isActiveWarn) {
+          rightText = bizStall.label;
+          rightClass = bizStall.isHard ? 'nav-flag-stall-hard' : 'nav-flag-stall';
+          rightTitle = bizStall.tooltip;
+          dotClass = 'running ' + (bizStall.isHard ? 'stalled-hard' : 'stalled');
+        } else {
+          rightText = runningWorkers > 1 ? (runningWorkers + ' 运行中') : '推进中';
+          rightClass = 'nav-flag-ok';
+        }
       } else if (rollup.subLabel === '待验收归档') {
         rightText = '待验收归档';
         rightClass = 'nav-flag-info';
@@ -1276,12 +1398,13 @@ function renderSidebar(force) {
         selected,
         businessId: biz.id,
         projectId: biz.projectId,
-        dot: rollup.status,
+        dot: dotClass,
         title: biz.title,
         nodeInfo: resolveBusinessPrimaryWorkerNodeInfo(biz, byId),
         metaLeft: businessSidebarMetaLeft(biz),
         metaRight: rightText,
         metaRightClass: rightClass,
+        metaRightTitle: rightTitle,
         onClick: () => { void selectBusinessTask(biz.id); },
       }));
     }
@@ -1301,16 +1424,27 @@ function renderSidebar(force) {
     section.append(head);
     for (const { worker, op } of activeUnassoc) {
       const selected = activeView?.kind === 'task' && activeView.taskId === worker.id;
+      const wStall = resolveActorStall(worker, nowMs);
+      const isWarn = Boolean(op.status === 'running' && wStall?.isActiveWarn);
       section.append(buildSidebarNavRow({
         selected,
         actorId: worker.id,
         projectId: worker.projectId || '',
-        dot: op.status,
+        dot: isWarn ? ('running ' + (wStall.isHard ? 'stalled-hard' : 'stalled')) : op.status,
         title: worker.title || worker.id,
         nodeInfo: resolveWorkerNodeInfo(worker),
         metaLeft: standaloneWorkerMetaLeft(worker),
-        metaRight: op.subLabel,
-        metaRightClass: op.status === 'failed' ? 'nav-flag-err' : op.status === 'attention' ? 'nav-flag-warn' : op.status === 'running' ? 'nav-flag-ok' : '',
+        metaRight: isWarn ? wStall.label : op.subLabel,
+        metaRightClass: op.status === 'failed'
+          ? 'nav-flag-err'
+          : op.status === 'attention'
+            ? 'nav-flag-warn'
+            : isWarn
+              ? (wStall.isHard ? 'nav-flag-stall-hard' : 'nav-flag-stall')
+              : op.status === 'running'
+                ? 'nav-flag-ok'
+                : '',
+        metaRightTitle: isWarn ? wStall.tooltip : '',
         onClick: () => { void selectTask(worker.id); },
       }));
     }
@@ -1423,40 +1557,89 @@ function renderTopbar(force) {
   let titleText = 'Agent Loop';
   let badgeText = '';
   let badgeStatus = '';
+  let badgeStallClass = '';
+  let badgeTitle = '';
   let nodeInfo = null;
+  const nowMs = currentLiveNowMs();
 
   if (activeView?.kind === 'coordinator') {
     const project = projectById(activeView.projectId);
     const actor = currentActorCard();
     const op = fallbackActorOperational(actor);
+    const stall = resolveActorStall(actor, nowMs);
     codeText = 'coordinator';
     titleText = project ? ('项目协调者 · ' + project.name) : '项目协调者';
-    badgeText = op.subLabel + (snapshotStale ? ' · 最后已知' : '');
     badgeStatus = op.status;
+    if (stall?.isActiveWarn && op.status === 'running') {
+      badgeText = stall.label + (snapshotStale ? ' · 最后已知' : '');
+      badgeStallClass = stall.isHard ? 'stalled-hard' : 'stalled';
+      badgeTitle = stall.tooltip;
+    } else if (stall?.level === 'interrupted' && op.status === 'idle') {
+      badgeText = '超时已中断' + (snapshotStale ? ' · 最后已知' : '');
+      badgeTitle = stall.tooltip;
+    } else {
+      badgeText = op.subLabel + (snapshotStale ? ' · 最后已知' : '');
+    }
   } else if (activeView?.kind === 'business') {
     const biz = currentBusinessCard();
     if (biz) {
+      const byId = taskMap();
       const rollup = businessRollup(biz);
       codeText = businessShortCode(biz);
       titleText = biz.title;
-      badgeText = rollup.subLabel + (snapshotStale ? ' · 最后已知' : '');
       badgeStatus = rollup.status;
+      let focusStall = null;
       if (selectedScope && selectedScope !== 'all' && selectedScope !== 'coordinator') {
-        const byId = taskMap();
         const rawWorkers = businessDetail?.workers || biz.workers || [];
         const target = rawWorkers.find(w => w.id === selectedScope) || byId.get(selectedScope) || null;
-        nodeInfo = resolveWorkerNodeInfo(resolveFullWorkerCard(target, byId));
+        const fullTarget = resolveFullWorkerCard(target, byId);
+        nodeInfo = resolveWorkerNodeInfo(fullTarget);
+        const targetOp = fallbackActorOperational(fullTarget);
+        focusStall = resolveActorStall(fullTarget, nowMs);
+        badgeStatus = targetOp.status;
+        if (focusStall?.isActiveWarn && targetOp.status === 'running') {
+          badgeText = focusStall.label + (snapshotStale ? ' · 最后已知' : '');
+          badgeStallClass = focusStall.isHard ? 'stalled-hard' : 'stalled';
+          badgeTitle = focusStall.tooltip;
+        } else if (focusStall?.level === 'interrupted' && targetOp.status === 'idle') {
+          badgeText = '超时已中断' + (snapshotStale ? ' · 最后已知' : '');
+          badgeTitle = focusStall.tooltip;
+        } else {
+          badgeText = targetOp.subLabel + (snapshotStale ? ' · 最后已知' : '');
+        }
+      } else {
+        focusStall = resolveBusinessStall(biz, byId, nowMs);
+        if (focusStall?.isActiveWarn && rollup.status === 'running') {
+          badgeText = focusStall.label + (snapshotStale ? ' · 最后已知' : '');
+          badgeStallClass = focusStall.isHard ? 'stalled-hard' : 'stalled';
+          badgeTitle = focusStall.tooltip;
+        } else if (focusStall?.level === 'interrupted' && rollup.status === 'idle') {
+          badgeText = '超时已中断' + (snapshotStale ? ' · 最后已知' : '');
+          badgeTitle = focusStall.tooltip;
+        } else {
+          badgeText = rollup.subLabel + (snapshotStale ? ' · 最后已知' : '');
+        }
       }
     }
   } else if (activeView?.kind === 'task') {
     const actor = currentActorCard();
     if (actor) {
       const op = fallbackActorOperational(actor);
+      const stall = resolveActorStall(actor, nowMs);
       codeText = actor.id;
       titleText = actor.title || actor.id;
-      badgeText = op.subLabel + (snapshotStale ? ' · 最后已知' : '');
       badgeStatus = op.status;
       nodeInfo = resolveWorkerNodeInfo(actor);
+      if (stall?.isActiveWarn && op.status === 'running') {
+        badgeText = stall.label + (snapshotStale ? ' · 最后已知' : '');
+        badgeStallClass = stall.isHard ? 'stalled-hard' : 'stalled';
+        badgeTitle = stall.tooltip;
+      } else if (stall?.level === 'interrupted' && op.status === 'idle') {
+        badgeText = '超时已中断' + (snapshotStale ? ' · 最后已知' : '');
+        badgeTitle = stall.tooltip;
+      } else {
+        badgeText = op.subLabel + (snapshotStale ? ' · 最后已知' : '');
+      }
     }
   }
 
@@ -1467,6 +1650,8 @@ function renderTopbar(force) {
     titleText,
     badgeText,
     badgeStatus,
+    badgeStallClass,
+    badgeTitle,
     nodeInfo ? [nodeInfo.node, nodeInfo.source, nodeInfo.tooltip] : null,
     urgentTotal,
     expandAllTools,
@@ -1479,7 +1664,14 @@ function renderTopbar(force) {
   if (badgeEl) {
     badgeEl.hidden = !badgeText;
     badgeEl.textContent = badgeText;
-    badgeEl.className = 'tb-badge' + (badgeStatus ? ' ' + badgeStatus : '');
+    badgeEl.className = 'tb-badge'
+      + (badgeStatus ? ' ' + badgeStatus : '')
+      + (badgeStallClass ? ' ' + badgeStallClass : '');
+    badgeEl.title = badgeTitle;
+    if (typeof badgeEl.setAttribute === 'function' && typeof badgeEl.removeAttribute === 'function') {
+      if (badgeTitle) badgeEl.setAttribute('aria-label', badgeTitle);
+      else badgeEl.removeAttribute('aria-label');
+    }
   }
   if (nodeBadgeEl) {
     if (nodeInfo) {
@@ -1605,6 +1797,7 @@ function renderScopeBar(force) {
     }
     if (countEl) countEl.textContent = filteredCount + ' 条事件';
 
+    const nowMs = currentLiveNowMs();
     const nextKey = JSON.stringify([
       'biz',
       biz?.id,
@@ -1612,7 +1805,8 @@ function renderScopeBar(force) {
       workers.map(w => {
         const op = fallbackActorOperational(w);
         const ni = resolveWorkerNodeInfo(w);
-        return [w.id, w.title, op.status, op.subLabel || '', ni?.node || '', ni?.source || ''];
+        const st = resolveActorStall(w, nowMs);
+        return [w.id, w.title, op.status, op.subLabel || '', ni?.node || '', ni?.source || '', stallSignature(st)];
       }),
     ]);
     if (force || nextKey !== scopeRenderKey) {
@@ -1625,10 +1819,19 @@ function renderScopeBar(force) {
           btn.type = 'button';
           btn.dataset.scope = scopeKey;
           if (titleText) btn.title = titleText;
-          if (dotStatus) btn.append(node('span', 'dot ' + dotStatus + (dotStatus === 'running' ? ' pulse' : '')));
+          if (dotStatus) {
+            const dotCls = extra?.stall?.isActiveWarn
+              ? (dotStatus + (extra.stall.isHard ? ' stalled-hard' : ' stalled'))
+              : dotStatus;
+            btn.append(node('span', 'dot ' + dotCls + (dotStatus === 'running' ? ' pulse' : '')));
+          }
           btn.append(node('span', 'scope-tab-label', label));
           if (extra?.nodeInfo) btn.append(buildNodeBadge(extra.nodeInfo, 'node-badge-sub'));
-          if (extra?.metaText) btn.append(node('span', 'scope-tab-meta', extra.metaText));
+          if (extra?.stall?.isActiveWarn) {
+            btn.append(node('span', 'scope-tab-stall' + (extra.stall.isHard ? ' hard' : ''), extra.stall.label));
+          } else if (extra?.metaText) {
+            btn.append(node('span', 'scope-tab-meta', extra.metaText));
+          }
           btn.addEventListener('click', () => {
             setBusinessScope(scopeKey);
           });
@@ -1639,13 +1842,15 @@ function renderScopeBar(force) {
         for (const w of workers) {
           const op = fallbackActorOperational(w);
           const ni = resolveWorkerNodeInfo(w);
+          const st = op.status === 'running' ? resolveActorStall(w, nowMs) : null;
           const metaText = showWorkerMeta && op.status === 'completed' && op.subLabel ? op.subLabel : '';
+          const titleParts = [ni ? ni.tooltip : (op.subLabel || ''), st?.isActiveWarn ? st.tooltip : ''].filter(Boolean);
           addTab(
             w.id,
             actorDisplayName(w.id, w.title, workers),
             op.status,
-            ni ? ni.tooltip : (op.subLabel || ''),
-            showWorkerMeta ? { nodeInfo: ni, metaText } : null,
+            titleParts.join(' | '),
+            { nodeInfo: showWorkerMeta ? ni : null, metaText, stall: st },
           );
         }
         tabsEl.replaceChildren(frag);
@@ -2186,6 +2391,10 @@ function buildDecisionGate(decision, projectId) {
   return sec;
 }
 
+function hasFeishuApprovalCard(actor) {
+  return Boolean(actor && (actor.role === 'coordinator' || isCoordinatorActorId(actor.id)) && actor.chatId);
+}
+
 function buildApprovalGate(actor, req) {
   const gateKey = 'approval:' + actor.id + ':' + req.id;
   const resolved = localResolvedGates.get(gateKey);
@@ -2228,7 +2437,11 @@ function buildApprovalGate(actor, req) {
   actions.append(approveBtn, rejectBtn);
   const hint = node('span', 'gate-hint');
   if (interactive) {
-    hint.textContent = busy ? '正在提交审批…' : '幂等提交 · 同步关闭飞书侧卡片';
+    hint.textContent = busy
+      ? '正在提交审批…'
+      : hasFeishuApprovalCard(actor)
+        ? '幂等提交 · 同步关闭飞书侧卡片'
+        : '幂等提交 · 直接驱动底层执行器';
   } else {
     hint.append(node('span', '', '只读模式 · 写操作已禁用'));
     appendReadonlyLinks(hint, actor);
@@ -2421,23 +2634,27 @@ async function submitApproval(actor, req, decision, gateKey, titleLabel) {
       decision,
     }, 'approval');
 
+    const feishuSynced = hasFeishuApprovalCard(actor);
     if (res.ok) {
       localResolvedGates.set(gateKey, {
         label: titleLabel,
-        text: decision === 'approve' ? '已批准执行，飞书侧卡片已同步收敛' : '已拒绝执行，飞书侧卡片已同步关闭',
+        text: feishuSynced
+          ? (decision === 'approve' ? '已批准执行，飞书侧卡片已同步收敛' : '已拒绝执行，飞书侧卡片已同步关闭')
+          : (decision === 'approve' ? '已批准执行，控制平面已提交至底层执行器' : '已拒绝执行，已通知底层执行器'),
         meta: (decision === 'approve' ? '已批准' : '已拒绝') + ' · ' + formatClock(Date.now()),
       });
       ++resolvedGatesRevision;
       showToast(decision === 'approve' ? '已批准执行' : '已拒绝执行');
       await refreshActiveAfterWrite();
     } else if (res.status === 409) {
+      const conflictMsg = feishuSynced ? '该审批已由飞书或其他端处理，已同步最新状态' : '该审批已被处理，已同步最新状态';
       localResolvedGates.set(gateKey, {
         label: titleLabel,
-        text: '该审批已由飞书或其他端处理，已同步最新状态',
+        text: conflictMsg,
         meta: '409 已收敛 · ' + formatClock(Date.now()),
       });
       ++resolvedGatesRevision;
-      showToast('该审批已由飞书或其他端处理，已同步最新状态');
+      showToast(conflictMsg);
       await refreshActiveAfterWrite();
     } else {
       showToast((res.data && res.data.error) || ('审批提交失败 · HTTP ' + res.status));
@@ -3285,7 +3502,7 @@ function buildWorkerComposerTarget(opts) {
   const workerId = opts.workerId;
   const workerCard = opts.workerCard || null;
   const workerDisplayName = actorDisplayName(workerId, workerCard?.title, opts.contextWorkers);
-  const canMirrorFeishu = Boolean(workerCard && workerCard.chatId);
+  const canMirrorFeishu = false;
   const status = workerCard?.status || '';
   let statusNote = '';
   let statusWarn = false;
@@ -3298,9 +3515,7 @@ function buildWorkerComposerTarget(opts) {
   }
   const label = opts.hasOpenDecisions
     ? '直连追问细节 · 不影响待拍板卡片（正式拍板请点上方卡片）'
-    : canMirrorFeishu
-      ? '直连追问细节 · 已绑独立任务群'
-      : '直连追问细节 · 仅工作台直连（不建飞书群）';
+    : '直连追问细节 · 仅工作台通道';
   return {
     mode: 'worker',
     draftKey: 'actor:' + workerId,
@@ -3569,32 +3784,42 @@ function renderComposer() {
     feedback.textContent = errorText || '';
     setClass(feedback, 'is-error', Boolean(errorText));
   }
-  if (mirrorChk) {
-    if (!target.canMirrorFeishu) {
+  if (target.mode === 'worker') {
+    if (mirrorWrap) {
+      mirrorWrap.hidden = true;
+      mirrorWrap.title = '';
+    }
+    if (mirrorChk) {
       mirrorChk.disabled = true;
       mirrorChk.checked = false;
-      setClass(mirrorWrap, 'is-disabled', true);
-      if (mirrorLabel) {
-        mirrorLabel.textContent = target.mode === 'worker'
-          ? '该 Worker 未建飞书群 · 仅工作台直连'
-          : '未绑定飞书群 · 仅工作台直连';
-      }
-      if (mirrorWrap) {
-        mirrorWrap.title = target.mode === 'worker'
-          ? '该 Worker 未绑定独立飞书任务群，直连追问不会误发到协调者项目群'
-          : '当前目标未绑定飞书群，仅通过工作台直连';
-      }
-    } else {
-      mirrorChk.disabled = !canEdit;
-      mirrorChk.checked = mirrorChecked;
-      setClass(mirrorWrap, 'is-disabled', !canEdit);
-      if (mirrorLabel) {
-        mirrorLabel.textContent = target.mode === 'worker' ? '同步到该 Worker 任务群' : '同步飞书群';
-      }
-      if (mirrorWrap) {
-        mirrorWrap.title = target.mode === 'worker'
-          ? '勾选后将追问同步到该 Worker 自己的飞书任务群（不发往协调者项目群）'
-          : '勾选后将消息同步到项目协调群';
+    }
+    setClass(mirrorWrap, 'is-disabled', true);
+    if (mirrorLabel) {
+      mirrorLabel.textContent = '';
+    }
+  } else {
+    if (mirrorWrap) mirrorWrap.hidden = false;
+    if (mirrorChk) {
+      if (!target.canMirrorFeishu) {
+        mirrorChk.disabled = true;
+        mirrorChk.checked = false;
+        setClass(mirrorWrap, 'is-disabled', true);
+        if (mirrorLabel) {
+          mirrorLabel.textContent = '未绑定飞书群 · 仅工作台直连';
+        }
+        if (mirrorWrap) {
+          mirrorWrap.title = '当前目标未绑定飞书群，仅通过工作台直连';
+        }
+      } else {
+        mirrorChk.disabled = !canEdit;
+        mirrorChk.checked = mirrorChecked;
+        setClass(mirrorWrap, 'is-disabled', !canEdit);
+        if (mirrorLabel) {
+          mirrorLabel.textContent = '同步飞书群';
+        }
+        if (mirrorWrap) {
+          mirrorWrap.title = '勾选后将消息同步到项目协调群';
+        }
       }
     }
   }
@@ -3625,9 +3850,10 @@ async function submitComposer() {
   const text = (state.text || '').trim();
   if (!text) return;
 
+  const isWorkerTarget = target.mode === 'worker';
   const mirrorChk = $('mirror-chk');
   let mirrorToFeishu = false;
-  if (target.canMirrorFeishu) {
+  if (!isWorkerTarget && target.canMirrorFeishu) {
     mirrorToFeishu = (renderedComposerKey === draftKey && mirrorChk)
       ? Boolean(mirrorChk.checked)
       : state.mirrorToFeishu;
@@ -3636,7 +3862,6 @@ async function submitComposer() {
   const interruptOn = Boolean(state.interruptCurrentTurn);
   const submittedViewCacheKey = currentViewCacheKey();
   const submittedScope = activeView?.kind === 'business' ? selectedScope : null;
-  const isWorkerTarget = target.mode === 'worker';
   const affectedKeys = new Set();
   if (submittedViewCacheKey) affectedKeys.add(submittedViewCacheKey);
   if (isWorkerTarget && target.taskId) {
@@ -3683,12 +3908,8 @@ async function submitComposer() {
       let toastMsg;
       if (isWorkerTarget) {
         toastMsg = interrupted
-          ? (mirrored
-              ? ('已打断当前回合并直发给 ' + target.workerDisplayName + '（已同步任务群）')
-              : ('已打断当前回合并直发给 ' + target.workerDisplayName))
-          : (mirrored
-              ? ('已直发给 ' + target.workerDisplayName + ' 并同步至任务群')
-              : ('已直发给 ' + target.workerDisplayName));
+          ? ('已打断当前回合并直发给 ' + target.workerDisplayName)
+          : ('已直发给 ' + target.workerDisplayName);
       } else {
         toastMsg = interrupted
           ? (mirrored ? '已打断当前回合并同步至飞书群' : '已打断当前回合并发送')
@@ -3835,13 +4056,55 @@ function renderInspector() {
       ['执行身份', actorExecutionIdentityText(fullFocus) || '—'],
       ['Thread ID', fullFocus.threadId || '—'],
       ['Turn ID', fullFocus.turnId || '—'],
-      ['飞书群 ID', fullFocus.chatId || '无专属群'],
+      ...(fullFocus.role === 'coordinator'
+        ? [['项目飞书群', fullFocus.chatId || '未绑定']]
+        : (fullFocus.chatId ? [['历史飞书群 ID', fullFocus.chatId]] : [])),
       ...(srcUrl ? [['外部来源', srcUrl, srcUrl]] : []),
     ]));
   } else {
     stateSec.append(node('p', 'ins-note', '未选中具体任务或执行者'));
   }
   frag.append(stateSec);
+
+  const insNowMs = currentLiveNowMs();
+  const watchdogEntries = [];
+  if (focusActor) {
+    const fullFocus = resolveFullWorkerCard(focusActor, byId) || focusActor;
+    const st = resolveActorStall(fullFocus, insNowMs);
+    if (st) watchdogEntries.push({ actorTitle: fullFocus.title || fullFocus.id, stall: st, showActorName: false });
+  } else if (biz) {
+    for (const w of businessDetail?.workers || biz.workers || []) {
+      const full = resolveFullWorkerCard(w, byId);
+      const st = resolveActorStall(full, insNowMs);
+      if (st) watchdogEntries.push({ actorTitle: full.title || full.id, stall: st, showActorName: true });
+    }
+  }
+  if (watchdogEntries.length > 0) {
+    const wdSec = node('section', 'ins-section');
+    wdSec.append(node('div', 'ins-sec-title', '无进展看门狗（Watchdog）'));
+    for (const entry of watchdogEntries) {
+      const st = entry.stall;
+      const card = node('div', 'ins-stall-card' + (st.isHard ? ' hard' : ''));
+      const head = node('div', 'ins-stall-head');
+      const kindText = st.kind === 'stuck_tool' ? '工具调用未结束' : '无活动输出';
+      const headLeft = (entry.showActorName ? (entry.actorTitle + ' · ') : '') + st.label + ' · ' + kindText;
+      const headRight = st.interruptedAt ? ('中断于 ' + formatClock(st.interruptedAt)) : ('持续 ' + st.durationText);
+      head.append(node('span', '', headLeft), node('span', 'tnum', headRight));
+      const detailLines = [];
+      if (st.stuckTool) {
+        detailLines.push('未结束工具：' + st.stuckTool.label + (st.stuckTool.text ? (' — ' + st.stuckTool.text) : ''));
+      }
+      if (st.lastActivityAt) {
+        detailLines.push('最近活动时间：' + formatClock(st.lastActivityAt));
+      }
+      if (st.detail) {
+        detailLines.push(st.detail);
+      }
+      card.append(head, node('div', 'ins-stall-detail', detailLines.join('\n')));
+      wdSec.append(card);
+    }
+    frag.append(wdSec);
+  }
 
   const audit = isBiz ? businessDetail?.deliveryAudit : actorDetail?.deliveryAudit;
   const auditSec = node('section', 'ins-section');

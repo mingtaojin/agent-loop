@@ -1,7 +1,7 @@
-import { mkdir, readFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import type { Config } from '../config.js';
-import { errorMessage, ExecutionBackendMismatchError, presentTaskSource, type ProjectConfig, type Task } from '../domain.js';
+import { ExecutionBackendMismatchError, type ProjectConfig, type Task } from '../domain.js';
 import {
   DEFAULT_EXECUTION_NODE,
   executionProfileRoute,
@@ -18,7 +18,6 @@ import {
 } from '../execution.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
 import type { ControlPlaneStore } from '../storage/index.js';
-import { fitsTaskTitle, parseTaskTitle } from '../task-title.js';
 import {
   builtInRolePromptPath,
   composeCoordinatorInstructions,
@@ -164,7 +163,7 @@ export class PromptAssembler {
     const descriptor = this.projects.runtimeDescriptor(task.id);
     if (!project || !descriptor) throw new Error('Project configuration unavailable');
     const route = this.executionRoute(task);
-    const backendGuidance = this.executionRouter.promptGuidanceFor(route.backend, route.node) ?? null;
+    const backendGuidance = this.executionRouter.promptGuidanceFor(route.backend, route.node, membership.role) ?? null;
     const runtime = {
       projectId: descriptor.projectId,
       taskId: descriptor.taskId,
@@ -189,25 +188,5 @@ export class PromptAssembler {
     const workerBaseContent = await readFile(builtInRolePromptPath('worker'), 'utf8');
     const delegation = task.source.kind === 'dispatch' ? task.source.prompt : null;
     return composeWorkerInstructions({ workerBaseContent, delegation, runtime });
-  }
-
-  async groupTitle(task: Task, isStopping: () => boolean, abortSignal: AbortSignal): Promise<string> {
-    const fallback = presentTaskSource(task.source, 100).title;
-    const text = task.source.kind === 'dispatch' ? task.source.prompt.trim() : '';
-    const hasTitleBackend = supportedExecutionBackends.some(backend =>
-      this.executionRouter.hasBackend(backend) && typeof this.executionRouter.backendFor(backend).summarizeTitle === 'function');
-    const titleBackend = this.resolveTitleBackend();
-    const titleTimeoutMs = this.executionRouter.titleTimeoutMsFor(titleBackend)
-      ?? this.config.execution.backends[titleBackend].titleTimeoutMs;
-    if (!text || fitsTaskTitle(text) || !hasTitleBackend) return fallback;
-    try {
-      await mkdir(task.contextDirectory, { recursive: true, mode: 0o700 });
-      const signal = AbortSignal.any([abortSignal, AbortSignal.timeout(titleTimeoutMs)]);
-      return parseTaskTitle(await this.executionRouter.summarizeTitle({ taskId: task.id, cwd: task.contextDirectory, text, signal })) ?? fallback;
-    } catch (error) {
-      if (isStopping() || abortSignal.aborted) return fallback;
-      this.reportProblem(`title:${task.id}`, `Group title summary failed; using the task text: ${errorMessage(error)}`);
-      return fallback;
-    }
   }
 }
