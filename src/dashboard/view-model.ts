@@ -6,6 +6,7 @@ import type {
   WatchdogStallState,
   WatchdogStuckTool,
 } from '../domain.js';
+import { isWorkerSlotQueuedReason } from '../execution.js';
 import {
   parseStoredExecutionPlan,
   type PlanStepStatus,
@@ -593,11 +594,13 @@ export function deriveActorOperational(input: ActorOperationalInput): ActorOpera
     };
   }
 
-  const idleSubLabel = input.nextReminder
-    ? `定时唤醒 ${formatClockHHmm(input.nextReminder.dueAt)}`
-    : input.status === 'pending'
-      ? '待启动'
-      : '运行等待';
+  const idleSubLabel = isWorkerSlotQueuedReason(trimmedReason)
+    ? '排队等待槽位'
+    : input.nextReminder
+      ? `定时唤醒 ${formatClockHHmm(input.nextReminder.dueAt)}`
+      : input.status === 'pending'
+        ? '待启动'
+        : '运行等待';
 
   return {
     status: 'idle',

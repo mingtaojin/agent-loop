@@ -69,7 +69,12 @@ export class ExecutionRouter implements ExecutionPort {
 
   capabilitiesFor(backend: ExecutionBackend, node?: string | null): ExecutionCapabilities {
     const port = this.backendFor(backend, node);
-    return port.capabilities ?? defaultExecutionCapabilities(backend);
+    const defaults = defaultExecutionCapabilities(backend);
+    if (!port.capabilities) return defaults;
+    return {
+      ...defaults,
+      ...port.capabilities,
+    };
   }
 
   promptGuidanceFor(backend: ExecutionBackend, node?: string | null, role: ProjectRole = 'coordinator'): string | undefined {

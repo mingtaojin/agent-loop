@@ -13,8 +13,11 @@ import {
   executionConfigSchema,
   executionNodesSchema,
   isWildcardHost,
+  maxConcurrentWorkersSchema,
   normalizeDaemonSettings,
   normalizeExecutionNode,
+  stripReloadableExecutionNodeFields,
+  validateMaxConcurrentWorkersConfig,
   type ExecutionNodeConfig,
 } from './execution.js';
 import { builtInRolePromptPath, readValidatedPromptFile } from './control/coordinator-prompts.js';
@@ -31,6 +34,18 @@ export const watchdogConfigSchema = z.strictObject({
   mirrorWarnToFeishu: z.boolean().default(false),
 });
 export type WatchdogConfig = z.infer<typeof watchdogConfigSchema>;
+
+export const mailboxBatchConfigSchema = z.strictObject({
+  enabled: z.boolean().default(true),
+  maxItems: z.number().int().min(1).max(50).default(6),
+  maxChars: z.number().int().min(1_024).max(131_072).default(24_576),
+});
+export type MailboxBatchConfig = z.infer<typeof mailboxBatchConfigSchema>;
+
+export const mailboxConfigSchema = z.strictObject({
+  batch: mailboxBatchConfigSchema.prefault({}),
+});
+export type MailboxConfig = z.infer<typeof mailboxConfigSchema>;
 
 export const configSchema = z.strictObject({
   dataDir: z.string().min(1).default('./data'),
@@ -59,6 +74,7 @@ export const configSchema = z.strictObject({
     retryDelayMs: positiveMilliseconds.default(1000),
     maxRetryDelayMs: positiveMilliseconds.default(60_000),
   }).default({ maxAttempts: 3, retryDelayMs: 1000, maxRetryDelayMs: 60_000 }),
+  mailbox: mailboxConfigSchema.prefault({}),
   watchdog: watchdogConfigSchema.prefault({}),
   github: z.strictObject({
     tokenEnv: environmentName.default('GITHUB_TOKEN'),
@@ -71,6 +87,7 @@ export const configSchema = z.strictObject({
     userOpenId: z.string().min(1),
   }),
   execution: executionConfigSchema.extend({
+    maxConcurrentWorkers: maxConcurrentWorkersSchema.optional(),
     nodes: executionNodesSchema.optional(),
     backends: z.strictObject({
       codex: z.strictObject({
@@ -100,6 +117,9 @@ export const configSchema = z.strictObject({
     try { assertSupportedExecutionBackends(execution); }
     catch (error) { context.addIssue({ code: 'custom', message: error instanceof Error ? error.message : String(error), path: ['coordinator'] }); }
     const nodes = execution.nodes ?? {};
+    for (const slotError of validateMaxConcurrentWorkersConfig(execution.maxConcurrentWorkers, nodes)) {
+      context.addIssue({ code: 'custom', message: slotError, path: ['maxConcurrentWorkers'] });
+    }
     const profiles = [['coordinator', execution.coordinator] as const, ...execution.worker.map((profile, index) => [`worker[${index}]`, profile] as const)];
     for (const [role, profile] of profiles) {
       const node = normalizeExecutionNode(profile.node);
@@ -199,11 +219,26 @@ function applyProjectOverlayPath(
   }
 }
 
+function applyProjectGitHubFilter(
+  project: Config['projects'][number],
+  nextFilter: Config['projects'][number]['githubFilter'],
+): void {
+  if (nextFilter !== undefined) {
+    project.githubFilter = nextFilter;
+  } else {
+    delete project.githubFilter;
+  }
+}
+
 export function applyReloadableConfig(target: Config, next: Config): void {
-  if (!isDeepStrictEqual(target.execution.nodes ?? {}, next.execution.nodes ?? {})) {
+  if (!isDeepStrictEqual(
+    stripReloadableExecutionNodeFields(target.execution.nodes),
+    stripReloadableExecutionNodeFields(next.execution.nodes),
+  )) {
     throw new Error('execution.nodes changed; restart Agent Loop to register remote execution nodes');
   }
   target.execution = next.execution;
+  target.mailbox = next.mailbox;
   target.watchdog = next.watchdog;
   applyGlobalCoordinatorPromptPath(target, next.engineering?.coordinatorPromptPath);
   const nextProjects = new Map(next.projects.map(project => [project.id, project]));
@@ -211,6 +246,8 @@ export function applyReloadableConfig(target: Config, next: Config): void {
     const updated = nextProjects.get(project.id);
     if (!updated) continue;
     project.instructions = updated.instructions;
+    project.repositories = updated.repositories;
+    applyProjectGitHubFilter(project, updated.githubFilter);
     applyProjectOverlayPath(project, updated.coordinatorPromptPath);
   }
 }
@@ -251,7 +288,10 @@ export class ExecutionConfigWatcher {
     this.loading = true;
     try {
       const next = await loadConfigWithoutPromptFileValidation(this.path);
-      if (!isDeepStrictEqual(this.target.execution.nodes ?? {}, next.execution.nodes ?? {})) {
+      if (!isDeepStrictEqual(
+        stripReloadableExecutionNodeFields(this.target.execution.nodes),
+        stripReloadableExecutionNodeFields(next.execution.nodes),
+      )) {
         throw new Error('execution.nodes changed; restart Agent Loop to register remote execution nodes');
       }
 
@@ -270,6 +310,7 @@ export class ExecutionConfigWatcher {
 
       if (globalValid) {
         this.target.execution = next.execution;
+        this.target.mailbox = next.mailbox;
         this.target.watchdog = next.watchdog;
         applyGlobalCoordinatorPromptPath(this.target, nextGlobalPromptPath);
       }
@@ -279,6 +320,8 @@ export class ExecutionConfigWatcher {
         const updated = nextProjects.get(project.id);
         if (!updated) continue;
         project.instructions = updated.instructions;
+        project.repositories = updated.repositories;
+        applyProjectGitHubFilter(project, updated.githubFilter);
         if (updated.coordinatorPromptPath === undefined) {
           applyProjectOverlayPath(project, undefined);
           continue;

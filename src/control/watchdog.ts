@@ -49,6 +49,7 @@ interface TurnNotificationState {
 
 export interface WatchdogOptions {
   now?: () => number;
+  onWorkerInterrupted?: (taskId: string) => void;
 }
 
 export function formatWatchdogDuration(ms: number): string {
@@ -170,6 +171,7 @@ function shouldBumpRevision(prev: WatchdogStallState | undefined, next: Watchdog
 
 export class ControlPlaneWatchdog implements WatchdogStatusSource {
   private readonly now: () => number;
+  private readonly onWorkerInterrupted: ((taskId: string) => void) | undefined;
   private readonly trackers = new Map<string, ActiveTurnTracker>();
   private readonly stalls = new Map<string, WatchdogStallState>();
   private readonly turnStates = new Map<string, TurnNotificationState>();
@@ -188,6 +190,7 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
     options?: WatchdogOptions,
   ) {
     this.now = options?.now ?? (() => Date.now());
+    this.onWorkerInterrupted = options?.onWorkerInterrupted;
   }
 
   revision(): number {
@@ -696,6 +699,11 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
 
     this.store.diagnostic(`watchdog:${taskId}`, interruptMessage);
     this.projects.observe(afterInterrupt, `watchdog:interrupted:${expectedTurnId}`, interruptMessage, 'execution_status');
+    try {
+      this.onWorkerInterrupted?.(taskId);
+    } catch (error) {
+      this.reportProblem(`watchdog:slot-release:${taskId}`, error);
+    }
 
     if (this.config.watchdog.mirrorWarnToFeishu && !turnState.mirroredFeishuKeys.has('interrupted')) {
       turnState.mirroredFeishuKeys.add('interrupted');

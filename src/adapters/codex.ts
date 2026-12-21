@@ -169,6 +169,7 @@ export class CodexAppServer implements ExecutionPort {
     supportsNativeQuestions: true,
     supportsStatelessTitle: true,
     ownsCanonicalHistory: true,
+    supportsBatchDelivery: true,
   };
   readonly titleTimeoutMs: number;
   private epoch = randomUUID();

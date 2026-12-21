@@ -1,5 +1,12 @@
 import { z } from 'zod';
 import { normalizeExecutionNode, workerExecutionIdentitySchema } from './execution.js';
+import {
+  GITHUB_IGNORE_AUTHOR_MAX_LENGTH,
+  GITHUB_IGNORE_AUTHORS_MAX,
+  GITHUB_IGNORE_PATTERN_MAX_LENGTH,
+  GITHUB_IGNORE_PATTERNS_MAX,
+  validateSafeCommentPattern,
+} from './github-filter.js';
 export {
   PLAN_EVENT_ITEM_ID,
   MAX_PLAN_STEPS,
@@ -35,6 +42,22 @@ export const recordRequestSchema = z.strictObject({
   scope: recordScopeSchema.optional(),
 });
 
+const githubIgnoreAuthorSchema = z.string().trim().min(1).max(GITHUB_IGNORE_AUTHOR_MAX_LENGTH);
+
+const githubIgnorePatternSchema = z.string().min(1).max(GITHUB_IGNORE_PATTERN_MAX_LENGTH)
+  .superRefine((pattern, context) => {
+    const validation = validateSafeCommentPattern(pattern);
+    if (!validation.ok) {
+      context.addIssue({ code: 'custom', message: validation.reason });
+    }
+  });
+
+export const githubCommentFilterSchema = z.strictObject({
+  ignoreAuthors: z.array(githubIgnoreAuthorSchema).max(GITHUB_IGNORE_AUTHORS_MAX).default([]),
+  ignoreCommentPatterns: z.array(githubIgnorePatternSchema).max(GITHUB_IGNORE_PATTERNS_MAX).default([]),
+});
+export type GitHubCommentFilterConfig = z.infer<typeof githubCommentFilterSchema>;
+
 export const criteriaSchema = z.object({
   states: z.array(z.enum(['open', 'closed'])).default(['open']),
   assigneesAny: z.array(z.string()).default([]),
@@ -44,6 +67,8 @@ export const criteriaSchema = z.object({
   labelsNone: z.array(z.string()).default([]),
   nativeTypes: z.record(z.string(), z.string().trim().min(1)).default({ Bug: 'bug', Feature: 'feature' }),
   typeLabels: z.record(z.string(), z.string().trim().min(1)).default({ bug: 'bug', enhancement: 'feature' }),
+  ignoreAuthors: z.array(githubIgnoreAuthorSchema).max(GITHUB_IGNORE_AUTHORS_MAX).default([]),
+  ignoreCommentPatterns: z.array(githubIgnorePatternSchema).max(GITHUB_IGNORE_PATTERNS_MAX).default([]),
 });
 export type Criteria = z.infer<typeof criteriaSchema>;
 
@@ -62,6 +87,7 @@ export const projectConfigSchema = z.strictObject({
   repositories: z.array(collectionRepositorySchema).max(1_000),
   instructions: z.string().max(131_072).default(''),
   coordinatorPromptPath: z.string().trim().min(1).optional(),
+  githubFilter: githubCommentFilterSchema.optional(),
 }).refine(
   value => new Set(value.repositories.map(repository => repository.name.toLowerCase())).size === value.repositories.length,
   'Duplicate project repository',
