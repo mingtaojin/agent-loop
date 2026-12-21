@@ -198,6 +198,22 @@ export interface BackfillState {
   failure: BackfillFailureState | null;
 }
 
+export interface CoordinatorRotationState {
+  sessionGeneration: number;
+  lastRotatedGeneration: number | null;
+  sessionTurnCount: number;
+  executionStatus: Task['executionStatus'];
+  turnId: string | null;
+}
+
+const coordinatorRotationRowSchema = z.object({
+  session_generation: z.number(),
+  last_rotated_generation: z.number().nullable(),
+  session_turn_count: z.number(),
+  execution_status: actorRowSchema.shape.execution_status,
+  turn_id: z.string().nullable(),
+});
+
 export interface ArchivedThreadRecord {
   threadId: string;
   actorId: string;
@@ -837,6 +853,21 @@ export class ActorRepository {
     const row = this.db.prepare('SELECT last_rotated_generation FROM actors WHERE id = ?').get(actorId) as { last_rotated_generation?: unknown } | undefined;
     if (!row) throw new Error(`Unknown task ${actorId}`);
     return typeof row.last_rotated_generation === 'number' ? row.last_rotated_generation : null;
+  }
+
+  coordinatorRotationState(actorId: string): CoordinatorRotationState {
+    const raw = this.db.prepare(
+      'SELECT session_generation, last_rotated_generation, session_turn_count, execution_status, turn_id FROM actors WHERE id = ?',
+    ).get(actorId);
+    if (!raw) throw new Error(`Unknown task ${actorId}`);
+    const row = coordinatorRotationRowSchema.parse(raw);
+    return {
+      sessionGeneration: row.session_generation,
+      lastRotatedGeneration: row.last_rotated_generation,
+      sessionTurnCount: row.session_turn_count,
+      executionStatus: row.execution_status,
+      turnId: row.turn_id,
+    };
   }
 
   deliveredInstructionsHash(actorId: string): string | null {
