@@ -19,6 +19,7 @@ import { ProjectCommandService } from './project-commands.js';
 import { PromptAssembler } from './prompt-assembler.js';
 import { ActorReconciler, type ControlAction } from './reconciler.js';
 import { ControlPlaneWatchdog } from './watchdog.js';
+import type { WorkerRouteSlotSnapshot } from './worker-slots.js';
 import { WorkbenchCommandService } from './workbench-commands.js';
 
 export interface ControlPlanePorts {
@@ -122,7 +123,10 @@ export class ControlPlaneRuntime {
     this.migrator = new ExecutionMigrator(config, this.store, this.executionRouter, this.projects, this.lanes, lifecycle);
     this.watchdog = new ControlPlaneWatchdog(
       config, this.store, this.executionRouter, this.projects, this.outbox, this.lanes, lifecycle, reportProblem,
-      options?.now ? { now: options.now } : undefined,
+      {
+        ...(options?.now ? { now: options.now } : {}),
+        onWorkerInterrupted: taskId => this.reconciler.onWorkerSlotReleased(taskId),
+      },
     );
     this.reconciler = new ActorReconciler(
       config, this.store, ports.feishu, this.executionRouter, this.projects,
@@ -166,7 +170,9 @@ export class ControlPlaneRuntime {
         catch (error) { this.problem('watchdog:' + taskId, error); }
         this.execution.publish(taskId, event);
         if (event.kind === 'turn_end' && !this.stopping && (this.running || !this.started)
-          && (this.store.mailbox.hasInputs(taskId, { statuses: ['pending'] }) || this.reconciler.needsTurnEndAdvance(taskId))) {
+          && (this.store.mailbox.hasInputs(taskId, { statuses: ['pending'] })
+            || this.reconciler.needsTurnEndAdvance(taskId)
+            || this.reconciler.needsSlotReleaseAdvance(taskId, route))) {
           void this.lanes.run(taskId, () => this.reconciler.advance(taskId)).catch(error => this.problem(taskId, error));
         }
       } catch (error) { this.problem('debug:' + event.threadId, error); }
@@ -192,6 +198,10 @@ export class ControlPlaneRuntime {
 
   githubNoiseFilterStats(): GitHubNoiseFilterStats {
     return this.githubIngress.noiseFilterStats();
+  }
+
+  workerSlotStatus(): WorkerRouteSlotSnapshot[] {
+    return this.reconciler.workerSlotStatus();
   }
 
   async projectAction(taskId: string, action: ProjectAction, assertActive?: () => void, identity?: TurnIdentity): Promise<unknown> {
@@ -267,6 +277,11 @@ export class ControlPlaneRuntime {
 
   async refreshPrompts(): Promise<void> {
     await this.prompts.prime();
+  }
+
+  async onConfigReload(): Promise<void> {
+    await this.refreshPrompts();
+    this.reconciler.scheduleQueuedWorkers();
   }
 
   start(): Promise<void> {

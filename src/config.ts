@@ -13,8 +13,11 @@ import {
   executionConfigSchema,
   executionNodesSchema,
   isWildcardHost,
+  maxConcurrentWorkersSchema,
   normalizeDaemonSettings,
   normalizeExecutionNode,
+  stripReloadableExecutionNodeFields,
+  validateMaxConcurrentWorkersConfig,
   type ExecutionNodeConfig,
 } from './execution.js';
 import { builtInRolePromptPath, readValidatedPromptFile } from './control/coordinator-prompts.js';
@@ -84,6 +87,7 @@ export const configSchema = z.strictObject({
     userOpenId: z.string().min(1),
   }),
   execution: executionConfigSchema.extend({
+    maxConcurrentWorkers: maxConcurrentWorkersSchema.optional(),
     nodes: executionNodesSchema.optional(),
     backends: z.strictObject({
       codex: z.strictObject({
@@ -113,6 +117,9 @@ export const configSchema = z.strictObject({
     try { assertSupportedExecutionBackends(execution); }
     catch (error) { context.addIssue({ code: 'custom', message: error instanceof Error ? error.message : String(error), path: ['coordinator'] }); }
     const nodes = execution.nodes ?? {};
+    for (const slotError of validateMaxConcurrentWorkersConfig(execution.maxConcurrentWorkers, nodes)) {
+      context.addIssue({ code: 'custom', message: slotError, path: ['maxConcurrentWorkers'] });
+    }
     const profiles = [['coordinator', execution.coordinator] as const, ...execution.worker.map((profile, index) => [`worker[${index}]`, profile] as const)];
     for (const [role, profile] of profiles) {
       const node = normalizeExecutionNode(profile.node);
@@ -224,7 +231,10 @@ function applyProjectGitHubFilter(
 }
 
 export function applyReloadableConfig(target: Config, next: Config): void {
-  if (!isDeepStrictEqual(target.execution.nodes ?? {}, next.execution.nodes ?? {})) {
+  if (!isDeepStrictEqual(
+    stripReloadableExecutionNodeFields(target.execution.nodes),
+    stripReloadableExecutionNodeFields(next.execution.nodes),
+  )) {
     throw new Error('execution.nodes changed; restart Agent Loop to register remote execution nodes');
   }
   target.execution = next.execution;
@@ -278,7 +288,10 @@ export class ExecutionConfigWatcher {
     this.loading = true;
     try {
       const next = await loadConfigWithoutPromptFileValidation(this.path);
-      if (!isDeepStrictEqual(this.target.execution.nodes ?? {}, next.execution.nodes ?? {})) {
+      if (!isDeepStrictEqual(
+        stripReloadableExecutionNodeFields(this.target.execution.nodes),
+        stripReloadableExecutionNodeFields(next.execution.nodes),
+      )) {
         throw new Error('execution.nodes changed; restart Agent Loop to register remote execution nodes');
       }
 

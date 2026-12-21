@@ -352,7 +352,7 @@ async function main(): Promise<void> {
       process.stderr.write(`execution config reload rejected: ${message}\n`);
       try { loop.store.diagnostic('config-reload', message); } catch { /* ignore when store is closing */ }
     },
-    () => loop.refreshPrompts(),
+    () => loop.onConfigReload(),
   );
   let closing: Promise<void> | undefined;
   const close = () => {
