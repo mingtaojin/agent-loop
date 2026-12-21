@@ -9,6 +9,7 @@ const MAX_PATTERN_QUANTIFIER_UPPER = 32;
 const MAX_PATTERN_QUANTIFIER_SPAN = 16;
 const MAX_PATTERN_NON_SPACE_UNBOUNDED_PER_BRANCH = 1;
 const MAX_PATTERN_SPACE_UNBOUNDED_PER_BRANCH = 4;
+const MAX_PATTERN_BACKTRACK_PRODUCT = 128;
 const COMPILED_PATTERN_CACHE_LIMIT = 512;
 
 const ALLOWED_ESCAPES = new Set([
@@ -42,6 +43,7 @@ interface BranchMetrics {
   spaceUnbounded: number;
   hasMandatoryNonSpaceSeparatorSinceLastUnbounded: boolean;
   seenAnyUnbounded: boolean;
+  backtrackProduct: number;
 }
 
 interface GroupFrame {
@@ -56,7 +58,17 @@ function newBranchMetrics(): BranchMetrics {
     spaceUnbounded: 0,
     hasMandatoryNonSpaceSeparatorSinceLastUnbounded: false,
     seenAnyUnbounded: false,
+    backtrackProduct: 1,
   };
+}
+
+function multiplyBacktrackBudget(branch: BranchMetrics, factor: number): string | null {
+  if (factor <= 1) return null;
+  branch.backtrackProduct *= factor;
+  if (branch.backtrackProduct > MAX_PATTERN_BACKTRACK_PRODUCT) {
+    return `Pattern backtracking branching factor exceeds maximum budget of ${MAX_PATTERN_BACKTRACK_PRODUCT} (ReDoS risk)`;
+  }
+  return null;
 }
 
 function newGroupFrame(): GroupFrame {
@@ -160,6 +172,11 @@ function recordAtomQuantifier(
     branch.seenAnyUnbounded = true;
     branch.hasMandatoryNonSpaceSeparatorSinceLastUnbounded = false;
     return null;
+  }
+
+  if (quant && quant.max !== null && quant.max > quant.min) {
+    const budgetErr = multiplyBacktrackBudget(branch, quant.max - quant.min + 1);
+    if (budgetErr) return budgetErr;
   }
 
   if (mandatoryNonSpaceChar && (!quant || !quant.optional)) {
@@ -277,6 +294,11 @@ export function validateSafeCommentPattern(pattern: string): { ok: true } | { ok
       if (quant && quant.repeatable) {
         return { ok: false, reason: 'Repeated groups are disallowed in comment patterns (ReDoS risk)' };
       }
+
+      const childBacktrackSum = closed.branches.reduce((sum, b) => sum + b.backtrackProduct, 0);
+      const childBacktrackFactor = quant?.optional ? childBacktrackSum + 1 : childBacktrackSum;
+      const budgetErr = multiplyBacktrackBudget(parent.current, childBacktrackFactor);
+      if (budgetErr) return { ok: false, reason: budgetErr };
 
       const maxChildNonSpace = Math.max(...closed.branches.map(b => b.nonSpaceUnbounded));
       const maxChildSpace = Math.max(...closed.branches.map(b => b.spaceUnbounded));
