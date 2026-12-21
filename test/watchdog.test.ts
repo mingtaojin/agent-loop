@@ -691,3 +691,268 @@ test('disabling watchdog clears active stalls and stops all checks', async t => 
   assert.equal(h.loop.watchdog.snapshot().size, 0);
   assert.ok(h.loop.watchdog.revision() > revBeforeDisable);
 });
+
+test('activity arriving right after approval resolution before next tick is never shifted into the future', async t => {
+  const h = await createHarness({
+    inactivityWarnMs: 5 * 60_000,
+    stuckToolWarnMs: 10 * 60_000,
+    hardTimeoutMs: 20 * 60_000,
+    hardAction: 'interrupt_and_report',
+  });
+  t.after(() => h.cleanup());
+
+  const worker = await dispatchWorker(h.loop, 'Freeze unfreeze activity regression');
+  assert.ok(worker.threadId && worker.turnId);
+  emit(h.codex, { threadId: worker.threadId, turnId: worker.turnId, kind: 'turn_start', createdAt: h.now() });
+
+  h.advanceClock(4 * 60_000);
+  const req: PendingRequest = {
+    id: 'req-freeze-1',
+    threadId: worker.threadId,
+    turnId: worker.turnId,
+    kind: 'approval',
+    prompt: 'Approve git push?',
+    method: 'item/commandExecution/requestApproval',
+    payload: {},
+    isBlocking: true,
+    connectionEpoch: 'fake-epoch',
+  };
+  h.codex.snapshot(worker.threadId).requests = [req];
+  await h.loop.tick();
+  assert.equal(h.loop.watchdog.get(worker.id), null);
+
+  h.advanceClock(40 * 60_000);
+  h.codex.snapshot(worker.threadId).requests = [];
+  const saved = h.loop.store.actors.task(worker.id);
+  saved.requests = [];
+  h.loop.store.actors.saveTask(saved);
+
+  emit(h.codex, {
+    threadId: worker.threadId,
+    turnId: worker.turnId,
+    itemId: 'cmd-push',
+    kind: 'tool_start',
+    label: '命令 · 执行中',
+    text: '$ git push',
+    createdAt: h.now(),
+  });
+
+  h.advanceClock(25 * 60_000);
+  await h.loop.tick();
+
+  assert.equal(h.codex.interrupts.length, 1);
+  assert.equal(h.loop.watchdog.get(worker.id)?.level, 'interrupted');
+  assert.equal(h.loop.store.actors.task(worker.id).status, 'idle');
+});
+
+test('failed L2 interrupt notifies coordinator once, keeps accurate failure guidance, and continues updating elapsed stall duration', async t => {
+  const h = await createHarness({
+    inactivityWarnMs: 5 * 60_000,
+    stuckToolWarnMs: 10 * 60_000,
+    hardTimeoutMs: 20 * 60_000,
+    hardAction: 'interrupt_and_report',
+  });
+  t.after(() => h.cleanup());
+
+  const worker = await dispatchWorker(h.loop, 'Failed interrupt reporting');
+  assert.ok(worker.threadId && worker.turnId);
+  const coordId = h.loop.store.actors.coordinatorIdForProject('fixture')!;
+  const coord = h.loop.store.actors.task(coordId);
+  if (coord.threadId) {
+    h.codex.complete(coord.threadId, 'dispatched');
+    await h.loop.tick();
+  }
+
+  let interruptCalls = 0;
+  h.codex.interrupt = async () => {
+    interruptCalls++;
+    throw new Error('app-server RPC timed out');
+  };
+
+  emit(h.codex, { threadId: worker.threadId, turnId: worker.turnId, kind: 'turn_start', createdAt: h.now() });
+  h.advanceClock(20 * 60_000);
+  await h.loop.tick();
+
+  assert.equal(interruptCalls, 1);
+  const stallAt20m = h.loop.watchdog.get(worker.id);
+  assert.ok(stallAt20m);
+  assert.equal(stallAt20m.level, 'hard_warn');
+  assert.match(stallAt20m.message, /自动中断尝试失败/);
+  assert.doesNotMatch(stallAt20m.message, /当前策略仅告警不自动中断/);
+
+  const coordInputs = h.loop.store.mailbox.inputs(coordId).filter(item =>
+    item.provenance.kind === 'agent' && item.provenance.eventId.includes(`watchdog:interrupt_failed:${worker.turnId}`),
+  );
+  assert.equal(coordInputs.length, 1);
+
+  const revAt20m = h.loop.watchdog.revision();
+  h.advanceClock(30 * 60_000);
+  await h.loop.tick();
+
+  assert.equal(interruptCalls, 1);
+  const stallAt50m = h.loop.watchdog.get(worker.id);
+  assert.ok(stallAt50m);
+  assert.equal(stallAt50m.level, 'hard_warn');
+  assert.equal(Math.floor(stallAt50m.idleMs / 60_000), 50);
+  assert.match(stallAt50m.message, /自动中断尝试失败/);
+  assert.ok(h.loop.watchdog.revision() > revAt20m);
+});
+
+test('late events from the interrupted turn do not wipe the interrupted stall state until a new turn starts', async t => {
+  const h = await createHarness({
+    inactivityWarnMs: 5 * 60_000,
+    stuckToolWarnMs: 10 * 60_000,
+    hardTimeoutMs: 20 * 60_000,
+    hardAction: 'interrupt_and_report',
+  });
+  t.after(() => h.cleanup());
+
+  const worker = await dispatchWorker(h.loop, 'Late tool_end after interrupt');
+  assert.ok(worker.threadId && worker.turnId);
+  const interruptedTurnId = worker.turnId;
+
+  emit(h.codex, {
+    threadId: worker.threadId,
+    turnId: interruptedTurnId,
+    itemId: 'cmd-hang',
+    kind: 'tool_start',
+    label: '命令 · 执行中',
+    text: '$ npm test',
+    createdAt: h.now(),
+  });
+
+  h.advanceClock(25 * 60_000);
+  await h.loop.tick();
+  assert.equal(h.loop.watchdog.get(worker.id)?.level, 'interrupted');
+
+  emit(h.codex, {
+    threadId: worker.threadId,
+    turnId: interruptedTurnId,
+    itemId: 'cmd-hang',
+    kind: 'tool_end',
+    label: '命令 · 已终止',
+    text: '$ npm test',
+    createdAt: h.now() + 500,
+  });
+  assert.equal(h.loop.watchdog.get(worker.id)?.level, 'interrupted');
+
+  await h.loop.tick();
+  assert.equal(h.loop.watchdog.get(worker.id)?.level, 'interrupted');
+
+  emit(h.codex, {
+    threadId: worker.threadId,
+    turnId: 'turn-fresh-next',
+    kind: 'turn_start',
+    createdAt: h.now() + 2_000,
+  });
+  assert.equal(h.loop.watchdog.get(worker.id), null);
+});
+
+test('restart backfill preserves persisted open tools even when a live event arrives before the first check', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'watchdog-restart-order-'));
+  let currentNow = Date.now() + 10_000;
+  const now = () => currentNow;
+  const config = makeConfig(root, {
+    inactivityWarnMs: 15 * 60_000,
+    stuckToolWarnMs: 20 * 60_000,
+    hardTimeoutMs: 45 * 60_000,
+    hardAction: 'warn_only',
+  });
+  const codex1 = new CodexFake();
+  const feishu1 = new FeishuFake();
+  const github1 = new GitHubFake();
+  const loop1 = new ControlPlaneRuntime(config, { github: github1, feishu: feishu1, codex: codex1 }, undefined, { now });
+
+  let loop2: ControlPlaneRuntime | null = null;
+  t.after(async () => {
+    await loop2?.close().catch(() => undefined);
+    await loop1.close().catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const worker = await dispatchWorker(loop1, 'Event before check after restart');
+  assert.ok(worker.threadId && worker.turnId);
+  emit(codex1, {
+    threadId: worker.threadId,
+    turnId: worker.turnId,
+    itemId: 'stuck-cmd',
+    kind: 'tool_start',
+    label: '命令 · 执行中',
+    text: '$ npm test',
+    createdAt: currentNow,
+  });
+  await loop1.close();
+
+  currentNow += 24 * 60_000;
+  const codex2 = new CodexFake();
+  codex2.threads.set(worker.threadId, {
+    threadId: worker.threadId,
+    turnId: worker.turnId,
+    status: 'running',
+    requests: [],
+    outputs: [],
+    seenInputIds: [],
+    error: null,
+  });
+  const store2 = new ControlPlaneStore(config.dataDir);
+  loop2 = new ControlPlaneRuntime(config, { github: new GitHubFake(), feishu: new FeishuFake(), codex: codex2 }, store2, { now });
+
+  emit(codex2, {
+    threadId: worker.threadId,
+    turnId: worker.turnId,
+    itemId: 'stuck-cmd',
+    kind: 'tool_output',
+    label: '命令 · 输出',
+    text: 'still waiting...',
+    createdAt: currentNow,
+  });
+
+  await loop2.watchdog.check(currentNow);
+  const stall = loop2.watchdog.get(worker.id);
+  assert.ok(stall);
+  assert.equal(stall.level, 'warn');
+  assert.equal(stall.kind, 'stuck_tool');
+  assert.equal(stall.stuckTool?.itemId, 'stuck-cmd');
+});
+
+test('stuck_tool hard_warn downgrades immediately to warn when live output resumes', async t => {
+  const h = await createHarness({
+    inactivityWarnMs: 5 * 60_000,
+    stuckToolWarnMs: 10 * 60_000,
+    hardTimeoutMs: 20 * 60_000,
+    hardAction: 'warn_only',
+  });
+  t.after(() => h.cleanup());
+
+  const worker = await dispatchWorker(h.loop, 'Downgrade hard_warn on activity');
+  assert.ok(worker.threadId && worker.turnId);
+  emit(h.codex, {
+    threadId: worker.threadId,
+    turnId: worker.turnId,
+    itemId: 'long-build',
+    kind: 'tool_start',
+    label: '命令 · 执行中',
+    text: '$ npm run build',
+    createdAt: h.now(),
+  });
+
+  h.advanceClock(25 * 60_000);
+  await h.loop.tick();
+  assert.equal(h.loop.watchdog.get(worker.id)?.level, 'hard_warn');
+
+  const revBefore = h.loop.watchdog.revision();
+  emit(h.codex, {
+    threadId: worker.threadId,
+    turnId: worker.turnId,
+    itemId: 'long-build',
+    kind: 'tool_output',
+    label: '命令 · 输出',
+    text: 'compiling module 42/100',
+    createdAt: h.now() + 1_000,
+  });
+  const afterOutput = h.loop.watchdog.get(worker.id);
+  assert.ok(afterOutput);
+  assert.equal(afterOutput.level, 'warn');
+  assert.equal(afterOutput.kind, 'stuck_tool');
+  assert.ok(h.loop.watchdog.revision() > revBefore);
+});

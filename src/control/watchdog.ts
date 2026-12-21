@@ -40,7 +40,9 @@ interface TurnNotificationState {
   notifiedKeys: Set<string>;
   mirroredFeishuKeys: Set<string>;
   diagnosticKeys: Set<string>;
-  interrupted: boolean;
+  interruptAttempted: boolean;
+  interruptSucceeded: boolean;
+  interruptFailedError: string | null;
   interruptInFlight: boolean;
 }
 
@@ -107,21 +109,38 @@ function buildWarnMessage(
   idleMs: number,
   lastActivityAt: number,
   stuckTool: WatchdogStuckTool | null,
+  hardReasonNote?: string,
 ): string {
   const dur = formatWatchdogDuration(idleMs);
   const clock = formatClock(lastActivityAt);
   if (level === 'hard_warn') {
+    const note = hardReasonNote ?? '当前策略仅告警不自动中断';
     if (stuckTool) {
       const cmd = stuckTool.text ? `（${stuckTool.text}）` : '';
-      return `已连续 ${dur} 无进展，工具「${stuckTool.label}」${cmd} 仍未结束（最近活动 ${clock}，当前策略仅告警不自动中断）。`;
+      return `已连续 ${dur} 无进展，工具「${stuckTool.label}」${cmd} 仍未结束（最近活动 ${clock}，${note}）。`;
     }
-    return `已连续 ${dur} 无任何模型输出或工具活动（最近活动 ${clock}，超出硬超时阈值，当前策略仅告警不自动中断）。`;
+    return `已连续 ${dur} 无任何模型输出或工具活动（最近活动 ${clock}，超出硬超时阈值，${note}）。`;
   }
   if (kind === 'stuck_tool' && stuckTool) {
     const cmd = stuckTool.text ? `（${stuckTool.text}）` : '';
     return `工具「${stuckTool.label}」${cmd} 已持续 ${dur} 未返回结束事件（最近活动 ${clock}）。`;
   }
   return `已连续 ${dur} 无任何模型输出或工具活动（最近活动 ${clock}）。`;
+}
+
+function unfreezeTracker(tracker: ActiveTurnTracker, untilMs: number): void {
+  if (tracker.frozenAt === null) return;
+  const frozenAt = tracker.frozenAt;
+  const delta = Math.max(0, untilMs - frozenAt);
+  if (tracker.lastActivityAt <= frozenAt) {
+    tracker.lastActivityAt = Math.min(untilMs, tracker.lastActivityAt + delta);
+  }
+  for (const tool of tracker.openTools.values()) {
+    if (tool.startedAt <= frozenAt) {
+      tool.startedAt = Math.min(untilMs, tool.startedAt + delta);
+    }
+  }
+  tracker.frozenAt = null;
 }
 
 function buildInterruptMessage(
@@ -187,8 +206,18 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
     if (!event.threadId) return;
     if (event.kind !== 'turn_end' && !ACTIVITY_KINDS.has(event.kind)) return;
 
-    const turnId = event.turnId ?? this.store.actors.findTask(taskId)?.turnId ?? null;
+    const task = this.store.actors.findTask(taskId);
+    const turnId = event.turnId ?? task?.turnId ?? null;
     if (!turnId) return;
+
+    const existingStallBefore = this.stalls.get(taskId);
+    const existingTurnState = this.turnStates.get(taskId);
+    if (
+      (existingStallBefore?.level === 'interrupted' && existingStallBefore.turnId === turnId)
+      || (existingTurnState?.turnId === turnId && existingTurnState.interruptSucceeded)
+    ) {
+      return;
+    }
 
     const eventTs = Number.isFinite(event.createdAt) ? event.createdAt : this.now();
 
@@ -204,17 +233,25 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
 
     let tracker = this.trackers.get(taskId);
     if (!tracker || tracker.threadId !== event.threadId || tracker.turnId !== turnId) {
-      tracker = {
-        threadId: event.threadId,
-        turnId,
-        lastActivityAt: eventTs,
-        frozenAt: null,
-        openTools: new Map(),
-      };
-      this.trackers.set(taskId, tracker);
+      if (event.kind === 'turn_start') {
+        tracker = {
+          threadId: event.threadId,
+          turnId,
+          lastActivityAt: eventTs,
+          frozenAt: null,
+          openTools: new Map(),
+        };
+        this.trackers.set(taskId, tracker);
+      } else {
+        tracker = this.seedTrackerFromHistory(taskId, event.threadId, turnId, eventTs);
+      }
       if (this.stalls.delete(taskId)) {
         this.rev++;
       }
+    }
+
+    if (tracker.frozenAt !== null && (!task || task.requests.length === 0)) {
+      unfreezeTracker(tracker, eventTs);
     }
 
     tracker.lastActivityAt = Math.max(tracker.lastActivityAt, eventTs);
@@ -228,9 +265,22 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
         startedAt: eventTs,
       });
       const existingStall = this.stalls.get(taskId);
-      if (existingStall && (existingStall.kind === 'inactivity' || existingStall.level === 'interrupted')) {
-        this.stalls.delete(taskId);
-        this.rev++;
+      if (existingStall) {
+        if (existingStall.kind === 'inactivity' || existingStall.level === 'interrupted') {
+          this.stalls.delete(taskId);
+          this.rev++;
+        } else if (existingStall.level === 'hard_warn') {
+          const openTool = earliestTool(tracker.openTools);
+          const stuckMs = openTool ? Math.max(0, eventTs - openTool.startedAt) : existingStall.idleMs;
+          this.stalls.set(taskId, {
+            ...existingStall,
+            level: 'warn',
+            lastActivityAt: tracker.lastActivityAt,
+            idleMs: stuckMs,
+            message: buildWarnMessage('stuck_tool', 'warn', stuckMs, tracker.lastActivityAt, openTool),
+          });
+          this.rev++;
+        }
       }
       return;
     }
@@ -245,17 +295,18 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
         if (!remaining || remainingStuckMs < this.config.watchdog.stuckToolWarnMs) {
           this.stalls.delete(taskId);
           this.rev++;
-        } else if (existingStall.stuckTool?.itemId !== remaining.itemId) {
+        } else if (existingStall.stuckTool?.itemId !== remaining.itemId || existingStall.level === 'hard_warn') {
           this.stalls.set(taskId, {
             ...existingStall,
             kind: 'stuck_tool',
+            level: 'warn',
             sinceAt: remaining.startedAt,
             lastActivityAt: tracker.lastActivityAt,
             idleMs: remainingStuckMs,
             stuckTool: remaining,
             message: buildWarnMessage(
               'stuck_tool',
-              existingStall.level === 'hard_warn' ? 'hard_warn' : 'warn',
+              'warn',
               remainingStuckMs,
               tracker.lastActivityAt,
               remaining,
@@ -271,6 +322,17 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
     if (existingStall) {
       if (existingStall.kind === 'inactivity' || existingStall.level === 'interrupted') {
         this.stalls.delete(taskId);
+        this.rev++;
+      } else if (existingStall.level === 'hard_warn') {
+        const openTool = earliestTool(tracker.openTools);
+        const stuckMs = openTool ? Math.max(0, eventTs - openTool.startedAt) : existingStall.idleMs;
+        this.stalls.set(taskId, {
+          ...existingStall,
+          level: 'warn',
+          lastActivityAt: tracker.lastActivityAt,
+          idleMs: stuckMs,
+          message: buildWarnMessage('stuck_tool', 'warn', stuckMs, tracker.lastActivityAt, openTool),
+        });
         this.rev++;
       } else {
         this.stalls.set(taskId, {
@@ -358,12 +420,7 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
 
       const tracker = this.ensureTracker(task);
       if (tracker.frozenAt !== null) {
-        const frozenDelta = Math.max(0, now - tracker.frozenAt);
-        tracker.lastActivityAt += frozenDelta;
-        for (const tool of tracker.openTools.values()) {
-          tool.startedAt += frozenDelta;
-        }
-        tracker.frozenAt = null;
+        unfreezeTracker(tracker, now);
       }
 
       const openTool = earliestTool(tracker.openTools);
@@ -455,12 +512,36 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
         continue;
       }
 
-      if (turnState.interrupted || turnState.interruptInFlight) {
+      if (turnState.interruptInFlight) {
+        continue;
+      }
+
+      if (turnState.interruptAttempted) {
+        if (!turnState.interruptSucceeded) {
+          const reasonNote = turnState.interruptFailedError
+            ? `自动中断尝试失败（${turnState.interruptFailedError}），已停止重复中断，请人工或协调者介入`
+            : '自动中断未完成，请人工或协调者介入';
+          const message = buildWarnMessage(kind, 'hard_warn', inactivityMs, tracker.lastActivityAt, openTool, reasonNote);
+          this.upsertStall(task, {
+            taskId: task.id,
+            threadId: task.threadId,
+            turnId: task.turnId,
+            kind,
+            level: 'hard_warn',
+            sinceAt,
+            lastActivityAt: tracker.lastActivityAt,
+            detectedAt: this.stalls.get(task.id)?.detectedAt ?? now,
+            idleMs: Math.max(idleMs, inactivityMs),
+            stuckTool: openTool ? { ...openTool } : null,
+            interruptedAt: null,
+            message,
+          });
+        }
         continue;
       }
 
       if (this.lanes.has(task.id)) {
-        const message = buildWarnMessage(kind, 'hard_warn', inactivityMs, tracker.lastActivityAt, openTool);
+        const message = buildWarnMessage(kind, 'hard_warn', inactivityMs, tracker.lastActivityAt, openTool, '任务通道忙碌，待下轮执行自动中断');
         this.upsertStall(task, {
           taskId: task.id,
           threadId: task.threadId,
@@ -515,7 +596,7 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
   ): Promise<void> {
     if (this.lifecycle.isStopping()) return;
     if (!this.config.watchdog.enabled || this.config.watchdog.hardAction !== 'interrupt_and_report') return;
-    if (turnState.interrupted) return;
+    if (turnState.interruptAttempted) return;
     if (this.store.actors.membership(taskId)?.role !== 'worker') return;
     if (this.store.actors.isCompleted(taskId)) return;
 
@@ -536,12 +617,15 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
     const sinceAt = kind === 'stuck_tool' && openTool ? openTool.startedAt : tracker.lastActivityAt;
     const interruptMessage = buildInterruptMessage(inactivityMs, expectedTurnId, openTool);
 
-    turnState.interrupted = true;
+    turnState.interruptAttempted = true;
     try {
       await this.executionRouter.interrupt({ threadId: expectedThreadId, turnId: expectedTurnId });
     } catch (error) {
+      const errText = error instanceof Error ? error.message : String(error);
+      turnState.interruptFailedError = errText;
       this.reportProblem(`watchdog:${taskId}`, error);
-      const fallbackMessage = buildWarnMessage(kind, 'hard_warn', inactivityMs, tracker.lastActivityAt, openTool);
+      const reasonNote = `自动中断尝试失败（${errText}），已停止重复中断，请人工或协调者介入`;
+      const fallbackMessage = buildWarnMessage(kind, 'hard_warn', inactivityMs, tracker.lastActivityAt, openTool, reasonNote);
       this.upsertStall(latest, {
         taskId,
         threadId: expectedThreadId,
@@ -556,8 +640,23 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
         interruptedAt: null,
         message: fallbackMessage,
       });
+      if (!turnState.notifiedKeys.has('interrupt_failed')) {
+        turnState.notifiedKeys.add('interrupt_failed');
+        this.projects.observe(latest, `watchdog:interrupt_failed:${expectedTurnId}`, fallbackMessage, 'execution_status');
+      }
+      if (this.config.watchdog.mirrorWarnToFeishu && !turnState.mirroredFeishuKeys.has('interrupt_failed')) {
+        turnState.mirroredFeishuKeys.add('interrupt_failed');
+        const mirrorWork = this.mirrorToCoordinatorFeishu(
+          latest,
+          `【看门狗自动中断失败】Worker ${taskId}\n${fallbackMessage}`,
+          `watchdog:interrupt_failed:${taskId}:${expectedTurnId}`,
+        );
+        if (mirrorWork) await mirrorWork;
+      }
       return;
     }
+
+    turnState.interruptSucceeded = true;
 
     const afterInterrupt = this.store.actors.findTask(taskId);
     if (
@@ -614,10 +713,18 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
     if (existing && existing.threadId === threadId && existing.turnId === turnId) {
       return existing;
     }
+    return this.seedTrackerFromHistory(task.id, threadId, turnId, task.updatedAt);
+  }
 
-    const persisted = this.store.actors.readExecutionEvents(task.id, { threadId });
+  private seedTrackerFromHistory(
+    taskId: string,
+    threadId: string,
+    turnId: string,
+    fallbackActivityAt: number,
+  ): ActiveTurnTracker {
+    const persisted = this.store.actors.readExecutionEvents(taskId, { threadId });
     const matching = selectCurrentTurnEvents(persisted, turnId);
-    let lastActivityAt = task.updatedAt;
+    let lastActivityAt = fallbackActivityAt;
     const openTools = new Map<string, WatchdogStuckTool>();
 
     if (matching.length > 0) {
@@ -654,7 +761,7 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
       frozenAt: null,
       openTools,
     };
-    this.trackers.set(task.id, tracker);
+    this.trackers.set(taskId, tracker);
     return tracker;
   }
 
@@ -668,7 +775,9 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
       notifiedKeys: new Set(),
       mirroredFeishuKeys: new Set(),
       diagnosticKeys: new Set(),
-      interrupted: false,
+      interruptAttempted: false,
+      interruptSucceeded: false,
+      interruptFailedError: null,
       interruptInFlight: false,
     };
     this.turnStates.set(taskId, created);
