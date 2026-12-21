@@ -1,0 +1,737 @@
+import type { Config } from '../config.js';
+import type {
+  Task,
+  WatchdogStallKind,
+  WatchdogStallLevel,
+  WatchdogStallState,
+  WatchdogStatusSource,
+  WatchdogStuckTool,
+} from '../domain.js';
+import type { ExecutionEvent, VisibleExecution } from '../execution-events.js';
+import type { ExecutionRouter } from '../adapters/execution-router.js';
+import type { ControlPlaneStore } from '../storage/index.js';
+import type { KeyedLaneQueue, RuntimeLifecycle } from './lanes.js';
+import type { OutboxDispatcher } from './outbox-dispatcher.js';
+import type { ProjectCommandService } from './project-commands.js';
+
+const TOOL_TEXT_MAX_LEN = 120;
+const LABEL_MAX_LEN = 64;
+
+const ACTIVITY_KINDS = new Set<ExecutionEvent['kind']>([
+  'turn_start',
+  'agent_start',
+  'agent_delta',
+  'agent_message',
+  'tool_start',
+  'tool_output',
+  'tool_end',
+]);
+
+interface ActiveTurnTracker {
+  threadId: string;
+  turnId: string;
+  lastActivityAt: number;
+  frozenAt: number | null;
+  openTools: Map<string, WatchdogStuckTool>;
+}
+
+interface TurnNotificationState {
+  turnId: string;
+  notifiedKeys: Set<string>;
+  mirroredFeishuKeys: Set<string>;
+  diagnosticKeys: Set<string>;
+  interrupted: boolean;
+  interruptInFlight: boolean;
+}
+
+export interface WatchdogOptions {
+  now?: () => number;
+}
+
+export function formatWatchdogDuration(ms: number): string {
+  const safeMs = Math.max(0, Math.floor(ms));
+  if (safeMs < 60_000) {
+    return `${Math.max(1, Math.floor(safeMs / 1_000))}s`;
+  }
+  const totalMinutes = Math.floor(safeMs / 60_000);
+  if (totalMinutes < 60) {
+    return `${totalMinutes}m`;
+  }
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return minutes > 0 ? `${hours}h${minutes}m` : `${hours}h`;
+}
+
+export function summarizeToolText(text: string): string {
+  const firstNonEmpty = text
+    .split(/\r?\n/)
+    .map(line => line.replace(/\s+/g, ' ').trim())
+    .find(line => line.length > 0);
+  if (!firstNonEmpty) return '';
+  if (firstNonEmpty.length <= TOOL_TEXT_MAX_LEN) return firstNonEmpty;
+  return `${firstNonEmpty.slice(0, TOOL_TEXT_MAX_LEN - 1)}…`;
+}
+
+function compactLabel(label: string): string {
+  const normalized = label.replace(/\s+/g, ' ').trim();
+  if (!normalized) return '工具调用';
+  if (normalized.length <= LABEL_MAX_LEN) return normalized;
+  return `${normalized.slice(0, LABEL_MAX_LEN - 1)}…`;
+}
+
+function toolKey(event: Pick<ExecutionEvent, 'itemId' | 'label'>): string {
+  const id = event.itemId?.trim();
+  if (id) return id;
+  return compactLabel(event.label);
+}
+
+function earliestTool(openTools: ReadonlyMap<string, WatchdogStuckTool>): WatchdogStuckTool | null {
+  let earliest: WatchdogStuckTool | null = null;
+  for (const tool of openTools.values()) {
+    if (!earliest || tool.startedAt < earliest.startedAt) {
+      earliest = tool;
+    }
+  }
+  return earliest;
+}
+
+function formatClock(epochMs: number): string {
+  const date = new Date(epochMs);
+  if (Number.isNaN(date.getTime())) return '--:--';
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
+
+function buildWarnMessage(
+  kind: WatchdogStallKind,
+  level: Extract<WatchdogStallLevel, 'warn' | 'hard_warn'>,
+  idleMs: number,
+  lastActivityAt: number,
+  stuckTool: WatchdogStuckTool | null,
+): string {
+  const dur = formatWatchdogDuration(idleMs);
+  const clock = formatClock(lastActivityAt);
+  if (level === 'hard_warn') {
+    if (stuckTool) {
+      const cmd = stuckTool.text ? `（${stuckTool.text}）` : '';
+      return `已连续 ${dur} 无进展，工具「${stuckTool.label}」${cmd} 仍未结束（最近活动 ${clock}，当前策略仅告警不自动中断）。`;
+    }
+    return `已连续 ${dur} 无任何模型输出或工具活动（最近活动 ${clock}，超出硬超时阈值，当前策略仅告警不自动中断）。`;
+  }
+  if (kind === 'stuck_tool' && stuckTool) {
+    const cmd = stuckTool.text ? `（${stuckTool.text}）` : '';
+    return `工具「${stuckTool.label}」${cmd} 已持续 ${dur} 未返回结束事件（最近活动 ${clock}）。`;
+  }
+  return `已连续 ${dur} 无任何模型输出或工具活动（最近活动 ${clock}）。`;
+}
+
+function buildInterruptMessage(
+  idleMs: number,
+  turnId: string,
+  stuckTool: WatchdogStuckTool | null,
+): string {
+  const dur = formatWatchdogDuration(idleMs);
+  if (stuckTool) {
+    const cmd = stuckTool.text ? `（${stuckTool.text}）` : '';
+    return `Watchdog 检测到连续 ${dur} 无进展（未结束工具「${stuckTool.label}」${cmd}），已自动中断回合 ${turnId}，等待协调者接管处理。`;
+  }
+  return `Watchdog 检测到连续 ${dur} 无任何活动，已自动中断回合 ${turnId}，等待协调者接管处理。`;
+}
+
+function shouldBumpRevision(prev: WatchdogStallState | undefined, next: WatchdogStallState): boolean {
+  if (!prev) return true;
+  if (prev.level !== next.level) return true;
+  if (prev.kind !== next.kind) return true;
+  if (prev.turnId !== next.turnId) return true;
+  if (prev.threadId !== next.threadId) return true;
+  if ((prev.stuckTool?.itemId ?? null) !== (next.stuckTool?.itemId ?? null)) return true;
+  if (prev.interruptedAt !== next.interruptedAt) return true;
+  return Math.floor(prev.idleMs / 60_000) !== Math.floor(next.idleMs / 60_000);
+}
+
+export class ControlPlaneWatchdog implements WatchdogStatusSource {
+  private readonly now: () => number;
+  private readonly trackers = new Map<string, ActiveTurnTracker>();
+  private readonly stalls = new Map<string, WatchdogStallState>();
+  private readonly turnStates = new Map<string, TurnNotificationState>();
+  private readonly inFlight = new Set<Promise<void>>();
+  private rev = 0;
+
+  constructor(
+    private readonly config: Config,
+    private readonly store: ControlPlaneStore,
+    private readonly executionRouter: ExecutionRouter,
+    private readonly projects: ProjectCommandService,
+    private readonly outbox: OutboxDispatcher,
+    private readonly lanes: KeyedLaneQueue,
+    private readonly lifecycle: RuntimeLifecycle,
+    private readonly reportProblem: (scope: string, error: unknown) => void,
+    options?: WatchdogOptions,
+  ) {
+    this.now = options?.now ?? (() => Date.now());
+  }
+
+  revision(): number {
+    return this.rev;
+  }
+
+  get(taskId: string): WatchdogStallState | null {
+    return this.stalls.get(taskId) ?? null;
+  }
+
+  snapshot(): ReadonlyMap<string, WatchdogStallState> {
+    return new Map(this.stalls);
+  }
+
+  recordEvent(taskId: string, event: ExecutionEvent): void {
+    if (!this.config.watchdog.enabled) return;
+    if (!event.threadId) return;
+    if (event.kind !== 'turn_end' && !ACTIVITY_KINDS.has(event.kind)) return;
+
+    const turnId = event.turnId ?? this.store.actors.findTask(taskId)?.turnId ?? null;
+    if (!turnId) return;
+
+    const eventTs = Number.isFinite(event.createdAt) ? event.createdAt : this.now();
+
+    if (event.kind === 'turn_end') {
+      this.trackers.delete(taskId);
+      const existingStall = this.stalls.get(taskId);
+      if (existingStall && !(existingStall.level === 'interrupted' && existingStall.turnId === turnId)) {
+        this.stalls.delete(taskId);
+        this.rev++;
+      }
+      return;
+    }
+
+    let tracker = this.trackers.get(taskId);
+    if (!tracker || tracker.threadId !== event.threadId || tracker.turnId !== turnId) {
+      tracker = {
+        threadId: event.threadId,
+        turnId,
+        lastActivityAt: eventTs,
+        frozenAt: null,
+        openTools: new Map(),
+      };
+      this.trackers.set(taskId, tracker);
+      if (this.stalls.delete(taskId)) {
+        this.rev++;
+      }
+    }
+
+    tracker.lastActivityAt = Math.max(tracker.lastActivityAt, eventTs);
+
+    if (event.kind === 'tool_start') {
+      const key = toolKey(event);
+      tracker.openTools.set(key, {
+        itemId: key,
+        label: compactLabel(event.label),
+        text: summarizeToolText(event.text),
+        startedAt: eventTs,
+      });
+      const existingStall = this.stalls.get(taskId);
+      if (existingStall && (existingStall.kind === 'inactivity' || existingStall.level === 'interrupted')) {
+        this.stalls.delete(taskId);
+        this.rev++;
+      }
+      return;
+    }
+
+    if (event.kind === 'tool_end') {
+      const key = toolKey(event);
+      tracker.openTools.delete(key);
+      const existingStall = this.stalls.get(taskId);
+      if (existingStall) {
+        const remaining = earliestTool(tracker.openTools);
+        const remainingStuckMs = remaining ? Math.max(0, eventTs - remaining.startedAt) : 0;
+        if (!remaining || remainingStuckMs < this.config.watchdog.stuckToolWarnMs) {
+          this.stalls.delete(taskId);
+          this.rev++;
+        } else if (existingStall.stuckTool?.itemId !== remaining.itemId) {
+          this.stalls.set(taskId, {
+            ...existingStall,
+            kind: 'stuck_tool',
+            sinceAt: remaining.startedAt,
+            lastActivityAt: tracker.lastActivityAt,
+            idleMs: remainingStuckMs,
+            stuckTool: remaining,
+            message: buildWarnMessage(
+              'stuck_tool',
+              existingStall.level === 'hard_warn' ? 'hard_warn' : 'warn',
+              remainingStuckMs,
+              tracker.lastActivityAt,
+              remaining,
+            ),
+          });
+          this.rev++;
+        }
+      }
+      return;
+    }
+
+    const existingStall = this.stalls.get(taskId);
+    if (existingStall) {
+      if (existingStall.kind === 'inactivity' || existingStall.level === 'interrupted') {
+        this.stalls.delete(taskId);
+        this.rev++;
+      } else {
+        this.stalls.set(taskId, {
+          ...existingStall,
+          lastActivityAt: tracker.lastActivityAt,
+        });
+      }
+    }
+  }
+
+  async check(nowMs?: number): Promise<void> {
+    if (this.lifecycle.isStopping()) return;
+    const cfg = this.config.watchdog;
+    if (!cfg.enabled) {
+      this.trackers.clear();
+      if (this.stalls.size > 0) {
+        this.stalls.clear();
+        this.rev++;
+      }
+      return;
+    }
+
+    const now = nowMs ?? this.now();
+    const tasks = this.store.actors.tasks();
+    const existingIds = new Set(tasks.map(task => task.id));
+
+    for (const id of [...this.trackers.keys()]) {
+      if (!existingIds.has(id)) this.trackers.delete(id);
+    }
+    for (const id of [...this.turnStates.keys()]) {
+      if (!existingIds.has(id)) this.turnStates.delete(id);
+    }
+    let prunedStall = false;
+    for (const id of [...this.stalls.keys()]) {
+      if (!existingIds.has(id)) {
+        this.stalls.delete(id);
+        prunedStall = true;
+      }
+    }
+    if (prunedStall) this.rev++;
+
+    const pendingWork: Promise<void>[] = [];
+
+    for (const task of tasks) {
+      if (this.lifecycle.isStopping()) break;
+
+      const isCompleted = this.store.actors.isCompleted(task.id);
+      if (isCompleted || task.status === 'paused' || task.status === 'failed') {
+        this.trackers.delete(task.id);
+        this.clearStall(task.id);
+        continue;
+      }
+
+      if (task.requests.length > 0) {
+        this.clearStall(task.id);
+        if (task.status === 'running' && task.executionStatus === 'running' && task.threadId && task.turnId) {
+          const tracker = this.ensureTracker(task);
+          if (tracker.frozenAt === null) {
+            tracker.frozenAt = now;
+          }
+        } else {
+          const existing = this.trackers.get(task.id);
+          if (existing && existing.frozenAt === null) {
+            existing.frozenAt = now;
+          }
+        }
+        continue;
+      }
+
+      if (task.status !== 'running' || task.executionStatus !== 'running' || !task.threadId || !task.turnId) {
+        this.trackers.delete(task.id);
+        const existingStall = this.stalls.get(task.id);
+        const keepInterrupted = Boolean(
+          existingStall
+          && existingStall.level === 'interrupted'
+          && task.status === 'idle'
+          && task.executionStatus === 'interrupted'
+          && task.turnId === existingStall.turnId,
+        );
+        if (!keepInterrupted) {
+          this.clearStall(task.id);
+        }
+        continue;
+      }
+
+      const tracker = this.ensureTracker(task);
+      if (tracker.frozenAt !== null) {
+        const frozenDelta = Math.max(0, now - tracker.frozenAt);
+        tracker.lastActivityAt += frozenDelta;
+        for (const tool of tracker.openTools.values()) {
+          tool.startedAt += frozenDelta;
+        }
+        tracker.frozenAt = null;
+      }
+
+      const openTool = earliestTool(tracker.openTools);
+      const inactivityMs = Math.max(0, now - tracker.lastActivityAt);
+      const stuckToolMs = openTool ? Math.max(0, now - openTool.startedAt) : 0;
+      const inactivityWarned = inactivityMs >= cfg.inactivityWarnMs;
+      const stuckToolWarned = openTool !== null && stuckToolMs >= cfg.stuckToolWarnMs;
+      const hardTimedOut = inactivityMs >= cfg.hardTimeoutMs;
+
+      if (!inactivityWarned && !stuckToolWarned && !hardTimedOut) {
+        this.clearStall(task.id);
+        continue;
+      }
+
+      const kind: WatchdogStallKind = stuckToolWarned ? 'stuck_tool' : 'inactivity';
+      const sinceAt = stuckToolWarned && openTool ? openTool.startedAt : tracker.lastActivityAt;
+      const idleMs = stuckToolWarned ? stuckToolMs : inactivityMs;
+      const role = this.store.actors.membership(task.id)?.role ?? null;
+      const turnState = this.turnStateFor(task.id, task.turnId);
+
+      if (!hardTimedOut) {
+        const message = buildWarnMessage(kind, 'warn', idleMs, tracker.lastActivityAt, openTool);
+        this.upsertStall(task, {
+          taskId: task.id,
+          threadId: task.threadId,
+          turnId: task.turnId,
+          kind,
+          level: 'warn',
+          sinceAt,
+          lastActivityAt: tracker.lastActivityAt,
+          detectedAt: this.stalls.get(task.id)?.detectedAt ?? now,
+          idleMs,
+          stuckTool: openTool ? { ...openTool } : null,
+          interruptedAt: null,
+          message,
+        });
+
+        const warnKey = `warn:${kind}`;
+        if (!turnState.notifiedKeys.has(warnKey)) {
+          turnState.notifiedKeys.add(warnKey);
+          this.projects.observe(task, `watchdog:stalled:${task.turnId}:${kind}`, message, 'execution_status');
+        }
+        if (cfg.mirrorWarnToFeishu && !turnState.mirroredFeishuKeys.has(warnKey)) {
+          turnState.mirroredFeishuKeys.add(warnKey);
+          const mirrorWork = this.mirrorToCoordinatorFeishu(
+            task,
+            `【看门狗预警】Actor ${task.id}（${kind === 'stuck_tool' ? '工具卡顿' : '无活动'}）\n${message}`,
+            `watchdog:warn:${task.id}:${task.turnId}:${kind}`,
+          );
+          if (mirrorWork) pendingWork.push(mirrorWork);
+        }
+        continue;
+      }
+
+      if (cfg.hardAction === 'warn_only' || role !== 'worker') {
+        const message = buildWarnMessage(kind, 'hard_warn', inactivityMs, tracker.lastActivityAt, openTool);
+        this.upsertStall(task, {
+          taskId: task.id,
+          threadId: task.threadId,
+          turnId: task.turnId,
+          kind,
+          level: 'hard_warn',
+          sinceAt,
+          lastActivityAt: tracker.lastActivityAt,
+          detectedAt: this.stalls.get(task.id)?.detectedAt ?? now,
+          idleMs: Math.max(idleMs, inactivityMs),
+          stuckTool: openTool ? { ...openTool } : null,
+          interruptedAt: null,
+          message,
+        });
+
+        if (role === 'worker' && !turnState.notifiedKeys.has('hard_warn')) {
+          turnState.notifiedKeys.add('hard_warn');
+          this.projects.observe(task, `watchdog:hard_warn:${task.turnId}`, message, 'execution_status');
+        }
+        if (!turnState.diagnosticKeys.has('hard_warn')) {
+          turnState.diagnosticKeys.add('hard_warn');
+          this.store.diagnostic(`watchdog:${task.id}`, message);
+        }
+        if (cfg.mirrorWarnToFeishu && !turnState.mirroredFeishuKeys.has('hard_warn')) {
+          turnState.mirroredFeishuKeys.add('hard_warn');
+          const mirrorWork = this.mirrorToCoordinatorFeishu(
+            task,
+            `【看门狗严重卡顿】Actor ${task.id}（${role === 'coordinator' ? '协调者' : 'Worker'}）\n${message}`,
+            `watchdog:hard_warn:${task.id}:${task.turnId}`,
+          );
+          if (mirrorWork) pendingWork.push(mirrorWork);
+        }
+        continue;
+      }
+
+      if (turnState.interrupted || turnState.interruptInFlight) {
+        continue;
+      }
+
+      if (this.lanes.has(task.id)) {
+        const message = buildWarnMessage(kind, 'hard_warn', inactivityMs, tracker.lastActivityAt, openTool);
+        this.upsertStall(task, {
+          taskId: task.id,
+          threadId: task.threadId,
+          turnId: task.turnId,
+          kind,
+          level: 'hard_warn',
+          sinceAt,
+          lastActivityAt: tracker.lastActivityAt,
+          detectedAt: this.stalls.get(task.id)?.detectedAt ?? now,
+          idleMs: Math.max(idleMs, inactivityMs),
+          stuckTool: openTool ? { ...openTool } : null,
+          interruptedAt: null,
+          message,
+        });
+        continue;
+      }
+
+      turnState.interruptInFlight = true;
+      const expectedThreadId = task.threadId;
+      const expectedTurnId = task.turnId;
+      const work = this.trackInFlight(
+        this.lanes.run(task.id, async () => {
+          try {
+            await this.executeHardInterrupt(task.id, expectedThreadId, expectedTurnId, kind, now, turnState);
+          } catch (error) {
+            this.reportProblem(`watchdog:${task.id}`, error);
+          } finally {
+            turnState.interruptInFlight = false;
+          }
+        }),
+      );
+      pendingWork.push(work);
+    }
+
+    if (pendingWork.length > 0) {
+      await Promise.allSettled(pendingWork);
+    }
+  }
+
+  async drain(): Promise<void> {
+    if (this.inFlight.size === 0) return;
+    await Promise.allSettled([...this.inFlight]);
+  }
+
+  private async executeHardInterrupt(
+    taskId: string,
+    expectedThreadId: string,
+    expectedTurnId: string,
+    kind: WatchdogStallKind,
+    checkNow: number,
+    turnState: TurnNotificationState,
+  ): Promise<void> {
+    if (this.lifecycle.isStopping()) return;
+    if (!this.config.watchdog.enabled || this.config.watchdog.hardAction !== 'interrupt_and_report') return;
+    if (turnState.interrupted) return;
+    if (this.store.actors.membership(taskId)?.role !== 'worker') return;
+    if (this.store.actors.isCompleted(taskId)) return;
+
+    const latest = this.store.actors.findTask(taskId);
+    if (!latest) return;
+    if (latest.status !== 'running' || latest.executionStatus !== 'running') return;
+    if (latest.threadId !== expectedThreadId || latest.turnId !== expectedTurnId) return;
+    if (latest.requests.length > 0) return;
+
+    const tracker = this.trackers.get(taskId);
+    if (!tracker || tracker.threadId !== expectedThreadId || tracker.turnId !== expectedTurnId) return;
+    if (tracker.frozenAt !== null) return;
+
+    const inactivityMs = Math.max(0, checkNow - tracker.lastActivityAt);
+    if (inactivityMs < this.config.watchdog.hardTimeoutMs) return;
+
+    const openTool = earliestTool(tracker.openTools);
+    const sinceAt = kind === 'stuck_tool' && openTool ? openTool.startedAt : tracker.lastActivityAt;
+    const interruptMessage = buildInterruptMessage(inactivityMs, expectedTurnId, openTool);
+
+    turnState.interrupted = true;
+    try {
+      await this.executionRouter.interrupt({ threadId: expectedThreadId, turnId: expectedTurnId });
+    } catch (error) {
+      this.reportProblem(`watchdog:${taskId}`, error);
+      const fallbackMessage = buildWarnMessage(kind, 'hard_warn', inactivityMs, tracker.lastActivityAt, openTool);
+      this.upsertStall(latest, {
+        taskId,
+        threadId: expectedThreadId,
+        turnId: expectedTurnId,
+        kind,
+        level: 'hard_warn',
+        sinceAt,
+        lastActivityAt: tracker.lastActivityAt,
+        detectedAt: this.stalls.get(taskId)?.detectedAt ?? checkNow,
+        idleMs: inactivityMs,
+        stuckTool: openTool ? { ...openTool } : null,
+        interruptedAt: null,
+        message: fallbackMessage,
+      });
+      return;
+    }
+
+    const afterInterrupt = this.store.actors.findTask(taskId);
+    if (
+      !afterInterrupt
+      || this.store.actors.isCompleted(taskId)
+      || afterInterrupt.threadId !== expectedThreadId
+      || afterInterrupt.turnId !== expectedTurnId
+    ) {
+      this.trackers.delete(taskId);
+      return;
+    }
+
+    afterInterrupt.status = 'idle';
+    afterInterrupt.executionStatus = 'interrupted';
+    afterInterrupt.lastHandledTurnId = expectedTurnId;
+    afterInterrupt.reason = interruptMessage;
+    afterInterrupt.updatedAt = checkNow;
+    this.store.actors.saveTask(afterInterrupt);
+
+    this.trackers.delete(taskId);
+    this.upsertStall(afterInterrupt, {
+      taskId,
+      threadId: expectedThreadId,
+      turnId: expectedTurnId,
+      kind,
+      level: 'interrupted',
+      sinceAt,
+      lastActivityAt: tracker.lastActivityAt,
+      detectedAt: this.stalls.get(taskId)?.detectedAt ?? checkNow,
+      idleMs: inactivityMs,
+      stuckTool: openTool ? { ...openTool } : null,
+      interruptedAt: checkNow,
+      message: interruptMessage,
+    });
+
+    this.store.diagnostic(`watchdog:${taskId}`, interruptMessage);
+    this.projects.observe(afterInterrupt, `watchdog:interrupted:${expectedTurnId}`, interruptMessage, 'execution_status');
+
+    if (this.config.watchdog.mirrorWarnToFeishu && !turnState.mirroredFeishuKeys.has('interrupted')) {
+      turnState.mirroredFeishuKeys.add('interrupted');
+      const mirrorWork = this.mirrorToCoordinatorFeishu(
+        afterInterrupt,
+        `【看门狗已自动中断】Worker ${taskId}\n${interruptMessage}`,
+        `watchdog:interrupted:${taskId}:${expectedTurnId}`,
+      );
+      if (mirrorWork) await mirrorWork;
+    }
+  }
+
+  private ensureTracker(task: Task): ActiveTurnTracker {
+    const threadId = task.threadId!;
+    const turnId = task.turnId!;
+    const existing = this.trackers.get(task.id);
+    if (existing && existing.threadId === threadId && existing.turnId === turnId) {
+      return existing;
+    }
+
+    const persisted = this.store.actors.readExecutionEvents(task.id, { threadId });
+    const matching = selectCurrentTurnEvents(persisted, turnId);
+    let lastActivityAt = task.updatedAt;
+    const openTools = new Map<string, WatchdogStuckTool>();
+
+    if (matching.length > 0) {
+      const numericTimes = matching
+        .map(item => item.createdAt)
+        .filter((ts): ts is number => typeof ts === 'number' && Number.isFinite(ts));
+      if (numericTimes.length > 0) {
+        lastActivityAt = Math.max(...numericTimes);
+      }
+      const hasTurnEnd = matching.some(item => item.kind === 'turn_end');
+      if (!hasTurnEnd) {
+        for (const item of matching) {
+          if (item.kind !== 'tool_start') continue;
+          const label = compactLabel(item.label);
+          const mapKey = item.itemId?.trim() || label;
+          const itemId = item.itemId?.trim() || item.key;
+          const startedAt = typeof item.createdAt === 'number' && Number.isFinite(item.createdAt)
+            ? item.createdAt
+            : lastActivityAt;
+          openTools.set(mapKey, {
+            itemId,
+            label,
+            text: summarizeToolText(item.text),
+            startedAt,
+          });
+        }
+      }
+    }
+
+    const tracker: ActiveTurnTracker = {
+      threadId,
+      turnId,
+      lastActivityAt,
+      frozenAt: null,
+      openTools,
+    };
+    this.trackers.set(task.id, tracker);
+    return tracker;
+  }
+
+  private turnStateFor(taskId: string, turnId: string): TurnNotificationState {
+    const existing = this.turnStates.get(taskId);
+    if (existing && existing.turnId === turnId) {
+      return existing;
+    }
+    const created: TurnNotificationState = {
+      turnId,
+      notifiedKeys: new Set(),
+      mirroredFeishuKeys: new Set(),
+      diagnosticKeys: new Set(),
+      interrupted: false,
+      interruptInFlight: false,
+    };
+    this.turnStates.set(taskId, created);
+    return created;
+  }
+
+  private upsertStall(_task: Task, next: WatchdogStallState): void {
+    const prev = this.stalls.get(next.taskId);
+    this.stalls.set(next.taskId, next);
+    if (shouldBumpRevision(prev, next)) {
+      this.rev++;
+    }
+  }
+
+  private clearStall(taskId: string): void {
+    if (this.stalls.delete(taskId)) {
+      this.rev++;
+    }
+  }
+
+  private mirrorToCoordinatorFeishu(task: Task, text: string, key: string): Promise<void> | null {
+    const member = this.store.actors.membership(task.id);
+    if (!member) return null;
+    const coordinatorId = member.role === 'coordinator'
+      ? task.id
+      : this.store.actors.coordinatorIdForProject(member.projectId);
+    if (!coordinatorId) return null;
+    const coordinator = this.store.actors.findTask(coordinatorId);
+    if (!coordinator || !coordinator.chatId) return null;
+    if (this.store.actors.membership(coordinator.id)?.role !== 'coordinator') return null;
+
+    this.outbox.notify(coordinator, text, key);
+    if (this.lanes.has(coordinator.id) || this.lifecycle.isStopping()) {
+      return null;
+    }
+    return this.trackInFlight(
+      this.lanes.run(coordinator.id, async () => {
+        try {
+          const latestCoord = this.store.actors.findTask(coordinator.id);
+          if (latestCoord && latestCoord.chatId) {
+            await this.outbox.flush(latestCoord);
+          }
+        } catch (error) {
+          this.reportProblem(`watchdog:feishu:${coordinator.id}`, error);
+        }
+      }),
+    );
+  }
+
+  private trackInFlight(promise: Promise<void>): Promise<void> {
+    this.inFlight.add(promise);
+    const cleanup = () => { this.inFlight.delete(promise); };
+    void promise.then(cleanup, cleanup);
+    return promise;
+  }
+}
+
+function selectCurrentTurnEvents(events: readonly VisibleExecution[], turnId: string): VisibleExecution[] {
+  const exact = events.filter(item => item.turnId === turnId);
+  if (exact.length > 0) return exact;
+  const latest = events.at(-1);
+  if (latest && latest.turnId === null) {
+    return [latest];
+  }
+  return [];
+}

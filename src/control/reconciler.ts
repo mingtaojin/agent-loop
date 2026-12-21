@@ -43,6 +43,7 @@ export class ActorReconciler {
     private readonly lanes: KeyedLaneQueue,
     private readonly lifecycle: RuntimeLifecycle,
     private readonly reportProblem: (scope: string, error: unknown) => void,
+    private readonly onTickEnd?: () => Promise<void> | void,
   ) {}
 
   persist(task: Task): void {
@@ -407,6 +408,13 @@ export class ActorReconciler {
       }
     };
     await Promise.all(Array.from({ length: Math.min(this.sweepConcurrency, tasks.length) }, () => worker()));
+    if (!this.lifecycle.isStopping() && this.onTickEnd) {
+      try {
+        await this.onTickEnd();
+      } catch (error) {
+        this.reportProblem('watchdog', error);
+      }
+    }
   }
 
   async recover(): Promise<void> {
