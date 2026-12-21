@@ -135,6 +135,9 @@ let sidebarSelectedKey = null;
 let topbarRenderKey = null;
 let scopeRenderKey = null;
 let todoDockRenderKey = null;
+let todoDockElapsedEl = null;
+let todoDockStallPillEl = null;
+let todoDockActiveStepMetaEls = [];
 let streamRenderKey = null;
 let activeSnapshotSig = null;
 let toastTimer = null;
@@ -1218,24 +1221,30 @@ function resolveActorPlan(actor, nowMs) {
     } else if (!persisted.threadId || !liveEntry.threadId || persisted.threadId === liveEntry.threadId) {
       const liveTs = typeof liveEntry.plan.updatedAt === 'number' ? liveEntry.plan.updatedAt : 0;
       const persistedTs = typeof persisted.updatedAt === 'number' ? persisted.updatedAt : 0;
-      const persistedMatchesCurrentTurn = Boolean(actor.turnId && persisted.turnId === actor.turnId);
-      const liveMatchesCurrentTurn = Boolean(actor.turnId && liveEntry.turnId === actor.turnId);
-      if (liveMatchesCurrentTurn && !persistedMatchesCurrentTurn) {
+      if (liveTs > persistedTs) {
         chosen = liveEntry.plan;
-      } else if (persistedMatchesCurrentTurn && !liveMatchesCurrentTurn) {
-        chosen = persisted;
-      } else if (liveTs > persistedTs) {
-        chosen = liveEntry.plan;
+      } else if (liveTs === persistedTs) {
+        const sameTurn = (liveEntry.turnId ?? null) === (persisted.turnId ?? null);
+        if (sameTurn) {
+          const liveStepsKey = (liveEntry.plan.steps || []).map(s => s.status + ':' + s.title).join('|');
+          const persistedStepsKey = (persisted.steps || []).map(s => s.status + ':' + s.title).join('|');
+          chosen = liveStepsKey !== persistedStepsKey ? liveEntry.plan : persisted;
+        } else {
+          const persistedMatchesCurrentTurn = Boolean(actor.turnId && persisted.turnId === actor.turnId);
+          const liveMatchesCurrentTurn = Boolean(actor.turnId && liveEntry.turnId === actor.turnId);
+          if (liveMatchesCurrentTurn && !persistedMatchesCurrentTurn) {
+            chosen = liveEntry.plan;
+          } else {
+            chosen = persisted;
+          }
+        }
       }
     }
   }
   if (!chosen || !Array.isArray(chosen.steps) || chosen.steps.length === 0) return null;
   const op = fallbackActorOperational(actor);
   const actorStall = resolveActorStall(actor, nowMs);
-  const matchesTurn = !actor.turnId
-    || !chosen.turnId
-    || chosen.turnId === actor.turnId
-    || String(chosen.turnId).startsWith('reconciled:');
+  const matchesTurn = !actor.turnId || !chosen.turnId || chosen.turnId === actor.turnId;
   const hasActiveStep = Boolean(chosen.hasActiveStep || chosen.currentStepIndex !== null);
   const isAllCompleted = Boolean(chosen.isAllCompleted);
   const liveStallActive = Boolean(
@@ -1276,7 +1285,7 @@ function resolveActorPlan(actor, nowMs) {
   };
 }
 
-function planSignature(plan, stall) {
+function planSignature(plan, stall, includeStallLabel) {
   if (!plan) return null;
   const st = stall !== undefined ? stall : (plan.effectiveStall || null);
   return [
@@ -1287,7 +1296,7 @@ function planSignature(plan, stall) {
     plan.totalCount,
     plan.currentStepIndex,
     (plan.steps || []).map(s => s.status + ':' + s.title).join('|'),
-    st ? (st.level + ':' + st.label) : '',
+    st ? (includeStallLabel ? (st.level + ':' + st.label) : (st.level + ':' + (st.isHard ? '1' : '0'))) : '',
   ];
 }
 
@@ -1313,7 +1322,7 @@ function resolveSidebarPlanBadge(actor, nowMs) {
   };
 }
 
-function pickBestPlannedWorker(workers, primaryWorker, nowMs) {
+function pickBestPlannedWorker(workers, primaryWorker, nowMs, requireSidebarBadge) {
   let best = null;
   let bestRank = -1;
   let bestTs = -1;
@@ -1321,12 +1330,17 @@ function pickBestPlannedWorker(workers, primaryWorker, nowMs) {
     const plan = resolveActorPlan(w, nowMs);
     if (!plan) continue;
     const op = fallbackActorOperational(w);
+    if (requireSidebarBadge && !resolveSidebarPlanBadge(w, nowMs)) continue;
     const isRunning = op.status === 'running';
+    const isIncompleteOpen = op.status !== 'completed' && !plan.isAllCompleted;
+    const isPrimary = Boolean(primaryWorker && w.id === primaryWorker.id);
     let rank = 0;
-    if (isRunning && plan.effectiveStall) rank = plan.effectiveStall.isHard ? 5 : 4;
-    else if (isRunning && plan.hasActiveStep) rank = 3;
-    else if (isRunning) rank = 2;
-    else if (primaryWorker && w.id === primaryWorker.id) rank = 1;
+    if (isRunning && plan.effectiveStall) rank = plan.effectiveStall.isHard ? 7 : 6;
+    else if (isRunning && plan.hasActiveStep) rank = 5;
+    else if (isRunning) rank = 4;
+    else if (isIncompleteOpen && isPrimary) rank = 3;
+    else if (isIncompleteOpen) rank = 2;
+    else if (isPrimary) rank = 1;
     const ts = plan.updatedAt || w.updatedAt || 0;
     if (rank > bestRank || (rank === bestRank && ts > bestTs)) {
       best = { worker: w, plan };
@@ -1342,7 +1356,7 @@ function resolveBusinessSidebarPlanBadge(biz, byId, nowMs) {
   const fullWorkers = (biz.workers || []).map(w => resolveFullWorkerCard(w, byId)).filter(Boolean);
   if (fullWorkers.length === 0) return null;
   const primary = resolveBusinessPrimaryWorker(biz, byId);
-  const best = pickBestPlannedWorker(fullWorkers, primary, nowMs);
+  const best = pickBestPlannedWorker(fullWorkers, primary, nowMs, true);
   if (!best) return null;
   return resolveSidebarPlanBadge(best.worker, nowMs);
 }
@@ -1393,6 +1407,35 @@ const TODO_STEP_ICONS = {
   failed: '✕',
 };
 
+function clearTodoDockDomRefs() {
+  todoDockElapsedEl = null;
+  todoDockStallPillEl = null;
+  todoDockActiveStepMetaEls = [];
+}
+
+function patchTodoDockLiveTextInPlace(nowMs, plan, effectiveStall) {
+  const activeElapsed = plan.hasActiveStep && typeof plan.currentStepStartedAt === 'number'
+    ? formatDurationMs(Math.max(0, nowMs - plan.currentStepStartedAt))
+    : '';
+  if (todoDockElapsedEl) {
+    todoDockElapsedEl.textContent = activeElapsed;
+  }
+  if (todoDockStallPillEl && effectiveStall) {
+    todoDockStallPillEl.textContent = effectiveStall.label;
+    todoDockStallPillEl.title = effectiveStall.tooltip;
+  }
+  for (const entry of todoDockActiveStepMetaEls) {
+    const stepElapsed = typeof entry.startedAt === 'number'
+      ? formatDurationMs(Math.max(0, nowMs - entry.startedAt))
+      : '';
+    const metaParts = [];
+    if (stepElapsed) metaParts.push(stepElapsed);
+    if (entry.isStalled && effectiveStall) metaParts.push(effectiveStall.label);
+    entry.el.textContent = metaParts.join(' · ');
+    if (entry.isStalled && effectiveStall) entry.el.title = effectiveStall.tooltip;
+  }
+}
+
 function renderTodoDock(force) {
   const dock = $('todo-dock');
   if (!dock) return;
@@ -1402,6 +1445,7 @@ function renderTodoDock(force) {
     dock.hidden = true;
     dock.replaceChildren();
     todoDockRenderKey = null;
+    clearTodoDockDomRefs();
     return;
   }
 
@@ -1423,11 +1467,14 @@ function renderTodoDock(force) {
     target.ownerLabel,
     expanded,
     isRunning,
-    activeElapsed,
-    planSignature(plan, effectiveStall),
+    planSignature(plan, effectiveStall, false),
   ]);
-  if (!force && nextKey === todoDockRenderKey) return;
+  if (!force && nextKey === todoDockRenderKey && !dock.hidden) {
+    patchTodoDockLiveTextInPlace(nowMs, plan, effectiveStall);
+    return;
+  }
   todoDockRenderKey = nextKey;
+  clearTodoDockDomRefs();
   dock.hidden = false;
 
   const cardClasses = ['todo-card', expanded ? 'is-expanded' : 'is-collapsed'];
@@ -1481,7 +1528,9 @@ function renderTodoDock(force) {
   if (plan.hasActiveStep && plan.currentStepTitle) {
     summary.append(node('span', '', plan.currentStepTitle));
     if (activeElapsed) {
-      summary.append(node('span', 'todo-active-elapsed tnum', activeElapsed));
+      const elapsedEl = node('span', 'todo-active-elapsed tnum', activeElapsed);
+      todoDockElapsedEl = elapsedEl;
+      summary.append(elapsedEl);
     }
     summary.title = plan.currentStepTitle;
   } else if (plan.isAllCompleted) {
@@ -1497,6 +1546,7 @@ function renderTodoDock(force) {
   if (effectiveStall) {
     const pill = node('span', 'todo-stall-pill' + (effectiveStall.isHard ? ' hard' : ''), effectiveStall.label);
     pill.title = effectiveStall.tooltip;
+    todoDockStallPillEl = pill;
     headRight.append(pill);
   }
   headRight.append(node('span', 'todo-chevron', expanded ? '▾' : '▸'));
@@ -1527,6 +1577,7 @@ function renderTodoDock(force) {
         if (metaParts.length > 0) {
           const metaEl = node('span', 'todo-step-meta tnum', metaParts.join(' · '));
           if (isStepStalled) metaEl.title = effectiveStall.tooltip;
+          todoDockActiveStepMetaEls.push({ el: metaEl, startedAt: stepStart, isStalled: isStepStalled });
           li.append(metaEl);
         }
       } else if (step.status === 'failed') {

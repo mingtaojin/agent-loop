@@ -565,10 +565,10 @@ function extractPlanCandidateFromUpdate(
   if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
     const rawInputObj = parseRawInputObject(update.rawInput);
     if (!isPlanToolCallUpdate(update, rawInputObj, knownPlanToolCallIds)) return null;
-    const argsObj = isPlainRecord(update.args) ? update.args : null;
-    const rawInputArgsObj = rawInputObj && isPlainRecord(rawInputObj.args)
-      ? rawInputObj.args
-      : (rawInputObj && isPlainRecord(rawInputObj.arguments) ? rawInputObj.arguments : null);
+    const argsObj = parseRawInputObject(update.args);
+    const rawInputArgsObj = rawInputObj
+      ? (parseRawInputObject(rawInputObj.args) ?? parseRawInputObject(rawInputObj.arguments))
+      : null;
     const sources = [argsObj, rawInputObj, rawInputArgsObj].filter((obj): obj is Record<string, unknown> => obj !== null);
     let steps: unknown = undefined;
     let explanation: unknown = undefined;
@@ -645,9 +645,9 @@ function extractReplayedLatestPlan(
   }
 
   if (!latestPlan) return null;
-  const turnId = latestTurnNumber > 0 && latestPlanTurnNumber === latestTurnNumber
+  const turnId = latestTurnNumber > 0 && latestPlanTurnNumber === latestTurnNumber && reconciledTurnId
     ? reconciledTurnId
-    : (latestPlanTurnNumber > 0 ? `reconciled:${latestPlanTurnNumber}` : null);
+    : `reconciled:${latestPlanTurnNumber}`;
   return { turnId, plan: latestPlan };
 }
 

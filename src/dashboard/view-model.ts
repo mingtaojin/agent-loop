@@ -729,7 +729,7 @@ export function deriveActorPlanView(
   const hasActiveStep = plan.currentStepIndex !== null;
   const stall = operational.stall ?? null;
   const isActiveStall = operational.status === 'running' && stall !== null && (stall.level === 'warn' || stall.level === 'hard_warn');
-  const matchesTurn = !currentTurnId || !planEvent.turnId || planEvent.turnId === currentTurnId || planEvent.turnId.startsWith('reconciled:');
+  const matchesTurn = !currentTurnId || !planEvent.turnId || planEvent.turnId === currentTurnId;
   const stalled = Boolean(isActiveStall && matchesTurn && (hasActiveStep || !isAllCompleted));
   return {
     threadId: planEvent.threadId,

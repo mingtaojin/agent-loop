@@ -297,17 +297,39 @@ test('deriveActorPlanView computes progress metrics and Watchdog stall linkage w
   assert.equal(doneView?.hasActiveStep, false);
   assert.equal(doneView?.stalled, false);
 
-  // 5. Mismatched turn plan -> stalled false; reconciled turn -> stalled true.
+  // 5. Strict turn matching: old turn or earlier reconciled turn must NOT inherit current turn's stall; matching reconciled turn DOES.
   const mismatchView = deriveActorPlanView(visiblePlan, warnOp, 'turn-other');
   assert.equal(mismatchView?.stalled, false);
-  const reconciledView = deriveActorPlanView(
-    { ...visiblePlan, turnId: 'reconciled:turn-1' },
+  const earlierReconciledView = deriveActorPlanView(
+    { ...visiblePlan, turnId: 'reconciled:1' },
     warnOp,
-    'turn-other',
+    'live-turn-3',
   );
-  assert.equal(reconciledView?.stalled, true);
+  assert.equal(earlierReconciledView?.stalled, false);
+  const matchingReconciledView = deriveActorPlanView(
+    { ...visiblePlan, turnId: 'reconciled:2:abcdef0123456789' },
+    warnOp,
+    'reconciled:2:abcdef0123456789',
+  );
+  assert.equal(matchingReconciledView?.stalled, true);
 
-  // 6. Null or corrupt plan JSON -> null.
+  // 6. >40 steps where step 41 is in_progress keeps stall linkage active instead of collapsing to 40/40 done.
+  const fortyOneEv = createPlanUpdateEvent({
+    threadId: 'thr-1',
+    turnId: 'turn-1',
+    steps: Array.from({ length: 41 }, (_, idx) => ({
+      title: `Task ${idx + 1}`,
+      status: idx < 40 ? 'done' : 'in_progress',
+    })),
+    createdAt: 10_000,
+  })!;
+  const fortyOneView = deriveActorPlanView({ ...fortyOneEv, key: 'k-41', seq: 3, taskId: 'w-1' }, warnOp, 'turn-1');
+  assert.equal(fortyOneView?.isAllCompleted, false);
+  assert.equal(fortyOneView?.hasActiveStep, true);
+  assert.equal(fortyOneView?.currentStepTitle, 'Task 41');
+  assert.equal(fortyOneView?.stalled, true);
+
+  // 7. Null or corrupt plan JSON -> null.
   assert.equal(deriveActorPlanView(null, healthyOp, 'turn-1'), null);
   assert.equal(deriveActorPlanView({ ...visiblePlan, text: '{bad json' }, healthyOp, 'turn-1'), null);
 });
@@ -894,4 +916,84 @@ test('real HTTP server (compiled dist/ when present) + VM /app.js end-to-end: To
     '3/5',
   );
   assert.doesNotMatch(getEl('output').textContent, /"steps"\s*:/, 'SSE plan_update must never leak raw JSON into #output');
+
+  // 8. 304 poll must patch elapsed text IN PLACE without rebuilding <ol> or toggle <button> (preserving scrollTop & focus).
+  const listBefore304 = todoDock.querySelectorAll('.todo-list')[0];
+  const headBefore304 = todoDock.querySelectorAll('.todo-head')[0];
+  assert.ok(listBefore304 && headBefore304);
+  listBefore304.scrollTop = 180;
+  await new Promise(resolveTick => setTimeout(resolveTick, 1_050));
+  await runInContext('refresh()', context);
+  await settle();
+  const listAfter304 = todoDock.querySelectorAll('.todo-list')[0];
+  const headAfter304 = todoDock.querySelectorAll('.todo-head')[0];
+  assert.equal(listAfter304, listBefore304, '304 poll must keep identical <ol> DOM node');
+  assert.equal(headAfter304, headBefore304, '304 poll must keep identical toggle <button> DOM node');
+  assert.equal(listAfter304?.scrollTop, 180, '304 poll must preserve step list scrollTop');
+
+  // 9. New-turn SSE plan_update arriving before snapshot poll must immediately replace stale previous-turn plan.
+  const turn2SsePlan = createPlanUpdateEvent({
+    threadId: 'thr-run',
+    turnId: 'turn-run-2',
+    steps: [
+      { title: '第二轮第一步', status: 'in_progress' },
+      { title: '第二轮第二步', status: 'pending' },
+    ],
+    createdAt: Date.now() + 30_000,
+  })!;
+  latestEs.emit('execution', {
+    ...turn2SsePlan,
+    key: 'sse-plan-turn2',
+    seq: 100,
+    taskId: wRunning.id,
+    type: 'PHASE',
+  });
+  assert.equal(todoDock.querySelectorAll('.todo-count')[0]?.textContent, '0/2');
+  assert.match(todoDock.querySelectorAll('.todo-active-summary')[0]?.textContent ?? '', /第二轮第一步/);
+  assert.equal(
+    getEl('sidebar-list').querySelectorAll('.nav-row').find(row => row.dataset.selectBusiness === biz.id)
+      ?.querySelectorAll('.nav-plan-badge')[0]?.textContent,
+    '0/2',
+  );
+  // New-turn plan must NOT inherit old turn-run's Watchdog stall warning.
+  assert.equal(todoDock.querySelectorAll('.todo-card.is-stalled-hard').length, 0);
+  assert.equal(todoDock.querySelectorAll('.todo-card.is-stalled').length, 0);
+
+  // 10. Multi-worker business task with no running workers: newer all-done worker must NOT shadow an incomplete worker's sidebar badge or default todo dock.
+  watchdog.delete(wRunning.id);
+  store.actors.saveTask({
+    ...store.actors.task(wRunning.id),
+    status: 'idle',
+    executionStatus: 'idle',
+    turnId: 'turn-run-2',
+    updatedAt: Date.now() + 25_000,
+  });
+  store.actors.recordExecutionEvent(wRunning.id, route, turn2SsePlan);
+  store.actors.saveTask({
+    ...store.actors.task(wDone.id),
+    status: 'idle',
+    executionStatus: 'completed',
+    updatedAt: Date.now() + 60_000,
+  });
+  store.actors.recordExecutionEvent(wDone.id, route, createPlanUpdateEvent({
+    threadId: 'thr-done',
+    turnId: 'turn-done',
+    steps: [
+      { title: '汇总变更日志', status: 'done' },
+      { title: '更新使用文档', status: 'done' },
+    ],
+    createdAt: Date.now() + 60_000,
+  })!);
+  await runInContext('refresh()', context);
+  await settle();
+  const allScopeTab = getEl('scope-tabs').querySelectorAll('.scope-tab').find(tab => tab.dataset.scope === 'all');
+  assert.ok(allScopeTab);
+  allScopeTab.click();
+  assert.equal(todoDock.querySelectorAll('.todo-card')[0]?.dataset.actorId, wRunning.id);
+  assert.equal(todoDock.querySelectorAll('.todo-count')[0]?.textContent, '0/2');
+  assert.equal(
+    getEl('sidebar-list').querySelectorAll('.nav-row').find(row => row.dataset.selectBusiness === biz.id)
+      ?.querySelectorAll('.nav-plan-badge')[0]?.textContent,
+    '0/2',
+  );
 });

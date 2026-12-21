@@ -56,14 +56,33 @@ export function executionKey(event: Pick<ExecutionEvent, 'threadId' | 'turnId' |
   return JSON.stringify([event.threadId, event.turnId, event.itemId, category]);
 }
 
+const NON_WHITESPACE_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+/g;
+
 function normalizeBoundedPlanText(raw: string, maxLength: number): string {
-  const normalized = raw.replace(/\s+/g, ' ').trim();
+  const normalized = raw
+    .replace(NON_WHITESPACE_CONTROL_CHARS, '')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (normalized.length <= maxLength) return normalized;
   let end = maxLength - 1;
   if (end <= 0) return '…'.slice(0, maxLength);
   const last = normalized.charCodeAt(end - 1);
   if (last >= 0xd800 && last <= 0xdbff) end -= 1;
   return `${normalized.slice(0, end).trimEnd()}…`;
+}
+
+function selectBoundedPlanWindow<T extends { status: PlanStepStatus }>(steps: readonly T[]): T[] {
+  if (steps.length <= MAX_PLAN_STEPS) return [...steps];
+  let anchorIndex = steps.findIndex(step => step.status === 'in_progress');
+  if (anchorIndex === -1) {
+    anchorIndex = steps.findIndex(step => step.status === 'failed' || step.status === 'pending');
+  }
+  if (anchorIndex === -1 || anchorIndex < MAX_PLAN_STEPS) {
+    return steps.slice(0, MAX_PLAN_STEPS);
+  }
+  const preferredOffset = Math.floor(MAX_PLAN_STEPS * 0.75);
+  const start = Math.min(steps.length - MAX_PLAN_STEPS, Math.max(0, anchorIndex - preferredOffset));
+  return steps.slice(start, start + MAX_PLAN_STEPS);
 }
 
 export function normalizePlanStepStatus(raw: unknown): PlanStepStatus {
@@ -103,8 +122,9 @@ export function normalizePlanStepStatus(raw: unknown): PlanStepStatus {
 export function normalizeRawPlanSteps(rawSteps: unknown): Array<{ title: string; status: PlanStepStatus }> | null {
   if (!Array.isArray(rawSteps)) return null;
   const steps: Array<{ title: string; status: PlanStepStatus }> = [];
-  for (const entry of rawSteps) {
-    if (steps.length >= MAX_PLAN_STEPS) break;
+  const scanLimit = Math.min(rawSteps.length, 2_000);
+  for (let index = 0; index < scanLimit; index++) {
+    const entry = rawSteps[index];
     if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue;
     const record = entry as Record<string, unknown>;
     const rawTitle = [record.title, record.step, record.content, record.text, record.description]
@@ -115,7 +135,8 @@ export function normalizeRawPlanSteps(rawSteps: unknown): Array<{ title: string;
     const status = normalizePlanStepStatus(record.status !== undefined ? record.status : record.state);
     steps.push({ title, status });
   }
-  return steps.length > 0 ? steps : null;
+  if (steps.length === 0) return null;
+  return selectBoundedPlanWindow(steps);
 }
 
 export function buildStoredExecutionPlan(
@@ -127,13 +148,14 @@ export function buildStoredExecutionPlan(
   previous?: StoredExecutionPlan | null,
 ): StoredExecutionPlan {
   const updatedAt = Number.isFinite(input.updatedAt) ? Math.trunc(input.updatedAt) : Date.now();
-  const normalizedSteps = input.steps
-    .map(step => ({
-      title: normalizeBoundedPlanText(step.title, MAX_PLAN_STEP_TITLE_LENGTH),
-      status: step.status,
-    }))
-    .filter(step => step.title.length > 0)
-    .slice(0, MAX_PLAN_STEPS);
+  const normalizedSteps = selectBoundedPlanWindow(
+    input.steps
+      .map(step => ({
+        title: normalizeBoundedPlanText(step.title, MAX_PLAN_STEP_TITLE_LENGTH),
+        status: step.status,
+      }))
+      .filter(step => step.title.length > 0),
+  );
 
   const prevSteps = previous?.steps ?? [];
   const matchedPrev: Array<ExecutionPlanStep | null> = new Array(normalizedSteps.length).fill(null);
@@ -205,23 +227,40 @@ export function buildStoredExecutionPlan(
   const explanation = typeof input.explanation === 'string'
     ? (normalizeBoundedPlanText(input.explanation, MAX_PLAN_EXPLANATION_LENGTH) || null)
     : null;
-  const currentStep = currentStepIndex !== null ? steps[currentStepIndex]! : null;
+  const buildCandidate = (nextSteps: ExecutionPlanStep[], nextExplanation: string | null): StoredExecutionPlan => {
+    const active = currentStepIndex !== null ? nextSteps[currentStepIndex]! : null;
+    return storedExecutionPlanSchema.parse({
+      v: 1,
+      explanation: nextExplanation,
+      steps: nextSteps,
+      totalCount: nextSteps.length,
+      completedCount,
+      inProgressCount,
+      pendingCount,
+      skippedCount,
+      failedCount,
+      currentStepIndex,
+      currentStepTitle: active ? active.title : null,
+      currentStepStartedAt: active ? (active.startedAt ?? updatedAt) : null,
+      updatedAt,
+    });
+  };
 
-  return storedExecutionPlanSchema.parse({
-    v: 1,
-    explanation,
-    steps,
-    totalCount: steps.length,
-    completedCount,
-    inProgressCount,
-    pendingCount,
-    skippedCount,
-    failedCount,
-    currentStepIndex,
-    currentStepTitle: currentStep ? currentStep.title : null,
-    currentStepStartedAt: currentStep ? (currentStep.startedAt ?? updatedAt) : null,
-    updatedAt,
-  });
+  let candidate = buildCandidate(steps, explanation);
+  if (JSON.stringify(candidate).length > executionTextLimit) {
+    let trimmedExplanation: string | null = explanation ? normalizeBoundedPlanText(explanation, 120) : null;
+    let titleBudget = MAX_PLAN_STEP_TITLE_LENGTH;
+    while (JSON.stringify(candidate).length > executionTextLimit && titleBudget > 32) {
+      titleBudget = Math.max(32, Math.floor(titleBudget * 0.75));
+      if (titleBudget <= 120) trimmedExplanation = null;
+      const tightened = steps.map(step => ({
+        ...step,
+        title: normalizeBoundedPlanText(step.title, titleBudget),
+      }));
+      candidate = buildCandidate(tightened, trimmedExplanation);
+    }
+  }
+  return candidate;
 }
 
 export function mergeStoredExecutionPlan(

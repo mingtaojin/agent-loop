@@ -704,3 +704,111 @@ test('Watchdog treats plan_update as live activity and Runtime propagates merged
   assert.equal(livePlan.currentStepStartedAt, startNow);
   assert.equal(livePlan.updatedAt, currentNow);
 });
+
+test('plan_update adversarial regressions: >40 steps keep active window, control/escaped chars stay parseable after DB persistence, stringified nested args parse, and chunkless replay stays reconciled', async t => {
+  // 1. >40 steps with step 41 in_progress must preserve the active step inside the 40-step window.
+  const fortyOneSteps = Array.from({ length: 41 }, (_, i) => ({
+    title: `Step ${i + 1}`,
+    status: i < 40 ? 'done' : 'in_progress',
+  }));
+  const overLimitEv = createPlanUpdateEvent({
+    threadId: 'thr-41',
+    turnId: 'turn-41',
+    steps: fortyOneSteps,
+    createdAt: 5_000,
+  })!;
+  const overLimitPlan = parseStoredExecutionPlan(overLimitEv.text)!;
+  assert.equal(overLimitPlan.totalCount, MAX_PLAN_STEPS);
+  assert.equal(overLimitPlan.completedCount, MAX_PLAN_STEPS - 1);
+  assert.equal(overLimitPlan.inProgressCount, 1);
+  assert.equal(overLimitPlan.currentStepTitle, 'Step 41');
+
+  // 2. Control chars and heavy JSON escaping must never exceed executionTextLimit or corrupt persisted JSON.
+  const dir = await mkdtemp(join(tmpdir(), 'plan-adversarial-store-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new ControlPlaneStore(dir);
+  t.after(() => store.close());
+  store.projects.ensureProjectRow(projectConfigSchema.parse({ id: 'p1', name: 'P1', directory: join(dir, 'repo'), repositories: [] }));
+  const coord = store.actors.createCoordinator({
+    id: 'coord-adv',
+    projectId: 'p1',
+    sourceId: 'project:p1',
+    prompt: 'Coordinate',
+    contextDirectory: join(dir, 'ctx'),
+    skillPath: null,
+  });
+  store.actors.saveTask({ ...coord, status: 'running', executionStatus: 'running', threadId: 'thr-adv', threadBackend: 'agy', threadNode: 'local', turnId: 'real-turn-1', updatedAt: 100 });
+
+  const noisySteps = Array.from({ length: 40 }, (_, i) => ({
+    title: (`step${i}:` + '\u0001\u001b"\\'.repeat(80)).slice(0, 240),
+    status: i === 0 ? 'in_progress' : 'pending',
+  }));
+  const noisyEv = createPlanUpdateEvent({
+    threadId: 'thr-adv',
+    turnId: 'real-turn-1',
+    steps: noisySteps,
+    explanation: '\u001b[31mexplanation\u0000' + '"\\'.repeat(200),
+    createdAt: 10_000,
+  })!;
+  assert.ok(noisyEv.text.length <= 32_768, `serialized plan length ${noisyEv.text.length} must fit within executionTextLimit`);
+  store.actors.recordExecutionEvent('coord-adv', { backend: 'agy', node: 'local' }, noisyEv);
+  const persistedNoisy = store.actors.latestPlanEvent('coord-adv', 'thr-adv');
+  assert.ok(persistedNoisy);
+  const parsedNoisy = parseStoredExecutionPlan(persistedNoisy.text);
+  assert.ok(parsedNoisy, 'persisted plan with control/escaped chars must remain valid JSON');
+  assert.equal(parsedNoisy.totalCount, 40);
+  assert.equal(parsedNoisy.steps[0]?.title.includes('\u0001'), false);
+  assert.equal(parsedNoisy.steps[0]?.title.includes('\u001b'), false);
+
+  // 3. Stringified rawInput.arguments and update.args must be parsed cleanly.
+  const replayedNestedArgs = reconcileReplayedUpdates('sess-nested', [
+    { sessionUpdate: 'user_message_chunk', content: { text: 'run' } },
+    {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-nested',
+      name: 'update_steps',
+      rawInput: {
+        name: 'update_steps',
+        arguments: JSON.stringify({
+          steps: [
+            { title: 'Nested A', status: 'done' },
+            { title: 'Nested B', status: 'in_progress' },
+          ],
+        }),
+      },
+      status: 'completed',
+    },
+  ]);
+  assert.equal(replayedNestedArgs.latestPlan?.plan.totalCount, 2);
+  assert.equal(replayedNestedArgs.latestPlan?.plan.currentStepTitle, 'Nested B');
+
+  const replayedStringArgs = reconcileReplayedUpdates('sess-str-args', [
+    { sessionUpdate: 'user_message_chunk', content: { text: 'run' } },
+    {
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-str',
+      name: 'todo_write',
+      args: JSON.stringify({ todos: [{ content: 'Stringified todo', status: 'in_progress' }] }),
+      status: 'completed',
+    },
+  ]);
+  assert.equal(replayedStringArgs.latestPlan?.plan.currentStepTitle, 'Stringified todo');
+
+  // 4. Replay without user_message_chunk must tag turnId with 'reconciled:0' (never null) so idempotency holds.
+  const chunklessReplay = reconcileReplayedUpdates('thr-adv', [
+    { sessionUpdate: 'plan', entries: noisySteps.map(s => ({ content: s.title, status: s.status })), timestamp: 50_000 },
+  ]);
+  assert.equal(chunklessReplay.latestPlan?.turnId, 'reconciled:0');
+  const countBeforeReplay = store.actors.executionEventCount('coord-adv');
+  const replayEv = createPlanUpdateEvent({
+    threadId: 'thr-adv',
+    turnId: chunklessReplay.latestPlan!.turnId,
+    steps: noisySteps,
+    explanation: '\u001b[31mexplanation\u0000' + '"\\'.repeat(200),
+    createdAt: 50_000,
+  })!;
+  const effectiveReplay = store.actors.recordExecutionEvent('coord-adv', { backend: 'agy', node: 'local' }, replayEv);
+  assert.equal(effectiveReplay.turnId, 'real-turn-1');
+  assert.equal(store.actors.executionEventCount('coord-adv'), countBeforeReplay, 'chunkless replay must not bloat rows');
+  assert.equal(parseStoredExecutionPlan(store.actors.latestPlanEvent('coord-adv', 'thr-adv')!.text)?.currentStepStartedAt, 10_000);
+});
