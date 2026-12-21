@@ -1,8 +1,47 @@
 import type { Config } from '../config.js';
-import { criteriaSchema } from '../domain.js';
+import { criteriaSchema, type ProjectConfig, type SourceComment } from '../domain.js';
+import {
+  matchGitHubCommentNoise,
+  mergeGitHubCommentFilterRules,
+  type GitHubCommentNoiseRule,
+} from '../github-filter.js';
 import { GitHubRateLimitError, type GitHubPort } from '../ports.js';
 import type { ActiveTrackedIssue, ControlPlaneStore } from '../storage/index.js';
 import type { ProjectCommandService } from '../control/project-commands.js';
+
+export interface GitHubFilteredCommentAuditEntry {
+  readonly at: number;
+  readonly projectId: string;
+  readonly repository: string;
+  readonly issueId: string;
+  readonly commentId: string;
+  readonly author: string;
+  readonly rule: GitHubCommentNoiseRule;
+  readonly matched: string;
+  readonly url: string;
+}
+
+export interface GitHubRepositoryNoiseFilterStats {
+  readonly projectId: string;
+  readonly repository: string;
+  readonly total: number;
+  readonly ignoreAuthors: number;
+  readonly ignoreCommentPatterns: number;
+}
+
+export interface GitHubNoiseFilterStats {
+  readonly totalFiltered: number;
+  readonly byRule: Readonly<Record<GitHubCommentNoiseRule, number>>;
+  readonly byRepository: readonly GitHubRepositoryNoiseFilterStats[];
+  readonly recent: readonly GitHubFilteredCommentAuditEntry[];
+}
+
+export interface GitHubIngressOptions {
+  readonly onFilteredComment?: (entry: GitHubFilteredCommentAuditEntry) => void;
+}
+
+const FILTERED_AUDIT_RETENTION_LIMIT = 200;
+const FILTERED_DEDUPE_CACHE_LIMIT = 2_000;
 
 interface RepoSyncState {
   issuesHighWaterMs: number | null;
@@ -42,6 +81,20 @@ export class GitHubIngress {
   private collecting: Promise<void> | null = null;
   private readonly repoStates = new Map<string, RepoSyncState>();
   private readonly hydratedCommentIssues = new Set<string>();
+  private readonly seenFilteredCommentKeys = new Set<string>();
+  private totalFilteredComments = 0;
+  private readonly filteredByRule: Record<GitHubCommentNoiseRule, number> = {
+    ignoreAuthors: 0,
+    ignoreCommentPatterns: 0,
+  };
+  private readonly filteredByRepo = new Map<string, {
+    projectId: string;
+    repository: string;
+    total: number;
+    ignoreAuthors: number;
+    ignoreCommentPatterns: number;
+  }>();
+  private readonly recentFilteredAudit: GitHubFilteredCommentAuditEntry[] = [];
 
   constructor(
     private readonly config: Config,
@@ -49,7 +102,79 @@ export class GitHubIngress {
     private readonly github: GitHubPort,
     private readonly projects: ProjectCommandService,
     private readonly reportProblem: (scope: string, error: unknown) => void,
+    private readonly options?: GitHubIngressOptions,
   ) {}
+
+  noiseFilterStats(): GitHubNoiseFilterStats {
+    return {
+      totalFiltered: this.totalFilteredComments,
+      byRule: { ...this.filteredByRule },
+      byRepository: [...this.filteredByRepo.values()].map(entry => ({ ...entry })),
+      recent: this.recentFilteredAudit.map(entry => ({ ...entry })),
+    };
+  }
+
+  private recordFilteredCommentAudit(
+    projectId: string,
+    repository: string,
+    comment: SourceComment,
+    rule: GitHubCommentNoiseRule,
+    matched: string,
+  ): void {
+    const dedupeKey = `${projectId}\0${comment.id}\0${comment.updatedAt}\0${rule}\0${matched}`;
+    if (this.seenFilteredCommentKeys.has(dedupeKey)) {
+      return;
+    }
+    if (this.seenFilteredCommentKeys.size >= FILTERED_DEDUPE_CACHE_LIMIT) {
+      const oldest = this.seenFilteredCommentKeys.values().next().value;
+      if (oldest !== undefined) this.seenFilteredCommentKeys.delete(oldest);
+    }
+    this.seenFilteredCommentKeys.add(dedupeKey);
+
+    this.totalFilteredComments += 1;
+    this.filteredByRule[rule] += 1;
+
+    const repoKey = repoScopeKey(projectId, repository);
+    let repoStats = this.filteredByRepo.get(repoKey);
+    if (!repoStats) {
+      repoStats = { projectId, repository, total: 0, ignoreAuthors: 0, ignoreCommentPatterns: 0 };
+      this.filteredByRepo.set(repoKey, repoStats);
+    }
+    repoStats.total += 1;
+    repoStats[rule] += 1;
+
+    const entry: GitHubFilteredCommentAuditEntry = {
+      at: Date.now(),
+      projectId,
+      repository,
+      issueId: comment.sourceId,
+      commentId: comment.id,
+      author: comment.author,
+      rule,
+      matched,
+      url: comment.url,
+    };
+    this.recentFilteredAudit.push(entry);
+    if (this.recentFilteredAudit.length > FILTERED_AUDIT_RETENTION_LIMIT) {
+      this.recentFilteredAudit.shift();
+    }
+    try {
+      this.options?.onFilteredComment?.(entry);
+    } catch (error) {
+      this.reportProblem(`github-filter-audit:${projectId}`, error);
+    }
+  }
+
+  private ingestComment(project: ProjectConfig, repositoryName: string, comment: SourceComment): void {
+    const repo = project.repositories.find(candidate => candidate.name.toLowerCase() === repositoryName.toLowerCase());
+    const rules = mergeGitHubCommentFilterRules(project.githubFilter, repo?.criteria);
+    const noiseMatch = matchGitHubCommentNoise(comment, rules);
+    if (noiseMatch) {
+      this.recordFilteredCommentAudit(project.id, repositoryName, comment, noiseMatch.rule, noiseMatch.matched);
+      return;
+    }
+    this.projects.recordGitHubComment(project.id, comment);
+  }
 
   async collect(): Promise<void> {
     if (this.collecting) return this.collecting;
@@ -176,7 +301,7 @@ export class GitHubIngress {
           try {
             for await (const comment of this.github.comments(issue.repository, issue.number, { sourceId: issue.id })) {
               maxHydratedCommentMs = maxTimestamp(maxHydratedCommentMs, parseIsoTimestampMs(comment.updatedAt));
-              this.projects.recordGitHubComment(config.id, comment);
+              this.ingestComment(config, issue.repository, comment);
             }
             this.hydratedCommentIssues.add(issueScopeKey(config.id, issue.id));
             hydratedAny = true;
@@ -197,7 +322,7 @@ export class GitHubIngress {
               maxCommentMs = maxTimestamp(maxCommentMs, parseIsoTimestampMs(comment.updatedAt));
               const target = activeByNumber.get(comment.issueNumber);
               if (!target) continue;
-              this.projects.recordGitHubComment(config.id, {
+              this.ingestComment(config, target.repository, {
                 id: comment.id,
                 sourceId: target.id,
                 url: comment.url,
@@ -225,7 +350,7 @@ export class GitHubIngress {
                 : { sourceId: issue.id };
               for await (const comment of this.github.comments(issue.repository, issue.number, options)) {
                 maxCommentMs = maxTimestamp(maxCommentMs, parseIsoTimestampMs(comment.updatedAt));
-                this.projects.recordGitHubComment(config.id, comment);
+                this.ingestComment(config, issue.repository, comment);
               }
             } catch (error) {
               allSucceeded = false;
