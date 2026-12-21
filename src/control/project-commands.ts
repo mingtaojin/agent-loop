@@ -6,6 +6,7 @@ import { z } from 'zod';
 import type { Config } from '../config.js';
 import {
   businessSourceSchema,
+  businessTaskIdSchema,
   currentRecords,
   isContinuationProvenance,
   manualBusinessSource,
@@ -14,6 +15,7 @@ import {
   sameBusinessSource,
   type BusinessSource,
   type BusinessSourceSelector,
+  type BusinessTask,
   type DecisionResolution,
   type InputProvenance,
   type ProjectConfig,
@@ -54,6 +56,192 @@ const stableId = (text: string) => {
 };
 const reminderId = (projectId: string, taskId: string, requestId: string) =>
   stableId(JSON.stringify(['reminder', projectId, taskId, requestId]));
+
+export const RECORD_TEXT_LIMIT = 2_000;
+export const DYNAMIC_RECORDS_LIMIT = 8;
+export const DYNAMIC_RECENCY_RESERVE = 2;
+export const PINNED_RECORDS_TOTAL_BUDGET = 8_000;
+export const PINNED_RECORDS_MAX_SERIALIZED_CHARS = 12_000;
+export const PINNED_RECORDS_MAX_COUNT = 32;
+export const PINNED_OMITTED_KEYS_LIMIT = 32;
+export const PINNED_DISPLAY_KEY_LIMIT = 128;
+export const HANDOFF_MAX_BUSINESS_TASKS = 20;
+export const HANDOFF_MAX_WORKERS_PER_TASK = 10;
+export const HANDOFF_MAX_OPEN_DECISIONS = 20;
+export const HANDOFF_MAX_PINNED_KEYS = 50;
+export const HANDOFF_TITLE_LIMIT = 160;
+
+const PINNED_RECORD_KEY_PATTERN = /^(?:rule|policy|pin):/i;
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const boundedDisplayKey = (key: string) => (key.length > PINNED_DISPLAY_KEY_LIMIT ? `${key.slice(0, PINNED_DISPLAY_KEY_LIMIT)}…` : key);
+const singleLineTitle = (value: string) => value.replace(/\s+/g, ' ').trim().slice(0, HANDOFF_TITLE_LIMIT);
+
+type ProjectRecord = ProjectState['records'][number];
+
+export interface ContextRecordEntry {
+  key: string;
+  scope: ProjectRecord['scope'];
+  text: string;
+  truncated: boolean;
+}
+
+export interface HotRecordsSelection {
+  pinned: ContextRecordEntry[];
+  pinnedBudgetChars: number;
+  omittedPinnedCount: number;
+  omittedPinnedKeys: string[];
+  omittedPinnedMore: number;
+  allPinnedKeys: string[];
+  pinnedTotalCount: number;
+  dynamic: ContextRecordEntry[];
+}
+
+export interface RotationHandoffWorkerSummary {
+  taskId: string;
+  status: Task['status'];
+  executionStatus: Task['executionStatus'];
+  completion: 'open' | 'delivered' | 'terminated';
+  node: string;
+}
+
+export interface RotationHandoffBusinessTask {
+  id: BusinessTask['id'];
+  title: string;
+  status: 'active';
+  version: number;
+  workers: RotationHandoffWorkerSummary[];
+  workersTruncated?: true;
+}
+
+export interface RotationHandoffDecision {
+  id: ProjectDecision['id'];
+  title: string;
+  businessTaskId: BusinessTask['id'] | null;
+}
+
+export interface RotationHandoffSnapshot {
+  generation: number;
+  activeBusinessTasks: RotationHandoffBusinessTask[];
+  totalActiveBusinessTasks: number;
+  activeBusinessTasksTruncated: boolean;
+  openDecisions: RotationHandoffDecision[];
+  totalOpenDecisions: number;
+  openDecisionsTruncated: boolean;
+  pinnedRuleKeys: string[];
+  loadedPinnedRuleCount: number;
+  totalPinnedRules: number;
+  pinnedRulesTruncated: boolean;
+  scheduledReminderCount: number;
+  authoritativeNote: string;
+}
+
+export function isPinnedRecordKey(key: string): boolean {
+  return PINNED_RECORD_KEY_PATTERN.test(key.trim());
+}
+
+function isPinnedBucketRecord(record: ProjectRecord): boolean {
+  return (record.scope?.kind === 'project' || record.scope?.kind === 'coordinator') && isPinnedRecordKey(record.key);
+}
+
+function toContextRecordEntry(record: ProjectRecord): ContextRecordEntry {
+  return {
+    key: record.key,
+    scope: record.scope,
+    text: record.text.slice(0, RECORD_TEXT_LIMIT),
+    truncated: record.text.length > RECORD_TEXT_LIMIT,
+  };
+}
+
+export function selectHotRecords(
+  records: readonly ProjectRecord[],
+  activeBusinessTasks: readonly BusinessTask[] = [],
+): HotRecordsSelection {
+  const latest = currentRecords([...records]);
+  const pinnedCandidates: ProjectRecord[] = [];
+  const dynamicCandidates: ProjectRecord[] = [];
+  for (const record of latest) {
+    if (isPinnedBucketRecord(record)) pinnedCandidates.push(record);
+    else dynamicCandidates.push(record);
+  }
+
+  const selectedPinnedReversed: ContextRecordEntry[] = [];
+  const omittedPinnedReversed: ProjectRecord[] = [];
+  let usedChars = 0;
+  let usedSerializedChars = 2;
+  for (let i = pinnedCandidates.length - 1; i >= 0; i -= 1) {
+    const record = pinnedCandidates[i]!;
+    const entry = toContextRecordEntry(record);
+    const serializedLen = JSON.stringify(entry).length + (selectedPinnedReversed.length > 0 ? 1 : 0);
+    if (omittedPinnedReversed.length === 0
+      && selectedPinnedReversed.length < PINNED_RECORDS_MAX_COUNT
+      && usedChars + entry.text.length <= PINNED_RECORDS_TOTAL_BUDGET
+      && usedSerializedChars + serializedLen <= PINNED_RECORDS_MAX_SERIALIZED_CHARS) {
+      selectedPinnedReversed.push(entry);
+      usedChars += entry.text.length;
+      usedSerializedChars += serializedLen;
+    } else {
+      omittedPinnedReversed.push(record);
+    }
+  }
+  const pinned = selectedPinnedReversed.reverse();
+  const omitted = omittedPinnedReversed.reverse();
+  const omittedPinnedCount = omitted.length;
+  const omittedPinnedKeys = omitted.slice(-PINNED_OMITTED_KEYS_LIMIT).map(record => boundedDisplayKey(record.key));
+  const omittedPinnedMore = Math.max(0, omittedPinnedCount - omittedPinnedKeys.length);
+
+  let selectedDynamic: ProjectRecord[];
+  if (activeBusinessTasks.length > 0 && dynamicCandidates.length > DYNAMIC_RECORDS_LIMIT) {
+    const reserveCount = Math.min(DYNAMIC_RECENCY_RESERVE, DYNAMIC_RECORDS_LIMIT);
+    const reservedRecent = dynamicCandidates.slice(-reserveCount);
+    const earlierCandidates = dynamicCandidates.slice(0, dynamicCandidates.length - reserveCount);
+    const remainingCapacity = DYNAMIC_RECORDS_LIMIT - reservedRecent.length;
+
+    const activeBusinessIds = new Set<string>();
+    const activeWorkerIds = new Set<string>();
+    const activeGoalKeys = new Set<string>();
+    const activeIssueIds = new Set<string>();
+    for (const businessTask of activeBusinessTasks) {
+      activeBusinessIds.add(businessTask.id);
+      for (const workerId of businessTask.workerTaskIds) activeWorkerIds.add(workerId);
+      if (businessTask.source.kind === 'coordinator-goal') activeGoalKeys.add(businessTask.source.key);
+      else if (businessTask.source.kind === 'issue') activeIssueIds.add(businessTask.source.issueId);
+    }
+    const idTokens = [...activeBusinessIds, ...activeWorkerIds];
+    const issueMatchers = [...activeIssueIds].map(issueId => new RegExp(`${escapeRegExp(issueId)}(?!\\d)`));
+    const activeMatched: ProjectRecord[] = [];
+    const otherDynamic: ProjectRecord[] = [];
+    for (const record of earlierCandidates) {
+      const visibleText = record.text.slice(0, RECORD_TEXT_LIMIT);
+      const matched = activeGoalKeys.has(record.key)
+        || (record.scope?.kind === 'task' && activeWorkerIds.has(record.scope.taskId))
+        || idTokens.some(token => record.key.includes(token) || visibleText.includes(token))
+        || issueMatchers.some(matcher => matcher.test(record.key) || matcher.test(visibleText));
+      if (matched) activeMatched.push(record);
+      else otherDynamic.push(record);
+    }
+    let earlierSelected: ProjectRecord[];
+    if (activeMatched.length >= remainingCapacity) {
+      earlierSelected = activeMatched.slice(-remainingCapacity);
+    } else {
+      const fillerSlots = remainingCapacity - activeMatched.length;
+      earlierSelected = [...activeMatched, ...otherDynamic.slice(-fillerSlots)];
+    }
+    selectedDynamic = [...earlierSelected, ...reservedRecent].sort((a, b) => a.version - b.version);
+  } else {
+    selectedDynamic = dynamicCandidates.slice(-DYNAMIC_RECORDS_LIMIT);
+  }
+
+  return {
+    pinned,
+    pinnedBudgetChars: PINNED_RECORDS_TOTAL_BUDGET,
+    omittedPinnedCount,
+    omittedPinnedKeys,
+    omittedPinnedMore,
+    allPinnedKeys: pinnedCandidates.map(record => boundedDisplayKey(record.key)),
+    pinnedTotalCount: pinnedCandidates.length,
+    dynamic: selectedDynamic.map(toContextRecordEntry),
+  };
+}
 
 function formatDecisionFeishuNotice(decision: ProjectDecision): string {
   const options = decision.options.map((option, index) => {
@@ -245,6 +433,69 @@ export class ProjectCommandService {
     return `\nProject shared context:\n${sharedContext}\n\nProject role: ${descriptor.role}. Project: ${descriptor.projectId}. Your taskId: ${descriptor.taskId}. Coordinator taskId: ${descriptor.coordinatorTaskId}. Directory: ${descriptor.directory}. Repositories: ${descriptor.repositories.join(', ')}.`;
   }
 
+  private buildRotationHandoffSnapshot(
+    generation: number,
+    activeBusinessTasks: readonly BusinessTask[],
+    openDecisions: readonly ProjectDecision[],
+    hotRecords: HotRecordsSelection,
+    scheduledReminderCount: number,
+  ): RotationHandoffSnapshot {
+    const selectedBusinessTasks = [...activeBusinessTasks]
+      .reverse()
+      .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt)
+      .slice(0, HANDOFF_MAX_BUSINESS_TASKS);
+    const workerIds = selectedBusinessTasks.flatMap(bt => bt.workerTaskIds.slice(0, HANDOFF_MAX_WORKERS_PER_TASK));
+    const workersById = this.store.actors.tasksByIds(workerIds);
+    const handoffBusinessTasks: RotationHandoffBusinessTask[] = selectedBusinessTasks.map(bt => {
+      const sliceIds = bt.workerTaskIds.slice(0, HANDOFF_MAX_WORKERS_PER_TASK);
+      const workers: RotationHandoffWorkerSummary[] = [];
+      for (const workerId of sliceIds) {
+        const worker = workersById.get(workerId);
+        if (!worker) continue;
+        const ledger = this.store.actors.readCompletion(worker.id);
+        const completion = ledger.lifecycle.kind === 'completed' ? ledger.lifecycle.outcome : 'open';
+        workers.push({
+          taskId: worker.id,
+          status: worker.status,
+          executionStatus: worker.executionStatus,
+          completion,
+          node: normalizeExecutionNode(worker.workerExecution?.profile.node ?? worker.threadNode),
+        });
+      }
+      return {
+        id: bt.id,
+        title: singleLineTitle(bt.title),
+        status: 'active',
+        version: bt.version,
+        workers,
+        ...(bt.workerTaskIds.length > HANDOFF_MAX_WORKERS_PER_TASK ? { workersTruncated: true as const } : {}),
+      };
+    });
+    const pinnedRuleKeys = hotRecords.allPinnedKeys.length > HANDOFF_MAX_PINNED_KEYS
+      ? hotRecords.allPinnedKeys.slice(-HANDOFF_MAX_PINNED_KEYS)
+      : hotRecords.allPinnedKeys;
+    const recentOpenDecisions = openDecisions.slice(-HANDOFF_MAX_OPEN_DECISIONS);
+    return {
+      generation,
+      activeBusinessTasks: handoffBusinessTasks,
+      totalActiveBusinessTasks: activeBusinessTasks.length,
+      activeBusinessTasksTruncated: activeBusinessTasks.length > HANDOFF_MAX_BUSINESS_TASKS,
+      openDecisions: recentOpenDecisions.map(decision => ({
+        id: decision.id,
+        title: singleLineTitle(decision.title),
+        businessTaskId: decision.businessTaskId,
+      })),
+      totalOpenDecisions: openDecisions.length,
+      openDecisionsTruncated: openDecisions.length > HANDOFF_MAX_OPEN_DECISIONS,
+      pinnedRuleKeys,
+      loadedPinnedRuleCount: hotRecords.pinned.length,
+      totalPinnedRules: hotRecords.pinnedTotalCount,
+      pinnedRulesTruncated: hotRecords.pinnedTotalCount > HANDOFF_MAX_PINNED_KEYS,
+      scheduledReminderCount,
+      authoritativeNote: 'Authoritative database snapshot at rotated session start. Query status for complete details.',
+    };
+  }
+
   context(taskId: string): string {
     const member = this.store.actors.membership(taskId);
     if (!member) return '';
@@ -255,17 +506,42 @@ export class ProjectCommandService {
       ? visible.filter(record => record.scope?.kind === 'project' || record.scope?.kind === 'coordinator'
         || (record.scope?.kind === 'task' && record.scope.taskId === taskId))
       : visible;
+    const latestRecords = currentRecords(records);
+    const hasDynamicOverflow = latestRecords.filter(record => !isPinnedBucketRecord(record)).length > DYNAMIC_RECORDS_LIMIT;
     const completion = this.store.actors.readCompletion(taskId);
     const reminders = this.store.mailbox.reminders({ projectId: member.projectId, taskId, offset: 0, limit: 100 }).reminders
       .filter(item => item.status === 'scheduled').map(({ id, dueAt, text }) => ({ id, dueAt, text }));
-    const rotatedGeneration = member.role === 'coordinator' ? this.store.actors.lastRotatedGeneration(taskId) : null;
-    const rotationNote = rotatedGeneration !== null
-      ? `Coordinator session generation: ${rotatedGeneration} (automatically rotated after reaching turn threshold; durable records, business tasks and status remain authoritative).\n` : '';
+    const rotation = member.role === 'coordinator' ? this.store.actors.coordinatorRotationState(taskId) : null;
+    const isRotatedGeneration = rotation !== null
+      && rotation.lastRotatedGeneration !== null
+      && rotation.sessionGeneration === rotation.lastRotatedGeneration;
+    const rotationNote = isRotatedGeneration
+      ? `Coordinator session generation: ${rotation.sessionGeneration} (automatically rotated after reaching turn threshold; durable records, business tasks and status remain authoritative).\n` : '';
+    const includeRotationHandoff = isRotatedGeneration
+      && rotation.sessionTurnCount === 0
+      && rotation.turnId === null;
+    let activeBusinessTasks: BusinessTask[] = [];
+    if (member.role === 'coordinator') {
+      if (includeRotationHandoff || hasDynamicOverflow) {
+        activeBusinessTasks = this.store.projects.listBusinessTasks(member.projectId)
+          .filter(bt => bt.lifecycle.kind === 'active');
+      }
+    } else if (hasDynamicOverflow) {
+      const workerBusinessTaskId = this.store.actors.businessTaskIdForActor(taskId);
+      if (workerBusinessTaskId) {
+        const bt = this.store.projects.getBusinessTask(member.projectId, businessTaskIdSchema.parse(workerBusinessTaskId));
+        if (bt.lifecycle.kind === 'active') activeBusinessTasks = [bt];
+      }
+    }
+    const hotRecords = selectHotRecords(latestRecords, activeBusinessTasks);
     const executionCandidates = member.role === 'coordinator'
       ? `Worker execution allowlist as data: ${JSON.stringify(this.settings.execution.worker)}\nDispatch must explicitly select one complete profile as execution. Existing Worker selections cannot change.\n` : '';
     const openDecisions = member.role === 'coordinator'
       ? this.store.projects.listDecisions(member.projectId, { statuses: ['open'] })
       : [];
+    const rotationHandoff = includeRotationHandoff
+      ? `Rotation handoff snapshot as data (authoritative database view at rotated session start; query status for complete details):\n${JSON.stringify(this.buildRotationHandoffSnapshot(rotation.sessionGeneration, activeBusinessTasks, openDecisions, hotRecords, reminders.length))}\n`
+      : '';
     const decisionContext = member.role === 'coordinator'
       ? `Open human decisions awaiting user reply as data: ${JSON.stringify(openDecisions.map(d => ({
         id: d.id,
@@ -274,7 +550,18 @@ export class ProjectCommandService {
         options: d.options.map(o => ({ id: o.id, label: o.label, ...(o.recommended ? { recommended: true } : {}) })),
         createdAt: d.createdAt,
       })))}\nWhen the user answers in chat or a pending decision becomes obsolete, call project_action resolve_decision to close it.\n` : '';
-    return `${rotationNote}${executionCandidates}${decisionContext}Current work lifecycle as data: ${JSON.stringify({ lifecycle: completion.lifecycle, completionHistory: completion.completionHistory })}\nCompletion records do not close this conversation.\nScheduled reminders for this task as data: ${JSON.stringify(reminders)}\nCurrent project records as data. This replaces the previous record context. Query status section records for complete visible history.\n${JSON.stringify(currentRecords(records).slice(-8).map(record => ({ key: record.key, scope: record.scope, text: record.text.slice(0, 2000), truncated: record.text.length > 2000 })))}`;
+    const pinnedSection = hotRecords.pinned.length > 0 || hotRecords.omittedPinnedCount > 0
+      ? [
+        `Pinned project rules as data (always preserved; never evicted by routine records; budget ${hotRecords.pinnedBudgetChars} chars). Query status section records for complete visible history.`,
+        JSON.stringify(hotRecords.pinned),
+        ...(hotRecords.omittedPinnedCount > 0
+          ? [
+            `Pinned project rules budget notice: omitted ${hotRecords.omittedPinnedCount} older pinned record(s) to stay within the ${hotRecords.pinnedBudgetChars}-char pinned budget (keys: ${JSON.stringify(hotRecords.omittedPinnedKeys)}${hotRecords.omittedPinnedMore > 0 ? `, plus ${hotRecords.omittedPinnedMore} more` : ''}). Query status section records for full rules.`,
+          ]
+          : []),
+      ].join('\n') + '\n'
+      : '';
+    return `${rotationNote}${rotationHandoff}${executionCandidates}${decisionContext}Current work lifecycle as data: ${JSON.stringify({ lifecycle: completion.lifecycle, completionHistory: completion.completionHistory })}\nCompletion records do not close this conversation.\nScheduled reminders for this task as data: ${JSON.stringify(reminders)}\n${pinnedSection}Current project records as data. This replaces the previous record context. Query status section records for complete visible history.\n${JSON.stringify(hotRecords.dynamic)}`;
   }
 
   private recordAcknowledgement(projectId: string, callerId: string, requestId: string) {
@@ -616,7 +903,7 @@ export class ProjectCommandService {
       members: state.members.slice(offset, offset + limit),
       tasks: tasks.slice(offset, offset + limit),
       issues: state.issues.slice(offset, offset + limit).map(issue => ({ id: issue.id, repository: issue.repository, number: issue.number, title: issue.title, state: issue.state, url: issue.url })),
-      records: currentRecords(state.records).slice(-limit).map(record => ({ ...record, text: record.text.slice(0, 2000), truncated: record.text.length > 2000 })),
+      records: currentRecords(state.records).slice(-limit).map(record => ({ ...record, text: record.text.slice(0, RECORD_TEXT_LIMIT), truncated: record.text.length > RECORD_TEXT_LIMIT })),
       ...(callerId === state.coordinatorTaskId ? {
         decisions: openDecisions.slice(offset, offset + limit).map(decision => ({
           id: decision.id,
