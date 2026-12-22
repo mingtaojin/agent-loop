@@ -139,6 +139,7 @@ export const coordinatorActionSchema = z.discriminatedUnion('action', [
   z.strictObject({
     action: z.literal('dispatch'),
     requestId: idSchema,
+    title: z.string().trim().min(1).max(120).optional().describe('Concise human-readable goal title for this Worker assignment (recommended under 40 chars), shown directly in the workbench instead of truncating the raw prompt.'),
     prompt: textSchema,
     source: businessSourceSelectorSchema.optional(),
     businessTaskId: businessTaskIdSchema.optional(),
@@ -167,6 +168,7 @@ export const projectActionSchema = z.discriminatedUnion('action', [
   z.strictObject({
     action: z.literal('dispatch'),
     requestId: idSchema,
+    title: z.string().trim().min(1).max(120).optional().describe('Concise human-readable goal title for this Worker assignment (recommended under 40 chars), shown directly in the workbench instead of truncating the raw prompt.'),
     prompt: textSchema,
     source: businessSourceSelectorSchema.optional(),
     businessTaskId: businessTaskIdSchema.optional(),

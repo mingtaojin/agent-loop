@@ -1068,7 +1068,32 @@ export function createIntakeRulesController(options: {
         const updatedProject: Record<string, unknown> = {
           ...(rawProjects[rawProjectIndex] as Record<string, unknown>),
         };
-        if (repositories !== undefined) updatedProject.repositories = repositories;
+        if (repositories !== undefined) {
+          const existingReposRaw = Array.isArray(updatedProject.repositories)
+            ? (updatedProject.repositories as Array<Record<string, unknown>>)
+            : [];
+          const existingRepoByName = new Map(
+            existingReposRaw
+              .filter(item => typeof item?.name === 'string')
+              .map(item => [(item.name as string).toLowerCase(), item]),
+          );
+          updatedProject.repositories = repositories.map(repo => {
+            const prior = existingRepoByName.get(repo.name.toLowerCase());
+            const priorCriteria = (prior?.criteria && typeof prior.criteria === 'object')
+              ? (prior.criteria as Record<string, unknown>)
+              : null;
+            const mergedCriteria = {
+              ...repo.criteria,
+              ...(repo.criteria.ignoreAuthors.length === 0 && Array.isArray(priorCriteria?.ignoreAuthors)
+                ? { ignoreAuthors: priorCriteria.ignoreAuthors }
+                : {}),
+              ...(repo.criteria.ignoreCommentPatterns.length === 0 && Array.isArray(priorCriteria?.ignoreCommentPatterns)
+                ? { ignoreCommentPatterns: priorCriteria.ignoreCommentPatterns }
+                : {}),
+            };
+            return { ...repo, criteria: mergedCriteria };
+          });
+        }
         if (delivery !== undefined) updatedProject.delivery = delivery;
         const updatedProjects = [...rawProjects];
         updatedProjects[rawProjectIndex] = updatedProject;

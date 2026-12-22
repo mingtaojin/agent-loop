@@ -2,8 +2,8 @@ import { constants } from 'node:fs';
 import { access, mkdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { basename, extname, join, resolve } from 'node:path';
 import type { Config } from '../config.js';
-import { errorMessage, isCollaboratorProvenance, RejectedInputError, TurnChangedError, type AgentInput, type ExecutionSnapshot, type Task } from '../domain.js';
-import { InvalidExecutionProfileError, remoteAttachmentPath } from '../execution.js';
+import { errorMessage, isCleanCreationError, isCollaboratorProvenance, RejectedInputError, TurnChangedError, type AgentInput, type ExecutionSnapshot, type Task } from '../domain.js';
+import { remoteAttachmentPath } from '../execution.js';
 import type { FeishuPort, RemoteFilesPort, RunningActivity } from '../ports.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
 import type { ControlPlaneStore, Inbox } from '../storage/index.js';
@@ -69,9 +69,8 @@ export class MailboxDriver {
       this.store.actors.finishOperation(id, result);
       return result;
     } catch (error) {
-      if (!reconcilable && !task.threadId && (kind === 'thread' || kind.startsWith('thread:')) && error instanceof InvalidExecutionProfileError) {
-        // Profile validation fails before a thread is retained (adapter closes any newly opened empty session).
-        this.store.actors.deleteOperation(id);
+      if (!reconcilable && !task.threadId && (kind === 'thread' || kind.startsWith('thread:')) && isCleanCreationError(error)) {
+        this.store.actors.abortCleanOperation(id);
       } else {
         this.store.actors.uncertainOperation(id, errorMessage(error));
       }

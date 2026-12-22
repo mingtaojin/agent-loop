@@ -1323,7 +1323,7 @@ test('coordinator prompt file edits, hot-switched paths, and fallback to default
   assert.deepEqual(watcherErrors, []);
 });
 
-test('emptying the configured coordinator prompt file at runtime fails explicitly without falling back', async t => {
+test('emptying the configured coordinator prompt file at runtime falls back to last-known-good base prompt and records diagnostic', async t => {
   const promptDir = await mkdtemp(join(tmpdir(), 'agent-loop-coord-empty-runtime-'));
   t.after(() => rm(promptDir, { recursive: true, force: true }));
   const customPromptPath = join(promptDir, 'coordinator.md');
@@ -1339,11 +1339,11 @@ test('emptying the configured coordinator prompt file at runtime fails explicitl
   await writeFile(customPromptPath, '   \n\t  ');
   await f.loop.receive(f.message('wake-empty', 'Wake after prompt was emptied.', coordinator.chatId!));
 
-  assert.equal(f.codex.starts.length, startsBefore);
-  assert.equal(f.codex.instructionUpdates.length, updatesBefore);
+  assert.equal(f.codex.starts.length, startsBefore + 1);
+  assert.equal(f.codex.instructionUpdates.at(-1)?.instructions.includes('VALID_COORDINATOR_PROMPT'), true);
   assert.equal(f.loop.store.actors.deliveredInstructionsHash(coordinator.id), hashBefore);
   const diagnostics = f.loop.store.diagnostics();
-  assert.ok(diagnostics.some(entry => entry.message.includes('Coordinator prompt file must be nonempty') && entry.message.includes(customPromptPath)));
+  assert.ok(diagnostics.some(entry => entry.message.includes('must be a readable, nonempty file') && entry.message.includes(customPromptPath)));
 });
 
 test('coordinator automatically unbinds and archives its session when idle at turn threshold without waking until a real event arrives', async t => {

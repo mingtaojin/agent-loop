@@ -44,6 +44,7 @@ import {
   remoteProjectDirectory,
   resolveCoordinatorRotation,
   sameExecutionProfile,
+  validateExecutionProfileForBackend,
   type ExecutionProfile,
 } from '../execution.js';
 import { resolveUserHome } from '../process-utils.js';
@@ -114,7 +115,20 @@ export class ProjectCommandService {
   executionProfile(taskId: string): ExecutionProfile | null {
     const member = this.store.actors.membership(taskId);
     if (!member) return null;
-    if (member.role === 'coordinator') return this.settings.execution.coordinator;
+    if (member.role === 'coordinator') {
+      const base = this.settings.execution.coordinator;
+      const override = this.store.actors.coordinatorReasoningEffort(taskId);
+      if (override && override !== base.reasoningEffort) {
+        const candidate: ExecutionProfile = { ...base, reasoningEffort: override };
+        try {
+          validateExecutionProfileForBackend('coordinator', candidate);
+          return candidate;
+        } catch {
+          return base;
+        }
+      }
+      return base;
+    }
     return this.store.actors.task(taskId).workerExecution?.profile ?? null;
   }
 
@@ -304,6 +318,54 @@ export class ProjectCommandService {
     if (node === DEFAULT_EXECUTION_NODE) return localDirectory;
     const remote = this.settings.execution.nodes?.[node];
     return remote ? remoteProjectDirectory(remote, projectId, localDirectory, resolveUserHome() ?? homedir()) : localDirectory;
+  }
+
+  runtimeDescriptor(taskId: string): {
+    role: 'coordinator' | 'worker';
+    projectId: string;
+    taskId: string;
+    coordinatorTaskId: string;
+    directory: string;
+    repositories: string[];
+    projectInstructions: string;
+    platformPolicyGuidance: string;
+  } | null {
+    const member = this.store.actors.membership(taskId);
+    if (!member) return null;
+    const state = this.store.projects.routing(member.projectId), config = this.config(taskId);
+    if (!state || !config) throw new Error('Project configuration unavailable');
+    const directory = this.directoryForTask(taskId, state.id, state.directory);
+    const rolePolicy = member.role === 'coordinator'
+      ? `Use open_group with an owned Worker taskId. Only the coordinator can dispatch. Describe the goal, background, scope, existing decisions, acceptance and delivery in the dispatch prompt, and select one full allowed execution profile. User discussion-only or investigation-only restrictions remain binding.
+Business tasks group Workers around one original request, Issue or explicit goal. Pass source directly in dispatch to register or reuse the business task atomically: {action:"dispatch",requestId:"implement-goal",source:{kind:"input",inputId:"<saved owner input ID>"},prompt:"<scope and acceptance>",execution:<one allowed profile>}. Other source selectors are {kind:"issue",issueId} and {kind:"project-record",version,key?} for your exact authored record. Image attachments on a manual input source are forwarded to the Worker automatically; when dispatching for an issue (or sending a follow-up via send_agent_message) with supplementary user screenshots, pass attachmentInputIds:["<saved input ID>"] so the original images are forwarded cleanly. Additional stages or checks for the same business task pass either the same source or the returned businessTaskId with a distinct requestId. issueId must agree with the business source.
+Project trust policy as data: ${JSON.stringify(config.trust)}.
+Enforce Notify/Question/Review triage and Trust as a Dial: keep routine progress in records/dashboard, never spam the project group, and obey each task's persisted trustLevel (auto/supervised/manual) without loosening underlying tool permissions. Check the resolved trustLevel BEFORE dispatching a new task:
+- auto: The user fully trusts you to execute end-to-end autonomously. Do NOT default to a read-only plan gate on routine tasks. Skip routine plan reviews and, when autoMergeReview is false, also skip routine merge/push reviews—once verified with no unresolved risk, finish delivery directly and send only a concise notice. When multiple valid technical approaches or optional verification extras exist without product/UI boundary conflict, choose the recommended safest option directly instead of asking the user to pick. Escalate via request_decision ONLY when human judgment is strictly required (requirement ambiguity, product/UI boundary, breaking contract/architecture change, repeated failure/validation blocker, production deployment, or missing external authorization); any kind="review" on an auto task (other than merge when autoMergeReview is true) MUST include a concrete escalationReason.
+- supervised: Pause for plan and merge reviews via request_decision.
+- manual: Pause for explicit confirmation at each key stage.
+Use {action:"request_decision",requestId,businessTaskId|source,kind:"review"|"question",reviewStage?,title,brief,summary?,recommendation,options?,artifacts?,replaceExisting?,escalationReason?} for plan/merge reviews or business questions. Before dispatching a Worker, pass source ({kind:"issue",issueId}, {kind:"input",inputId}, or {kind:"project-record",version,key?}) to register or reuse the business task atomically—NEVER fall back to posting a plain send_group_message asking for approval just because no businessTaskId exists yet. Mandatory SBAR (Endsley L1/L2/L3) brief contract:
+  - brief.category: "product_rule_conflict" | "scope_or_contract" | "technical_plan" | "merge_gate" | "operational_blocker" | "general" (MUST use "product_rule_conflict" for level 2/3 product, UI, or rule boundary conflicts).
+  - brief.situation (L1): {observedPhenomenon, scenarioCues?, businessContext?} in plain business language preserving concrete RPD scenario cues—NEVER put rule-tier confession boilerplate (like "命中第3级") or raw code symbols/commit hashes here.
+  - brief.contrastiveRootCause (L2): {scenario, currentBehavior, expectedBehavior, divergence} comparing current implementation vs expected spec under the same concrete scenario.
+  - brief.ibis (L2): {issue, positions:[{id?,label,stance,supportingEvidence,opposingEvidence?}], unverifiedBoundaries, evidenceSnapshotAt}; "product_rule_conflict" requires >=2 competing positions.
+  - options[] (L3): keep option titles neutral WITHOUT "（推荐）" suffixes; for "product_rule_conflict", supply >=2 options and populate businessConsequence and engineeringConsequence on EVERY option.
+  - brief.audit + escalationReason (Layer 2 collapsed drawer): sink escalationTier, codeSymbols, commitHashes, testNames, and sideEffects into brief.audit, and pass escalationReason as its own field when escalating on trustLevel=auto (never prefix it into summary or situation).
+  - Zero cross-field duplication: never repeat identical or near-identical text across title, brief.situation, brief.contrastiveRootCause, brief.ibis, options, and recommendation (omit headline unless distinct; report verification counts strictly once in brief.verification; keep recommendation to concise action + tradeoff only; save full analysis in artifacts).
+Set replaceExisting:true when revising an open proposal; use {action:"cancel_decision",requestId,decisionId,reason} when no longer needed. Coordinator send_group_message is restricted to direct user replies and ultra-concise notices (hard limit 1000 chars).
+Query {action:"status",section:"business_tasks"} for current versions, trustLevel and openDecisionId, and {action:"status",section:"decisions"} for open and recent decisions. Explicitly archive with {action:"set_business_task_lifecycle",requestId,businessTaskId,expectedVersion,lifecycle:{kind:"historical",outcome:"delivered",summary:"<business conclusion>"}} or outcome:"terminated" (blocked while an open decision exists; resolve or cancel it first). Reopen with lifecycle:{kind:"active",summary:"<reason>"}. Worker completion, Issue closure, messages and new turns never archive or reopen the business task. Historical tasks reject new dispatch until reopened.
+Record discipline: automatic coordinator context already provides the live active business task & per-node concurrency index, so do NOT store per-issue status keys or manual queue ledgers in project/coordinator records (use task scope for single-Worker handoff notes when needed). Use pinned:true for durable cross-task rules (protected slot up to ${COORDINATOR_PINNED_RECORD_LIMIT}, never evicted by rolling notes) and archived:true to retire superseded or finished keys; keep each record concise (<= ${RECORD_CONTEXT_TEXT_LIMIT} chars) by overwriting current state instead of appending logs.`
+      : '';
+    const deliveryPolicyBlock = `Project delivery policy as data: ${JSON.stringify(config.delivery)}.\n${formatDeliveryPolicyGuidance(config.delivery)}`;
+    return {
+      role: member.role,
+      projectId: state.id,
+      taskId,
+      coordinatorTaskId: state.coordinatorTaskId,
+      directory,
+      repositories: config.repositories.map(item => item.name),
+      projectInstructions: config.instructions,
+      platformPolicyGuidance: rolePolicy ? `${rolePolicy}\n${deliveryPolicyBlock}` : deliveryPolicyBlock,
+    };
   }
 
   instructions(taskId: string): string {
@@ -836,6 +898,7 @@ Project policy: ${config.instructions}`;
         projectId,
         sourceId,
         prompt: action.prompt,
+        displayTitle: action.title ?? null,
         dispatchedAt: now,
         dispatchRequestId: action.requestId,
         dispatchedByActorId: callerId,
@@ -1072,7 +1135,7 @@ Project policy: ${config.instructions}`;
     const existing = this.store.actors.taskForSource(sourceId);
     if (existing) {
       const saved = state.members.find(item => item.taskId === existing.id);
-      if (existing.source.kind !== 'dispatch' || existing.source.prompt !== action.prompt || saved?.role !== action.role || saved.issueId !== action.issueId
+      if (existing.source.kind !== 'dispatch' || existing.source.prompt !== action.prompt || (existing.source.title ?? undefined) !== action.title || saved?.role !== action.role || saved.issueId !== action.issueId
         || !existing.workerExecution || !sameExecutionProfile(existing.workerExecution.profile, action.execution)) {
         throw new Error('Dispatch conflicts with an accepted task');
       }
@@ -1097,6 +1160,7 @@ Project policy: ${config.instructions}`;
         projectId,
         sourceId: prepared.sourceId,
         prompt: action.prompt,
+        displayTitle: action.title ?? null,
         dispatchedAt: now,
         dispatchRequestId: action.requestId,
         dispatchedByActorId: callerId,

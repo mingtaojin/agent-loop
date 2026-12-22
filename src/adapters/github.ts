@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import { GitHubRateLimitError, type GitHubCommentsOptions, type GitHubListOptions, type GitHubPort } from '../ports.js';
+import {
+  GitHubRateLimitError,
+  type GitHubCommentsOptions,
+  type GitHubListOptions,
+  type GitHubPort,
+  type GitHubRepositoryComment,
+} from '../ports.js';
 import type { CollectionRepository, Source } from '../domain.js';
 
 export interface GitHubOptions {
@@ -7,12 +13,14 @@ export interface GitHubOptions {
   apiUrl?: string;
   requestTimeoutMs?: number;
   maxEtagCacheEntries?: number;
+  now?: () => number;
 }
 const DEFAULT_MAX_ETAG_CACHE_ENTRIES = 2000;
 const MIN_RATE_LIMIT_BACKOFF_MS = 60_000;
 const MAX_RATE_LIMIT_BACKOFF_MS = 65 * 60_000;
 interface CachedPage {
-  etag: string;
+  etag: string | null;
+  lastModified: string | null;
   body: unknown;
   next: URL | null;
 }
@@ -68,6 +76,15 @@ const commentSchema = z.object({
   user: z.object({ login: z.string().min(1) }).nullable(),
   created_at: z.string(), updated_at: z.string(),
 });
+const repositoryCommentSchema = commentSchema.extend({
+  issue_url: z.string().url(),
+});
+function parseIssueNumberFromUrl(issueUrl: string): number | null {
+  const match = /\/issues\/(\d+)$/.exec(issueUrl);
+  if (!match) return null;
+  const num = Number(match[1]);
+  return Number.isInteger(num) && num > 0 ? num : null;
+}
 function nextLink(response: Response, apiUrl: URL): URL | null {
   const next = response.headers.get('link')?.split(',').map(link => link.trim()).find(link => /;\s*rel="next"/.test(link));
   if (!next) return null;
@@ -78,10 +95,12 @@ function nextLink(response: Response, apiUrl: URL): URL | null {
 export class GitHubAdapter implements GitHubPort {
   private readonly apiUrl: URL;
   private readonly maxEtagCacheEntries: number;
+  private readonly now: () => number;
   private readonly etagCache = new Map<string, CachedPage>();
   constructor(private readonly options: GitHubOptions, private readonly fetcher: typeof fetch = fetch) {
     this.apiUrl = new URL(`${(options.apiUrl ?? 'https://api.github.com').replace(/\/$/, '')}/`);
     this.maxEtagCacheEntries = Math.max(0, options.maxEtagCacheEntries ?? DEFAULT_MAX_ETAG_CACHE_ENTRIES);
+    this.now = options.now ?? (() => Date.now());
   }
   private getCachedPage(key: string): CachedPage | undefined {
     const cached = this.etagCache.get(key);
@@ -112,26 +131,40 @@ export class GitHubAdapter implements GitHubPort {
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
     };
-    if (cached) headers['If-None-Match'] = cached.etag;
+    if (cached?.etag) headers['If-None-Match'] = cached.etag;
+    if (cached?.lastModified) headers['If-Modified-Since'] = cached.lastModified;
     const response = await this.fetcher(url, {
       headers,
       signal: AbortSignal.timeout(this.options.requestTimeoutMs ?? 30_000), redirect: 'error',
     });
     if (response.status === 304 && cached) {
+      const refreshed: CachedPage = {
+        etag: response.headers.get('etag')?.trim() || cached.etag,
+        lastModified: response.headers.get('last-modified')?.trim() || cached.lastModified,
+        body: cached.body,
+        next: cached.next,
+      };
+      this.setCachedPage(cacheKey, refreshed);
       return { body: cached.body, next: cached.next };
     }
     if (!response.ok) {
       const bodyText = await response.text().catch(() => '');
-      const retryAtMs = parseRateLimitRetryAtMs(response, bodyText, Date.now());
+      const nowMs = this.now();
+      const retryAtMs = parseRateLimitRetryAtMs(response, bodyText, nowMs);
       if (retryAtMs !== null) {
-        throw new GitHubRateLimitError(response.status, retryAtMs, `retry after ${Math.ceil((retryAtMs - Date.now()) / 1000)}s`);
+        throw new GitHubRateLimitError(response.status, retryAtMs, `retry after ${Math.ceil((retryAtMs - nowMs) / 1000)}s`);
       }
       throw new Error(`GitHub request failed with HTTP ${response.status}`);
     }
     const body = await response.json();
     const next = nextLink(response, this.apiUrl);
-    const etag = response.headers.get('etag');
-    if (etag) this.setCachedPage(cacheKey, { etag, body, next });
+    const etag = response.headers.get('etag')?.trim() || null;
+    const lastModified = response.headers.get('last-modified')?.trim() || null;
+    if (etag || lastModified) {
+      this.setCachedPage(cacheKey, { etag, lastModified, body, next });
+    } else {
+      this.etagCache.delete(cacheKey);
+    }
     return { body, next };
   }
   async *list(repository: CollectionRepository, options?: GitHubListOptions): AsyncIterable<Source> {
@@ -174,6 +207,31 @@ export class GitHubAdapter implements GitHubPort {
         yield { id: comment.node_id, sourceId, url: comment.html_url,
           author: comment.user?.login ?? '[deleted]', body: comment.body,
           createdAt: comment.created_at, updatedAt: comment.updated_at };
+      }
+      url = next;
+    }
+  }
+  async *repositoryComments(repository: string, options: { since: string }): AsyncIterable<GitHubRepositoryComment> {
+    let url: URL | null = new URL(`repos/${repository}/issues/comments?per_page=100&sort=updated&direction=asc`, this.apiUrl);
+    url.searchParams.set('since', options.since);
+    const seen = new Set<string>();
+    while (url) {
+      if (seen.has(url.href)) throw new Error('GitHub pagination repeated a page');
+      seen.add(url.href);
+      const { body, next } = await this.requestJson(url);
+      for (const comment of z.array(repositoryCommentSchema).parse(body)) {
+        const issueNumber = parseIssueNumberFromUrl(comment.issue_url);
+        if (issueNumber === null) continue;
+        yield {
+          id: comment.node_id,
+          repository,
+          issueNumber,
+          url: comment.html_url,
+          author: comment.user?.login ?? '[deleted]',
+          body: comment.body,
+          createdAt: comment.created_at,
+          updatedAt: comment.updated_at,
+        };
       }
       url = next;
     }

@@ -129,7 +129,7 @@ export class OutboxDispatcher {
       }).catch(error => this.reportProblem(taskId, error));
       return;
     }
-    if (event.kind === 'turn_start' && this.lanes.has(taskId)) return;
+    if (event.kind === 'turn_start' && (this.lanes.has(taskId) || !this.store.actors.task(taskId).chatId)) return;
     void this.lanes.run(taskId, async () => {
       if (this.lifecycle.isStopping()) return;
       const latest = this.store.actors.task(taskId);

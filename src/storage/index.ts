@@ -8,6 +8,7 @@ import {
   REQUIRED_V8_TABLES,
   REQUIRED_V9_TABLES,
   REQUIRED_V10_TABLES,
+  REQUIRED_V11_TABLES,
   SCHEMA_VERSION,
   V4_SCHEMA_DDL,
   V5_SCHEMA_DDL,
@@ -16,6 +17,7 @@ import {
   V8_SCHEMA_DDL,
   V9_SCHEMA_DDL,
   V10_SCHEMA_DDL,
+  V11_SCHEMA_DDL,
   type DiagnosticEntry,
   type RuntimeHeartbeat,
 } from './database.js';
@@ -31,7 +33,7 @@ import {
 } from './decision-repo.js';
 import { MailboxRepository, type DownloadedAttachmentRecord, type Inbox, type InboxFilter, type MailboxOrigin, type MailboxStatus, type UncertainBarrierReleaseResult } from './mailbox-repo.js';
 import { isUserMirrorOutboxId, isWorkerFinalOutboxId, OutboxRepository, USER_MIRROR_OUTBOX_PREFIX, WORKER_FINAL_OUTBOX_PREFIX, type ApprovalActionRow, type GroupDelivery, type Outbox, type OutboxKind, type OutboxStatus, type UserMirrorDelivery, type WorkerDelivery } from './outbox-repo.js';
-import { ProjectRepository, type ActionReceipt } from './project-repo.js';
+import { ProjectRepository, type ActionReceipt, type ActiveTrackedIssue } from './project-repo.js';
 import { StatusSurfaceRepository, type ProjectStatusSurfaceRecord, type ProjectStatusSurfaceState, type ProjectStatusSurfaceTier } from './status-surface-repo.js';
 
 export {
@@ -52,6 +54,7 @@ export {
   REQUIRED_V8_TABLES,
   REQUIRED_V9_TABLES,
   REQUIRED_V10_TABLES,
+  REQUIRED_V11_TABLES,
   SCHEMA_VERSION,
   StatusSurfaceRepository,
   USER_MIRROR_OUTBOX_PREFIX,
@@ -63,7 +66,9 @@ export {
   V8_SCHEMA_DDL,
   V9_SCHEMA_DDL,
   V10_SCHEMA_DDL,
+  V11_SCHEMA_DDL,
   type ActionReceipt,
+  type ActiveTrackedIssue,
   type ApprovalActionRow,
   type ArchivedThreadRecord,
   type BackfillFailureState,

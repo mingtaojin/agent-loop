@@ -1,5 +1,12 @@
 import { z } from 'zod';
 import { normalizeExecutionNode, workerExecutionIdentitySchema } from './execution.js';
+import {
+  GITHUB_IGNORE_AUTHOR_MAX_LENGTH,
+  GITHUB_IGNORE_AUTHORS_MAX,
+  GITHUB_IGNORE_PATTERN_MAX_LENGTH,
+  GITHUB_IGNORE_PATTERNS_MAX,
+  validateSafeCommentPattern,
+} from './github-filter.js';
 
 export const idSchema = z.string().min(1).max(512)
   .refine(value => value.trim().length > 0 && !/[\u0000-\u001f\u007f]/u.test(value), 'Invalid identifier');
@@ -54,6 +61,22 @@ export function refineRecordRequest(
 
 export const recordRequestSchema = recordRequestBaseSchema.superRefine(refineRecordRequest);
 
+const githubIgnoreAuthorSchema = z.string().trim().min(1).max(GITHUB_IGNORE_AUTHOR_MAX_LENGTH);
+
+const githubIgnorePatternSchema = z.string().min(1).max(GITHUB_IGNORE_PATTERN_MAX_LENGTH)
+  .superRefine((pattern, context) => {
+    const validation = validateSafeCommentPattern(pattern);
+    if (!validation.ok) {
+      context.addIssue({ code: 'custom', message: validation.reason });
+    }
+  });
+
+export const githubCommentFilterSchema = z.strictObject({
+  ignoreAuthors: z.array(githubIgnoreAuthorSchema).max(GITHUB_IGNORE_AUTHORS_MAX).default([]),
+  ignoreCommentPatterns: z.array(githubIgnorePatternSchema).max(GITHUB_IGNORE_PATTERNS_MAX).default([]),
+});
+export type GitHubCommentFilterConfig = z.infer<typeof githubCommentFilterSchema>;
+
 export const criteriaSchema = z.object({
   states: z.array(z.enum(['open', 'closed'])).default(['open']),
   assigneesAny: z.array(z.string()).default([]),
@@ -63,6 +86,8 @@ export const criteriaSchema = z.object({
   labelsNone: z.array(z.string()).default([]),
   nativeTypes: z.record(z.string(), z.string().trim().min(1)).default({ Bug: 'bug', Feature: 'feature' }),
   typeLabels: z.record(z.string(), z.string().trim().min(1)).default({ bug: 'bug', enhancement: 'feature' }),
+  ignoreAuthors: z.array(githubIgnoreAuthorSchema).max(GITHUB_IGNORE_AUTHORS_MAX).default([]),
+  ignoreCommentPatterns: z.array(githubIgnorePatternSchema).max(GITHUB_IGNORE_PATTERNS_MAX).default([]),
 });
 export type Criteria = z.infer<typeof criteriaSchema>;
 
@@ -207,6 +232,8 @@ export const projectConfigSchema = z.strictObject({
   directory: z.string().min(1).max(4_096).refine(value => value.trim().length > 0 && !value.includes('\0'), 'Invalid project directory'),
   repositories: z.array(collectionRepositorySchema).max(1_000),
   instructions: z.string().max(131_072).default(''),
+  coordinatorPromptPath: z.string().trim().min(1).optional(),
+  githubFilter: githubCommentFilterSchema.optional(),
   trust: trustPolicySchema.prefault({}),
   delivery: deliveryPolicySchema.prefault({}),
 }).refine(
@@ -1056,12 +1083,19 @@ export type AgentInput =
 
 export const taskSourceSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('coordinator'), projectId: z.string().min(1), prompt: z.string().min(1) }),
-  z.strictObject({ kind: z.literal('dispatch'), projectId: z.string().min(1), prompt: z.string().min(1), dispatchedAt: z.number() }),
+  z.strictObject({
+    kind: z.literal('dispatch'),
+    projectId: z.string().min(1),
+    prompt: z.string().min(1),
+    dispatchedAt: z.number(),
+    title: z.string().trim().min(1).max(120).optional(),
+  }),
 ]);
 export type TaskSource = z.infer<typeof taskSourceSchema>;
 
 export function presentTaskSource(source: TaskSource, maxLength: number): { title: string; label: string; url: string | null } {
-  const normalized = source.prompt.replace(/\s+/g, ' ').trim().slice(0, maxLength);
+  const raw = source.kind === 'dispatch' && source.title ? source.title : source.prompt;
+  const normalized = raw.replace(/\s+/g, ' ').trim().slice(0, maxLength);
   switch (source.kind) {
     case 'coordinator': return { title: normalized, label: '协调者', url: null };
     case 'dispatch': return { title: normalized, label: '派单', url: null };
@@ -1173,6 +1207,37 @@ export interface GracefulShutdownReceipt {
   capturedActors?: string[];
 }
 
+export type WatchdogStallKind = 'inactivity' | 'stuck_tool';
+export type WatchdogStallLevel = 'warn' | 'hard_warn' | 'interrupted';
+
+export interface WatchdogStuckTool {
+  itemId: string;
+  label: string;
+  text: string;
+  startedAt: number;
+}
+
+export interface WatchdogStallState {
+  taskId: string;
+  threadId: string;
+  turnId: string;
+  kind: WatchdogStallKind;
+  level: WatchdogStallLevel;
+  sinceAt: number;
+  lastActivityAt: number;
+  detectedAt: number;
+  idleMs: number;
+  stuckTool: WatchdogStuckTool | null;
+  interruptedAt: number | null;
+  message: string;
+}
+
+export interface WatchdogStatusSource {
+  revision(): number;
+  get(taskId: string): WatchdogStallState | null;
+  snapshot(): ReadonlyMap<string, WatchdogStallState>;
+}
+
 export const userSenderRoleSchema = z.enum(['owner', 'collaborator']);
 export type UserSenderRole = z.infer<typeof userSenderRoleSchema>;
 
@@ -1280,6 +1345,36 @@ export class ExecutionBackendMismatchError extends Error {
 export class UncertainOperationError extends Error {}
 export class TurnChangedError extends Error {}
 export class RejectedInputError extends Error {}
+
+export class CleanCreationError extends Error {
+  readonly cleanCreation = true as const;
+  readonly retryable: boolean;
+
+  constructor(message: string, options?: { retryable?: boolean; cause?: unknown }) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'CleanCreationError';
+    this.retryable = options?.retryable ?? false;
+  }
+}
+
+export class RetryableCreationError extends CleanCreationError {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, { retryable: true, ...(options?.cause !== undefined ? { cause: options.cause } : {}) });
+    this.name = 'RetryableCreationError';
+  }
+}
+
+export function isCleanCreationError(error: unknown): boolean {
+  if (error instanceof UncertainOperationError) return false;
+  if (error instanceof CleanCreationError) return true;
+  return error instanceof Error && (error as { cleanCreation?: unknown }).cleanCreation === true;
+}
+
+export function isRetryableCreationError(error: unknown): boolean {
+  if (error instanceof UncertainOperationError) return false;
+  return error instanceof CleanCreationError && error.retryable;
+}
+
 export class DeliveryActionConflictError extends Error {
   constructor(message: string) {
     super(message);

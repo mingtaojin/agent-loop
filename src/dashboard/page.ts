@@ -147,6 +147,8 @@ export const dashboardHtml = String.raw`<!doctype html>
           </div>
 
           <div id="drawer-guidance-slot"></div>
+          <section class="todo-dock" id="todo-dock" aria-label="实时执行计划" hidden></section>
+          <section class="direct-chat-strip" id="direct-chat-strip" aria-label="最近直接问答" hidden></section>
 
           <div class="drawer-body-wrap">
             <div id="decision-view" class="drawer-scroll decision-view" hidden></div>
@@ -168,6 +170,7 @@ export const dashboardHtml = String.raw`<!doctype html>
                 <div class="composer-left">
                   <select class="select-compact composer-target" id="composer-target" aria-label="发送对象"></select>
                   <div id="drawer-trust-slot" class="drawer-trust-slot" hidden></div>
+                  <div id="effort-picker-slot" class="effort-picker-slot" hidden></div>
                   <span class="composer-identity mono" id="composer-identity"></span>
                 </div>
                 <button type="button" class="composer-send-btn" id="composer-send-btn" title="发送 (Enter)" aria-label="发送" disabled>↑</button>

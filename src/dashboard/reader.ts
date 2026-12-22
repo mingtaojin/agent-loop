@@ -1,8 +1,11 @@
 import { LiveExecution, type ExecutionObservation } from './live-execution.js';
 import {
   deriveActorOperational,
+  deriveActorPlanView,
   deriveBusinessRollup,
+  deriveCleanActorTitle,
   type ActorOperationalView,
+  type ActorPlanView,
   type BusinessRollupView,
   type InterruptCardSummary,
   type NextReminderSummary,
@@ -27,10 +30,23 @@ import {
   type TaskCompletionLedger,
   type TrustLevel,
   type TrustSource,
+  type WatchdogStallState,
+  type WatchdogStatusSource,
 } from '../domain.js';
 import { projectDecisionForDashboard, type DecisionPresentation } from '../decision-content.js';
-import { normalizeExecutionNode } from '../execution.js';
-import { isSummaryExecutionEvent, summaryExecutionEventKinds, type VisibleExecution } from '../execution-events.js';
+import {
+  allowedReasoningEfforts,
+  isSupportedExecutionBackend,
+  normalizeExecutionNode,
+  type ExecutionProfile,
+  type ReasoningEffort,
+} from '../execution.js';
+import {
+  isSummaryExecutionEvent,
+  parseStoredExecutionPlan,
+  summaryExecutionEventKinds,
+  type VisibleExecution,
+} from '../execution-events.js';
 import type { ControlPlaneStore, DiagnosticEntry, Inbox, Outbox } from '../storage/index.js';
 
 export const visibleTextLimit = 32_768;
@@ -80,6 +96,8 @@ export interface ProjectTaskCard {
   projectId: string | null;
   role: 'coordinator' | 'worker' | null;
   title: string;
+  displayTitle: string;
+  rawPrompt?: string;
   sourceLabel: string;
   sourceKind: Task['source']['kind'];
   sourceUrl: string | null;
@@ -107,6 +125,8 @@ export interface ProjectTaskCard {
   execution: DashboardExecutionIdentity | null;
   interruptCards: InterruptCardSummary[];
   nextReminder: NextReminderSummary | null;
+  watchdog: WatchdogStallState | null;
+  currentPlan: ActorPlanView | null;
   operational: ActorOperationalView;
   display?: TaskDisplayModel;
 }
@@ -116,6 +136,16 @@ export interface DashboardExecutionIdentity {
   node: string;
   model: string;
   reasoningEffort: string;
+  allowedEfforts: ReasoningEffort[];
+}
+
+export interface DirectChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  createdAt: number | null;
+  channel?: 'dashboard' | 'feishu' | 'other';
+  status?: string;
 }
 
 export interface ProjectDashboard {
@@ -130,6 +160,7 @@ export interface ProjectDashboard {
 export interface BusinessWorkerRow {
   id: string;
   title: string;
+  displayTitle: string;
   role: 'worker';
   status: Task['status'];
   executionStatus: Task['executionStatus'];
@@ -142,6 +173,8 @@ export interface BusinessWorkerRow {
   updatedAt: number;
   threadNode?: string | null;
   execution: DashboardExecutionIdentity | null;
+  watchdog: WatchdogStallState | null;
+  currentPlan: ActorPlanView | null;
   operational: ActorOperationalView;
   completionSummary?: string | null;
   deliveryReferences?: readonly string[];
@@ -233,7 +266,7 @@ function businessWorker(task: ProjectTaskCard, assignedInCurrentCycle = true): B
   const deliveryReady = task.lifecycle.kind === 'completed' ? task.lifecycle.deliveryReady : false;
   const completedAt = task.lifecycle.kind === 'completed' ? task.lifecycle.at : null;
   return {
-    id: task.id, title: compactText(task.title), role: 'worker', status: task.status, executionStatus: task.executionStatus,
+    id: task.id, title: compactText(task.title), displayTitle: task.displayTitle, role: 'worker', status: task.status, executionStatus: task.executionStatus,
     formalCompletion: task.lifecycle.kind === 'completed' ? task.lifecycle.outcome : 'open',
     deliveryReady,
     createdAt: task.createdAt,
@@ -241,7 +274,7 @@ function businessWorker(task: ProjectTaskCard, assignedInCurrentCycle = true): B
     assignedInCurrentCycle,
     summary, updatedAt: task.updatedAt,
     threadNode: task.threadNode,
-    execution: task.execution, operational: task.operational,
+    execution: task.execution, watchdog: task.watchdog, currentPlan: task.currentPlan, operational: task.operational,
     completionSummary,
     deliveryReferences,
     display: task.display,
@@ -254,12 +287,16 @@ export interface DashboardTaskDetail {
   projectId: string | null;
   inputs: Inbox[];
   outputs: Outbox[];
+  directChat: DirectChatMessage[];
+  currentPlan: ActorPlanView | null;
   cursor: string;
   history: ExecutionObservation['history'];
   events: DashboardExecutionEvent[];
   timeline: DashboardTimelineEntry[];
   diagnostics: DiagnosticEntry[];
 }
+
+const DIRECT_CHAT_LIMIT = 40;
 
 function eventType(event: Pick<VisibleExecution, 'kind' | 'label' | 'text'>): DashboardEventType {
   if (event.kind === 'agent_delta' || event.kind === 'agent_start') return 'NARRATIVE';
@@ -270,8 +307,11 @@ function eventType(event: Pick<VisibleExecution, 'kind' | 'label' | 'text'>): Da
   return 'PHASE';
 }
 
-function dashboardEvent(event: VisibleExecution): DashboardExecutionEvent | null {
+export function dashboardEvent(event: VisibleExecution): DashboardExecutionEvent | null {
   if (event.kind === 'tool_output') return null;
+  if (event.kind === 'plan_update') {
+    return { ...event, type: 'PHASE', text: boundedDashboardText(event.text) } as DashboardExecutionEvent;
+  }
   let text = event.text;
   if (event.kind === 'tool_start' || event.kind === 'tool_end') {
     if (event.label.startsWith('命令 · ') || event.label.startsWith('文件变更 · ')) {
@@ -281,6 +321,109 @@ function dashboardEvent(event: VisibleExecution): DashboardExecutionEvent | null
     }
   }
   return { ...event, type: eventType(event), text: boundedDashboardText(text) } as DashboardExecutionEvent;
+}
+
+function planEventFreshness(event: VisibleExecution): number {
+  const parsed = parseStoredExecutionPlan(event.text);
+  if (parsed && Number.isFinite(parsed.updatedAt)) return parsed.updatedAt;
+  return event.createdAt ?? 0;
+}
+
+function selectLatestPlanEvent(
+  live: VisibleExecution | null,
+  persisted: VisibleExecution | null,
+): VisibleExecution | null {
+  if (!live) return persisted;
+  if (!persisted) return live;
+  return planEventFreshness(live) >= planEventFreshness(persisted) ? live : persisted;
+}
+
+function projectDirectChat(
+  inputs: readonly Inbox[],
+  outputs: readonly Outbox[],
+  events: readonly VisibleExecution[],
+  limit = DIRECT_CHAT_LIMIT,
+): DirectChatMessage[] {
+  interface DirectChatSortItem {
+    message: DirectChatMessage;
+    sortRole: number;
+    sortSeq: number;
+  }
+  const items: DirectChatSortItem[] = [];
+  const seenInputIds = new Set<string>();
+  const explicitGroupTexts = new Set<string>();
+
+  for (const input of inputs) {
+    if (input.provenance.kind !== 'user' || seenInputIds.has(input.id)) continue;
+    const trimmed = input.message.text.trim();
+    if (!trimmed) continue;
+    seenInputIds.add(input.id);
+    const channel: DirectChatMessage['channel'] = input.id.startsWith('web:') || input.id.startsWith('dashboard:')
+      ? 'dashboard'
+      : input.message.chatId
+        ? 'feishu'
+        : 'other';
+    items.push({
+      message: {
+        id: `chat:in:${input.id}`,
+        role: 'user',
+        text: boundedDashboardText(input.message.text),
+        createdAt: input.message.createdAt,
+        channel,
+        status: input.status,
+      },
+      sortRole: 0,
+      sortSeq: input.seq,
+    });
+  }
+
+  for (const out of outputs) {
+    if (out.kind !== 'explicit_group' || out.status === 'dropped') continue;
+    const trimmed = out.text.trim();
+    if (!trimmed) continue;
+    explicitGroupTexts.add(trimmed);
+    items.push({
+      message: {
+        id: `chat:out:${out.id}`,
+        role: 'assistant',
+        text: boundedDashboardText(out.text),
+        createdAt: out.created_at,
+        channel: 'feishu',
+        status: out.status,
+      },
+      sortRole: 1,
+      sortSeq: out.seq,
+    });
+  }
+
+  const seenEventKeys = new Set<string>();
+  for (const event of events) {
+    if (event.kind !== 'agent_message') continue;
+    const trimmed = event.text.trim();
+    if (!trimmed) continue;
+    if (explicitGroupTexts.has(trimmed)) continue;
+    const dedupeKey = `${event.threadId}:${event.key}`;
+    if (seenEventKeys.has(dedupeKey)) continue;
+    seenEventKeys.add(dedupeKey);
+    items.push({
+      message: {
+        id: `chat:exec:${event.threadId}:${event.key}`,
+        role: 'assistant',
+        text: boundedDashboardText(event.text),
+        createdAt: event.createdAt,
+      },
+      sortRole: 1,
+      sortSeq: event.seq,
+    });
+  }
+
+  items.sort((a, b) =>
+    (a.message.createdAt ?? Infinity) - (b.message.createdAt ?? Infinity)
+    || a.sortRole - b.sortRole
+    || a.sortSeq - b.sortSeq
+    || a.message.id.localeCompare(b.message.id));
+
+  return items.slice(-limit).map(item => item.message);
 }
 
 type DashboardOwnership = { projectId: string; role: 'coordinator' | 'worker'; issueId?: string };
@@ -306,6 +449,9 @@ interface OverviewAuxMaps {
   openInterruptCards: Map<string, InterruptCardSummary[]>;
   nextReminders: Map<string, NextReminderSummary>;
   eeSeqByActor: Map<string, number>;
+  latestPlans: Map<string, VisibleExecution>;
+  livePlansByActorThread: Map<string, VisibleExecution>;
+  coordinatorReasoningEfforts: Map<string, ReasoningEffort>;
   businessTasksSig: string;
   issuesSig: string;
   decisionsSig: string;
@@ -334,6 +480,9 @@ interface CachedOverview {
   localChanges: number;
   fingerprint: string;
   cursor: string;
+  planRevision: number;
+  watchdogRevision: number;
+  coordinatorExecKey: string;
   value: DashboardOverview;
 }
 
@@ -349,6 +498,7 @@ export class ProjectDashboardReader {
   private cachedCompletionStats = new Map<string, string>();
   private cachedEeSig: string | null = null;
   private cachedEeSeqByActor = new Map<string, number>();
+  private cachedLatestPlans = new Map<string, VisibleExecution>();
   private cachedBusinessTasksSig: string | null = null;
   private cachedBusinessTasksByProject = new Map<string, BusinessTask[]>();
   private readonly persistedEventCache = new Map<string, CachedPersistedEvents>();
@@ -359,7 +509,27 @@ export class ProjectDashboardReader {
     private readonly store: ControlPlaneStore,
     private readonly execution = new LiveExecution(),
     private readonly dataDir: string | null = null,
+    private readonly watchdog?: WatchdogStatusSource,
+    private readonly coordinatorExecutionSource?: ExecutionProfile | (() => ExecutionProfile | null) | null,
   ) {}
+
+  private resolveCoordinatorExecution(): ExecutionProfile | null {
+    if (!this.coordinatorExecutionSource) return null;
+    return typeof this.coordinatorExecutionSource === 'function'
+      ? this.coordinatorExecutionSource()
+      : this.coordinatorExecutionSource;
+  }
+
+  private resolveLatestPlan(task: Task, aux?: OverviewAuxMaps): VisibleExecution | null {
+    if (task.threadId === null) return null;
+    const live = aux
+      ? (aux.livePlansByActorThread.get(`${task.id}\0${task.threadId}`) ?? null)
+      : this.execution.latestLivePlan(task.id, task.threadId);
+    const persisted = aux
+      ? (aux.latestPlans.get(task.id) ?? null)
+      : this.store.actors.latestPlanEvent(task.id, task.threadId);
+    return selectLatestPlanEvent(live, persisted);
+  }
 
   invalidate(): void {
     this.overviewCache = null;
@@ -502,6 +672,12 @@ export class ProjectDashboardReader {
           : null;
       })();
     const profile = task.workerExecution?.profile ?? null;
+    const coordinatorExec = role === 'coordinator' ? this.resolveCoordinatorExecution() : null;
+    const coordinatorEffortOverride = role === 'coordinator'
+      ? (aux ? (aux.coordinatorReasoningEfforts.get(task.id) ?? null) : this.store.actors.coordinatorReasoningEffort(task.id))
+      : null;
+    const watchdogState = this.watchdog?.get(task.id) ?? null;
+    const latestPlanEvent = this.resolveLatestPlan(task, aux);
     let cardKey: string | null = null;
     if (aux) {
       const completionSig = aux.completionStats.get(task.id) ?? '';
@@ -509,9 +685,15 @@ export class ProjectDashboardReader {
         task.id, task.status, task.executionStatus, task.threadId, task.threadBackend ?? null, task.threadNode ?? null,
         task.turnId, task.chatId, task.reason, task.createdAt, task.updatedAt,
         source.label, source.title, source.url, task.source.kind,
+        task.source.kind === 'dispatch' ? (task.source.title ?? null) : null,
         projectId, projectName, role, effectiveIssueId, coordinatorChatId,
         issue ? [issue.repository, issue.number, issue.title, issue.url] : null,
         profile ? [profile.backend, normalizeExecutionNode(profile.node), profile.model, profile.reasoningEffort] : null,
+        coordinatorExec ? [coordinatorExec.backend, normalizeExecutionNode(coordinatorExec.node), coordinatorExec.model, coordinatorExec.reasoningEffort, coordinatorEffortOverride] : null,
+        watchdogState
+          ? [watchdogState.level, watchdogState.kind, watchdogState.turnId, watchdogState.idleMs, watchdogState.interruptedAt, watchdogState.stuckTool?.itemId ?? null, watchdogState.message]
+          : null,
+        latestPlanEvent ? [latestPlanEvent.threadId, latestPlanEvent.turnId, latestPlanEvent.label, latestPlanEvent.text] : null,
         task.recovery.attempts, task.recovery.lastError, task.recovery.nextAttemptAt,
         task.requests,
         completionSig,
@@ -534,9 +716,33 @@ export class ProjectDashboardReader {
     const waiting = task.requests.map(request => `${request.kind}: ${boundedDashboardText(request.prompt)}`);
     const waitingReason = waiting[0] ?? (task.reason ? boundedDashboardText(task.reason) : null) ?? (task.recovery.lastError ? boundedDashboardText(task.recovery.lastError) : null);
     const completion = this.store.actors.readCompletion(task.id);
-    const execution = profile
-      ? { backend: profile.backend, node: normalizeExecutionNode(profile.node), model: profile.model, reasoningEffort: profile.reasoningEffort }
-      : null;
+    let execution: DashboardExecutionIdentity | null = null;
+    if (profile) {
+      const allowed = isSupportedExecutionBackend(profile.backend)
+        ? [...allowedReasoningEfforts(profile.backend, profile.model)]
+        : [];
+      execution = {
+        backend: profile.backend,
+        node: normalizeExecutionNode(profile.node),
+        model: profile.model,
+        reasoningEffort: profile.reasoningEffort,
+        allowedEfforts: allowed,
+      };
+    } else if (role === 'coordinator' && coordinatorExec) {
+      const allowed = isSupportedExecutionBackend(coordinatorExec.backend)
+        ? [...allowedReasoningEfforts(coordinatorExec.backend, coordinatorExec.model)]
+        : [];
+      const effectiveEffort = coordinatorEffortOverride && allowed.includes(coordinatorEffortOverride)
+        ? coordinatorEffortOverride
+        : coordinatorExec.reasoningEffort;
+      execution = {
+        backend: coordinatorExec.backend,
+        node: normalizeExecutionNode(coordinatorExec.node),
+        model: coordinatorExec.model,
+        reasoningEffort: effectiveEffort,
+        allowedEfforts: allowed,
+      };
+    }
     const reason = task.reason ? boundedDashboardText(task.reason) : null;
     const requests = task.requests.map(request => ({ kind: request.kind, prompt: boundedDashboardText(request.prompt) }));
     const sourceUrl = role === 'coordinator' ? null : (issue?.url ?? source.url);
@@ -554,7 +760,9 @@ export class ProjectDashboardReader {
       sourceUrl,
       interruptCards,
       nextReminder,
+      watchdog: watchdogState,
     });
+    const currentPlan = deriveActorPlanView(latestPlanEvent, operational, task.turnId);
     const issueLookup = projectId ? (context.issueLookups.get(projectId) ?? EMPTY_ISSUE_LOOKUP) : EMPTY_ISSUE_LOOKUP;
     const completionSummary = completion.lifecycle.kind === 'completed' ? completion.lifecycle.summary : null;
     const deliveryReferences = completion.lifecycle.kind === 'completed' ? completion.lifecycle.deliveryReferences : [];
@@ -575,6 +783,13 @@ export class ProjectDashboardReader {
       explicitIssue: issue ? { repository: issue.repository, number: issue.number, title: issue.title, url: issue.url } : null,
       dataDir: this.dataDir,
     });
+    const explicitTitle = task.source.kind === 'dispatch' ? task.source.title : undefined;
+    const displayTitle = role === 'coordinator'
+      ? display.displayTitle
+      : explicitTitle
+        ? explicitTitle
+        : deriveCleanActorTitle(task.source.prompt, explicitTitle);
+    const rawPrompt = boundedDashboardText(task.source.prompt);
     const workSummary: DashboardWorkSummary = visibleActivity ? { kind: 'event', event: visibleActivity }
       : waitingReason ? { kind: 'waiting', text: waitingReason, createdAt: null } : { kind: 'no-record' };
     const card: ProjectTaskCard = {
@@ -582,6 +797,8 @@ export class ProjectDashboardReader {
       completionHistory: completion.completionHistory,
       id: task.id, projectId, role,
       title: role === 'coordinator' ? display.displayTitle : source.title,
+      displayTitle,
+      rawPrompt,
       sourceLabel: issue ? 'GitHub' : source.label, sourceKind: task.source.kind,
       sourceUrl, repository: issue?.repository ?? null, issueId: effectiveIssueId,
       status: task.status, executionStatus: task.executionStatus, currentTurn: task.turnId,
@@ -592,7 +809,7 @@ export class ProjectDashboardReader {
       latestActivity: visibleActivity, waitingReason,
       requests,
       recovery: task.recovery, createdAt: task.createdAt, updatedAt: task.updatedAt,
-      execution, interruptCards, nextReminder, operational, display,
+      execution, interruptCards, nextReminder, watchdog: watchdogState, currentPlan, operational, display,
     };
     if (cardKey !== null) {
       this.cardCache.set(task.id, { key: cardKey, activity: latestActivity, summary: latestSummary, card, summaryText: latestSummaryText });
@@ -607,6 +824,7 @@ export class ProjectDashboardReader {
     }
     if (this.cachedEeSig !== fp.executionEvents) {
       this.cachedEeSeqByActor = this.store.actors.latestExecutionSeqByActor();
+      this.cachedLatestPlans = this.store.actors.latestPlanEventsByActor();
       this.cachedEeSig = fp.executionEvents;
     }
     const openInterruptCards = new Map<string, InterruptCardSummary[]>();
@@ -637,6 +855,9 @@ export class ProjectDashboardReader {
       openInterruptCards,
       nextReminders,
       eeSeqByActor: this.cachedEeSeqByActor,
+      latestPlans: this.cachedLatestPlans,
+      livePlansByActorThread: this.execution.latestLivePlansByActorThread(),
+      coordinatorReasoningEfforts: this.store.actors.allCoordinatorReasoningEfforts(),
       businessTasksSig: fp.businessTasks,
       issuesSig: fp.issues,
       decisionsSig: fp.decisions,
@@ -648,6 +869,12 @@ export class ProjectDashboardReader {
     let dataVersion = 0;
     let localChanges = 0;
     const cursor = this.execution.cursor;
+    const planRevision = this.execution.planRevision();
+    const watchdogRevision = this.watchdog?.revision() ?? 0;
+    const coordinatorExec = this.resolveCoordinatorExecution();
+    const coordinatorExecKey = coordinatorExec
+      ? `${coordinatorExec.backend}:${normalizeExecutionNode(coordinatorExec.node)}:${coordinatorExec.model}:${coordinatorExec.reasoningEffort}`
+      : '';
     let fp: ReturnType<ControlPlaneStore['overviewFingerprint']> | null = null;
     if (canCacheOverview) {
       dataVersion = this.store.dataVersion();
@@ -657,11 +884,21 @@ export class ProjectDashboardReader {
         && this.overviewCache.dataVersion === dataVersion
         && this.overviewCache.localChanges === localChanges
         && this.overviewCache.cursor === cursor
+        && this.overviewCache.planRevision === planRevision
+        && this.overviewCache.watchdogRevision === watchdogRevision
+        && this.overviewCache.coordinatorExecKey === coordinatorExecKey
       ) {
         return this.overviewCache.value;
       }
       fp = this.store.overviewFingerprint();
-      if (this.overviewCache && this.overviewCache.fingerprint === fp.key && this.overviewCache.cursor === cursor) {
+      if (
+        this.overviewCache
+        && this.overviewCache.fingerprint === fp.key
+        && this.overviewCache.cursor === cursor
+        && this.overviewCache.planRevision === planRevision
+        && this.overviewCache.watchdogRevision === watchdogRevision
+        && this.overviewCache.coordinatorExecKey === coordinatorExecKey
+      ) {
         this.overviewCache.dataVersion = dataVersion;
         this.overviewCache.localChanges = localChanges;
         return this.overviewCache.value;
@@ -866,7 +1103,16 @@ export class ProjectDashboardReader {
       pendingNativeApprovals,
     };
     if (canCacheOverview) {
-      this.overviewCache = { dataVersion, localChanges, fingerprint: fp.key, cursor, value: result };
+      this.overviewCache = {
+        dataVersion,
+        localChanges,
+        fingerprint: fp.key,
+        cursor,
+        planRevision,
+        watchdogRevision,
+        coordinatorExecKey,
+        value: result,
+      };
     }
     return result;
   }
@@ -903,6 +1149,7 @@ export class ProjectDashboardReader {
     const task = this.store.actors.findTask(taskId);
     if (!task) return [];
     const detailEvents: DashboardTimelineEntry[] = events.flatMap(raw => {
+      if (raw.kind === 'plan_update') return [];
       const event = dashboardEvent(raw);
       return event ? [{ ...event, id: 'event:' + event.key, phase: null }] : [];
     });
@@ -981,11 +1228,18 @@ export class ProjectDashboardReader {
     const ownership = context.ownership.get(taskId);
     const inputs = this.store.mailbox.inputs(taskId);
     const outputs = this.store.outbox.outputs(taskId);
+    const card = this.card(task, context, ownership?.issueId ?? null);
+    const directChat = projectDirectChat(inputs, outputs, entries);
     return {
-      task: this.card(task, context, ownership?.issueId ?? null),
+      task: card,
       threadId: task.threadId, projectId: ownership?.projectId ?? null,
-      inputs, outputs, cursor: observation.cursor, history: observation.history,
-      events: entries.flatMap(event => { const visible = dashboardEvent(event); return visible ? [visible] : []; }),
+      inputs, outputs, directChat, currentPlan: card.currentPlan,
+      cursor: observation.cursor, history: observation.history,
+      events: entries.flatMap(event => {
+        if (event.kind === 'plan_update') return [];
+        const visible = dashboardEvent(event);
+        return visible ? [visible] : [];
+      }),
       timeline: this.timeline(taskId, entries, 500, inputs, outputs),
       diagnostics: this.store.diagnostics().filter(row => row.scope === taskId || row.scope.endsWith(':' + taskId)),
     };

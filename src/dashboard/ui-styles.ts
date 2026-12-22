@@ -42,6 +42,16 @@ export const dashboardCss = String.raw`
   --err-soft: rgba(239, 68, 68, 0.11);
   --err-border: rgba(239, 68, 68, 0.3);
 
+  --stall-warn-bg: rgba(217, 119, 6, 0.12);
+  --stall-warn-border: rgba(217, 119, 6, 0.34);
+  --stall-warn-fg: #b45309;
+  --stall-hard-bg: rgba(239, 68, 68, 0.12);
+  --stall-hard-border: rgba(239, 68, 68, 0.36);
+  --stall-hard-fg: #dc2626;
+  --stall-interrupted-bg: rgba(100, 116, 139, 0.13);
+  --stall-interrupted-border: rgba(100, 116, 139, 0.32);
+  --stall-interrupted-fg: #475569;
+
   --include-bg: rgba(15, 23, 42, 0.05);
   --include-border: rgba(15, 23, 42, 0.15);
   --include-fg: #14161a;
@@ -118,6 +128,16 @@ export const dashboardCss = String.raw`
     --err-soft: rgba(248, 113, 113, 0.14);
     --err-border: rgba(248, 113, 113, 0.34);
 
+    --stall-warn-bg: rgba(245, 185, 66, 0.15);
+    --stall-warn-border: rgba(245, 185, 66, 0.38);
+    --stall-warn-fg: #f5b942;
+    --stall-hard-bg: rgba(248, 113, 113, 0.16);
+    --stall-hard-border: rgba(248, 113, 113, 0.42);
+    --stall-hard-fg: #f87171;
+    --stall-interrupted-bg: rgba(148, 163, 184, 0.15);
+    --stall-interrupted-border: rgba(148, 163, 184, 0.34);
+    --stall-interrupted-fg: #cbd5e1;
+
     --include-bg: rgba(255, 255, 255, 0.065);
     --include-border: rgba(255, 255, 255, 0.15);
     --include-fg: #eceef2;
@@ -181,6 +201,16 @@ html[data-theme="dark"] {
   --err-dot: #f87171;
   --err-soft: rgba(248, 113, 113, 0.14);
   --err-border: rgba(248, 113, 113, 0.34);
+
+  --stall-warn-bg: rgba(245, 185, 66, 0.15);
+  --stall-warn-border: rgba(245, 185, 66, 0.38);
+  --stall-warn-fg: #f5b942;
+  --stall-hard-bg: rgba(248, 113, 113, 0.16);
+  --stall-hard-border: rgba(248, 113, 113, 0.42);
+  --stall-hard-fg: #f87171;
+  --stall-interrupted-bg: rgba(148, 163, 184, 0.15);
+  --stall-interrupted-border: rgba(148, 163, 184, 0.34);
+  --stall-interrupted-fg: #cbd5e1;
 
   --node-local-bg: rgba(255, 255, 255, 0.06);
   --node-local-border: rgba(255, 255, 255, 0.15);
@@ -4453,6 +4483,231 @@ html[data-theme="dark"] .intake-save-btn.warn { color: #111214; }
   padding: 0 5px;
   max-width: 92px;
 }
+
+/* ==================== Watchdog Stall, Live Todo Dock & Effort Picker ==================== */
+.stall-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--stall-warn-border);
+  background: var(--stall-warn-bg);
+  color: var(--stall-warn-fg);
+  font-size: 10.5px;
+  font-weight: 560;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.stall-badge.stall-hard {
+  border-color: var(--stall-hard-border);
+  background: var(--stall-hard-bg);
+  color: var(--stall-hard-fg);
+}
+.stall-badge.stall-interrupted {
+  border-color: var(--stall-interrupted-border);
+  background: var(--stall-interrupted-bg);
+  color: var(--stall-interrupted-fg);
+}
+.guidance-banner.stall-warn {
+  border-color: var(--stall-warn-border);
+  background: var(--stall-warn-bg);
+}
+.guidance-banner.stall-hard {
+  border-color: var(--stall-hard-border);
+  background: var(--stall-hard-bg);
+}
+.guidance-banner.stall-interrupted {
+  border-color: var(--stall-interrupted-border);
+  background: var(--stall-interrupted-bg);
+}
+
+.todo-dock {
+  margin: 0 16px 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.todo-dock.is-stalled {
+  border-color: var(--stall-warn-border);
+}
+.todo-dock.is-hard-stalled {
+  border-color: var(--stall-hard-border);
+}
+.todo-dock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.todo-dock-head:hover { background: var(--hover); }
+.todo-dock-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-weight: 560;
+}
+.todo-dock-active-step {
+  color: var(--text-2);
+  font-weight: 420;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 420px;
+}
+.todo-dock-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-2);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.todo-dock-bar {
+  height: 2px;
+  background: var(--line);
+  overflow: hidden;
+}
+.todo-dock-bar-fill {
+  height: 100%;
+  background: var(--info-dot);
+  transition: width 0.18s ease;
+}
+.todo-dock.is-complete .todo-dock-bar-fill { background: var(--ok-dot); }
+.todo-dock.is-stalled .todo-dock-bar-fill { background: var(--stall-warn-fg); }
+.todo-dock.is-hard-stalled .todo-dock-bar-fill { background: var(--stall-hard-fg); }
+.todo-dock-list {
+  margin: 0;
+  padding: 6px 10px 8px;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+}
+.todo-step {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-2);
+}
+.todo-step-icon {
+  width: 14px;
+  text-align: center;
+  flex-shrink: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.todo-step.status-completed { color: var(--text-3); text-decoration: line-through; }
+.todo-step.status-completed .todo-step-icon { color: var(--ok); text-decoration: none; }
+.todo-step.status-in_progress { color: var(--text); font-weight: 540; }
+.todo-step.status-in_progress .todo-step-icon { color: var(--info-dot); }
+.todo-step.status-failed { color: var(--err); }
+.todo-step.status-skipped { color: var(--text-3); }
+.todo-step.todo-step-stalled {
+  color: var(--stall-warn-fg);
+  font-weight: 580;
+}
+.todo-step.todo-step-stalled.hard { color: var(--stall-hard-fg); }
+.todo-dock-explanation {
+  padding: 4px 10px 6px;
+  font-size: 11.5px;
+  color: var(--text-2);
+  border-top: 1px dashed var(--line);
+}
+
+.direct-chat-strip {
+  margin: 0 16px 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.direct-chat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.direct-chat-head:hover { background: var(--hover); color: var(--text); }
+.direct-chat-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 10px 8px;
+  max-height: 170px;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+}
+.direct-chat-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: var(--surface-2);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.direct-chat-item.role-user {
+  background: var(--user-bubble);
+}
+.direct-chat-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+.direct-chat-item-text {
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.effort-picker-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.effort-select {
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+  cursor: pointer;
+}
+.effort-select:hover:not(:disabled) { border-color: var(--info-border); }
+.effort-select:disabled { opacity: 0.65; cursor: not-allowed; }
 
 .toast {
   position: fixed;

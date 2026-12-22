@@ -3,7 +3,8 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { access, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, posix, resolve } from 'node:path';
-import { ExecutionConfigWatcher, loadConfig, remoteNodeAgySettings, type Config } from './config.js';
+import { ExecutionConfigWatcher, loadConfig, loadConfigWithoutPromptFileValidation, remoteNodeAgySettings, type Config } from './config.js';
+import { inspectCoordinatorPrompts } from './control/coordinator-prompts.js';
 import { ControlPlaneRuntime } from './control/runtime.js';
 import { createRemoteExecution, syncRemoteExecutionRuntime } from './control/remote-sync.js';
 import { removeRuntimeControlFileIfOwned, writeRuntimeControlFile } from './control/planned-restart.js';
@@ -109,13 +110,17 @@ async function doctor(config: Config): Promise<void> {
     }
   }));
   const userConfigured = !config.feishu.userOpenId.startsWith('REPLACE_');
-  const ready = credentials.every(item => item.present) && projects.every(item => item.exists) && userConfigured;
+  const coordinatorPrompt = await inspectCoordinatorPrompts(config);
+  const promptsReady = coordinatorPrompt.baseError === null
+    && coordinatorPrompt.coordinators.every(item => item.errors.length === 0);
+  const ready = credentials.every(item => item.present) && projects.every(item => item.exists) && userConfigured && promptsReady;
   const { executionNodes, warnings } = describeExecutionNodes(config);
   output({
     ready,
     node: process.version,
     dataDir: config.dataDir,
     coordinatorPromptPath: config.engineering?.coordinatorPromptPath ?? null,
+    coordinatorPrompt,
     projects,
     credentials,
     feishuUserConfigured: userConfigured,
@@ -165,11 +170,20 @@ async function main(): Promise<void> {
     throw new Error('--reason 只适用于 pause、migrate-execution 或 release-uncertain');
   }
   const configPath = resolve(args.values.config);
-  const config = await loadConfig(configPath);
+  const config = command === 'status'
+    ? await loadConfigWithoutPromptFileValidation(configPath)
+    : await loadConfig(configPath);
   if (command === 'status') {
-    try { await stat(join(config.dataDir, 'tasks.sqlite')); } catch { output({ tasks: [], diagnostics: [], note: '尚未建立任务数据库' }); return; }
+    let dbExists = true;
+    try { await stat(join(config.dataDir, 'tasks.sqlite')); } catch { dbExists = false; }
+    if (!dbExists) {
+      const coordinatorPrompt = await inspectCoordinatorPrompts(config);
+      output({ tasks: [], diagnostics: [], coordinatorPrompt, note: '尚未建立任务数据库' });
+      return;
+    }
     const store = new ControlPlaneStore(config.dataDir, { readOnly: true });
     try {
+      const coordinatorPrompt = await inspectCoordinatorPrompts(config, store);
       output({
         tasks: store.actors.tasks().map(task => ({
           id: task.id, source: task.sourceId, status: task.status, reason: task.reason, chatId: task.chatId, threadId: task.threadId,
@@ -178,6 +192,7 @@ async function main(): Promise<void> {
           approvals: store.outbox.approvals(task.id).map(item => ({ id: item.id, requestId: item.action.requestId, decision: item.action.decision, status: item.status, error: item.error })),
         })),
         diagnostics: store.diagnostics(),
+        coordinatorPrompt,
       });
     } finally { store.close(); }
     return;
@@ -258,6 +273,15 @@ async function main(): Promise<void> {
   const remote = createRemoteExecution(config);
   const loop = new ControlPlaneRuntime(config, {
     github: new GitHubAdapter({ token, apiUrl: config.github.apiUrl, requestTimeoutMs: config.github.requestTimeoutMs }),
+    ...(command === 'run'
+      ? {
+          onFilteredGitHubComment: entry => {
+            process.stderr.write(
+              `[github-filter] skipped comment ${entry.commentId} on ${entry.repository} (${entry.issueId}) by ${entry.author} via ${entry.rule}:${entry.matched}\n`,
+            );
+          },
+        }
+      : {}),
     feishu: new FeishuAdapter({
       appId,
       appSecret,
@@ -294,7 +318,12 @@ async function main(): Promise<void> {
     try {
       await loop.collect();
       const collectedIssues = config.projects.reduce((total, project) => total + (loop.store.projects.project(project.id)?.issues.length ?? 0), 0);
-      output({ collectedIssues, diagnostics: loop.store.diagnostics() });
+      const filteredComments = loop.githubNoiseFilterStats();
+      output({
+        collectedIssues,
+        ...(filteredComments.totalFiltered > 0 ? { filteredComments } : {}),
+        diagnostics: loop.store.diagnostics(),
+      });
       if (loop.store.diagnostics().length) process.exitCode = 1;
     } finally { await loop.close(); }
     return;
@@ -306,6 +335,12 @@ async function main(): Promise<void> {
     config,
     error => process.stderr.write(`execution config reload rejected: ${errorMessage(error)}\n`),
     changes => {
+      if (changes.promptChanged || changes.instructionsChangedProjectIds.length > 0) {
+        void loop.onConfigReload()
+          .catch(error => loop.store.diagnostic('config_reload', errorMessage(error)));
+      } else {
+        loop.onConfigReload().catch(error => loop.store.diagnostic('config_reload', errorMessage(error)));
+      }
       if (changes.remoteExecutionChanged) {
         void syncRemoteExecutionRuntime(config, loop.executionRouter, remote.remoteFiles)
           .catch(error => loop.store.diagnostic('remote_reload', errorMessage(error)));
@@ -355,6 +390,8 @@ async function main(): Promise<void> {
       execution: loop.execution,
       commands: loop.commandPort(),
       authGuard,
+      watchdog: loop.watchdog,
+      coordinatorExecution: () => config.execution.coordinator,
       runtimeControl: {
         getLifecycle: () => loop.lifecycleSnapshot(),
         requestShutdown: async options => {

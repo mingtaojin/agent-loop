@@ -246,7 +246,7 @@ test('InvalidExecutionProfileError during thread creation does not strand actor 
   codex.createThread = async input => {
     if (failOnce) {
       failOnce = false;
-      throw new InvalidExecutionProfileError('agy session did not advertise a model config option');
+      throw new InvalidExecutionProfileError('agy session did not advertise a model config option', { cleanCreation: true });
     }
     return origCreate(input);
   };

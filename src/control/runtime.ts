@@ -22,17 +22,25 @@ import {
   type ShutdownMode,
   type Task,
 } from '../domain.js';
-import { isSupportedExecutionBackend, type ExecutionBackend } from '../execution.js';
-import type {
-  CommandPort,
-  DecisionChannelAdapter,
-  ExecutionPort,
-  FeishuDecisionCallbackAction,
-  FeishuDecisionCallbackResponse,
-  FeishuPort,
-  GitHubPort,
-  RemoteFilesPort,
-  TurnIdentity,
+import {
+  allowedReasoningEfforts,
+  InvalidExecutionProfileError,
+  isSupportedExecutionBackend,
+  normalizeExecutionNode,
+  validateExecutionProfileForBackend,
+  type ExecutionBackend,
+} from '../execution.js';
+import {
+  ActorCommandError,
+  type CommandPort,
+  type DecisionChannelAdapter,
+  type ExecutionPort,
+  type FeishuDecisionCallbackAction,
+  type FeishuDecisionCallbackResponse,
+  type FeishuPort,
+  type GitHubPort,
+  type RemoteFilesPort,
+  type TurnIdentity,
 } from '../ports.js';
 import { ExecutionRouter } from '../adapters/execution-router.js';
 import { ControlPlaneStore } from '../storage/index.js';
@@ -41,7 +49,9 @@ import type { ProjectAction, ProjectToolCall } from '../tools.js';
 import { LiveExecution } from '../dashboard/live-execution.js';
 import { ProjectDashboardReader } from '../dashboard/reader.js';
 import { FeishuIngress } from '../ingress/feishu-ingress.js';
-import { GitHubIngress } from '../ingress/github-ingress.js';
+import { GitHubIngress, type GitHubFilteredCommentAuditEntry, type GitHubNoiseFilterStats } from '../ingress/github-ingress.js';
+import { ControlPlaneWatchdog } from './watchdog.js';
+import type { WorkerRouteSlotSnapshot } from './worker-slots.js';
 import { DecisionManager } from './decision-manager.js';
 import { ExecutionMigrator, type MigrateExecutionInput, type MigrateExecutionReceipt } from './execution-migrator.js';
 import { FeishuDecisionChannel } from './feishu-decision-channel.js';
@@ -70,6 +80,7 @@ export interface ControlPlanePorts {
   backends?: Partial<Record<ExecutionBackend, ExecutionPort>>;
   routes?: Readonly<Record<string, ExecutionPort>>;
   remoteFiles?: RemoteFilesPort;
+  onFilteredGitHubComment?: (entry: GitHubFilteredCommentAuditEntry) => void;
 }
 
 function shouldMirrorChannelToFeishu(channel: string): boolean {
@@ -92,6 +103,7 @@ export class ControlPlaneRuntime {
   readonly execution: LiveExecution;
   readonly projects: ProjectCommandService;
   readonly decisions: DecisionManager;
+  readonly watchdog: ControlPlaneWatchdog;
   readonly lanes = new KeyedLaneQueue();
   readonly statusSurface: ProjectStatusSurfaceReconciler;
   readonly plannedRestart: PlannedRestartStore;
@@ -128,6 +140,10 @@ export class ControlPlaneRuntime {
     readonly config: Config,
     readonly ports: ControlPlanePorts,
     store?: ControlPlaneStore,
+    options?: {
+      now?: () => number;
+      onFilteredGitHubComment?: (entry: GitHubFilteredCommentAuditEntry) => void;
+    },
   ) {
     this.store = store ?? new ControlPlaneStore(config.dataDir);
     if (ports.execution) {
@@ -213,12 +229,36 @@ export class ControlPlaneRuntime {
       ports.remoteFiles,
     );
     this.migrator = new ExecutionMigrator(config, this.store, this.executionRouter, this.projects, this.lanes, lifecycle);
+    this.watchdog = new ControlPlaneWatchdog(
+      config,
+      this.store,
+      this.executionRouter,
+      this.projects,
+      this.outbox,
+      this.lanes,
+      lifecycle,
+      reportProblem,
+      {
+        ...(options?.now ? { now: options.now } : {}),
+        onWorkerInterrupted: taskId => this.reconciler.onWorkerSlotReleased(taskId),
+      },
+    );
     this.reconciler = new ActorReconciler(
       config, this.store, ports.feishu, this.executionRouter, this.projects,
       this.groups, this.prompts, this.outbox, this.interrupts, this.mailbox, this.lanes, lifecycle, reportProblem,
       this.plannedRestart,
+      () => this.watchdog.check(),
     );
-    this.githubIngress = new GitHubIngress(config, this.store, ports.github, this.projects, reportProblem);
+    const onFilteredComment = options?.onFilteredGitHubComment ?? ports.onFilteredGitHubComment;
+    this.githubIngress = new GitHubIngress(
+      config,
+      this.store,
+      ports.github,
+      this.projects,
+      reportProblem,
+      options?.now,
+      onFilteredComment ? { onFilteredComment } : undefined,
+    );
     this.feishuIngress = new FeishuIngress(
       config,
       this.store,
@@ -231,7 +271,13 @@ export class ControlPlaneRuntime {
       reportProblem,
       action => this.handleFeishuDecisionAction(action),
     );
-    const dashboardReader = new ProjectDashboardReader(this.store, this.execution, this.config.dataDir);
+    const dashboardReader = new ProjectDashboardReader(
+      this.store,
+      this.execution,
+      this.config.dataDir,
+      this.watchdog,
+      () => this.config.execution.coordinator,
+    );
     this.statusSurface = new ProjectStatusSurfaceReconciler({
       config: this.config,
       store: this.store,
@@ -260,9 +306,11 @@ export class ControlPlaneRuntime {
         }
         const task = this.store.actors.task(taskId);
         const route = task.threadBackend ? this.prompts.threadRoute(task) : this.prompts.resolveThreadRoute(event.threadId);
-        try { this.store.actors.recordExecutionEvent(taskId, route, event); }
+        let effectiveEvent = event;
+        try { effectiveEvent = this.store.actors.recordExecutionEvent(taskId, route, event); }
         catch (error) { this.problem('execution-event:' + taskId, error); }
-        this.execution.publish(taskId, event);
+        this.execution.publish(taskId, effectiveEvent);
+        this.watchdog.recordEvent(taskId, effectiveEvent);
         this.outbox.onWorkerEvent(taskId, event, threadId => this.reconciler.inspect(threadId));
         if (event.kind === 'turn_start' || event.kind === 'turn_end' || event.kind === 'tool_start' || event.kind === 'agent_message' || event.kind === 'error') {
           const member = this.store.actors.membership(taskId);
@@ -272,7 +320,10 @@ export class ControlPlaneRuntime {
           for (const listener of this.turnSettledListeners) listener(taskId);
         }
         if (event.kind === 'turn_end' && !this.stopping && (this.running || !this.started || this.isDraining())
-          && (this.store.mailbox.hasInputs(taskId, { statuses: ['pending'] }) || this.reconciler.needsTurnEndAdvance(taskId) || this.isDraining())) {
+          && (this.store.mailbox.hasInputs(taskId, { statuses: ['pending'] })
+            || this.reconciler.needsTurnEndAdvance(taskId)
+            || this.reconciler.needsSlotReleaseAdvance(taskId, route)
+            || this.isDraining())) {
           void this.lanes.run(taskId, () => this.reconciler.advance(taskId)).catch(error => this.problem(taskId, error));
         }
       } catch (error) { this.problem('debug:' + event.threadId, error); }
@@ -542,6 +593,71 @@ export class ControlPlaneRuntime {
           this.scheduleStatusSurfaceForTask(result.taskId, true);
         }
         return { inputId: messageId, taskId: result.taskId, accepted: result.accepted, queuedAt };
+      },
+      updateActorReasoningEffort: async input => {
+        if (this.stopping || this.isDraining()) {
+          throw new ActorCommandError(503, '控制平面正在停止');
+        }
+        return this.lanes.run(input.taskId, async () => {
+          if (this.stopping || this.isDraining()) {
+            throw new ActorCommandError(503, '控制平面正在停止');
+          }
+          const task = this.store.actors.findTask(input.taskId);
+          const membership = task ? this.store.actors.membership(input.taskId) : null;
+          if (!task || !membership) {
+            throw new ActorCommandError(404, '任务不存在或未关联到任何项目');
+          }
+          const baseProfile = membership.role === 'worker'
+            ? task.workerExecution?.profile ?? null
+            : this.config.execution.coordinator;
+          if (!baseProfile) {
+            throw new ActorCommandError(404, '任务缺少有效的执行配置');
+          }
+          if (!isSupportedExecutionBackend(baseProfile.backend)) {
+            throw new ActorCommandError(400, `不支持的执行后端：${baseProfile.backend}`);
+          }
+          const backend = baseProfile.backend;
+          const allowed = allowedReasoningEfforts(backend, baseProfile.model);
+          if (!allowed.includes(input.reasoningEffort)) {
+            const supported = allowed.length > 0 ? allowed.join(', ') : '无可用选项';
+            throw new ActorCommandError(
+              400,
+              `模型 ${baseProfile.model}（${backend}）不支持思考强度「${input.reasoningEffort}」，可选值：${supported}`,
+            );
+          }
+          const nextProfile = { ...baseProfile, backend, reasoningEffort: input.reasoningEffort };
+          try {
+            validateExecutionProfileForBackend(membership.role, nextProfile);
+          } catch (error) {
+            if (error instanceof InvalidExecutionProfileError) {
+              throw new ActorCommandError(
+                400,
+                `模型 ${baseProfile.model}（${backend}）不支持思考强度「${input.reasoningEffort}」：${error.message}`,
+              );
+            }
+            throw new ActorCommandError(400, errorMessage(error));
+          }
+          this.store.actors.updateReasoningEffort(task.id, input.reasoningEffort, Date.now());
+          this.execution.publishControlEvent({
+            kind: 'effort_updated',
+            projectId: membership.projectId,
+            taskId: task.id,
+          });
+          this.scheduleStatusSurfaceForTask(task.id, true);
+          return {
+            ok: true as const,
+            taskId: task.id,
+            role: membership.role,
+            execution: {
+              backend,
+              node: normalizeExecutionNode(baseProfile.node),
+              model: baseProfile.model,
+              reasoningEffort: input.reasoningEffort,
+              allowedEfforts: [...allowed],
+            },
+            appliesOn: task.executionStatus === 'running' ? 'next_turn' as const : 'next_interaction' as const,
+          };
+        });
       },
       recoverActor: async input => {
         if (this.stopping || this.isDraining()) throw new Error('Agent Loop is closing');
@@ -837,6 +953,23 @@ export class ControlPlaneRuntime {
     return this.migrator.migrateExecution(input);
   }
 
+  githubNoiseFilterStats(): GitHubNoiseFilterStats {
+    return this.githubIngress.noiseFilterStats();
+  }
+
+  workerSlotStatus(): WorkerRouteSlotSnapshot[] {
+    return this.reconciler.workerSlotStatus();
+  }
+
+  async onConfigReload(): Promise<void> {
+    await this.refreshPrompts();
+    this.reconciler.scheduleQueuedWorkers();
+  }
+
+  async refreshPrompts(): Promise<void> {
+    await this.prompts.prime();
+  }
+
   start(): Promise<void> {
     if (this.stopping || this.isDraining()) return Promise.reject(new Error('Agent Loop is closing'));
     this.starting ??= this.startService();
@@ -847,6 +980,7 @@ export class ControlPlaneRuntime {
     if (this.running) return;
     this.started = true;
     this.phase = 'starting';
+    await this.prompts.prime();
     await this.feishuIngress.start();
     if (this.stopping || this.isDraining()) return;
     await this.projects.ensure();
@@ -1056,6 +1190,7 @@ export class ControlPlaneRuntime {
     await this.ports.feishu.close();
     await this.githubIngress.close();
     await this.reconciler.drainSweeps();
+    await this.watchdog.drain();
     await this.lanes.drain();
     await this.projects.close();
     await this.sideThreads.close();

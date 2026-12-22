@@ -18,8 +18,10 @@ import {
   type GracefulShutdownReceipt,
   type ProjectConfig,
   type RuntimeLifecycleSnapshot,
+  type WatchdogStatusSource,
 } from '../domain.js';
-import type { CommandPort } from '../ports.js';
+import { reasoningEffortSchema, type ExecutionProfile } from '../execution.js';
+import { ActorCommandError, type CommandPort } from '../ports.js';
 import {
   LoopbackCsrfGuard,
   type ClientAuthContext,
@@ -47,6 +49,8 @@ export interface DashboardServerOptions {
   commands?: CommandPort;
   authGuard?: ClientAuthGuard;
   runtimeControl?: DashboardRuntimeControl;
+  watchdog?: WatchdogStatusSource;
+  coordinatorExecution?: ExecutionProfile | (() => ExecutionProfile | null);
   config?: Config;
   getProjectConfigs?: () => readonly ProjectConfig[];
   dataDir: string;
@@ -79,6 +83,11 @@ const updateTrustBodySchema = z.strictObject({
 
 const sendActorMessageBodySchema = z.strictObject({
   text: z.string().trim().min(1).max(32_768),
+  idempotencyKey: idSchema.optional(),
+});
+
+const updateReasoningEffortBodySchema = z.strictObject({
+  reasoningEffort: reasoningEffortSchema,
   idempotencyKey: idSchema.optional(),
 });
 
@@ -222,13 +231,17 @@ export async function startDashboard(options: DashboardServerOptions) {
   let store: ControlPlaneStore | null = null;
   const clients = new Set<ServerResponse>();
   let dashboardReader: ProjectDashboardReader | null = null;
-  const readerFor = (db: ControlPlaneStore) => dashboardReader ??= new ProjectDashboardReader(db, execution, options.dataDir);
+  const coordinatorExecSource = options.coordinatorExecution ?? (() => options.config?.execution.coordinator ?? null);
+  const readerFor = (db: ControlPlaneStore) =>
+    dashboardReader ??= new ProjectDashboardReader(db, execution, options.dataDir, options.watchdog, coordinatorExecSource);
   const serverEpoch = randomUUID();
   let snapshotRevision = 0;
   let readModelCache: (ReturnType<ProjectDashboardReader['overview']> & {
     overview: ReturnType<ProjectDashboardReader['overview']>;
     dataVersion: number;
     localChanges: number;
+    planRevision: number;
+    watchdogRevision: number;
     diagnosticsFp: string;
     diagnostics: DiagnosticEntry[];
     hasPendingDelivery: boolean;
@@ -246,6 +259,7 @@ export async function startDashboard(options: DashboardServerOptions) {
       || event.kind === 'trust_updated'
       || event.kind === 'policy_updated'
       || event.kind === 'message_queued'
+      || event.kind === 'effort_updated'
     ) {
       readModelCache = null;
       dashboardReader?.invalidate();
@@ -265,11 +279,15 @@ export async function startDashboard(options: DashboardServerOptions) {
     const overview = db ? readerFor(db).overview() : emptyOverview;
     const dataVersion = db?.dataVersion() ?? 0;
     const localChanges = db?.localChangeCount() ?? 0;
+    const planRevision = execution.planRevision();
+    const watchdogRevision = options.watchdog?.revision() ?? 0;
     const nowMs = Date.now();
     const minuteBucket = Math.floor(nowMs / 60_000);
     if (
       readModelCache
       && readModelCache.overview === overview
+      && readModelCache.planRevision === planRevision
+      && readModelCache.watchdogRevision === watchdogRevision
       && (!readModelCache.hasPendingDelivery || readModelCache.minuteBucket === minuteBucket)
     ) {
       if (readModelCache.dataVersion === dataVersion && readModelCache.localChanges === localChanges) {
@@ -321,6 +339,8 @@ export async function startDashboard(options: DashboardServerOptions) {
       overview,
       dataVersion,
       localChanges,
+      planRevision,
+      watchdogRevision,
       diagnosticsFp,
       diagnostics,
       hasPendingDelivery,
@@ -871,6 +891,52 @@ export async function startDashboard(options: DashboardServerOptions) {
       return;
     }
 
+    const reasoningEffortMatch = /^\/api\/(?:v1\/actors|tasks)\/([^/]+)\/reasoning-effort$/.exec(url.pathname);
+    if (reasoningEffortMatch?.[1]) {
+      if (method !== 'POST') {
+        response.setHeader('allow', 'POST');
+        json(response, 405, { error: '不支持的请求方法' });
+        return;
+      }
+      const auth = requireAuthorizedWrite();
+      if (!auth) return;
+      if (!options.commands?.updateActorReasoningEffort) {
+        json(response, 503, { error: '当前看板以只读观测模式运行，未连接控制平面命令通道' });
+        return;
+      }
+      let rawTaskId: string;
+      try { rawTaskId = decodeURIComponent(reasoningEffortMatch[1]); }
+      catch { json(response, 400, { error: '无效的任务标识' }); return; }
+      const parsedTaskId = idSchema.safeParse(rawTaskId);
+      if (!parsedTaskId.success) { json(response, 400, { error: '无效的任务标识' }); return; }
+      try {
+        const body = await readJsonBody(request);
+        const parsedBody = updateReasoningEffortBodySchema.safeParse(body);
+        if (!parsedBody.success) { json(response, 400, { error: formatZodError(parsedBody.error) }); return; }
+        const receipt = await options.commands.updateActorReasoningEffort({
+          taskId: parsedTaskId.data,
+          reasoningEffort: parsedBody.data.reasoningEffort,
+          channel: auth.channel,
+          actorIdentity: auth.actorIdentity,
+        });
+        readModelCache = null;
+        dashboardReader?.invalidate();
+        json(response, 200, receipt);
+      } catch (error) {
+        if (error instanceof HttpRequestError) {
+          json(response, error.status, { error: error.message });
+        } else if (error instanceof ActorCommandError) {
+          json(response, error.statusCode, { error: error.message });
+        } else {
+          const msg = errorMessage(error);
+          if (/Unknown task/i.test(msg)) json(response, 404, { error: '任务不存在' });
+          else if (/closing/i.test(msg)) json(response, 503, { error: msg });
+          else json(response, 400, { error: msg });
+        }
+      }
+      return;
+    }
+
     const actorMessageMatch = /^\/api\/v1\/actors\/([^/]+)\/messages$/.exec(url.pathname);
     if (actorMessageMatch?.[1]) {
       if (method !== 'POST') {
@@ -1233,6 +1299,7 @@ export async function startDashboard(options: DashboardServerOptions) {
             attachments: attachmentsByInputId.get(input.id) ?? [],
           })),
           outputs: detail.outputs.map(output => ({ id: output.id, task_id: output.task_id, text: boundedDashboardText(output.text), status: output.status, error: output.error ? boundedDashboardText(output.error) : null })), projectId: detail.projectId, task: detail.task,
+          directChat: detail.directChat, currentPlan: detail.currentPlan,
           threadId: detail.threadId, cursor: detail.cursor ?? execution.cursor, history: detail.history, timeline: timelineWithAttachments, diagnostics: detail.diagnostics,
         }); return;
       }

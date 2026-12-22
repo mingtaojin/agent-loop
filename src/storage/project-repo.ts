@@ -176,6 +176,13 @@ export interface ActionReceipt {
   value: unknown;
 }
 
+export interface ActiveTrackedIssue {
+  id: string;
+  repository: string;
+  number: number;
+  updatedAt: string;
+}
+
 function hydrateIssue(row: z.infer<typeof issueRowSchema>): Source {
   return sourceSchema.parse({
     id: row.issue_id,
@@ -248,6 +255,34 @@ export class ProjectRepository {
     };
   }
 
+  activeTrackedIssues(projectId: string): ActiveTrackedIssue[] {
+    if (!this.db.isAvailable()) return [];
+    const id = idSchema.parse(projectId);
+    const rows = this.db.prepare(`
+      SELECT pi.issue_id, pi.repository, pi.number, pi.updated_at
+      FROM project_issues pi
+      WHERE pi.project_id = ?
+        AND pi.match_status = 'tracked'
+        AND pi.state = 'open'
+        AND pi.is_pull_request = 0
+        AND NOT EXISTS (
+          SELECT 1
+          FROM business_tasks bt
+          WHERE bt.project_id = pi.project_id
+            AND bt.source_kind = 'issue'
+            AND bt.source_identity = json_array('issue', pi.issue_id)
+            AND bt.lifecycle_kind = 'historical'
+        )
+      ORDER BY pi.first_seen_at ASC, pi.rowid ASC
+    `).all(id) as { issue_id: string; repository: string; number: number; updated_at: string }[];
+    return rows.map(row => ({
+      id: row.issue_id,
+      repository: row.repository,
+      number: row.number,
+      updatedAt: row.updated_at,
+    }));
+  }
+
   trackedIssuesForSync(projectId: string): Array<{
     id: string;
     repository: string;
@@ -255,18 +290,37 @@ export class ProjectRepository {
     state: 'open' | 'closed';
     updatedAt: string;
     isPullRequest: boolean;
+    isHistorical: boolean;
   }> {
     if (!this.db.isAvailable()) return [];
     const id = idSchema.parse(projectId);
-    const rows = this.db.prepare(
-      "SELECT issue_id, repository, number, state, updated_at, is_pull_request FROM project_issues WHERE project_id = ? AND match_status = 'tracked' ORDER BY first_seen_at ASC, rowid ASC",
-    ).all(id) as Array<{
+    const rows = this.db.prepare(`
+      SELECT
+        pi.issue_id,
+        pi.repository,
+        pi.number,
+        pi.state,
+        pi.updated_at,
+        pi.is_pull_request,
+        EXISTS (
+          SELECT 1
+          FROM business_tasks bt
+          WHERE bt.project_id = pi.project_id
+            AND bt.source_kind = 'issue'
+            AND bt.source_identity = json_array('issue', pi.issue_id)
+            AND bt.lifecycle_kind = 'historical'
+        ) AS is_historical
+      FROM project_issues pi
+      WHERE pi.project_id = ? AND pi.match_status = 'tracked'
+      ORDER BY pi.first_seen_at ASC, pi.rowid ASC
+    `).all(id) as Array<{
       issue_id: string;
       repository: string;
       number: number;
       state: 'open' | 'closed';
       updated_at: string;
       is_pull_request: number;
+      is_historical: number;
     }>;
     return rows.map(row => ({
       id: row.issue_id,
@@ -275,6 +329,7 @@ export class ProjectRepository {
       state: row.state === 'closed' ? 'closed' : 'open',
       updatedAt: row.updated_at,
       isPullRequest: Boolean(row.is_pull_request),
+      isHistorical: Boolean(row.is_historical),
     }));
   }
 

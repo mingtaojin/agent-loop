@@ -702,12 +702,22 @@ test('per-session worker crash (-32002 Session not found) isolates S1 without di
   assert.equal(await server.executionUse(s1), 'unknown', 'crashed S1 must be unloaded');
   assert.equal(await server.executionUse(s2), 'busy', 'sibling S2 must remain active');
 
-  const s1OldMcpRes = await postMcp(
+  const s1OldMcpListBefore = await postMcp(
     s1McpBefore.url,
-    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'send_group_message', arguments: { requestId: 'r1', text: 'hi' } } },
+    { jsonrpc: '2.0', id: 10, method: 'tools/list' },
     { Authorization: s1McpBefore.headers[0]!.value },
   );
-  assert.equal(s1OldMcpRes.status, 403);
+  assert.equal(s1OldMcpListBefore.status, 200, 'non-fatal prompt failure delays MCP token revocation until next attach');
+
+  const s1OldMcpCallBefore = await postMcp(
+    s1McpBefore.url,
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'send_agent_message', arguments: { requestId: 'r1', taskId: 'coord-1', text: 'hi' } } },
+    { Authorization: s1McpBefore.headers[0]!.value },
+  );
+  assert.equal(s1OldMcpCallBefore.status, 200);
+  const s1OldMcpCallResult = s1OldMcpCallBefore.json.result as { isError: boolean; content: { text: string }[] };
+  assert.equal(s1OldMcpCallResult.isError, true);
+  assert.match(s1OldMcpCallResult.content[0]?.text ?? '', /inactive turn/i);
 
   const s2McpRes = await postMcp(
     s2Mcp.url,
@@ -735,6 +745,22 @@ test('per-session worker crash (-32002 Session not found) isolates S1 without di
   assert.equal(harness.sessions.get(s1)!.currentModel, 'gemini-4-neon');
   assert.equal(harness.sessions.get(s1)!.currentThoughtLevel, 'high');
   assert.notEqual(s1Turn, '');
+
+  const s1OldMcpAfter = await postMcp(
+    s1McpBefore.url,
+    { jsonrpc: '2.0', id: 11, method: 'tools/list' },
+    { Authorization: s1McpBefore.headers[0]!.value },
+  );
+  assert.equal(s1OldMcpAfter.status, 403, 'previous MCP token must be revoked once attachSession binds a fresh token');
+
+  const s1McpAfter = harness.sessions.get(s1)!.mcpServers[0]!;
+  assert.notEqual(s1McpAfter.url, s1McpBefore.url);
+  const s1NewMcpRes = await postMcp(
+    s1McpAfter.url,
+    { jsonrpc: '2.0', id: 12, method: 'tools/list' },
+    { Authorization: s1McpAfter.headers[0]!.value },
+  );
+  assert.equal(s1NewMcpRes.status, 200);
 
   pending.delete(s1);
   const s1Turn2 = await server.startTurn({ threadId: s1, deliveryId: 's1-turn-2', input: [{ kind: 'text', text: 'Retry S1' }] });

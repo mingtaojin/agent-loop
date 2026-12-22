@@ -1,4 +1,19 @@
-import type { BusinessDeliveryState, BusinessTask, DecisionInterrupt, Task } from '../domain.js';
+import type {
+  BusinessDeliveryState,
+  BusinessTask,
+  DecisionInterrupt,
+  Task,
+  WatchdogStallKind,
+  WatchdogStallLevel,
+  WatchdogStallState,
+  WatchdogStuckTool,
+} from '../domain.js';
+import { isWorkerSlotQueuedReason } from '../execution.js';
+import {
+  parseStoredExecutionPlan,
+  type PlanStepStatus,
+  type VisibleExecution,
+} from '../execution-events.js';
 import { decisionStageLabel, projectDecisionHeadline } from '../decision-content.js';
 
 export type OperationalStatus = 'attention' | 'failed' | 'running' | 'idle' | 'completed';
@@ -37,11 +52,24 @@ export interface ActionGuidance {
   destinations: ActionDestination[];
 }
 
+export interface ActorStallView {
+  kind: WatchdogStallKind;
+  level: WatchdogStallLevel;
+  sinceAt: number;
+  lastActivityAt: number;
+  idleMs: number;
+  label: string;
+  detail: string;
+  stuckTool: WatchdogStuckTool | null;
+  interruptedAt: number | null;
+}
+
 export interface ActorOperationalView {
   status: OperationalStatus;
   subLabel: string;
   rank: number;
   guidance: ActionGuidance | null;
+  stall?: ActorStallView | null;
 }
 
 export interface BusinessRollupView {
@@ -51,6 +79,7 @@ export interface BusinessRollupView {
   counts: Record<OperationalStatus, number>;
   note: string;
   actionGuidance?: ActionGuidance | null;
+  stall?: ActorStallView | null;
 }
 
 export interface InterruptCardSummary {
@@ -80,6 +109,52 @@ export interface ActorOperationalInput {
   sourceUrl?: string | null;
   interruptCards?: readonly InterruptCardSummary[];
   nextReminder?: NextReminderSummary | null;
+  watchdog?: WatchdogStallState | null;
+}
+
+function stallSeverityRank(level: WatchdogStallLevel): number {
+  if (level === 'hard_warn') return 3;
+  if (level === 'interrupted') return 2;
+  return 1;
+}
+
+function pickHigherStall(left: ActorStallView | null | undefined, right: ActorStallView | null | undefined): ActorStallView | null {
+  if (!left) return right ?? null;
+  if (!right) return left;
+  const rankDiff = stallSeverityRank(right.level) - stallSeverityRank(left.level);
+  if (rankDiff !== 0) return rankDiff > 0 ? right : left;
+  return right.idleMs > left.idleMs ? right : left;
+}
+
+function buildActorStallView(wd: WatchdogStallState): ActorStallView {
+  const label = wd.level === 'interrupted'
+    ? '超时已中断'
+    : wd.level === 'hard_warn'
+      ? (wd.kind === 'stuck_tool' ? '工具严重超时' : '执行严重超时')
+      : (wd.kind === 'stuck_tool' ? '工具疑似卡住' : '长时间无活动');
+  return {
+    kind: wd.kind,
+    level: wd.level,
+    sinceAt: wd.sinceAt,
+    lastActivityAt: wd.lastActivityAt,
+    idleMs: wd.idleMs,
+    label,
+    detail: wd.message,
+    stuckTool: wd.stuckTool,
+    interruptedAt: wd.interruptedAt,
+  };
+}
+
+export function deriveCleanActorTitle(rawTitle: string, explicitTitle?: string | null): string {
+  const explicit = explicitTitle?.trim();
+  if (explicit) return explicit;
+  const collapsed = rawTitle.replace(/\s+/g, ' ').trim();
+  if (!collapsed) return '未命名任务';
+  const cleaned = collapsed
+    .replace(/^(?:请|麻烦|帮忙)?(?:调查|排查|分析|处理|修复|解决|实现|评估|核查)?[：:\s]*/, '')
+    .trim();
+  const base = cleaned.length >= 4 ? cleaned : collapsed;
+  return base.length > 72 ? `${base.slice(0, 71).trimEnd()}…` : base;
 }
 
 const FEISHU_CHAT_ID_PATTERN = /^oc_[A-Za-z0-9_-]+$/;
@@ -206,6 +281,16 @@ export function deriveActorOperational(input: ActorOperationalInput): ActorOpera
   }
 
   if (input.status === 'running' || input.executionStatus === 'running') {
+    if (input.watchdog && (input.watchdog.level === 'warn' || input.watchdog.level === 'hard_warn')) {
+      const stall = buildActorStallView(input.watchdog);
+      return {
+        status: 'running',
+        subLabel: stall.label,
+        rank: OPERATIONAL_STATUS_META.running.rank,
+        guidance: null,
+        stall,
+      };
+    }
     return {
       status: 'running',
       subLabel: '推进中',
@@ -223,11 +308,24 @@ export function deriveActorOperational(input: ActorOperationalInput): ActorOpera
     };
   }
 
-  const idleSubLabel = input.nextReminder
-    ? `定时唤醒 ${formatClockHHmm(input.nextReminder.dueAt)}`
-    : input.status === 'pending'
-      ? '待启动'
-      : '运行等待';
+  if (input.watchdog?.level === 'interrupted') {
+    const stall = buildActorStallView(input.watchdog);
+    return {
+      status: 'idle',
+      subLabel: stall.label,
+      rank: OPERATIONAL_STATUS_META.idle.rank,
+      guidance: null,
+      stall,
+    };
+  }
+
+  const idleSubLabel = isWorkerSlotQueuedReason(trimmedReason)
+    ? '排队等待槽位'
+    : input.nextReminder
+      ? `定时唤醒 ${formatClockHHmm(input.nextReminder.dueAt)}`
+      : input.status === 'pending'
+        ? '待启动'
+        : '运行等待';
 
   return {
     status: 'idle',
@@ -260,11 +358,15 @@ export function deriveBusinessRollup(
     completed: 0,
   };
   let top: ActorOperationalView | null = null;
+  let topStall: ActorStallView | null = null;
 
   for (const view of workerOperationalViews) {
     counts[view.status]++;
     if (!top || view.rank > top.rank) {
       top = view;
+    }
+    if (view.stall) {
+      topStall = pickHigherStall(topStall, view.stall);
     }
   }
 
@@ -376,10 +478,84 @@ export function deriveBusinessRollup(
 
   return {
     status: top.status,
-    subLabel: top.subLabel,
+    subLabel: top.status === 'running' && topStall ? topStall.label : top.subLabel,
     rank: OPERATIONAL_STATUS_META[top.status].rank,
     counts,
     note: '',
     actionGuidance: top.guidance,
+    ...(topStall ? { stall: topStall } : {}),
+  };
+}
+
+export interface ActorPlanStepView {
+  title: string;
+  status: PlanStepStatus;
+  startedAt: number | null;
+  updatedAt: number | null;
+}
+
+export interface ActorPlanView {
+  threadId: string;
+  turnId: string | null;
+  explanation: string | null;
+  steps: ActorPlanStepView[];
+  totalCount: number;
+  completedCount: number;
+  inProgressCount: number;
+  pendingCount: number;
+  skippedCount: number;
+  failedCount: number;
+  currentStepIndex: number | null;
+  currentStepTitle: string | null;
+  currentStepStartedAt: number | null;
+  updatedAt: number;
+  isAllCompleted: boolean;
+  hasActiveStep: boolean;
+  stalled: boolean;
+  stallLevel: WatchdogStallLevel | null;
+  stallLabel: string | null;
+  stallDetail: string | null;
+}
+
+export function deriveActorPlanView(
+  planEvent: VisibleExecution | null,
+  operational: ActorOperationalView,
+  currentTurnId: string | null,
+): ActorPlanView | null {
+  if (!planEvent) return null;
+  const plan = parseStoredExecutionPlan(planEvent.text);
+  if (!plan) return null;
+  const isAllCompleted = plan.totalCount > 0 && plan.pendingCount === 0 && plan.inProgressCount === 0 && plan.failedCount === 0;
+  const hasActiveStep = plan.currentStepIndex !== null;
+  const stall = operational.stall ?? null;
+  const isActiveStall = operational.status === 'running' && stall !== null && (stall.level === 'warn' || stall.level === 'hard_warn');
+  const matchesTurn = !currentTurnId || !planEvent.turnId || planEvent.turnId === currentTurnId;
+  const stalled = Boolean(isActiveStall && matchesTurn && (hasActiveStep || !isAllCompleted));
+  return {
+    threadId: planEvent.threadId,
+    turnId: planEvent.turnId,
+    explanation: plan.explanation ?? null,
+    steps: plan.steps.map(step => ({
+      title: step.title,
+      status: step.status,
+      startedAt: step.startedAt ?? null,
+      updatedAt: step.updatedAt ?? null,
+    })),
+    totalCount: plan.totalCount,
+    completedCount: plan.completedCount,
+    inProgressCount: plan.inProgressCount,
+    pendingCount: plan.pendingCount,
+    skippedCount: plan.skippedCount,
+    failedCount: plan.failedCount,
+    currentStepIndex: plan.currentStepIndex,
+    currentStepTitle: plan.currentStepTitle,
+    currentStepStartedAt: plan.currentStepStartedAt,
+    updatedAt: plan.updatedAt,
+    isAllCompleted,
+    hasActiveStep,
+    stalled,
+    stallLevel: stalled && stall ? stall.level : null,
+    stallLabel: stalled && stall ? stall.label : null,
+    stallDetail: stalled && stall ? stall.detail : null,
   };
 }

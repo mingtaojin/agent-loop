@@ -14,8 +14,11 @@ import {
   executionConfigSchema,
   executionNodesSchema,
   isWildcardHost,
+  maxConcurrentWorkersSchema,
   normalizeDaemonSettings,
   normalizeExecutionNode,
+  stripReloadableExecutionNodeFields,
+  validateMaxConcurrentWorkersConfig,
   type ExecutionNodeConfig,
 } from './execution.js';
 
@@ -35,6 +38,28 @@ export const statusSurfaceConfigSchema = z.strictObject({
 export const decisionCardsConfigSchema = z.strictObject({
   enabled: z.boolean().default(true),
 });
+
+export const watchdogConfigSchema = z.strictObject({
+  enabled: z.boolean().default(true),
+  inactivityWarnMs: positiveMilliseconds.default(15 * 60_000),
+  stuckToolWarnMs: positiveMilliseconds.default(20 * 60_000),
+  hardTimeoutMs: positiveMilliseconds.default(45 * 60_000),
+  hardAction: z.enum(['warn_only', 'interrupt_and_report']).default('warn_only'),
+  mirrorWarnToFeishu: z.boolean().default(false),
+});
+export type WatchdogConfig = z.infer<typeof watchdogConfigSchema>;
+
+export const mailboxBatchConfigSchema = z.strictObject({
+  enabled: z.boolean().default(true),
+  maxItems: z.number().int().min(1).max(50).default(6),
+  maxChars: z.number().int().min(1_024).max(131_072).default(24_576),
+});
+export type MailboxBatchConfig = z.infer<typeof mailboxBatchConfigSchema>;
+
+export const mailboxConfigSchema = z.strictObject({
+  batch: mailboxBatchConfigSchema.prefault({}),
+});
+export type MailboxConfig = z.infer<typeof mailboxConfigSchema>;
 
 export const configSchema = z.strictObject({
   dataDir: z.string().min(1).default('./data'),
@@ -61,7 +86,10 @@ export const configSchema = z.strictObject({
   recovery: z.strictObject({
     maxAttempts: z.number().int().nonnegative().default(3),
     retryDelayMs: positiveMilliseconds.default(1000),
-  }).default({ maxAttempts: 3, retryDelayMs: 1000 }),
+    maxRetryDelayMs: positiveMilliseconds.default(60_000),
+  }).prefault({}),
+  mailbox: mailboxConfigSchema.prefault({}),
+  watchdog: watchdogConfigSchema.prefault({}),
   github: z.strictObject({
     tokenEnv: environmentName.default('GITHUB_TOKEN'),
     apiUrl: z.url().refine(value => ['http:', 'https:'].includes(new URL(value).protocol)).default('https://api.github.com'),
@@ -78,6 +106,7 @@ export const configSchema = z.strictObject({
   }),
   execution: executionConfigSchema.extend({
     coordinatorRotation: coordinatorRotationConfigSchema.optional(),
+    maxConcurrentWorkers: maxConcurrentWorkersSchema.optional(),
     nodes: executionNodesSchema.optional(),
     backends: z.strictObject({
       codex: z.strictObject({
@@ -107,6 +136,9 @@ export const configSchema = z.strictObject({
     try { assertSupportedExecutionBackends(execution); }
     catch (error) { context.addIssue({ code: 'custom', message: error instanceof Error ? error.message : String(error), path: ['coordinator'] }); }
     const nodes = execution.nodes ?? {};
+    for (const slotError of validateMaxConcurrentWorkersConfig(execution.maxConcurrentWorkers, nodes)) {
+      context.addIssue({ code: 'custom', message: slotError, path: ['maxConcurrentWorkers'] });
+    }
     const profiles = [['coordinator', execution.coordinator] as const, ...execution.worker.map((profile, index) => [`worker[${index}]`, profile] as const)];
     for (const [role, profile] of profiles) {
       const node = normalizeExecutionNode(profile.node);
@@ -154,25 +186,51 @@ export function remoteNodeAgySettings(execution: Config['execution'], node: Exec
   return { ...inherited, ...node.agy };
 }
 
-export async function loadConfig(path: string): Promise<Config> {
-  const configPath = resolve(path);
-  const directory = dirname(configPath);
-  const raw: unknown = JSON.parse(await readFile(configPath, 'utf8'));
-  const config = configSchema.parse(raw);
+export function resolveConfiguredPaths(config: Config, directory: string): Config {
   config.dataDir = resolve(directory, config.dataDir);
   for (const project of config.projects) {
     project.directory = resolve(directory, project.directory);
+    if (project.coordinatorPromptPath) {
+      project.coordinatorPromptPath = resolve(directory, project.coordinatorPromptPath);
+    }
   }
   const guidance = config.engineering;
   if (guidance) {
     if (guidance.skillPath) guidance.skillPath = resolve(directory, guidance.skillPath);
     if (guidance.coordinatorPromptPath) guidance.coordinatorPromptPath = resolve(directory, guidance.coordinatorPromptPath);
-    for (const file of [guidance.skillPath, guidance.coordinatorPromptPath]) {
-      if (!file) continue;
-      await access(file, constants.R_OK);
-      if (!(await stat(file)).isFile() || !(await readFile(file, 'utf8')).trim()) {
-        throw new Error(`Engineering guidance must be a readable, nonempty file: ${file}`);
-      }
+  }
+  return config;
+}
+
+export async function loadConfigWithoutPromptFileValidation(path: string): Promise<Config> {
+  const configPath = resolve(path);
+  const directory = dirname(configPath);
+  const raw: unknown = JSON.parse(await readFile(configPath, 'utf8'));
+  const config = configSchema.parse(raw);
+  return resolveConfiguredPaths(config, directory);
+}
+
+export async function loadConfig(path: string): Promise<Config> {
+  const config = await loadConfigWithoutPromptFileValidation(path);
+  const filesToCheck: Array<{ path: string; label: string }> = [];
+  if (config.engineering?.skillPath) {
+    filesToCheck.push({ path: config.engineering.skillPath, label: 'Engineering guidance' });
+  }
+  if (config.engineering?.coordinatorPromptPath) {
+    filesToCheck.push({ path: config.engineering.coordinatorPromptPath, label: 'Engineering guidance' });
+  }
+  for (const project of config.projects) {
+    if (project.coordinatorPromptPath) {
+      filesToCheck.push({
+        path: project.coordinatorPromptPath,
+        label: `Project "${project.id}" coordinator overlay prompt`,
+      });
+    }
+  }
+  for (const item of filesToCheck) {
+    await access(item.path, constants.R_OK);
+    if (!(await stat(item.path)).isFile() || !(await readFile(item.path, 'utf8')).trim()) {
+      throw new Error(`${item.label} must be a readable, nonempty file: ${item.path}`);
     }
   }
   return config;
@@ -181,16 +239,24 @@ export async function loadConfig(path: string): Promise<Config> {
 export interface ReloadedConfigChanges {
   deliveryChangedProjectIds: string[];
   instructionsChangedProjectIds: string[];
+  promptChanged?: boolean;
   remoteExecutionChanged?: boolean;
 }
 
 export function applyReloadableConfig(target: Config, next: Config): ReloadedConfigChanges {
-  const remoteExecutionChanged = !isDeepStrictEqual(target.execution.nodes ?? {}, next.execution.nodes ?? {})
+  const remoteExecutionChanged = !isDeepStrictEqual(
+    stripReloadableExecutionNodeFields(target.execution.nodes),
+    stripReloadableExecutionNodeFields(next.execution.nodes),
+  )
     || target.execution.backends.agy.mcpPublicHost !== next.execution.backends.agy.mcpPublicHost
     || target.execution.backends.agy.mcpHost !== next.execution.backends.agy.mcpHost
     || target.execution.backends.agy.mcpPort !== next.execution.backends.agy.mcpPort;
   target.execution = next.execution;
+  target.mailbox = next.mailbox;
+  target.watchdog = next.watchdog;
+  const previousBasePromptPath = target.engineering?.coordinatorPromptPath;
   const nextPromptPath = next.engineering?.coordinatorPromptPath;
+  let promptChanged = previousBasePromptPath !== nextPromptPath;
   if (nextPromptPath !== undefined) {
     target.engineering = { ...target.engineering, coordinatorPromptPath: nextPromptPath };
   } else if (target.engineering && 'coordinatorPromptPath' in target.engineering) {
@@ -207,11 +273,24 @@ export function applyReloadableConfig(target: Config, next: Config): ReloadedCon
     const updated = nextById.get(existing.id);
     if (!updated || updated.directory !== existing.directory) continue;
     existing.repositories = structuredClone(updated.repositories);
+    if (updated.githubFilter !== undefined) {
+      existing.githubFilter = structuredClone(updated.githubFilter);
+    } else {
+      delete existing.githubFilter;
+    }
     existing.trust = structuredClone(updated.trust);
     if (!isDeepStrictEqual(existing.delivery, updated.delivery)) {
       deliveryChangedProjectIds.push(existing.id);
     }
     existing.delivery = structuredClone(updated.delivery);
+    if (existing.coordinatorPromptPath !== updated.coordinatorPromptPath) {
+      promptChanged = true;
+    }
+    if (updated.coordinatorPromptPath !== undefined) {
+      existing.coordinatorPromptPath = updated.coordinatorPromptPath;
+    } else {
+      delete existing.coordinatorPromptPath;
+    }
     if (existing.instructions !== updated.instructions) {
       instructionsChangedProjectIds.push(existing.id);
     }
@@ -220,6 +299,7 @@ export function applyReloadableConfig(target: Config, next: Config): ReloadedCon
   return {
     deliveryChangedProjectIds,
     instructionsChangedProjectIds,
+    ...(promptChanged ? { promptChanged: true } : {}),
     ...(remoteExecutionChanged ? { remoteExecutionChanged: true } : {}),
   };
 }
@@ -264,6 +344,7 @@ export class ExecutionConfigWatcher {
       if (
         changes.deliveryChangedProjectIds.length > 0
         || changes.instructionsChangedProjectIds.length > 0
+        || changes.promptChanged
         || changes.remoteExecutionChanged
       ) {
         this.onReloaded?.(changes);

@@ -81,6 +81,7 @@ function makeFakeBusinessCard(overrides: Partial<BusinessTaskCard> & {
   const workers: BusinessTaskCard['workers'] = (overrides.workerUpdates ?? [{}]).map((w, index) => ({
     id: w.id ?? `worker-${overrides.id}-${index}`,
     title: w.title ?? `Fix #${issueNum}`,
+    displayTitle: w.displayTitle ?? w.title ?? `Fix #${issueNum}`,
     role: 'worker',
     status: w.status ?? 'idle',
     executionStatus: w.executionStatus ?? 'completed',
@@ -92,7 +93,9 @@ function makeFakeBusinessCard(overrides: Partial<BusinessTaskCard> & {
     summary: w.summary ?? { kind: 'event', source: '最终回答', text: `Fixed #${issueNum}`, at: w.updatedAt ?? 1_000 },
     updatedAt: w.updatedAt ?? 1_000,
     threadNode: w.threadNode ?? 'local',
-    execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high', allowedEfforts: ['low', 'medium', 'high', 'xhigh'] },
+    watchdog: w.watchdog ?? null,
+    currentPlan: w.currentPlan ?? null,
     operational: w.operational ?? { status: 'completed', subLabel: '已交付', rank: 1, guidance: null },
     completionSummary: w.completionSummary ?? `Completed #${issueNum}`,
     deliveryReferences: w.deliveryReferences ?? [`OpenTest feature/v2.5.0 commit abc123${index}`],

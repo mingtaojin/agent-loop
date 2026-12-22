@@ -6,11 +6,19 @@ import {
   ExecutionBackendMismatchError,
   isCollaboratorProvenance,
   isContinuationProvenance,
+  isRetryableCreationError,
   type ExecutionSnapshot,
   type InputProvenance,
   type Task,
 } from '../domain.js';
-import { InvalidExecutionProfileError, type ExecutionRoute } from '../execution.js';
+import {
+  executionProfileRoute,
+  executionRouteKey,
+  formatWorkerSlotQueuedReason,
+  InvalidExecutionProfileError,
+  isWorkerSlotQueuedReason,
+  type ExecutionRoute,
+} from '../execution.js';
 import { TaskGroupUnavailable, type FeishuPort, type RunningActivity, type TurnIdentity } from '../ports.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
 import type { ControlPlaneStore } from '../storage/index.js';
@@ -27,9 +35,28 @@ import {
 } from './planned-restart.js';
 import type { ProjectCommandService } from './project-commands.js';
 import { sha256Hex, type PromptAssembler } from './prompt-assembler.js';
+import {
+  WorkerSlotScheduler,
+  type WorkerRouteSlotSnapshot,
+  type WorkerSlotCheckContext,
+  type WorkerSlotPriority,
+} from './worker-slots.js';
 
 const recoveryState = () => ({ attempts: 0, nextAttemptAt: null, lastError: null, interruptedTurnId: null, lastUserInputSeq: null });
 const quotaFailurePattern = /配额耗尽|quota|rate.?limit/i;
+
+export const DEFAULT_MAX_RECOVERY_RETRY_DELAY_MS = 60_000;
+
+export function recoveryBackoffDelayMs(
+  baseDelayMs: number,
+  attempts: number,
+  maxDelayMs = DEFAULT_MAX_RECOVERY_RETRY_DELAY_MS,
+): number {
+  const safeBase = Math.max(1, Math.trunc(Number.isFinite(baseDelayMs) ? baseDelayMs : 1));
+  const safeMax = Math.max(safeBase, Math.trunc(Number.isFinite(maxDelayMs) ? maxDelayMs : DEFAULT_MAX_RECOVERY_RETRY_DELAY_MS));
+  const exponent = Math.max(0, Math.min(30, Math.trunc(Number.isFinite(attempts) ? attempts : 0)));
+  return Math.min(safeBase * (2 ** exponent), safeMax);
+}
 
 function isOwnerOrControlContinuation(provenance: InputProvenance): boolean {
   return isContinuationProvenance(provenance) && !isCollaboratorProvenance(provenance);
@@ -98,6 +125,7 @@ export class ActorReconciler {
   private readonly pendingThreadReleases = new Set<string>();
   private readonly pendingArchivedThreadReleases = new Map<string, { actorId: string; route: ExecutionRoute }>();
   private readonly releasingArchivedThreads = new Set<string>();
+  private readonly slots: WorkerSlotScheduler;
   private urgentCursor = 0;
   private sweepCursor = 0;
 
@@ -119,7 +147,191 @@ export class ActorReconciler {
       config.dataDir,
       note => reportProblem('planned-restart', note),
     ),
-  ) {}
+    private readonly onTickEnd?: () => Promise<void> | void,
+  ) {
+    this.slots = new WorkerSlotScheduler(config);
+  }
+
+  private resolveWorkerRouteFor(
+    task: Task,
+    memberships?: ReadonlyMap<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }>,
+  ): ExecutionRoute | null {
+    const role = memberships ? memberships.get(task.id)?.role : this.store.actors.membership(task.id)?.role;
+    if (role !== 'worker') return null;
+    if (task.threadId && task.threadBackend) {
+      return this.prompts.threadRoute(task);
+    }
+    const profile = task.workerExecution?.profile ?? this.projects.executionProfile(task.id);
+    return profile ? executionProfileRoute(profile) : null;
+  }
+
+  private resolveWorkerRoute(task: Task): ExecutionRoute | null {
+    return this.resolveWorkerRouteFor(task);
+  }
+
+  private clearStaleQueuedReason(task: Task): void {
+    if (!isWorkerSlotQueuedReason(task.reason)) return;
+    task.reason = null;
+    this.persist(task);
+  }
+
+  private workerSlotPriority(taskId: string): WorkerSlotPriority {
+    const hasPendingUserInput = this.mailbox.pendingInputs(taskId)
+      .some(input => input.status === 'pending' && input.origin === 'user');
+    return hasPendingUserInput ? 'user_followup' : 'normal';
+  }
+
+  private buildSlotContext(targetRouteKey: string): WorkerSlotCheckContext {
+    const now = Date.now();
+    const tasks = this.store.actors.tasks();
+    const memberships = this.store.actors.allMemberships();
+    const runningTaskIds = new Set<string>();
+    const pendingUserFollowUpTaskIds = new Set<string>();
+
+    for (const candidate of tasks) {
+      const route = this.resolveWorkerRouteFor(candidate, memberships);
+      if (!route || executionRouteKey(route.backend, route.node) !== targetRouteKey) continue;
+
+      if (candidate.status === 'running' && candidate.executionStatus === 'running') {
+        runningTaskIds.add(candidate.id);
+        continue;
+      }
+      if (candidate.status === 'paused' || candidate.status === 'failed') continue;
+      if (candidate.recovery.nextAttemptAt !== null && candidate.recovery.nextAttemptAt > now) continue;
+      if (this.mailbox.hasUnknownInput(candidate)) continue;
+      if (this.workerSlotPriority(candidate.id) === 'user_followup') {
+        pendingUserFollowUpTaskIds.add(candidate.id);
+      }
+    }
+
+    return { runningTaskIds, pendingUserFollowUpTaskIds, now };
+  }
+
+  workerSlotStatus(): WorkerRouteSlotSnapshot[] {
+    const tasks = this.store.actors.tasks();
+    const memberships = this.store.actors.allMemberships();
+    this.slots.pruneMissing(new Set(tasks.map(task => task.id)));
+    return this.slots.snapshot(tasks, memberships, task => this.resolveWorkerRouteFor(task, memberships));
+  }
+
+  needsSlotReleaseAdvance(taskId: string, route: ExecutionRoute): boolean {
+    if (this.store.actors.membership(taskId)?.role !== 'worker') return false;
+    const routeKey = executionRouteKey(route.backend, route.node);
+    if (this.slots.hasQueuedForRoute(routeKey)) return true;
+    return this.slots.limitFor(route) !== null;
+  }
+
+  onWorkerSlotReleased(taskId: string): void {
+    const task = this.store.actors.findTask(taskId);
+    if (!task) return;
+    const route = this.resolveWorkerRoute(task);
+    if (!route) return;
+    this.scheduleQueuedWorkers(executionRouteKey(route.backend, route.node));
+  }
+
+  scheduleQueuedWorkers(
+    routeKey?: string,
+    options?: { excludeTaskId?: string; userFollowUpOnly?: boolean },
+  ): void {
+    if (this.lifecycle.isStopping() || this.lifecycle.isDraining?.() || (this.lifecycle.isStarted() && !this.lifecycle.isRunning())) return;
+    const now = Date.now();
+    const tasks = this.store.actors.tasks();
+    const memberships = this.store.actors.allMemberships();
+    this.slots.pruneMissing(new Set(tasks.map(task => task.id)));
+
+    const activeByRoute = new Map<string, Set<string>>();
+    const routeObjByKey = new Map<string, ExecutionRoute>();
+    const candidatesByRoute = new Map<string, Array<{
+      task: Task;
+      priority: WorkerSlotPriority;
+      sortTime: number;
+      order: number;
+    }>>();
+
+    for (let index = 0; index < tasks.length; index++) {
+      const task = tasks[index]!;
+      const route = this.resolveWorkerRouteFor(task, memberships);
+      if (!route) continue;
+      const key = executionRouteKey(route.backend, route.node);
+      if (routeKey !== undefined && key !== routeKey) continue;
+      routeObjByKey.set(key, route);
+
+      if (task.status === 'running' && task.executionStatus === 'running') {
+        let active = activeByRoute.get(key);
+        if (!active) {
+          active = new Set<string>();
+          activeByRoute.set(key, active);
+        }
+        active.add(task.id);
+        continue;
+      }
+
+      if (task.id === options?.excludeTaskId) continue;
+      if (task.status === 'paused' || task.status === 'failed') continue;
+      if (task.recovery.nextAttemptAt !== null && task.recovery.nextAttemptAt > now) continue;
+      if (this.mailbox.hasUnknownInput(task)) continue;
+
+      const pending = this.mailbox.pendingInputs(task.id);
+      const hasPendingInput = pending.some(input => input.status === 'pending');
+      if (this.store.actors.isCompleted(task.id)) {
+        const hasContinuation = pending.some(input => input.status === 'pending' && isOwnerOrControlContinuation(input.provenance));
+        if (!hasContinuation) continue;
+      }
+
+      const queuedEntry = this.slots.queuedEntry(task.id);
+      const isQueuedOrPending = queuedEntry !== null
+        || isWorkerSlotQueuedReason(task.reason)
+        || task.status === 'pending'
+        || hasPendingInput;
+      if (!isQueuedOrPending) continue;
+
+      const priority: WorkerSlotPriority = pending.some(input => input.status === 'pending' && input.origin === 'user')
+        ? 'user_followup'
+        : 'normal';
+      if (options?.userFollowUpOnly && priority !== 'user_followup') continue;
+
+      const sortTime = queuedEntry && queuedEntry.routeKey === key ? queuedEntry.queuedAt : task.createdAt;
+      const list = candidatesByRoute.get(key) ?? [];
+      list.push({ task, priority, sortTime, order: index });
+      candidatesByRoute.set(key, list);
+    }
+
+    for (const [key, candidates] of candidatesByRoute) {
+      const route = routeObjByKey.get(key);
+      if (!route) continue;
+      const limit = this.slots.limitFor(route);
+      const active = new Set<string>(activeByRoute.get(key) ?? []);
+      for (const id of this.slots.reservedFor(key)) active.add(id);
+      let activeCount = active.size;
+
+      candidates.sort((left, right) => {
+        const leftRank = left.priority === 'user_followup' ? 0 : 1;
+        const rightRank = right.priority === 'user_followup' ? 0 : 1;
+        if (leftRank !== rightRank) return leftRank - rightRank;
+        if (left.sortTime !== right.sortTime) return left.sortTime - right.sortTime;
+        return left.order - right.order;
+      });
+
+      const pendingUserCount = candidates.filter(candidate => candidate.priority === 'user_followup').length;
+      let launchedUsers = 0;
+
+      for (const candidate of candidates) {
+        if (this.lanes.has(candidate.task.id)) continue;
+        if (limit !== null) {
+          if (candidate.priority === 'user_followup') {
+            if (activeCount >= limit + 1) continue;
+            launchedUsers += 1;
+          } else {
+            const remainingUsers = Math.max(0, pendingUserCount - launchedUsers);
+            if (activeCount + remainingUsers >= limit) continue;
+          }
+        }
+        activeCount += 1;
+        void this.lanes.run(candidate.task.id, () => this.advance(candidate.task.id))
+          .catch(error => this.reportProblem(candidate.task.id, error));
+      }
+    }
+  }
 
   private hasUncertainDurableOperations(actorId: string): boolean {
     if (!this.store.db.isAvailable()) return false;
@@ -151,6 +363,9 @@ export class ActorReconciler {
       return false;
     }
     if (!task.threadId && (this.hasUncertainThreadOperations(task.id) || /操作结果不确定.*未重复创建/.test(message))) {
+      return false;
+    }
+    if (!task.threadId && !isRetryableCreationError(error)) {
       return false;
     }
     return true;
@@ -227,7 +442,11 @@ export class ActorReconciler {
         .at(-1)?.seq ?? 0;
       this.outbox.notify(task, `任务恢复已停止，保留现场。\n${message}`, `recovery-exhausted:${sha256Hex(message)}`);
     } else {
-      const delayMs = Math.min(30_000, this.config.recovery.retryDelayMs * (2 ** Math.min(task.recovery.attempts, 5)));
+      const delayMs = recoveryBackoffDelayMs(
+        this.config.recovery.retryDelayMs,
+        task.recovery.attempts,
+        this.config.recovery.maxRetryDelayMs,
+      );
       task.recovery.nextAttemptAt = Date.now() + delayMs;
     }
     this.persist(task);
@@ -342,135 +561,220 @@ export class ActorReconciler {
   async advance(id: string, reconcile = false): Promise<void> {
     this.reopenOnInput(id);
     let task = this.store.actors.task(id);
-    if (this.threadReleaseDecision(task).kind === 'release') {
-      await this.releaseTerminalThread(task);
-      await this.outbox.flush(this.store.actors.task(id));
-      return;
-    }
-    this.pendingThreadReleases.delete(id);
-    const completed = this.store.actors.isCompleted(id);
-    if (completed && task.executionStatus !== 'running') {
-      await this.outbox.flush(this.store.actors.task(id));
-      return;
-    }
+    const isWorker = this.store.actors.membership(id)?.role === 'worker';
+    const initialRoute = isWorker ? this.resolveWorkerRoute(task) : null;
+    const initialRouteKey = initialRoute ? executionRouteKey(initialRoute.backend, initialRoute.node) : null;
+    const wasOccupyingSlot = isWorker && task.status === 'running' && task.executionStatus === 'running';
+    let reservedRouteKey: string | null = null;
+
+    const acquireWorkerSlotIfNeeded = (currentTask: Task): boolean => {
+      if (!isWorker) return true;
+      if (reservedRouteKey !== null) return true;
+      const route = this.resolveWorkerRoute(currentTask);
+      if (!route) return true;
+      const routeKey = executionRouteKey(route.backend, route.node);
+      const priority = this.workerSlotPriority(currentTask.id);
+      const decision = this.slots.tryAcquire(currentTask.id, route, priority, this.buildSlotContext(routeKey));
+      if (decision.kind === 'acquired') {
+        if (decision.reserved) {
+          reservedRouteKey = decision.routeKey;
+        }
+        return true;
+      }
+      const queuedReason = formatWorkerSlotQueuedReason(
+        decision.routeKey,
+        decision.activeCount,
+        decision.limit,
+        decision.priority,
+      );
+      if (currentTask.reason !== queuedReason) {
+        currentTask.reason = queuedReason;
+        this.persist(currentTask);
+      }
+      if (decision.preemptedByUserFollowUp) {
+        this.scheduleQueuedWorkers(decision.routeKey, { excludeTaskId: currentTask.id, userFollowUpOnly: true });
+      }
+      return false;
+    };
+
     try {
-      this.prompts.requireMember(task);
-      if (task.status === 'failed' && this.store.mailbox.inputs(task.id, { statuses: ['pending'] }).some(input =>
-        isOwnerOrControlContinuation(input.provenance)
-        && (task.recovery.lastUserInputSeq === null ? input.message.createdAt > task.updatedAt : input.seq > task.recovery.lastUserInputSeq))) {
-        task.status = task.threadId ? 'idle' : 'pending';
-        task.reason = null;
-        task.recovery = recoveryState();
-        this.persist(task);
-        for (const input of this.store.mailbox.inputs(task.id)) if (input.status === 'held') this.store.mailbox.markInput(input.id, 'pending');
-      }
-      if (task.status === 'paused') {
-        for (const input of this.store.mailbox.inputs(task.id)) if (input.status === 'pending') this.store.mailbox.markInput(input.id, 'held');
-        if (this.threadReleaseDecision(task).kind === 'release') {
-          await this.releaseTerminalThread(task);
-        }
-        await this.outbox.flush(task);
-        return;
-      }
-      if (task.status === 'failed') {
-        await this.outbox.flush(task);
-        return;
-      }
-      if (task.recovery.nextAttemptAt !== null) {
-        if (Date.now() < task.recovery.nextAttemptAt) {
-          await this.outbox.flush(task);
-          return;
-        }
-        task.recovery.attempts++;
-        task.recovery.nextAttemptAt = null;
-        this.persist(task);
-        if (task.chatId) {
-          try { await this.feishu.verifyGroup(task.chatId); }
-          catch (error) {
-            if (error instanceof TaskGroupUnavailable) {
-              this.groups.retire(task);
-              task = this.store.actors.task(id);
-            } else {
-              throw error;
-            }
-          }
-        }
-        if (task.threadId) {
-          const route = this.prompts.threadRoute(task);
-          await this.executionRouter.recover(route.backend, route.node);
-        }
-        reconcile = true;
-      }
-      if (reconcile && !this.plannedRestart.isLoaded()) {
-        await this.plannedRestart.load();
-      }
-      const needsSetup = task.status === 'pending'
-        || (task.status === 'idle' && !task.threadId && this.mailbox.pendingInputs(task.id).some(input => input.status === 'pending'))
-        || (task.status === 'running' && !task.threadId && Boolean(this.plannedRestart.get(task.id)));
-      if (needsSetup && !await this.mailbox.setup(task, target => this.persist(target))) {
+      if (this.threadReleaseDecision(task).kind === 'release') {
+        this.slots.clearQueued(id);
+        this.clearStaleQueuedReason(task);
+        await this.releaseTerminalThread(task);
         await this.outbox.flush(this.store.actors.task(id));
         return;
       }
-      task = this.store.actors.task(id);
-      if (task.threadId) {
-        const snapshot = await this.observation(task, reconcile);
-        await this.interrupts.processApprovals(task, snapshot);
-        const observationResult = await this.observe(task, snapshot, reconcile);
-        task = this.store.actors.task(id);
-        if (this.threadReleaseDecision(task).kind === 'release') {
-          await this.releaseTerminalThread(task);
-          await this.outbox.flush(this.store.actors.task(id));
-          return;
+      this.pendingThreadReleases.delete(id);
+      const completed = this.store.actors.isCompleted(id);
+      if (completed && task.executionStatus !== 'running') {
+        this.slots.clearQueued(id);
+        this.clearStaleQueuedReason(task);
+        await this.outbox.flush(this.store.actors.task(id));
+        return;
+      }
+      try {
+        this.prompts.requireMember(task);
+        if (task.status === 'failed' && this.store.mailbox.inputs(task.id, { statuses: ['pending'] }).some(input =>
+          isOwnerOrControlContinuation(input.provenance)
+          && (task.recovery.lastUserInputSeq === null ? input.message.createdAt > task.updatedAt : input.seq > task.recovery.lastUserInputSeq))) {
+          task.status = task.threadId ? 'idle' : 'pending';
+          task.reason = null;
+          task.recovery = recoveryState();
+          this.persist(task);
+          for (const input of this.store.mailbox.inputs(task.id)) if (input.status === 'held') this.store.mailbox.markInput(input.id, 'pending');
         }
-        const rotatedThreadId = task.threadId;
-        const rotatedRoute = task.threadBackend ? this.prompts.threadRoute(task) : null;
-        if (this.projects.rotateIfThresholdReached(task)) {
-          if (rotatedThreadId && rotatedRoute) {
-            await this.releaseArchivedThread(task.id, rotatedThreadId, rotatedRoute);
+        if (task.status === 'paused') {
+          this.slots.clearQueued(id);
+          for (const input of this.store.mailbox.inputs(task.id)) if (input.status === 'pending') this.store.mailbox.markInput(input.id, 'held');
+          if (this.threadReleaseDecision(task).kind === 'release') {
+            await this.releaseTerminalThread(task);
           }
-          await this.outbox.flush(this.store.actors.task(id));
+          await this.outbox.flush(task);
           return;
         }
-        if (
-          !completed
-          && !this.lifecycle.isDraining?.()
-          && (observationResult.decision.kind === 'normal' || observationResult.decision.kind === 'coerce_interrupted')
-          && ['interrupted', 'failed'].includes(observationResult.effectiveStatus)
-          && task.status === 'running'
-          && snapshot.turnId
-          && !this.mailbox.hasUnknownInput(task)
-          && !this.mailbox.pendingInputs(task.id).some(input => input.status === 'pending' && isContinuationProvenance(input.provenance))
-        ) {
-          if (task.recovery.interruptedTurnId !== snapshot.turnId) {
-            this.fault(task, new Error('已确认原执行中断，等待有限恢复'), snapshot.turnId);
+        if (task.status === 'failed') {
+          this.slots.clearQueued(id);
+          await this.outbox.flush(task);
+          return;
+        }
+        if (task.recovery.nextAttemptAt !== null && Date.now() < task.recovery.nextAttemptAt) {
+          this.slots.clearQueued(id);
+          await this.outbox.flush(task);
+          return;
+        }
+        if (reconcile && !this.plannedRestart.isLoaded()) {
+          await this.plannedRestart.load();
+        }
+        const needsSetup = task.status === 'pending'
+          || (task.status === 'idle' && !task.threadId && this.mailbox.pendingInputs(task.id).some(input => input.status === 'pending'))
+          || (task.status === 'running' && !task.threadId && Boolean(this.plannedRestart.get(task.id)));
+        if (needsSetup && !task.threadId) {
+          if (!acquireWorkerSlotIfNeeded(task)) {
+            await this.outbox.flush(this.store.actors.task(id));
+            return;
+          }
+        }
+        if (task.recovery.nextAttemptAt !== null) {
+          task.recovery.attempts++;
+          task.recovery.nextAttemptAt = null;
+          this.persist(task);
+          if (task.chatId) {
+            try { await this.feishu.verifyGroup(task.chatId); }
+            catch (error) {
+              if (error instanceof TaskGroupUnavailable) {
+                this.groups.retire(task);
+                task = this.store.actors.task(id);
+              } else {
+                throw error;
+              }
+            }
+          }
+          if (task.threadId) {
+            const route = this.prompts.threadRoute(task);
+            await this.executionRouter.recover(route.backend, route.node);
           } else {
-            this.store.mailbox.receive(task.id, {
-              id: `recovery:${snapshot.turnId}:${task.recovery.attempts}`,
-              chatId: task.chatId ?? '',
-              senderId: 'runtime:recovery',
-              chatType: 'group',
-              text: 'The previous execution was confirmed interrupted. Reconcile existing work and effects before continuing the assigned work. Preserve prior decisions and authorization. Do not replay effects whose outcomes are unknown.',
-              attachments: [],
-              createdAt: Date.now(),
-            }, 'resume', { kind: 'recovery', previousTurnId: snapshot.turnId });
+            const route = this.prompts.executionRoute(task);
+            if (this.executionRouter.hasBackend(route.backend, route.node)) {
+              await this.executionRouter.recover(route.backend, route.node);
+            }
+          }
+          reconcile = true;
+        }
+        if (needsSetup && !await this.mailbox.setup(task, target => this.persist(target))) {
+          await this.outbox.flush(this.store.actors.task(id));
+          return;
+        }
+        task = this.store.actors.task(id);
+        if (task.threadId) {
+          const snapshot = await this.observation(task, reconcile);
+          await this.interrupts.processApprovals(task, snapshot);
+          const observationResult = await this.observe(task, snapshot, reconcile);
+          task = this.store.actors.task(id);
+          if (this.threadReleaseDecision(task).kind === 'release') {
+            this.slots.clearQueued(id);
+            this.clearStaleQueuedReason(task);
+            await this.releaseTerminalThread(task);
+            await this.outbox.flush(this.store.actors.task(id));
+            return;
+          }
+          const rotatedThreadId = task.threadId;
+          const rotatedRoute = task.threadBackend ? this.prompts.threadRoute(task) : null;
+          if (this.projects.rotateIfThresholdReached(task)) {
+            if (rotatedThreadId && rotatedRoute) {
+              await this.releaseArchivedThread(task.id, rotatedThreadId, rotatedRoute);
+            }
+            await this.outbox.flush(this.store.actors.task(id));
+            return;
+          }
+          if (
+            !completed
+            && !this.lifecycle.isDraining?.()
+            && (observationResult.decision.kind === 'normal' || observationResult.decision.kind === 'coerce_interrupted')
+            && ['interrupted', 'failed'].includes(observationResult.effectiveStatus)
+            && task.status === 'running'
+            && snapshot.turnId
+            && !this.mailbox.hasUnknownInput(task)
+            && !this.mailbox.pendingInputs(task.id).some(input => input.status === 'pending' && isContinuationProvenance(input.provenance))
+          ) {
+            if (task.recovery.interruptedTurnId !== snapshot.turnId) {
+              this.fault(task, new Error('已确认原执行中断，等待有限恢复'), snapshot.turnId);
+            } else {
+              this.store.mailbox.receive(task.id, {
+                id: `recovery:${snapshot.turnId}:${task.recovery.attempts}`,
+                chatId: task.chatId ?? '',
+                senderId: 'runtime:recovery',
+                chatType: 'group',
+                text: 'The previous execution was confirmed interrupted. Reconcile existing work and effects before continuing the assigned work. Preserve prior decisions and authorization. Do not replay effects whose outcomes are unknown.',
+                attachments: [],
+                createdAt: Date.now(),
+              }, 'resume', { kind: 'recovery', previousTurnId: snapshot.turnId });
+            }
           }
         }
+        task = this.store.actors.task(id);
+        if (!completed && task.recovery.nextAttemptAt === null) {
+          const needsStartTurnSlot = isWorker
+            && task.executionStatus !== 'running'
+            && !this.mailbox.hasUnknownInput(task)
+            && this.mailbox.pendingInputs(task.id).some(input => input.status === 'pending');
+          if (needsStartTurnSlot && !acquireWorkerSlotIfNeeded(task)) {
+            await this.outbox.flush(this.store.actors.task(id));
+            return;
+          }
+          await this.mailbox.drain(task, {
+            inspect: threadId => this.inspect(threadId),
+            observation: (target, rec) => this.observation(target, rec),
+            persist: target => this.persist(target),
+          });
+          const postDrain = this.store.actors.task(id);
+          if (postDrain.executionStatus !== 'running') {
+            this.clearStaleQueuedReason(postDrain);
+          }
+        }
+      } catch (error) {
+        if (this.lifecycle.isStopping()) return;
+        task = this.store.actors.task(id);
+        if (task.status !== 'paused') this.fault(task, error);
+        else this.reportProblem(id, error);
       }
-      task = this.store.actors.task(id);
-      if (!completed && task.recovery.nextAttemptAt === null) {
-        await this.mailbox.drain(task, {
-          inspect: threadId => this.inspect(threadId),
-          observation: (target, rec) => this.observation(target, rec),
-          persist: target => this.persist(target),
-        });
+      await this.outbox.flush(this.store.actors.task(id));
+    } finally {
+      if (reservedRouteKey !== null) {
+        this.slots.releaseReservation(reservedRouteKey, id);
       }
-    } catch (error) {
-      if (this.lifecycle.isStopping()) return;
-      task = this.store.actors.task(id);
-      if (task.status !== 'paused') this.fault(task, error);
-      else this.reportProblem(id, error);
+      if (isWorker && !this.lifecycle.isStopping()) {
+        const after = this.store.actors.findTask(id);
+        const isNowOccupyingSlot = Boolean(after && after.status === 'running' && after.executionStatus === 'running');
+        if (isNowOccupyingSlot) {
+          this.slots.clearQueued(id);
+        }
+        const releasedKey = reservedRouteKey ?? (wasOccupyingSlot ? initialRouteKey : null);
+        if (releasedKey !== null && !isNowOccupyingSlot) {
+          this.scheduleQueuedWorkers(releasedKey);
+        }
+      }
     }
-    await this.outbox.flush(this.store.actors.task(id));
   }
 
   private async observe(
@@ -700,6 +1004,36 @@ export class ActorReconciler {
     return tasks.filter(task => task.status !== 'running' || !task.threadId || selectedIds.has(task.id));
   }
 
+  private prioritizeTickTasks(tasks: Task[]): Task[] {
+    const memberships = this.store.actors.allMemberships();
+    const decorated = tasks.map((task, order) => {
+      const role = memberships.get(task.id)?.role;
+      let tier = 4;
+      let sortTime = task.createdAt;
+      if (role === 'coordinator') {
+        tier = 0;
+      } else if (task.status === 'running' && task.executionStatus === 'running') {
+        tier = 1;
+      } else if (task.status !== 'paused' && task.status !== 'failed') {
+        const queued = this.slots.queuedEntry(task.id);
+        if (this.workerSlotPriority(task.id) === 'user_followup') {
+          tier = 2;
+          sortTime = queued?.queuedAt ?? task.createdAt;
+        } else if (queued !== null || task.status === 'pending' || this.store.mailbox.hasInputs(task.id, { statuses: ['pending'] })) {
+          tier = 3;
+          sortTime = queued?.queuedAt ?? task.createdAt;
+        }
+      }
+      return { task, tier, sortTime, order };
+    });
+    decorated.sort((left, right) => {
+      if (left.tier !== right.tier) return left.tier - right.tier;
+      if (left.sortTime !== right.sortTime) return left.sortTime - right.sortTime;
+      return left.order - right.order;
+    });
+    return decorated.map(entry => entry.task);
+  }
+
   async tick(): Promise<void> {
     if (this.lifecycle.isStopping() || this.lifecycle.isDraining?.()) return;
     this.store.mailbox.fireDueReminders(Date.now());
@@ -707,7 +1041,9 @@ export class ActorReconciler {
       if (this.lifecycle.isStopping()) break;
       await this.releaseArchivedThread(pending.actorId, threadId, pending.route);
     }
-    const tasks = this.sweepBatch(this.store.actors.tasks());
+    const allTasks = this.store.actors.tasks();
+    this.slots.pruneMissing(new Set(allTasks.map(task => task.id)));
+    const tasks = this.prioritizeTickTasks(this.sweepBatch(allTasks));
     let next = 0;
     const worker = async () => {
       while (next < tasks.length) {
@@ -716,6 +1052,13 @@ export class ActorReconciler {
       }
     };
     await Promise.all(Array.from({ length: Math.min(this.sweepConcurrency, tasks.length) }, () => worker()));
+    if (!this.lifecycle.isStopping() && !this.lifecycle.isDraining?.() && this.onTickEnd) {
+      try {
+        await this.onTickEnd();
+      } catch (error) {
+        this.reportProblem('watchdog', error);
+      }
+    }
   }
 
   async recover(): Promise<void> {
@@ -796,27 +1139,43 @@ export class ActorReconciler {
     }
   }
 
-  async control(taskId: string, action: ControlAction): Promise<void> {
-    await this.lanes.run(taskId, async () => {
-      const task = this.store.actors.task(taskId);
-      if (action === 'pause') {
-        await this.pause(task, 'Operator paused');
-      } else if (action === 'status') {
-        this.outbox.notify(task, `Task ${task.id}\n${task.status}\n${task.reason ?? ''}`, `status:${randomUUID()}`);
-        await this.outbox.flush(task);
-        return;
-      } else if (action === 'release_uncertain') {
-        const released = this.store.mailbox.releaseUncertainBarrier(task.id);
-        if (released.releasedCount === 0) return;
-      } else if (['paused', 'failed'].includes(task.status)) {
-        task.status = task.threadId ? 'idle' : 'pending';
-        task.reason = null;
-        task.recovery = recoveryState();
-        this.persist(task);
-        for (const input of this.store.mailbox.inputs(task.id)) if (input.status === 'held') this.store.mailbox.markInput(input.id, 'pending');
+  async control(taskId: string, action: ControlAction, options?: { reason?: string }): Promise<void> {
+    let pausedRouteKey: string | null = null;
+    try {
+      await this.lanes.run(taskId, async () => {
+        const task = this.store.actors.task(taskId);
+        const wasRunningWorker = this.store.actors.membership(taskId)?.role === 'worker'
+          && task.status === 'running'
+          && task.executionStatus === 'running';
+        const route = wasRunningWorker ? this.resolveWorkerRoute(task) : null;
+        if (action === 'pause') {
+          this.slots.clearQueued(taskId);
+          if (route) pausedRouteKey = executionRouteKey(route.backend, route.node);
+          await this.pause(task, options?.reason?.trim() || 'Operator paused');
+        } else if (action === 'status') {
+          this.outbox.notify(task, `Task ${task.id}\n${task.status}\n${task.reason ?? ''}`, `status:${randomUUID()}`);
+          await this.outbox.flush(task);
+          return;
+        } else if (action === 'release_uncertain') {
+          const released = this.store.mailbox.releaseUncertainBarrier(task.id, options?.reason?.trim());
+          if (released.releasedCount === 0) return;
+        } else if (['paused', 'failed'].includes(task.status)) {
+          task.status = task.threadId ? 'idle' : 'pending';
+          task.reason = null;
+          task.recovery = recoveryState();
+          this.persist(task);
+          for (const input of this.store.mailbox.inputs(task.id)) if (input.status === 'held') this.store.mailbox.markInput(input.id, 'pending');
+        }
+        await this.advance(taskId);
+      });
+    } finally {
+      if (pausedRouteKey !== null) {
+        const after = this.store.actors.findTask(taskId);
+        if (!after || after.status !== 'running' || after.executionStatus !== 'running') {
+          this.scheduleQueuedWorkers(pausedRouteKey);
+        }
       }
-      await this.advance(taskId);
-    });
+    }
   }
 
   async drainSweeps(): Promise<void> {

@@ -137,10 +137,13 @@ function makeTaskCard(input: {
     updatedAt: input.updatedAt ?? 100,
     completion: lifecycle,
     completionHistory: [],
-    execution: input.execution !== undefined ? input.execution : { backend: 'codex', node: 'local', model: 'gpt-5.4', reasoningEffort: 'high' },
+    execution: input.execution !== undefined ? input.execution : { backend: 'codex', node: 'local', model: 'gpt-5.4', reasoningEffort: 'high', allowedEfforts: ['low', 'medium', 'high', 'xhigh'] },
     interruptCards: [],
     nextReminder,
+    watchdog: null,
+    currentPlan: null,
     operational,
+    displayTitle: input.title,
   };
 }
 
@@ -154,6 +157,7 @@ function workerRowFromCard(card: ProjectTaskCard): BusinessWorkerRow {
   return {
     id: card.id,
     title: card.title,
+    displayTitle: card.displayTitle,
     role: 'worker',
     status: card.status,
     executionStatus: card.executionStatus,
@@ -162,6 +166,8 @@ function workerRowFromCard(card: ProjectTaskCard): BusinessWorkerRow {
     updatedAt: card.updatedAt,
     threadNode: card.threadNode,
     execution: card.execution,
+    watchdog: card.watchdog,
+    currentPlan: card.currentPlan,
     operational: card.operational,
   };
 }
@@ -607,7 +613,7 @@ test('remote execution node badges render on list rows, worker cards, drawer hea
     executionStatus: 'running',
     updatedAt: 500,
     threadNode: 'mac-ydk',
-    execution: { backend: 'agy', node: 'mac-ydk', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    execution: { backend: 'agy', node: 'mac-ydk', model: 'gemini-4-neon', reasoningEffort: 'high', allowedEfforts: ['low', 'medium', 'high', 'xhigh'] },
   });
   const localWorker = makeTaskCard({
     id: 'w-local-win',
@@ -618,7 +624,7 @@ test('remote execution node badges render on list rows, worker cards, drawer hea
     executionStatus: 'running',
     updatedAt: 450,
     threadNode: 'local',
-    execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high', allowedEfforts: ['low', 'medium', 'high', 'xhigh'] },
   });
   const remoteBiz = makeBusiness(
     'biz-remote-mac',

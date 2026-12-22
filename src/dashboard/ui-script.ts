@@ -102,6 +102,11 @@ let timelineRenderKey = null;
 let drawerHeaderKey = null;
 let drawerTrustKey = null;
 let drawerGuidanceKey = null;
+let drawerTodoKey = null;
+let drawerDirectChatKey = null;
+let todoDockCollapsed = false;
+let directChatExpanded = false;
+const livePlanOverrides = new Map();
 let drawerMemberKey = null;
 let drawerTabsKey = null;
 let streamFilterKey = null;
@@ -173,6 +178,8 @@ function resetDrawerRenderKeys() {
   drawerHeaderKey = null;
   drawerTrustKey = null;
   drawerGuidanceKey = null;
+  drawerTodoKey = null;
+  drawerDirectChatKey = null;
   drawerMemberKey = null;
   drawerTabsKey = null;
   streamFilterKey = null;
@@ -777,12 +784,39 @@ function businessSourceText(source) {
 
 function displayShortTitle(entity) {
   if (entity?.display?.shortTitle) return entity.display.shortTitle;
+  if (entity?.displayTitle) return entity.displayTitle;
   return entity?.title || entity?.id || '';
 }
 
 function displayFullTitle(entity) {
   if (entity?.display?.displayTitle) return entity.display.displayTitle;
+  if (entity?.displayTitle) return entity.displayTitle;
   return entity?.title || entity?.id || '';
+}
+
+function formatStallDuration(ms) {
+  const safe = Math.max(0, Math.floor(Number(ms) || 0));
+  if (safe < 60000) return Math.max(1, Math.floor(safe / 1000)) + 's';
+  const mins = Math.floor(safe / 60000);
+  if (mins < 60) return mins + 'm';
+  const hours = Math.floor(mins / 60);
+  const rem = mins % 60;
+  return rem > 0 ? (hours + 'h' + rem + 'm') : (hours + 'h');
+}
+
+function buildStallBadge(stall) {
+  if (!stall) return null;
+  const cls = stall.level === 'hard_warn'
+    ? 'stall-badge stall-hard'
+    : stall.level === 'interrupted'
+      ? 'stall-badge stall-interrupted'
+      : 'stall-badge stall-warn';
+  const dur = stall.idleMs ? (' ' + formatStallDuration(stall.idleMs)) : '';
+  const icon = stall.level === 'hard_warn' ? '⛔' : stall.level === 'interrupted' ? '⏸' : '⚠';
+  const badge = node('span', cls, icon + ' ' + (stall.label || '疑似卡顿') + dur);
+  const toolPart = stall.stuckTool?.label ? (' · 工具：' + stall.stuckTool.label) : '';
+  badge.title = (stall.detail || stall.label || '看门狗卡顿提醒') + toolPart;
+  return badge;
 }
 
 function displayRefKey(entity) {
@@ -2227,6 +2261,12 @@ function renderCoordinatorStrip() {
       node('span', 'dot ' + op.status + (op.status === 'running' ? ' pulse' : '')),
       node('span', 'coord-name', project.name),
       node('span', 'coord-state ' + op.status, (op.status === 'attention' ? '需介入·' + op.subLabel : OP_STATUS[op.status].shortLabel) + (snapshotStale && op.status === 'running' ? ' · 最后已知' : '')),
+    );
+    if (op.stall) {
+      const sb = buildStallBadge(op.stall);
+      if (sb) pill.append(sb);
+    }
+    pill.append(
       node('span', 'coord-note', conciseActorSummary(coord)),
       node('span', 'coord-inspect-hint', '↗'),
     );
@@ -2939,7 +2979,7 @@ function buildUrgentItemRow(item) {
   return btn;
 }
 
-function appendTitleHead(main, refKey, shortTitle, fullTitle, status, trustLevel, nodeBadges) {
+function appendTitleHead(main, refKey, shortTitle, fullTitle, status, trustLevel, nodeBadges, stall) {
   const head = node('div', 'compact-row-head');
   if (refKey) {
     const chipCls = 'id-chip' + (status === 'attention' ? ' warn' : status === 'failed' ? ' err' : '');
@@ -2948,6 +2988,10 @@ function appendTitleHead(main, refKey, shortTitle, fullTitle, status, trustLevel
   const titleEl = node('span', 'compact-row-title', shortTitle);
   titleEl.title = fullTitle;
   head.append(titleEl);
+  if (stall) {
+    const sb = buildStallBadge(stall);
+    if (sb) head.append(sb);
+  }
   if (Array.isArray(nodeBadges)) {
     for (const ni of nodeBadges) {
       if (ni) head.append(buildNodeBadge(ni, 'node-badge-compact'));
@@ -2986,7 +3030,7 @@ function buildCompactRow(item, laneStatus) {
     const main = node('div', 'compact-row-main');
     const actorNodeInfo = resolveWorkerNodeInfo(actor);
     const actorNodeBadges = actorNodeInfo && actorNodeInfo.isRemote ? [actorNodeInfo] : null;
-    appendTitleHead(main, displayRefKey(actor) || displayRefKey(biz), displayShortTitle(actor), displayFullTitle(actor), op.status, null, actorNodeBadges);
+    appendTitleHead(main, displayRefKey(actor) || displayRefKey(biz), displayShortTitle(actor), displayFullTitle(actor), op.status, null, actorNodeBadges, op.stall || null);
 
     const chips = actor.display?.listChips || [];
     if (chips.length > 0 && laneStatus !== 'idle') {
@@ -3025,7 +3069,7 @@ function buildCompactRow(item, laneStatus) {
 
   const main = node('div', 'compact-row-main');
   const bizRemoteNodes = collectRemoteWorkerNodes(workers, taskMap());
-  appendTitleHead(main, displayRefKey(biz), displayShortTitle(biz), displayFullTitle(biz), rollup.status, biz.trustLevel || 'supervised', bizRemoteNodes.length ? bizRemoteNodes : null);
+  appendTitleHead(main, displayRefKey(biz), displayShortTitle(biz), displayFullTitle(biz), rollup.status, biz.trustLevel || 'supervised', bizRemoteNodes.length ? bizRemoteNodes : null, rollup.stall || null);
 
   const chips = biz.display?.listChips || [];
   if (chips.length > 0 && laneStatus !== 'idle') {
@@ -3215,10 +3259,12 @@ function renderGuidanceSlot(target) {
   const approvalBusy = matchingApproval ? inFlightCommands.has('appr:' + matchingApproval.id) : false;
   const recoverBusy = actor ? inFlightCommands.has('rec:' + actor.id) : false;
   const showHistoryUnavailable = Boolean(selectedId && detail?.history?.kind === 'unavailable');
+  const stall = op?.stall || (target.kind === 'business' ? (target.rollup?.stall || null) : null);
   const nextKey = JSON.stringify([
     target.kind,
     target.kind === 'actor' ? target.actor.id : target.biz.id,
     guidance,
+    stall,
     isLocalWritable,
     actor ? Boolean(actor.threadId) : false,
     recoverBusy,
@@ -3324,6 +3370,26 @@ function renderGuidanceSlot(target) {
     frag.append(box);
   }
 
+  if (stall) {
+    const stallCls = stall.level === 'hard_warn' ? 'stall-hard' : stall.level === 'interrupted' ? 'stall-interrupted' : 'stall-warn';
+    const stallBox = node('div', 'guidance-banner ' + stallCls);
+    const stallHead = node('div', 'guidance-head');
+    const icon = stall.level === 'hard_warn' ? '⛔ ' : stall.level === 'interrupted' ? '⏸ ' : '⚠ ';
+    stallHead.append(
+      node('span', '', icon + '看门狗提醒 · ' + (stall.label || '疑似卡顿')),
+      node('span', 'guidance-meta tnum', '持续 ' + formatStallDuration(stall.idleMs) + (stall.lastActivityAt ? (' · 最近活动 ' + formatClock(stall.lastActivityAt)) : '')),
+    );
+    stallBox.append(stallHead);
+    if (stall.detail) {
+      stallBox.append(node('p', 'guidance-body guidance-body-compact', stall.detail));
+    }
+    if (stall.stuckTool?.label) {
+      const toolInfo = '未结束工具：' + stall.stuckTool.label + (stall.stuckTool.text ? ('（' + stall.stuckTool.text + '）') : '');
+      stallBox.append(node('div', 'readonly-note mono', toolInfo));
+    }
+    frag.append(stallBox);
+  }
+
   if (selectedId && detail?.history?.kind === 'unavailable') {
     const hist = node('div', 'guidance-banner stale-history');
     const head = node('div', 'guidance-head');
@@ -3333,6 +3399,192 @@ function renderGuidanceSlot(target) {
   }
 
   slot.replaceChildren(frag);
+}
+
+function parsePlanEventToView(event, actor) {
+  if (!event || event.kind !== 'plan_update' || typeof event.text !== 'string') return null;
+  try {
+    const parsed = JSON.parse(event.text);
+    if (!parsed || !Array.isArray(parsed.steps) || parsed.steps.length === 0) return null;
+    const op = actor ? fallbackActorOperational(actor) : null;
+    const stall = op?.stall || null;
+    const isAllCompleted = parsed.totalCount > 0 && parsed.pendingCount === 0 && parsed.inProgressCount === 0 && parsed.failedCount === 0;
+    const hasActiveStep = parsed.currentStepIndex !== null && parsed.currentStepIndex !== undefined;
+    const isActiveStall = op?.status === 'running' && stall && (stall.level === 'warn' || stall.level === 'hard_warn');
+    const stalled = Boolean(isActiveStall && (hasActiveStep || !isAllCompleted));
+    return {
+      threadId: event.threadId,
+      turnId: event.turnId ?? null,
+      explanation: parsed.explanation ?? null,
+      steps: parsed.steps,
+      totalCount: parsed.totalCount,
+      completedCount: parsed.completedCount,
+      inProgressCount: parsed.inProgressCount,
+      pendingCount: parsed.pendingCount,
+      skippedCount: parsed.skippedCount,
+      failedCount: parsed.failedCount,
+      currentStepIndex: parsed.currentStepIndex ?? null,
+      currentStepTitle: parsed.currentStepTitle ?? null,
+      currentStepStartedAt: parsed.currentStepStartedAt ?? null,
+      updatedAt: parsed.updatedAt || event.createdAt || Date.now(),
+      isAllCompleted,
+      hasActiveStep,
+      stalled,
+      stallLevel: stalled && stall ? stall.level : null,
+      stallLabel: stalled && stall ? stall.label : null,
+      stallDetail: stalled && stall ? stall.detail : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function resolvePlanForTarget(target) {
+  const actor = target?.kind === 'actor' ? target.actor : target?.focusWorker;
+  if (!actor) return null;
+  const override = livePlanOverrides.get(actor.id);
+  const candidate = (override && (!actor.threadId || override.threadId === actor.threadId))
+    ? override
+    : (selectedId === actor.id && detail?.currentPlan ? detail.currentPlan : (actor.currentPlan || null));
+  if (!candidate || !Array.isArray(candidate.steps) || candidate.steps.length === 0) return null;
+  const op = fallbackActorOperational(actor);
+  const stall = op?.stall || null;
+  const isActiveStall = op?.status === 'running' && stall && (stall.level === 'warn' || stall.level === 'hard_warn');
+  const stalled = Boolean(candidate.stalled || (isActiveStall && (candidate.hasActiveStep || !candidate.isAllCompleted)));
+  return {
+    ...candidate,
+    stalled,
+    stallLevel: stalled ? (candidate.stallLevel || stall?.level || 'warn') : null,
+    stallLabel: stalled ? (candidate.stallLabel || stall?.label || '疑似卡顿') : null,
+  };
+}
+
+function renderTodoDock(target) {
+  const dock = $('todo-dock');
+  if (!dock) return;
+  const plan = resolvePlanForTarget(target);
+  if (!plan) {
+    drawerTodoKey = null;
+    dock.hidden = true;
+    dock.replaceChildren();
+    return;
+  }
+  const nextKey = JSON.stringify([plan.threadId, plan.turnId, plan.updatedAt, plan.completedCount, plan.totalCount, plan.currentStepIndex, plan.stalled, plan.stallLevel, plan.steps, todoDockCollapsed]);
+  if (nextKey === drawerTodoKey && !dock.hidden) return;
+  drawerTodoKey = nextKey;
+
+  dock.hidden = false;
+  dock.className = 'todo-dock'
+    + (plan.isAllCompleted ? ' is-complete' : '')
+    + (plan.stalled ? (plan.stallLevel === 'hard_warn' ? ' is-hard-stalled' : ' is-stalled') : '');
+
+  const pct = plan.totalCount > 0 ? Math.min(100, Math.round((plan.completedCount / plan.totalCount) * 100)) : 0;
+  const head = node('button', 'todo-dock-head');
+  head.type = 'button';
+  head.setAttribute('aria-expanded', todoDockCollapsed ? 'false' : 'true');
+
+  const titleWrap = node('span', 'todo-dock-title');
+  titleWrap.append(node('span', '', plan.isAllCompleted ? '✓ 执行计划' : '☑ 执行计划'));
+  if (plan.currentStepTitle) {
+    titleWrap.append(node('span', 'todo-dock-active-step', '· ' + plan.currentStepTitle));
+  }
+  const metaWrap = node('span', 'todo-dock-meta tnum');
+  if (plan.stalled) {
+    const sb = buildStallBadge({ level: plan.stallLevel || 'warn', label: plan.stallLabel || '疑似卡顿', idleMs: 0, detail: plan.stallDetail || '' });
+    if (sb) metaWrap.append(sb);
+  }
+  metaWrap.append(
+    node('span', '', plan.completedCount + '/' + plan.totalCount),
+    node('span', '', todoDockCollapsed ? '▸' : '▾'),
+  );
+  head.append(titleWrap, metaWrap);
+  head.addEventListener('click', () => {
+    todoDockCollapsed = !todoDockCollapsed;
+    drawerTodoKey = null;
+    renderTodoDock(resolveDrawerTarget());
+  });
+
+  const bar = node('div', 'todo-dock-bar');
+  const fill = node('div', 'todo-dock-bar-fill');
+  fill.style.width = pct + '%';
+  bar.append(fill);
+
+  const frag = document.createDocumentFragment();
+  frag.append(head, bar);
+  if (!todoDockCollapsed) {
+    const list = node('ol', 'todo-dock-list');
+    plan.steps.forEach((step, idx) => {
+      const isStalledStep = plan.stalled && (step.status === 'in_progress' || idx === plan.currentStepIndex);
+      const li = node(
+        'li',
+        'todo-step status-' + step.status + (isStalledStep ? (' todo-step-stalled' + (plan.stallLevel === 'hard_warn' ? ' hard' : '')) : ''),
+      );
+      const icon = step.status === 'completed' ? '✓'
+        : step.status === 'in_progress' ? (isStalledStep ? '⚠' : '●')
+        : step.status === 'failed' ? '✕'
+        : step.status === 'skipped' ? '—'
+        : '○';
+      li.append(node('span', 'todo-step-icon', icon), node('span', '', step.title));
+      list.append(li);
+    });
+    frag.append(list);
+    if (plan.explanation) {
+      frag.append(node('div', 'todo-dock-explanation', plan.explanation));
+    }
+  }
+  dock.replaceChildren(frag);
+}
+
+function renderDirectChatStrip(target) {
+  const strip = $('direct-chat-strip');
+  if (!strip) return;
+  const chats = target?.kind === 'actor' && selectedId === target.actor.id && Array.isArray(detail?.directChat)
+    ? detail.directChat
+    : [];
+  if (!chats.length) {
+    drawerDirectChatKey = null;
+    strip.hidden = true;
+    strip.replaceChildren();
+    return;
+  }
+  const recent = chats.slice(-6);
+  const nextKey = JSON.stringify([target.actor.id, recent.map(m => [m.id, m.status, m.text.length]), directChatExpanded]);
+  if (nextKey === drawerDirectChatKey && !strip.hidden) return;
+  drawerDirectChatKey = nextKey;
+
+  strip.hidden = false;
+  const head = node('button', 'direct-chat-head');
+  head.type = 'button';
+  head.setAttribute('aria-expanded', directChatExpanded ? 'true' : 'false');
+  const lastMsg = recent[recent.length - 1];
+  const preview = lastMsg ? ((lastMsg.role === 'user' ? '你：' : '回复：') + lastMsg.text.replace(/\s+/g, ' ').slice(0, 52)) : '';
+  head.append(
+    node('span', '', '💬 直接问答（' + chats.length + ' 条）' + (preview ? (' · ' + preview) : '')),
+    node('span', '', directChatExpanded ? '收起 ▾' : '展开 ▸'),
+  );
+  head.addEventListener('click', () => {
+    directChatExpanded = !directChatExpanded;
+    drawerDirectChatKey = null;
+    renderDirectChatStrip(resolveDrawerTarget());
+  });
+
+  const frag = document.createDocumentFragment();
+  frag.append(head);
+  if (directChatExpanded) {
+    const list = node('div', 'direct-chat-list');
+    for (const msg of recent) {
+      const item = node('div', 'direct-chat-item role-' + msg.role);
+      const chanLabel = msg.channel === 'dashboard' ? '看板' : msg.channel === 'feishu' ? '飞书' : '';
+      const metaText = (msg.role === 'user' ? '用户提问' : '代理回复') + (chanLabel ? (' · ' + chanLabel) : '') + (msg.createdAt ? (' · ' + formatClock(msg.createdAt)) : '');
+      item.append(
+        node('div', 'direct-chat-item-meta tnum', metaText),
+        node('div', 'direct-chat-item-text', msg.text.length > 480 ? (msg.text.slice(0, 480) + '…') : msg.text),
+      );
+      list.append(item);
+    }
+    frag.append(list);
+  }
+  strip.replaceChildren(frag);
 }
 
 function buildTrustDialElement(biz) {
@@ -6129,6 +6381,8 @@ function renderDrawer() {
 
   renderTrustSlot(target);
   renderGuidanceSlot(target);
+  renderTodoDock(target);
+  renderDirectChatStrip(target);
   renderMemberSlot(target);
   renderDrawerTabs(target);
   renderStreamFilterBar();
@@ -6222,6 +6476,18 @@ function retryDetail() {
 
 function mergeEvent(event) {
   if (event.taskId !== selectedId || event.threadId !== detail?.threadId) return;
+  if (event.kind === 'plan_update') {
+    const actor = currentTask();
+    const parsed = parsePlanEventToView(event, actor);
+    if (parsed) {
+      livePlanOverrides.set(event.taskId, parsed);
+      if (detail) detail.currentPlan = parsed;
+      drawerTodoKey = null;
+      renderTodoDock(resolveDrawerTarget());
+    }
+    if ($('last-event')) $('last-event').textContent = '计划更新 ' + formatClock(event.createdAt);
+    return;
+  }
   const id = 'event:' + event.key;
   const index = entries.findIndex(entry => entry.id === id);
   const next = normalizeEntry({ ...event, id });
@@ -6451,7 +6717,7 @@ function startControlStream() {
       if (controlStream !== nextControl) return;
       try {
         const event = JSON.parse(message.data);
-        if (event && (event.kind === 'decision_updated' || event.kind === 'trust_updated' || event.kind === 'policy_updated' || event.kind === 'message_queued')) {
+        if (event && (event.kind === 'decision_updated' || event.kind === 'trust_updated' || event.kind === 'policy_updated' || event.kind === 'message_queued' || event.kind === 'effort_updated')) {
           scheduleControlRefresh();
           if (event.kind === 'policy_updated') {
             if (intakeModalOpen && !isIntakeDirty()) {
@@ -6460,7 +6726,7 @@ function startControlStream() {
               intakeConfigLoaded = false;
             }
           }
-          if (event.kind === 'message_queued' && event.taskId && event.taskId === selectedId) {
+          if ((event.kind === 'message_queued' || event.kind === 'effort_updated') && event.taskId && event.taskId === selectedId) {
             needsDetail = true;
             detailInvalidationVersion++;
             detailRetryAt = 0;
@@ -11451,6 +11717,8 @@ function renderComposer(target) {
   if (!isLocalWritable || !target) {
     if (box) box.hidden = true;
     if (roBar) roBar.hidden = !target;
+    const effortSlot = $('effort-picker-slot');
+    if (effortSlot) { effortSlot.hidden = true; effortSlot.replaceChildren(); }
     if (roTrust && target?.kind === 'business') {
       roTrust.textContent = '信任档位：' + (target.biz.trustLevel || 'supervised');
     } else if (roTrust) {
@@ -11488,6 +11756,7 @@ function renderComposer(target) {
     }
     const idSpan = $('composer-identity');
     if (idSpan) idSpan.textContent = formatExecutionIdentity(activeTarget?.actor);
+    renderEffortPicker(activeTarget?.actor || null);
     const input = $('composer-input');
     if (input) {
       input.placeholder = activeTarget
@@ -11519,6 +11788,64 @@ function buildPrimaryContextSummary(anchorText) {
     parts.push('Recent timeline:\n' + recent);
   }
   return parts.join('\n\n').slice(0, 12000);
+}
+
+async function updateActorReasoningEffortCommand(actor, nextEffort) {
+  if (!isLocalWritable || !actor?.id || !nextEffort) return;
+  const key = 'effort:' + actor.id;
+  if (inFlightCommands.has(key)) return;
+  inFlightCommands.add(key);
+  composerRenderKey = null;
+  renderComposer(resolveDrawerTarget());
+  try {
+    const response = await commandFetch('/api/v1/actors/' + encodeURIComponent(actor.id) + '/reasoning-effort', {
+      method: 'POST',
+      body: JSON.stringify({ reasoningEffort: nextEffort }),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload?.error || ('切换思考强度失败 · HTTP ' + response.status));
+    const timing = payload?.appliesOn === 'next_turn' ? '下一回合生效' : '下次交互生效';
+    showToast('思考强度已切换为 ' + nextEffort + '（' + timing + '）');
+    if (selectedId === actor.id) needsDetail = true;
+    await refresh(true);
+  } catch (error) {
+    showToast(error?.message || String(error));
+  } finally {
+    inFlightCommands.delete(key);
+    composerRenderKey = null;
+    renderComposer(resolveDrawerTarget());
+  }
+}
+
+function renderEffortPicker(actor) {
+  const slot = $('effort-picker-slot');
+  if (!slot) return;
+  const exec = actor?.execution || null;
+  const allowed = Array.isArray(exec?.allowedEfforts) ? exec.allowedEfforts : [];
+  if (!actor || !exec || allowed.length === 0) {
+    slot.hidden = true;
+    slot.replaceChildren();
+    return;
+  }
+  const busy = inFlightCommands.has('effort:' + actor.id);
+  const sel = node('select', 'effort-select');
+  sel.setAttribute('aria-label', '思考强度');
+  sel.title = isLocalWritable ? '实时切换思考强度（下回合生效，不重启会话）' : '只读模式不可修改';
+  sel.disabled = !isLocalWritable || busy || composerSending;
+  for (const eff of allowed) {
+    const opt = node('option', '', '强度: ' + eff);
+    opt.value = eff;
+    if (eff === exec.reasoningEffort) opt.selected = true;
+    sel.append(opt);
+  }
+  sel.addEventListener('change', () => {
+    const val = sel.value;
+    if (val && val !== exec.reasoningEffort) {
+      void updateActorReasoningEffortCommand(actor, val);
+    }
+  });
+  slot.hidden = false;
+  slot.replaceChildren(sel);
 }
 
 async function recoverActorCommand(actor, clearUncertainThread) {

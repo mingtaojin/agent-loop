@@ -50,6 +50,17 @@ export interface GitHubCommentsOptions {
   since?: string;
 }
 
+export interface GitHubRepositoryComment {
+  id: string;
+  repository: string;
+  issueNumber: number;
+  url: string;
+  author: string;
+  body: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export class GitHubRateLimitError extends Error {
   readonly status: number;
   readonly retryAtMs: number;
@@ -66,6 +77,7 @@ export interface GitHubPort {
   list(repository: CollectionRepository, options?: GitHubListOptions): AsyncIterable<Source>;
   get(repository: string, number: number): Promise<Source>;
   comments(repository: string, number: number, options?: GitHubCommentsOptions): AsyncIterable<SourceComment>;
+  repositoryComments?(repository: string, options: { since: string }): AsyncIterable<GitHubRepositoryComment>;
 }
 
 export type FeishuSendRenderMode = 'auto' | 'plain';
@@ -227,11 +239,40 @@ export interface TriggerDeliveryActionReceipt {
   summary: string;
 }
 
+export interface UpdateActorReasoningEffortInput {
+  taskId: string;
+  reasoningEffort: ReasoningEffort;
+  channel: string;
+  actorIdentity: string;
+}
+
+export interface UpdateActorReasoningEffortReceipt {
+  ok: true;
+  taskId: string;
+  role: 'coordinator' | 'worker';
+  execution: {
+    backend: ExecutionBackend;
+    node: string;
+    model: string;
+    reasoningEffort: ReasoningEffort;
+    allowedEfforts: ReasoningEffort[];
+  };
+  appliesOn: 'next_turn' | 'next_interaction';
+}
+
+export class ActorCommandError extends Error {
+  constructor(readonly statusCode: 400 | 403 | 404 | 409 | 503, message: string) {
+    super(message);
+    this.name = 'ActorCommandError';
+  }
+}
+
 export interface CommandPort {
   resolveDecision(input: DecisionSubmission): Promise<ResolveDecisionResult>;
   resolveNativeApproval(input: NativeApprovalCommandInput): Promise<void>;
   updateBusinessTaskTrust(input: UpdateTrustCommandInput): Promise<BusinessTask>;
   sendActorMessage?(input: SendActorMessageInput): Promise<SendActorMessageReceipt>;
+  updateActorReasoningEffort?(input: UpdateActorReasoningEffortInput): Promise<UpdateActorReasoningEffortReceipt>;
   recoverActor?(input: RecoverActorInput): Promise<RecoverActorReceipt>;
   triggerDeliveryAction?(input: TriggerDeliveryActionInput): Promise<TriggerDeliveryActionReceipt>;
   listSideThreads?(scopeKey?: string): SideThreadSnapshot[];

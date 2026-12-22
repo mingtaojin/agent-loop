@@ -13,10 +13,12 @@ import {
   executionProfileSchema,
   isSupportedExecutionBackend,
   normalizeExecutionNode,
+  reasoningEffortSchema,
   workerExecutionIdentitySchema,
   type ExecutionBackend,
   type ExecutionProfile,
   type ExecutionRoute,
+  type ReasoningEffort,
   type WorkerExecutionIdentity,
   type WorkerExecutionMigration,
 } from '../execution.js';
@@ -24,6 +26,11 @@ import {
   boundedExecutionText,
   executionEventSchema,
   executionKey,
+  mergeStoredExecutionPlan,
+  parseStoredExecutionPlan,
+  planEventLabel,
+  sameExecutionPlanSteps,
+  serializeExecutionPlan,
   type ExecutionEvent,
   type ExecutionHistory,
   type VisibleExecution,
@@ -44,6 +51,7 @@ const actorRowSchema = z.object({
   reason: z.string().nullable(),
   coordinator_prompt: z.string().nullable(),
   delegation_prompt: z.string().nullable(),
+  display_title: z.string().nullable().optional(),
   dispatched_at: z.number().nullable(),
   dispatch_request_id: z.string().nullable(),
   dispatched_by_actor_id: z.string().nullable(),
@@ -263,6 +271,7 @@ export interface CreateWorkerInput {
   projectId: string;
   sourceId: string;
   prompt: string;
+  displayTitle?: string | null;
   dispatchedAt: number;
   dispatchRequestId: string;
   dispatchedByActorId: string;
@@ -362,9 +371,18 @@ export class ActorRepository {
 
   private hydrateTask(row: ActorRow): Task {
     const requests = this.loadPendingRequests(row.id);
+    const displayTitle = typeof row.display_title === 'string' && row.display_title.trim().length > 0
+      ? row.display_title.trim()
+      : undefined;
     const source = row.role === 'coordinator'
       ? { kind: 'coordinator' as const, projectId: row.project_id, prompt: row.coordinator_prompt! }
-      : { kind: 'dispatch' as const, projectId: row.project_id, prompt: row.delegation_prompt!, dispatchedAt: row.dispatched_at! };
+      : {
+          kind: 'dispatch' as const,
+          projectId: row.project_id,
+          prompt: row.delegation_prompt!,
+          dispatchedAt: row.dispatched_at!,
+          ...(displayTitle ? { title: displayTitle } : {}),
+        };
     let workerExecution: WorkerExecutionIdentity | undefined;
     if (row.role === 'worker') {
       const migrations = this.loadWorkerMigrations(row.id);
@@ -422,24 +440,69 @@ export class ActorRepository {
 
   createWorker(input: CreateWorkerInput): Task {
     const now = input.createdAt ?? Date.now();
+    const displayTitle = typeof input.displayTitle === 'string' && input.displayTitle.trim().length > 0
+      ? input.displayTitle.trim()
+      : null;
     this.db.prepare(`
       INSERT INTO actors (
         id, project_id, source_id, role, context_directory, skill_path,
         lifecycle_status, execution_status, reason,
-        delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+        delegation_prompt, display_title, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
         issue_id, business_task_id, predecessor_actor_id,
         execution_backend, execution_model, execution_effort, execution_node,
         created_at, updated_at
-      ) VALUES (?, ?, ?, 'worker', ?, ?, 'pending', 'unbound', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, 'worker', ?, ?, 'pending', 'unbound', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       input.id, input.projectId, input.sourceId, input.contextDirectory, input.skillPath,
-      input.prompt, input.dispatchedAt, input.dispatchRequestId, input.dispatchedByActorId,
+      input.prompt, displayTitle, input.dispatchedAt, input.dispatchRequestId, input.dispatchedByActorId,
       input.issueId ?? null, input.businessTaskId ?? null, input.predecessorActorId ?? null,
       input.execution.backend, input.execution.model, input.execution.reasoningEffort, normalizeExecutionNode(input.execution.node),
       now, now,
     );
     this.updateThreadIndex(input.id, null);
     return this.task(input.id);
+  }
+
+  coordinatorReasoningEffort(actorId: string): ReasoningEffort | null {
+    if (!this.db.isAvailable()) return null;
+    const row = this.db.prepare("SELECT execution_effort FROM actors WHERE id = ? AND role = 'coordinator'").get(actorId) as
+      | { execution_effort?: unknown }
+      | undefined;
+    if (!row || typeof row.execution_effort !== 'string') return null;
+    return reasoningEffortSchema.parse(row.execution_effort);
+  }
+
+  allCoordinatorReasoningEfforts(): Map<string, ReasoningEffort> {
+    const map = new Map<string, ReasoningEffort>();
+    if (!this.db.isAvailable()) return map;
+    const rows = this.db.prepare(
+      "SELECT id, execution_effort FROM actors WHERE role = 'coordinator' AND execution_effort IS NOT NULL",
+    ).all() as Array<{ id: string; execution_effort: string }>;
+    for (const row of rows) {
+      map.set(row.id, reasoningEffortSchema.parse(row.execution_effort));
+    }
+    return map;
+  }
+
+  updateReasoningEffort(
+    actorId: string,
+    effort: ReasoningEffort,
+    updatedAt: number,
+  ): { role: 'coordinator' | 'worker'; previousEffort: ReasoningEffort | null; nextEffort: ReasoningEffort } {
+    return this.db.transaction(() => {
+      const row = this.db.prepare('SELECT role, execution_effort FROM actors WHERE id = ?').get(actorId) as
+        | { role?: unknown; execution_effort?: unknown }
+        | undefined;
+      if (!row || (row.role !== 'coordinator' && row.role !== 'worker')) {
+        throw new Error(`Unknown task ${actorId}`);
+      }
+      const previousEffort = typeof row.execution_effort === 'string'
+        ? reasoningEffortSchema.parse(row.execution_effort)
+        : null;
+      this.db.prepare('UPDATE actors SET execution_effort = ?, updated_at = ? WHERE id = ?')
+        .run(effort, updatedAt, actorId);
+      return { role: row.role, previousEffort, nextEffort: effort };
+    });
   }
 
   saveTask(task: Task): void {
@@ -587,6 +650,25 @@ export class ActorRepository {
       role: row.role,
       ...(typeof row.issue_id === 'string' ? { issueId: row.issue_id } : {}),
     };
+  }
+
+  allMemberships(): Map<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }> {
+    const map = new Map<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }>();
+    if (!this.db.isAvailable()) return map;
+    const rows = this.db.prepare('SELECT id, project_id, role, issue_id FROM actors').all() as Array<{
+      id: string;
+      project_id: string;
+      role: 'coordinator' | 'worker';
+      issue_id: string | null;
+    }>;
+    for (const row of rows) {
+      map.set(row.id, {
+        projectId: row.project_id,
+        role: row.role,
+        ...(typeof row.issue_id === 'string' ? { issueId: row.issue_id } : {}),
+      });
+    }
+    return map;
   }
 
   projectMembers(projectId: string): { taskId: string; role: 'coordinator' | 'worker'; issueId?: string }[] {
@@ -1252,6 +1334,10 @@ export class ActorRepository {
     return Number(result.changes ?? 0);
   }
 
+  abortCleanOperation(id: string): void {
+    this.db.prepare("DELETE FROM durable_operations WHERE id = ? AND status = 'attempting'").run(id);
+  }
+
   clearUncertainEmptyThreadOperations(actorId: string): number {
     const result = this.db.prepare(
       "DELETE FROM durable_operations WHERE actor_id = ? AND status = 'uncertain' AND result IS NULL AND (kind = 'thread' OR kind LIKE 'thread:%')",
@@ -1275,6 +1361,7 @@ export class ActorRepository {
         thread_node = excluded.thread_node,
         turn_id = excluded.turn_id,
         item_id = excluded.item_id,
+        seq = CASE WHEN excluded.kind = 'plan_update' THEN excluded.seq ELSE execution_events.seq END,
         kind = excluded.kind,
         label = excluded.label,
         text = excluded.text,
@@ -1300,22 +1387,61 @@ export class ActorRepository {
     `).run(actorId, actorId, executionEventRetentionLimit);
   }
 
-  recordExecutionEvent(actorId: string, route: ExecutionRoute, event: ExecutionEvent): void {
-    if (event.kind === 'tool_output' || event.kind === 'agent_delta') return;
+  recordExecutionEvent(actorId: string, route: ExecutionRoute, event: ExecutionEvent): ExecutionEvent {
+    if (event.kind === 'tool_output' || event.kind === 'agent_delta') return event;
+
+    let effectiveEvent = event;
+    if (event.kind === 'plan_update') {
+      const incomingPlan = parseStoredExecutionPlan(event.text);
+      if (!incomingPlan) return event;
+      const key = executionKey(event);
+      const isReconciled = Boolean(event.turnId?.startsWith('reconciled:'));
+      if (isReconciled) {
+        const latest = this.latestPlanEvent(actorId, event.threadId);
+        const existingLatestPlan = latest ? parseStoredExecutionPlan(latest.text) : null;
+        if (latest && existingLatestPlan && sameExecutionPlanSteps(existingLatestPlan, incomingPlan)) {
+          return {
+            ...event,
+            turnId: latest.turnId,
+            label: planEventLabel(existingLatestPlan),
+            text: serializeExecutionPlan(existingLatestPlan),
+            createdAt: latest.createdAt ?? existingLatestPlan.updatedAt,
+          };
+        }
+      }
+
+      const existingRow = this.db.prepare(
+        'SELECT text FROM execution_events WHERE actor_id = ? AND thread_id = ? AND event_key = ?',
+      ).get(actorId, event.threadId, key) as { text?: unknown } | undefined;
+      let prevPlan = typeof existingRow?.text === 'string' ? parseStoredExecutionPlan(existingRow.text) : null;
+      if (!prevPlan && isReconciled) {
+        const latest = this.latestPlanEvent(actorId, event.threadId);
+        if (latest) prevPlan = parseStoredExecutionPlan(latest.text);
+      }
+
+      const merged = mergeStoredExecutionPlan(prevPlan, incomingPlan);
+      effectiveEvent = {
+        ...event,
+        label: planEventLabel(merged),
+        text: serializeExecutionPlan(merged),
+      };
+    }
+
     this.upsertExecutionEvent({
       actorId,
-      threadId: event.threadId,
+      threadId: effectiveEvent.threadId,
       route,
-      turnId: event.turnId,
-      itemId: event.itemId,
-      key: executionKey(event),
-      kind: event.kind,
-      label: event.label,
-      text: event.text,
-      isFinalAnswer: event.isFinalAnswer,
-      createdAt: event.createdAt,
+      turnId: effectiveEvent.turnId,
+      itemId: effectiveEvent.itemId,
+      key: executionKey(effectiveEvent),
+      kind: effectiveEvent.kind,
+      label: effectiveEvent.label,
+      text: effectiveEvent.text,
+      isFinalAnswer: effectiveEvent.isFinalAnswer,
+      createdAt: effectiveEvent.createdAt,
     });
     this.pruneExecutionEvents(actorId);
+    return effectiveEvent;
   }
 
   recordExecutionHistory(actorId: string, threadId: string, route: ExecutionRoute, history: ExecutionHistory): void {
@@ -1363,16 +1489,25 @@ export class ActorRepository {
     return result;
   }
 
-  readExecutionEvents(actorId: string, options?: { threadId?: string | null; excludeThreadId?: string | null }): VisibleExecution[] {
+  readExecutionEvents(
+    actorId: string,
+    options?: { threadId?: string | null; excludeThreadId?: string | null; excludeKinds?: readonly ExecutionEvent['kind'][] },
+  ): VisibleExecution[] {
     if (!this.db.isAvailable() || options?.threadId === null) return [];
-    let rows: unknown[];
+    const clauses = ['actor_id = ?'];
+    const params: string[] = [actorId];
     if (options?.threadId !== undefined) {
-      rows = this.db.prepare('SELECT * FROM execution_events WHERE actor_id = ? AND thread_id = ? ORDER BY seq ASC').all(actorId, options.threadId);
+      clauses.push('thread_id = ?');
+      params.push(options.threadId);
     } else if (options?.excludeThreadId !== undefined && options.excludeThreadId !== null) {
-      rows = this.db.prepare('SELECT * FROM execution_events WHERE actor_id = ? AND thread_id != ? ORDER BY seq ASC').all(actorId, options.excludeThreadId);
-    } else {
-      rows = this.db.prepare('SELECT * FROM execution_events WHERE actor_id = ? ORDER BY seq ASC').all(actorId);
+      clauses.push('thread_id != ?');
+      params.push(options.excludeThreadId);
     }
+    if (options?.excludeKinds && options.excludeKinds.length > 0) {
+      clauses.push(`kind NOT IN (${options.excludeKinds.map(() => '?').join(', ')})`);
+      params.push(...options.excludeKinds);
+    }
+    const rows = this.db.prepare(`SELECT * FROM execution_events WHERE ${clauses.join(' AND ')} ORDER BY seq ASC`).all(...params);
     return rows.map(visibleExecutionFromRow);
   }
 
@@ -1393,6 +1528,8 @@ export class ActorRepository {
     if (options?.kinds?.length) {
       clauses.push(`kind IN (${options.kinds.map(() => '?').join(', ')})`);
       params.push(...options.kinds);
+    } else {
+      clauses.push("kind != 'plan_update'");
     }
     if (options?.nonEmptyText) {
       clauses.push("trim(text, ' ' || char(9) || char(10) || char(13)) != ''");
@@ -1400,5 +1537,37 @@ export class ActorRepository {
     const row = this.db.prepare(`SELECT * FROM execution_events WHERE ${clauses.join(' AND ')} ORDER BY seq DESC LIMIT 1`)
       .get(...params);
     return row ? visibleExecutionFromRow(row) : null;
+  }
+
+  latestPlanEvent(actorId: string, threadId: string | null): VisibleExecution | null {
+    if (!this.db.isAvailable() || threadId === null) return null;
+    const row = this.db.prepare(
+      "SELECT * FROM execution_events WHERE actor_id = ? AND thread_id = ? AND kind = 'plan_update' ORDER BY seq DESC LIMIT 1",
+    ).get(actorId, threadId);
+    return row ? visibleExecutionFromRow(row) : null;
+  }
+
+  latestPlanEventsByActor(): Map<string, VisibleExecution> {
+    const map = new Map<string, VisibleExecution>();
+    if (!this.db.isAvailable()) return map;
+    const rows = this.db.prepare(`
+      SELECT e.*
+      FROM execution_events e
+      INNER JOIN actors a
+        ON a.id = e.actor_id AND a.thread_id = e.thread_id
+      WHERE e.kind = 'plan_update'
+        AND e.seq = (
+          SELECT MAX(e2.seq)
+          FROM execution_events e2
+          WHERE e2.actor_id = e.actor_id
+            AND e2.thread_id = e.thread_id
+            AND e2.kind = 'plan_update'
+        )
+    `).all();
+    for (const raw of rows) {
+      const event = visibleExecutionFromRow(raw);
+      map.set(event.taskId, event);
+    }
+    return map;
   }
 }
