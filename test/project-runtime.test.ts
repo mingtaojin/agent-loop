@@ -9,7 +9,9 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import { configSchema, ExecutionConfigWatcher } from '../src/config.js';
 import { sourceCommentSchema, taskSchema, type IncomingMessage, type PendingRequest, type Source } from '../src/domain.js';
+import { appendWorkerTurnEndedNotice } from '../src/control/outbox-dispatcher.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
+import { createLocalAgyTokenMetricsReader, readAgyTranscriptTokenMetrics } from '../src/control/session-token-metrics.js';
 import { FeishuApiError, GroupCreationRejected, type ExecutionPort } from '../src/ports.js';
 import { groupGeneration, retireTaskGroup, GroupManager } from '../src/control/group-manager.js';
 import { agentMessageMaxChars, type ProjectAction, type ProjectToolCall } from '../src/tools.js';
@@ -867,7 +869,7 @@ for (const role of ['worker', 'worker'] as const) for (const grouped of [false, 
     assert.equal(f.loop.store.actors.task(worker.id).status, 'idle');
     const outgoing = f.loop.store.outbox.outputs(worker.id).filter(output => output.text === result);
     assert.equal(outgoing.length, 1); assert.equal(outgoing[0]?.status, grouped ? 'sent' : 'dropped');
-    assert.equal(f.feishu.sent.filter(output => output.chatId === worker.chatId && output.text === result).length, grouped ? 1 : 0);
+    assert.equal(f.feishu.sent.filter(output => output.chatId === worker.chatId && output.text === appendWorkerTurnEndedNotice(result)).length, grouped ? 1 : 0);
     assert.equal(f.messages(coordinator.id).length, 0);
   });
 }
@@ -1363,6 +1365,7 @@ test('coordinator automatically unbinds and archives its session when idle at tu
   assert.equal(rotatedIdle.threadId, null);
   assert.equal(f.loop.store.actors.archivedThread(firstThread)?.actorId, coordinator.id);
   assert.equal(f.loop.store.actors.sessionGeneration(coordinator.id), 1);
+  assert.deepEqual(f.codex.releasedThreads.filter(id => id === firstThread), [firstThread]);
   const startsWhileIdle = f.codex.starts.length;
   assert.equal(f.codex.created.length, 1);
 
@@ -1374,4 +1377,316 @@ test('coordinator automatically unbinds and archives its session when idle at tu
   const latestStart = f.codex.starts.at(-1);
   assert.equal(latestStart?.deliveryId, 'post-rotate-event');
   assert.ok((latestStart?.additionalContext ?? '').includes('Coordinator session generation: 1'));
+});
+
+test('coordinator rotation records diagnostic and retries releaseThread on next tick after transient failure', async t => {
+  const f = await fixture(t);
+  f.loop.projects.coordinatorTurnLimit = 1;
+  const coordinator = await f.initialize();
+  const firstThread = coordinator.threadId!;
+  f.codex.releaseErrors.set(firstThread, new Error('transient coordinator close failure'));
+
+  await f.idleCoordinator();
+
+  const rotated = f.loop.store.actors.task(coordinator.id);
+  assert.equal(rotated.status, 'idle');
+  assert.equal(rotated.threadId, null);
+  assert.equal(f.loop.store.actors.sessionGeneration(coordinator.id), 1);
+  assert.equal(f.codex.releasedThreads.includes(firstThread), false);
+  assert.ok(
+    f.loop.store.diagnostics().some(entry => entry.scope === coordinator.id && entry.message.includes('transient coordinator close failure')),
+  );
+
+  f.codex.releaseErrors.delete(firstThread);
+  await f.loop.tick();
+  assert.deepEqual(f.codex.releasedThreads.filter(id => id === firstThread), [firstThread]);
+
+  await f.loop.tick();
+  assert.deepEqual(f.codex.releasedThreads.filter(id => id === firstThread), [firstThread]);
+});
+
+test('coordinator context separates pinned durable rules from rolling notes, supports archiving, warns on >2000-char writes, and injects live active work index', async t => {
+  const f = await fixture(t);
+  const issueActive = projectIssue(101, 'example/frontend', { title: 'Active UI regression' });
+  const issueDone = projectIssue(102, 'example/frontend', { title: 'Delivered fix' });
+  f.github.sources = [issueActive, issueDone];
+  const coordinator = await f.initialize();
+  await f.idleCoordinator();
+
+  // 1. Write 2 pinned durable rules.
+  const pin1 = await f.loop.projectAction(coordinator.id, {
+    action: 'record',
+    requestId: 'pin-rule-1',
+    key: 'iron-pr-rule',
+    text: 'PINNED_PR_TO_MAIN_RULE',
+    expectedVersion: 0,
+    scope: { kind: 'project' },
+    pinned: true,
+  }) as Record<string, unknown>;
+  assert.equal(pin1.pinned, true);
+  assert.equal(pin1.contextTruncated, undefined);
+
+  await f.loop.projectAction(coordinator.id, {
+    action: 'record',
+    requestId: 'pin-rule-2',
+    key: 'iron-qa-rule',
+    text: 'PINNED_QA_ASSIGNEE_RULE',
+    expectedVersion: 1,
+    scope: { kind: 'coordinator' },
+    pinned: true,
+  });
+
+  // 2. Write 6 rolling unpinned notes (> rolling slot max 4) to ensure pinned rules are never evicted.
+  for (let i = 1; i <= 6; i++) {
+    await f.loop.projectAction(coordinator.id, {
+      action: 'record',
+      requestId: `rolling-${i}`,
+      key: `rolling-note-${i}`,
+      text: `ROLLING_NOTE_${i}`,
+      expectedVersion: 1 + i,
+      scope: { kind: 'coordinator' },
+    });
+  }
+
+  // 3. Oversized (>2000 chars) write returns contextTruncated warning without rejecting the write.
+  const longText = `LONG_START_${'x'.repeat(2100)}_LONG_END`;
+  const longAck = await f.loop.projectAction(coordinator.id, {
+    action: 'record',
+    requestId: 'long-note-1',
+    key: 'long-note',
+    text: longText,
+    expectedVersion: 8,
+    scope: { kind: 'coordinator' },
+  }) as Record<string, unknown>;
+  assert.equal(longAck.accepted, true);
+  assert.equal(longAck.contextTruncated, true);
+  assert.match(String(longAck.warning ?? ''), /2000/);
+
+  // 4. Archive an obsolete rolling key and verify it leaves active context & overview while staying in history.
+  const archiveAck = await f.loop.projectAction(coordinator.id, {
+    action: 'record',
+    requestId: 'archive-long',
+    key: 'long-note',
+    text: 'Archived long note.',
+    expectedVersion: 9,
+    scope: { kind: 'coordinator' },
+    archived: true,
+  }) as Record<string, unknown>;
+  assert.equal(archiveAck.archived, true);
+  assert.equal(archiveAck.contextTruncated, undefined);
+
+  // 5. Create one active business task (with open Worker + open decision) and one historical business task.
+  const activeDispatch = await f.loop.projectAction(coordinator.id, {
+    action: 'dispatch',
+    requestId: 'biz-active-1',
+    role: 'worker',
+    source: { kind: 'issue', issueId: issueActive.id },
+    prompt: 'Fix active regression.',
+    execution: testExecution.worker,
+  }) as { taskId: string; businessTaskId: string };
+  const doneDispatch = await f.loop.projectAction(coordinator.id, {
+    action: 'dispatch',
+    requestId: 'biz-done-1',
+    role: 'worker',
+    source: { kind: 'issue', issueId: issueDone.id },
+    prompt: 'Fix delivered regression.',
+    execution: testExecution.worker,
+  }) as { taskId: string; businessTaskId: string };
+  await f.loop.tick();
+  await f.loop.projectAction(coordinator.id, {
+    action: 'complete_task',
+    requestId: 'complete-done-1',
+    taskId: doneDispatch.taskId,
+    outcome: 'delivered',
+    deliveryReady: true,
+    summary: 'Shipped and verified.',
+    deliveryReferences: [],
+  });
+  const doneBiz = f.loop.store.projects.getBusinessTask('app', doneDispatch.businessTaskId as never);
+  await f.loop.projectAction(coordinator.id, {
+    action: 'set_business_task_lifecycle',
+    requestId: 'archive-done-biz',
+    businessTaskId: doneBiz.id,
+    expectedVersion: doneBiz.version,
+    lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Archived delivered fix.' },
+  });
+  await f.loop.projectAction(coordinator.id, {
+    action: 'request_decision',
+    requestId: 'dec-active-1',
+    businessTaskId: activeDispatch.businessTaskId as never,
+    kind: 'question',
+    title: 'Confirm fallback behavior',
+    recommendation: 'Keep legacy fallback.',
+    brief: {
+      category: 'general',
+      situation: { observedPhenomenon: 'Fallback behavior needs confirmation.' },
+      contrastiveRootCause: {
+        scenario: 'Empty input',
+        currentBehavior: 'Returns null',
+        expectedBehavior: 'Returns default value',
+        divergence: 'Empty handling differs.',
+      },
+      ibis: {
+        issue: 'Should empty input fall back to default?',
+        positions: [{ label: 'Default', stance: 'Use default', supportingEvidence: ['Matches legacy behavior'] }],
+        unverifiedBoundaries: [],
+        evidenceSnapshotAt: '2026-12-21T00:00:00Z',
+      },
+    },
+  });
+
+  const coordCtx1 = f.loop.projects.context(coordinator.id);
+  const coordCtx2 = f.loop.projects.context(coordinator.id);
+  // Deterministic context string across repeated reads so backend hash deduplication hits when unchanged.
+  assert.equal(coordCtx1, coordCtx2);
+
+  // Pinned rules are preserved in the protected pinned slot despite 6+ newer rolling notes.
+  assert.match(coordCtx1, /Pinned durable rules as data/);
+  assert.match(coordCtx1, /PINNED_PR_TO_MAIN_RULE/);
+  assert.match(coordCtx1, /PINNED_QA_ASSIGNEE_RULE/);
+  // Rolling unpinned slot keeps only latest 4 unpinned notes (3..6) and excludes older 1..2 and archived long-note.
+  assert.doesNotMatch(coordCtx1, /ROLLING_NOTE_1|ROLLING_NOTE_2/);
+  assert.match(coordCtx1, /ROLLING_NOTE_3/);
+  assert.match(coordCtx1, /ROLLING_NOTE_6/);
+  assert.doesNotMatch(coordCtx1, /LONG_START_|Archived long note/);
+
+  // Active business task & concurrency index includes active task + openDecisionId + worker, excludes historical task.
+  assert.match(coordCtx1, /Active business tasks & concurrency index as data/);
+  assert.match(coordCtx1, /"activeBusinessTasks":1/);
+  assert.match(coordCtx1, /"openDecisions":1/);
+  assert.match(coordCtx1, /example\/frontend#101/);
+  assert.doesNotMatch(coordCtx1, /example\/frontend#102/);
+
+  // Status overview excludes archived key while full records history keeps it.
+  const overview = await f.status();
+  assert.equal(overview.records.some(r => r.key === 'long-note'), false);
+  const fullRecords = z.object({ items: projectStateSchema.shape.records })
+    .parse(await f.loop.projectAction(coordinator.id, { action: 'status', section: 'records', limit: 100 }));
+  assert.equal(fullRecords.items.some(r => r.key === 'long-note' && r.archived === true), true);
+
+  // Worker context remains strictly isolated: sees project-scoped pinned rule, never sees coordinator-only rules or global business index.
+  const workerCtx = f.loop.projects.context(activeDispatch.taskId);
+  assert.match(workerCtx, /PINNED_PR_TO_MAIN_RULE/);
+  assert.doesNotMatch(workerCtx, /PINNED_QA_ASSIGNEE_RULE/);
+  assert.doesNotMatch(workerCtx, /Active business tasks & concurrency index/);
+});
+
+test('coordinator rotates on configured tool-call or char workload threshold before turn limit and resets per generation', async t => {
+  const f = await fixture(t);
+  f.config.execution.coordinatorRotation = { maxTurns: 20, maxToolCalls: 3, maxChars: null, maxContextTokens: null, maxCompactions: null };
+  const coordinator = await f.initialize();
+  const firstThread = coordinator.threadId!;
+  assert.ok(firstThread);
+
+  // Record 3 tool_end events on the active coordinator thread -> reaches tool-call threshold on turn 1 (< maxTurns 20).
+  const route = { backend: 'codex' as const, node: 'local' };
+  for (let i = 1; i <= 3; i++) {
+    f.loop.store.actors.recordExecutionEvent(coordinator.id, route, {
+      threadId: firstThread,
+      turnId: 'turn-1',
+      itemId: `tool-${i}`,
+      kind: 'tool_end',
+      label: `tool-${i}`,
+      text: 'ok',
+      createdAt: Date.now(),
+    });
+  }
+  await f.idleCoordinator();
+
+  const afterToolRotation = f.loop.store.actors.task(coordinator.id);
+  assert.equal(afterToolRotation.status, 'idle');
+  assert.equal(afterToolRotation.threadId, null);
+  assert.equal(f.loop.store.actors.sessionGeneration(coordinator.id), 1);
+  assert.deepEqual(f.codex.releasedThreads.filter(id => id === firstThread), [firstThread]);
+
+  // Switch threshold to char workload (disable toolCalls) and verify generation 1 starts clean before hitting char limit.
+  f.config.execution.coordinatorRotation = { maxTurns: 20, maxToolCalls: null, maxChars: 600, maxContextTokens: null, maxCompactions: null };
+  await new Promise(resolve => setTimeout(resolve, 5));
+  await f.loop.receive(f.message('gen1-small', 'Short ping.', coordinator.chatId!));
+  await f.idleCoordinator();
+  const gen1Thread = f.loop.store.actors.task(coordinator.id).threadId;
+  assert.ok(gen1Thread && gen1Thread !== firstThread);
+  assert.equal(f.loop.store.actors.sessionGeneration(coordinator.id), 1);
+
+  // Send a large input exceeding 600 chars so char threshold triggers rotation on generation 1.
+  await f.loop.receive(f.message('gen1-heavy', 'H'.repeat(700), coordinator.chatId!));
+  await f.idleCoordinator();
+  const afterCharRotation = f.loop.store.actors.task(coordinator.id);
+  assert.equal(afterCharRotation.status, 'idle');
+  assert.equal(afterCharRotation.threadId, null);
+  assert.equal(f.loop.store.actors.sessionGeneration(coordinator.id), 2);
+  assert.deepEqual(f.codex.releasedThreads.filter(id => id === gen1Thread), [gen1Thread]);
+});
+
+test('local AGY transcript token metrics reader parses real context tokens & compactions with caching and drives coordinator rotation', async t => {
+  const geminiRoot = await mkdtemp(join(tmpdir(), 'agent-loop-agy-metrics-'));
+  t.after(() => rm(geminiRoot, { recursive: true, force: true }));
+  const cid = 'conv_token_test_1';
+  const logsDir = join(geminiRoot, 'antigravity-cli', 'brain', cid, '.system_generated', 'logs');
+  await mkdir(logsDir, { recursive: true });
+  const transcriptPath = join(logsDir, 'transcript.jsonl');
+
+  await writeFile(transcriptPath, [
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 12_000, cache_read_tokens: 108_000, output_tokens: 210 }),
+    JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 4_500, cache_read_tokens: 195_500, output_tokens: 180 }),
+  ].join('\n') + '\n', 'utf8');
+
+  const direct = readAgyTranscriptTokenMetrics(transcriptPath);
+  assert.deepEqual(direct, {
+    currentContextTokens: 200_000,
+    lastInputTokens: 4_500,
+    lastCacheReadTokens: 195_500,
+    lastOutputTokens: 180,
+    compactions: 0,
+    model: 'gemini-4-neon-high',
+  });
+
+  const reader = createLocalAgyTokenMetricsReader({ geminiRootDir: geminiRoot });
+  assert.equal(reader({ backend: 'codex', node: 'local', threadId: cid }), null);
+  assert.equal(reader({ backend: 'agy', node: 'mac-ydk', threadId: cid }), null);
+  assert.equal(reader({ backend: 'agy', node: 'local', threadId: '../escape' }), null);
+  assert.equal(reader({ backend: 'agy', node: 'local', threadId: cid })?.currentContextTokens, 200_000);
+
+  // Appending a CHECKPOINT + higher token line refreshes the mtime/size cache automatically.
+  await new Promise(resolve => setTimeout(resolve, 15));
+  await writeFile(transcriptPath, [
+    JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 12_000, cache_read_tokens: 108_000, output_tokens: 210 }),
+    JSON.stringify({ step_index: 2, type: 'CHECKPOINT' }),
+    JSON.stringify({ step_index: 3, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 6_000, cache_read_tokens: 254_000, output_tokens: 300 }),
+  ].join('\n') + '\n', 'utf8');
+  const updated = reader({ backend: 'agy', node: 'local', threadId: cid });
+  assert.equal(updated?.currentContextTokens, 260_000);
+  assert.equal(updated?.compactions, 1);
+
+  // Verify coordinator rotates on maxContextTokens first, then on maxCompactions on the next generation.
+  const f = await fixture(t);
+  let mockMetrics = {
+    currentContextTokens: 260_000,
+    lastInputTokens: 6_000,
+    lastCacheReadTokens: 254_000,
+    lastOutputTokens: 300,
+    compactions: 0,
+    model: 'gemini-4-neon-high',
+  };
+  f.loop.projects.sessionTokenMetricsReader = () => mockMetrics;
+  f.config.execution.coordinatorRotation = {
+    maxTurns: 24,
+    maxToolCalls: null,
+    maxChars: null,
+    maxContextTokens: 250_000,
+    maxCompactions: 1,
+  };
+  const coordinator = await f.initialize();
+  const gen0Thread = coordinator.threadId!;
+  await f.idleCoordinator();
+  assert.equal(f.loop.store.actors.task(coordinator.id).threadId, null);
+  assert.equal(f.loop.store.actors.sessionGeneration(coordinator.id), 1);
+  assert.deepEqual(f.codex.releasedThreads.filter(id => id === gen0Thread), [gen0Thread]);
+
+  // Generation 1: low context tokens (120K < 250K) but compactions = 1 triggers rotation cleanly.
+  mockMetrics = { ...mockMetrics, currentContextTokens: 120_000, compactions: 1 };
+  await f.loop.receive(f.message('gen1-compact-trigger', 'Follow-up after rotation.', coordinator.chatId!));
+  await f.idleCoordinator();
+  assert.equal(f.loop.store.actors.task(coordinator.id).threadId, null);
+  assert.equal(f.loop.store.actors.sessionGeneration(coordinator.id), 2);
 });

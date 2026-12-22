@@ -1,4 +1,5 @@
-import type { BusinessTask, Task } from '../domain.js';
+import type { BusinessDeliveryState, BusinessTask, DecisionInterrupt, Task } from '../domain.js';
+import { decisionStageLabel, projectDecisionHeadline } from '../decision-content.js';
 
 export type OperationalStatus = 'attention' | 'failed' | 'running' | 'idle' | 'completed';
 export type OperationalLane = 'urgent' | 'active' | 'idle' | 'archived';
@@ -20,7 +21,7 @@ export const OPERATIONAL_STATUS_META: Readonly<Record<OperationalStatus, Operati
 };
 
 export interface ActionDestination {
-  kind: 'task-group' | 'project-group' | 'source-link';
+  kind: 'task-group' | 'project-group' | 'source-link' | 'local-inbox';
   label: string;
   target: string;
   chatId: string | null;
@@ -30,7 +31,7 @@ export interface ActionDestination {
 }
 
 export interface ActionGuidance {
-  kind: 'approval' | 'permissions' | 'question' | 'unsupported' | 'failed';
+  kind: 'approval' | 'permissions' | 'question' | 'unsupported' | 'failed' | 'decision';
   headline: string;
   prompt: string;
   destinations: ActionDestination[];
@@ -49,6 +50,7 @@ export interface BusinessRollupView {
   rank: number;
   counts: Record<OperationalStatus, number>;
   note: string;
+  actionGuidance?: ActionGuidance | null;
 }
 
 export interface InterruptCardSummary {
@@ -235,9 +237,20 @@ export function deriveActorOperational(input: ActorOperationalInput): ActorOpera
   };
 }
 
+export interface BusinessRollupContext {
+  deliveryState?: BusinessDeliveryState;
+  hasCurrentCycleWorkers?: boolean;
+  latestCurrentCycleCompletion?: {
+    outcome: 'open' | 'delivered' | 'terminated';
+    deliveryReady: boolean;
+  } | null;
+}
+
 export function deriveBusinessRollup(
   lifecycle: BusinessTask['lifecycle'],
   workerOperationalViews: readonly ActorOperationalView[],
+  openDecision: DecisionInterrupt | null = null,
+  context?: BusinessRollupContext,
 ): BusinessRollupView {
   const counts: Record<OperationalStatus, number> = {
     attention: 0,
@@ -262,6 +275,35 @@ export function deriveBusinessRollup(
       rank: OPERATIONAL_STATUS_META.completed.rank,
       counts,
       note: lifecycle.summary,
+      actionGuidance: null,
+    };
+  }
+
+  if (openDecision) {
+    const subLabel = decisionStageLabel(openDecision);
+    const headline = projectDecisionHeadline(openDecision);
+    return {
+      status: 'attention',
+      subLabel,
+      rank: OPERATIONAL_STATUS_META.attention.rank,
+      counts,
+      note: headline,
+      actionGuidance: {
+        kind: 'decision',
+        headline: `需人工决策 · ${subLabel}`,
+        prompt: headline,
+        destinations: [
+          {
+            kind: 'local-inbox',
+            label: '本地决策收件箱',
+            target: `/api/v1/inbox?decision=${encodeURIComponent(openDecision.id)}`,
+            chatId: null,
+            url: `/?decision=${encodeURIComponent(openDecision.id)}`,
+            cardId: null,
+            expiresAt: null,
+          },
+        ],
+      },
     };
   }
 
@@ -272,16 +314,63 @@ export function deriveBusinessRollup(
       rank: OPERATIONAL_STATUS_META.idle.rank,
       counts,
       note: '尚未委派 Worker',
+      actionGuidance: null,
     };
   }
 
   if (top.status === 'completed') {
+    if (context) {
+      if (context.hasCurrentCycleWorkers === false) {
+        return {
+          status: 'idle',
+          subLabel: '待重新派发',
+          rank: OPERATIONAL_STATUS_META.idle.rank,
+          counts,
+          note: '任务已重新激活，等待派发新一轮实施任务',
+          actionGuidance: null,
+        };
+      }
+      if (context.deliveryState === 'dispatched') {
+        return {
+          status: 'idle',
+          subLabel: '合批交付中',
+          rank: OPERATIONAL_STATUS_META.idle.rank,
+          counts,
+          note: '已进入合批验收 / PR 流程，等待合入归档',
+          actionGuidance: null,
+        };
+      }
+      const latest = context.latestCurrentCycleCompletion;
+      if (latest?.outcome === 'terminated') {
+        return {
+          status: 'idle',
+          subLabel: '待重新派发',
+          rank: OPERATIONAL_STATUS_META.idle.rank,
+          counts,
+          note: '前序子任务已终止，等待重新派发或协调者归档',
+          actionGuidance: null,
+        };
+      }
+      const isDeliveryReady = context.deliveryState === 'queued'
+        || (latest?.outcome === 'delivered' && latest.deliveryReady);
+      if (!isDeliveryReady) {
+        return {
+          status: 'idle',
+          subLabel: '阶段性收口',
+          rank: OPERATIONAL_STATUS_META.idle.rank,
+          counts,
+          note: '子任务已阶段性结项，尚未进入待合批交付',
+          actionGuidance: null,
+        };
+      }
+    }
     return {
       status: 'idle',
       subLabel: '待验收归档',
       rank: OPERATIONAL_STATUS_META.idle.rank,
       counts,
       note: '子 Worker 已完工，待协调者确认归档',
+      actionGuidance: null,
     };
   }
 
@@ -291,5 +380,6 @@ export function deriveBusinessRollup(
     rank: OPERATIONAL_STATUS_META[top.status].rank,
     counts,
     note: '',
+    actionGuidance: top.guidance,
   };
 }

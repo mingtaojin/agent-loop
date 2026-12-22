@@ -1,10 +1,20 @@
 import { errorMessage, type AgentOutput, type ExecutionSnapshot, type Task } from '../domain.js';
 import type { ExecutionEvent } from '../execution-events.js';
 import { FeishuApiError, type FeishuPort, type RunningActivity } from '../ports.js';
-import type { ControlPlaneStore } from '../storage/index.js';
+import { isUserMirrorOutboxId, isWorkerFinalOutboxId, type ControlPlaneStore } from '../storage/index.js';
 import { GroupManager, groupGeneration } from './group-manager.js';
 import type { KeyedLaneQueue, RuntimeLifecycle } from './lanes.js';
 import type { PromptAssembler } from './prompt-assembler.js';
+
+export const WORKER_TURN_ENDED_TEXT = '本轮已结束';
+export const WORKER_TURN_ENDED_SUFFIX = `\n\n---\n${WORKER_TURN_ENDED_TEXT}`;
+
+export function appendWorkerTurnEndedNotice(text: string): string {
+  const trimmed = text.trimEnd();
+  if (!trimmed) return text;
+  if (trimmed.endsWith(WORKER_TURN_ENDED_SUFFIX)) return trimmed;
+  return `${trimmed}${WORKER_TURN_ENDED_SUFFIX}`;
+}
 
 export class WorkerChatTurn {
   private readonly turnKey: string;
@@ -23,7 +33,7 @@ export class WorkerChatTurn {
     if (this.store.outbox.hasOutput(this.task.id, key)) return;
     this.store.outbox.enqueueWorkerOutput(
       this.task.id,
-      kind === 'working' ? '处理中' : '本轮已结束',
+      kind === 'working' ? '处理中' : WORKER_TURN_ENDED_TEXT,
       key,
       { turn_key: this.turnKey, chat_id: this.task.chatId, generation: this.task.chatId ? this.generation : null, kind },
     );
@@ -37,16 +47,21 @@ export class WorkerChatTurn {
     this.status('working');
   }
 
-  message(output: Pick<AgentOutput, 'id' | 'text' | 'phase'>, running: boolean): void {
+  message(output: Pick<AgentOutput, 'id' | 'text' | 'phase'>): void {
     const key = `agent-output:${output.id}`;
-    if (!output.text.trim() || this.store.outbox.hasOutput(this.task.id, key)) return;
+    if (!output.text.trim() || this.store.outbox.hasWorkerOutput(this.task.id, key)) return;
     this.store.outbox.enqueueWorkerOutput(
       this.task.id,
       this.task.chatId || output.phase === 'final' ? output.text : '',
       key,
-      { turn_key: this.turnKey, chat_id: this.task.chatId, generation: this.task.chatId ? this.generation : null, kind: 'body' },
+      {
+        turn_key: this.turnKey,
+        chat_id: this.task.chatId,
+        generation: this.task.chatId ? this.generation : null,
+        kind: 'body',
+        is_final: output.phase === 'final',
+      },
     );
-    if (running) this.status('working', output.id);
   }
 
   end(): void {
@@ -63,6 +78,7 @@ export class OutboxDispatcher {
     private readonly lanes: KeyedLaneQueue,
     private readonly lifecycle: RuntimeLifecycle,
     private readonly reportProblem: (scope: string, error: unknown) => void,
+    private readonly isQuietStatusChat?: (chatId: string) => boolean,
   ) {}
 
   workerChatTurn(task: Task, threadId: string, turnId: string | null): WorkerChatTurn | null {
@@ -82,11 +98,19 @@ export class OutboxDispatcher {
     const turn = this.workerChatTurn(task, snapshot.threadId, snapshot.turnId);
     if (!turn || turn.ended) return;
     const running = ('kind' in snapshot ? snapshot.kind : snapshot.status) === 'running';
+    let lastFinalOutputId: string | null = null;
+    for (const output of snapshot.outputs) {
+      if (output.threadId !== snapshot.threadId) throw new Error('Agent output thread identity changed');
+      if (output.turnId === turn.turnId && output.phase === 'final' && output.text.trim()) {
+        lastFinalOutputId = output.id;
+      }
+    }
     this.store.transaction(() => {
       turn.start();
       for (const output of snapshot.outputs) {
-        if (output.threadId !== snapshot.threadId) throw new Error('Agent output thread identity changed');
-        if (output.turnId === turn.turnId) turn.message(output, running);
+        if (output.turnId !== turn.turnId) continue;
+        const phase = output.phase === 'final' && output.id === lastFinalOutputId ? 'final' : 'progress';
+        turn.message({ id: output.id, text: output.text, phase });
       }
       if (!running) turn.end();
     });
@@ -119,7 +143,7 @@ export class OutboxDispatcher {
             id: `${event.threadId}:${turnId}:${event.itemId}`,
             text: event.text,
             phase: event.isFinalAnswer ? 'final' : 'progress',
-          }, true);
+          });
         }
       });
       if (latest.chatId) {
@@ -151,6 +175,12 @@ export class OutboxDispatcher {
         this.store.outbox.markOutput(output.id, 'dropped', 'Explicit group destination binding changed');
         continue;
       }
+      if (output.kind === 'system_notice' && output.target_chat_id !== null
+        && (output.target_chat_id !== chatId
+          || (output.target_group_generation !== null && output.target_group_generation !== currentGeneration))) {
+        this.store.outbox.markOutput(output.id, 'dropped', '任务群绑定已改变');
+        continue;
+      }
       const isWorkerOutput = output.kind === 'worker_body' || output.kind === 'worker_working' || output.kind === 'worker_ended';
       if (isWorkerOutput && (output.target_chat_id !== chatId
         || (output.target_group_generation !== null && output.target_group_generation !== currentGeneration))) {
@@ -158,6 +188,19 @@ export class OutboxDispatcher {
         continue;
       }
       if (output.kind === 'worker_ended' && output.worker_turn_key && this.store.outbox.hasUndeliveredWorkerBody(output.worker_turn_key, chatId)) continue;
+      const quietStatus = this.isQuietStatusChat?.(chatId) === true;
+      if ((output.kind === 'worker_working' || output.kind === 'worker_ended') && quietStatus) {
+        this.store.outbox.markOutput(output.id, 'dropped', '静默状态群不发送系统状态回执');
+        continue;
+      }
+      if (
+        output.kind === 'worker_ended'
+        && output.worker_turn_key
+        && this.store.outbox.hasDeliveredWorkerFinalBody(output.worker_turn_key, chatId, currentGeneration)
+      ) {
+        this.store.outbox.markOutput(output.id, 'dropped', '本轮已结束已随最终回复合并发送');
+        continue;
+      }
       this.store.outbox.markOutput(output.id, 'sending');
       try {
         if (output.kind === 'approval_card') {
@@ -194,7 +237,13 @@ export class OutboxDispatcher {
             this.store.outbox.updateInterruptCard(card.id, { status: 'pending', lastAttemptAt: now });
           }
         } else {
-          const delivery = await this.feishu.send({ chatId, text: output.text, id: output.id });
+          const renderMode = output.kind === 'worker_working' || output.kind === 'worker_ended' || isUserMirrorOutboxId(output.id)
+            ? 'plain'
+            : 'auto';
+          const text = output.kind === 'worker_body' && isWorkerFinalOutboxId(output.id) && !quietStatus
+            ? appendWorkerTurnEndedNotice(output.text)
+            : output.text;
+          const delivery = await this.feishu.send({ chatId, text, id: output.id, renderMode });
           if (delivery && output.kind === 'explicit_group') {
             this.store.transaction(() => {
               this.store.outbox.confirmGroupMessage(output.id, delivery.messageId);

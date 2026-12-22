@@ -10,7 +10,6 @@ import { testExecution } from './test-config.js';
 
 test('Coordinator migrate-execution archives old thread, preserves NULL actor execution columns, enforces idempotency, and resumes on target AGY backend', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-loop-coord-migrate-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
 
   const codexProfile = testExecution.coordinator;
   const agyProfile = { backend: 'agy' as const, model: 'MODEL_PLACEHOLDER_M37', reasoningEffort: 'high' as const };
@@ -41,7 +40,7 @@ test('Coordinator migrate-execution archives old thread, preserves NULL actor ex
   };
 
   let loop = new ControlPlaneRuntime(makeConfig(codexProfile), { github, feishu, codex, agy });
-  t.after(async () => { await loop.close(); });
+  t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
 
   await loop.projects.ensure();
   await loop.tick();

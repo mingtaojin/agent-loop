@@ -253,17 +253,20 @@ test('a database failure rolls back both reminder firing and its inbox input', a
   const f = await fixture(t), caller = f.coordinator().id;
   const scheduled = await f.schedule(caller, 'atomic-fire', Date.now());
   const database = new DatabaseSync(join(f.root, 'tasks.sqlite'));
-  t.after(() => database.close());
-  database.exec("CREATE TRIGGER fail_reminder_fire BEFORE UPDATE OF status ON actor_reminders WHEN NEW.status='fired' BEGIN SELECT RAISE(ABORT,'injected database failure'); END");
-  assert.throws(() => f.loop.store.mailbox.fireDueReminders(Date.now()), /injected database failure/);
-  assert.deepEqual(f.inputs(caller), []);
-  assert.deepEqual(f.scheduled(caller).map(item => item.id), [scheduled.id]);
-  database.exec('DROP TRIGGER fail_reminder_fire');
-  await f.loop.tick(); await f.loop.tick();
-  const inputs = f.inputs(caller); assert.equal(inputs.length, 1); assert.ok(inputs[0]);
-  assert.equal(f.deliveries(inputs[0].id), 1);
-  assert.deepEqual(f.scheduled(caller), []);
-  assert.equal(f.saved(caller).reminders[0]?.status, 'fired');
+  try {
+    database.exec("CREATE TRIGGER fail_reminder_fire BEFORE UPDATE OF status ON actor_reminders WHEN NEW.status='fired' BEGIN SELECT RAISE(ABORT,'injected database failure'); END");
+    assert.throws(() => f.loop.store.mailbox.fireDueReminders(Date.now()), /injected database failure/);
+    assert.deepEqual(f.inputs(caller), []);
+    assert.deepEqual(f.scheduled(caller).map(item => item.id), [scheduled.id]);
+    database.exec('DROP TRIGGER fail_reminder_fire');
+    await f.loop.tick(); await f.loop.tick();
+    const inputs = f.inputs(caller); assert.equal(inputs.length, 1); assert.ok(inputs[0]);
+    assert.equal(f.deliveries(inputs[0].id), 1);
+    assert.deepEqual(f.scheduled(caller), []);
+    assert.equal(f.saved(caller).reminders[0]?.status, 'fired');
+  } finally {
+    database.close();
+  }
 });
 
 test('no scheduled reminders create no timed execution input or supervisor turn', async t => {

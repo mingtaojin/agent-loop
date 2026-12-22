@@ -3,11 +3,19 @@ import {
   businessLifecycleChangeSchema,
   businessSourceSelectorSchema,
   businessTaskIdSchema,
+  decisionEscalationReasonSchema,
+  decisionInterruptSchema,
+  decisionKindSchema,
+  decisionOptionSchema,
+  decisionReviewStageSchema,
   epochMillisecondsSchema,
   idSchema,
   projectRoleSchema,
+  recordRequestBaseSchema,
   recordRequestSchema,
   recordScopeSchema,
+  refineRecordRequest,
+  sbarDecisionBriefSchema,
   textSchema,
   versionSchema,
   type ProjectRole,
@@ -19,7 +27,7 @@ export { idSchema, projectRoleSchema, recordRequestSchema, recordScopeSchema, te
 
 const workerRecordScopeSchema = z.strictObject({ kind: z.literal('task'), taskId: idSchema });
 
-const statusSectionSchema = z.enum(['overview', 'issues', 'comments', 'records', 'tasks', 'messages', 'business_tasks']);
+const statusSectionSchema = z.enum(['overview', 'issues', 'comments', 'records', 'tasks', 'messages', 'business_tasks', 'decisions']);
 const sharedActionSchemas = [
   z.strictObject({
     action: z.literal('status'),
@@ -30,6 +38,84 @@ const sharedActionSchemas = [
   z.strictObject({ action: z.literal('schedule_reminder'), requestId: idSchema, dueAt: epochMillisecondsSchema, text: textSchema }),
   z.strictObject({ action: z.literal('cancel_reminder'), requestId: idSchema, reminderId: idSchema }),
 ] as const;
+
+const requestDecisionActionSchema = z.strictObject({
+  action: z.literal('request_decision'),
+  requestId: idSchema,
+  businessTaskId: businessTaskIdSchema.optional().describe('Existing active businessTaskId; omit and pass source to register or reuse a business task before dispatching a Worker.'),
+  source: businessSourceSelectorSchema.optional().describe('Optional business source (issue, input, or project-record) to register or reuse a business task atomically when requesting a decision prior to dispatch.'),
+  kind: decisionKindSchema,
+  reviewStage: decisionReviewStageSchema.optional(),
+  title: decisionInterruptSchema.shape.title,
+  summary: decisionInterruptSchema.shape.summary.optional().describe('Legacy plain summary; optional when brief is supplied (defaults to brief.headline or brief.situation.observedPhenomenon).'),
+  brief: sbarDecisionBriefSchema.describe('Mandatory SBAR (Endsley L1/L2/L3) decision brief with category, situation, contrastiveRootCause, ibis, and optional audit/facts/changes/verification/risks/recommendedOptionId. Never duplicate title/situation/recommendation across fields; sink escalationTier/codeSymbols/commitHashes/testNames/sideEffects into brief.audit.'),
+  recommendation: decisionInterruptSchema.shape.recommendation.describe('Concise recommended action and tradeoff only; zero duplication with title, brief.situation, option titles, or verification counts.'),
+  options: z.array(decisionOptionSchema).max(32).optional().describe('Candidate options (Endsley L3). Keep option titles neutral without "（推荐）" suffix; product_rule_conflict requires >= 2 options where every option defines businessConsequence and engineeringConsequence.'),
+  artifacts: decisionInterruptSchema.shape.artifacts.optional(),
+  replaceExisting: z.boolean().optional(),
+  escalationReason: decisionEscalationReasonSchema.optional().describe('Required when escalating a skipped review on trustLevel=auto; stored separately from summary and surfaced in Layer 2 audit drawer.'),
+}).superRefine((data, ctx) => {
+  if (data.brief.category !== 'product_rule_conflict') return;
+  if (data.brief.ibis.positions.length < 2) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'product_rule_conflict requires brief.ibis.positions to include at least 2 competing positions',
+      path: ['brief', 'ibis', 'positions'],
+    });
+  }
+  const options = data.options ?? [];
+  if (options.length < 2) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'product_rule_conflict requires at least 2 options',
+      path: ['options'],
+    });
+    return;
+  }
+  options.forEach((option, index) => {
+    if (!option.businessConsequence?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'product_rule_conflict requires non-empty businessConsequence on every option',
+        path: ['options', index, 'businessConsequence'],
+      });
+    }
+    if (!option.engineeringConsequence?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'product_rule_conflict requires non-empty engineeringConsequence on every option',
+        path: ['options', index, 'engineeringConsequence'],
+      });
+    }
+  });
+});
+
+const completeTaskActionSchema = z.strictObject({
+  action: z.literal('complete_task'),
+  requestId: idSchema,
+  taskId: idSchema,
+  outcome: z.enum(['delivered', 'terminated']),
+  deliveryReady: z.boolean().optional().describe(
+    'Set true ONLY when this Worker completed actual code fixes and required verification and is ready to enter the pending batch verification / PR queue. Leave false (default) for read-only investigation, handoff, memory release, wait-for-slot, or non-PR closures. Forbidden when outcome is "terminated".',
+  ),
+  summary: textSchema,
+  deliveryReferences: z.array(textSchema),
+}).superRefine((data, ctx) => {
+  if (data.outcome === 'terminated' && data.deliveryReady === true) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'deliveryReady cannot be true when outcome is "terminated"',
+      path: ['deliveryReady'],
+    });
+  }
+});
+
+const cancelDecisionActionSchema = z.strictObject({
+  action: z.literal('cancel_decision'),
+  requestId: idSchema,
+  decisionId: idSchema,
+  reason: textSchema,
+});
 
 export const workerActionSchema = z.discriminatedUnion('action', [
   ...sharedActionSchemas,
@@ -44,6 +130,10 @@ export const workerActionSchema = z.discriminatedUnion('action', [
   }),
 ]);
 
+const coordinatorRecordActionSchema = recordRequestBaseSchema
+  .extend({ action: z.literal('record') })
+  .superRefine(refineRecordRequest);
+
 export const coordinatorActionSchema = z.discriminatedUnion('action', [
   ...sharedActionSchemas,
   z.strictObject({
@@ -56,6 +146,7 @@ export const coordinatorActionSchema = z.discriminatedUnion('action', [
     issueId: idSchema.optional(),
     role: z.literal('worker').default('worker'),
     execution: executionProfileSchema,
+    attachmentInputIds: z.array(idSchema).max(20).optional().describe('Optional saved coordinator input IDs whose image attachments should be forwarded to the Worker (in addition to images on a manual input business source).'),
   }),
   z.strictObject({
     action: z.literal('set_business_task_lifecycle'),
@@ -64,16 +155,11 @@ export const coordinatorActionSchema = z.discriminatedUnion('action', [
     expectedVersion: versionSchema,
     lifecycle: businessLifecycleChangeSchema,
   }),
-  z.strictObject({
-    action: z.literal('complete_task'),
-    requestId: idSchema,
-    taskId: idSchema,
-    outcome: z.enum(['delivered', 'terminated']),
-    summary: textSchema,
-    deliveryReferences: z.array(textSchema),
-  }),
+  completeTaskActionSchema,
   z.strictObject({ action: z.literal('open_group'), requestId: idSchema, taskId: idSchema }),
-  recordRequestSchema.extend({ action: z.literal('record') }),
+  requestDecisionActionSchema,
+  cancelDecisionActionSchema,
+  coordinatorRecordActionSchema,
 ]);
 
 export const projectActionSchema = z.discriminatedUnion('action', [
@@ -88,6 +174,7 @@ export const projectActionSchema = z.discriminatedUnion('action', [
     issueId: idSchema.optional(),
     role: z.literal('worker').default('worker'),
     execution: executionProfileSchema,
+    attachmentInputIds: z.array(idSchema).max(20).optional().describe('Optional saved coordinator input IDs whose image attachments should be forwarded to the Worker (in addition to images on a manual input business source).'),
   }),
   z.strictObject({
     action: z.literal('set_business_task_lifecycle'),
@@ -96,16 +183,11 @@ export const projectActionSchema = z.discriminatedUnion('action', [
     expectedVersion: versionSchema,
     lifecycle: businessLifecycleChangeSchema,
   }),
-  z.strictObject({
-    action: z.literal('complete_task'),
-    requestId: idSchema,
-    taskId: idSchema,
-    outcome: z.enum(['delivered', 'terminated']),
-    summary: textSchema,
-    deliveryReferences: z.array(textSchema),
-  }),
+  completeTaskActionSchema,
   z.strictObject({ action: z.literal('open_group'), requestId: idSchema, taskId: idSchema.optional() }),
-  recordRequestSchema.extend({ action: z.literal('record') }),
+  requestDecisionActionSchema,
+  cancelDecisionActionSchema,
+  coordinatorRecordActionSchema,
 ]);
 
 export type WorkerAction = z.infer<typeof workerActionSchema>;
@@ -125,11 +207,25 @@ export const agentMessageSchema = z.strictObject({
     textSchema,
     z.strictObject({ messageId: idSchema, chatId: idSchema, senderId: idSchema }),
   ])).max(100).optional(),
+  attachmentInputIds: z.array(idSchema).max(20).optional().describe('Optional saved input IDs from your mailbox whose image attachments should be forwarded to the recipient.'),
 });
+
+export const coordinatorGroupMessageMaxChars = 1_000;
+const coordinatorGroupMessageTextSchema = z.string()
+  .max(
+    coordinatorGroupMessageMaxChars,
+    `Coordinator send_group_message text must be at most ${coordinatorGroupMessageMaxChars} characters; save details to a managed artifact file and use project_action(request_decision) instead of long prose in chat`,
+  )
+  .refine(value => value.trim().length > 0, 'Text must not be blank');
 
 export const groupMessageSchema = z.strictObject({
   requestId: idSchema,
   text: textSchema,
+});
+
+export const coordinatorGroupMessageSchema = z.strictObject({
+  requestId: idSchema,
+  text: coordinatorGroupMessageTextSchema,
 });
 
 export const workerToolCallSchema = z.discriminatedUnion('tool', [
@@ -141,7 +237,7 @@ export const workerToolCallSchema = z.discriminatedUnion('tool', [
 export const coordinatorToolCallSchema = z.discriminatedUnion('tool', [
   z.strictObject({ tool: z.literal('project_action'), arguments: coordinatorActionSchema }),
   z.strictObject({ tool: z.literal('send_agent_message'), arguments: agentMessageSchema }),
-  z.strictObject({ tool: z.literal('send_group_message'), arguments: groupMessageSchema }),
+  z.strictObject({ tool: z.literal('send_group_message'), arguments: coordinatorGroupMessageSchema }),
 ]);
 
 export const projectToolCallSchema = z.discriminatedUnion('tool', [
@@ -158,14 +254,14 @@ export const hostToolNames = ['project_action', 'send_agent_message', 'send_grou
 export type HostToolName = typeof hostToolNames[number];
 
 export const projectActionDescriptions: Record<ProjectRole, string> = {
-  coordinator: 'Query project status, dispatch a Worker with optional business task source, update business task lifecycle, open a Worker group, complete a task, record project facts, or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
+  coordinator: 'Query project status (including section decisions and business_tasks), dispatch a Worker with optional business task source, request or cancel structured human decisions (request_decision / cancel_decision; mandatory SBAR Endsley L1/L2/L3 brief with category, situation, contrastiveRootCause, ibis, neutral option titles without （推荐） suffixes, L3 businessConsequence/engineeringConsequence, zero cross-field duplication, sink escalation/code symbols/commit hashes/test names/side effects into escalationReason + brief.audit, and on trustLevel=auto skip routine reviews and supply escalationReason separately only when human judgment is strictly required), update business task lifecycle (including optional active deliveryState: "none" | "queued" | "dispatched"), open a Worker group, complete a task (pass deliveryReady: true ONLY when actual code fixes & verification are ready for batch verification/PR; keep false for investigation, handoff, or memory release), record project facts (supports pinned:true for protected durable rule slots up to 6 and archived:true to retire obsolete keys; keep entries <= 2000 chars and avoid per-issue status or manual queue logs because automatic context already includes the active business tasks & concurrency index), or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
   worker: 'Query your visible project status, open your own task group, record task facts, or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
 };
 
 export const messageToolDescriptions: Record<ProjectRole, Record<Exclude<HostToolName, 'project_action'>, string>> = {
   coordinator: {
     send_agent_message: `Send a concise structured summary (target 300-500 chars, hard limit ${agentMessageMaxChars} chars) and optional factual references to one of your Workers for explicit instructions, decisions, scope changes, or answers to blockers—never repeat long known checklists or send bare acknowledgements. Write lengthy materials to a file and reference its path. taskId is the recipient Worker. Delivery is durable and starts promptly, without waiting for your turn to end. Returns the original input ID and its current delivery state. Keep requestId stable for identical retries.`,
-    send_group_message: 'Send text for people to your currently bound project group. This does not deliver an Agent input. Coordinator replies to users require this tool. Returns the original output ID and its current delivery state. Keep requestId stable for identical retries.',
+    send_group_message: `Send concise text (hard limit ${coordinatorGroupMessageMaxChars} chars) for people to your currently bound project group. For reviews, approvals, or questions with detailed context, save details to a managed artifact file and call project_action(request_decision) instead. This does not deliver an Agent input. Returns the original output ID and its current delivery state. Keep requestId stable for identical retries.`,
   },
   worker: {
     send_agent_message: `Send a concise structured summary (target 300-500 chars, hard limit ${agentMessageMaxChars} chars) and optional factual references to your project coordinator for completed deliverables, blockers, decisions, or scope changes—never paste full reports/logs or send bare acknowledgements. Write detailed reports to an artifact file and reference its path. taskId must be your coordinator taskId. Delivery is durable and starts promptly, without waiting for your turn to end. Returns the original input ID and its current delivery state. Keep requestId stable for identical retries.`,

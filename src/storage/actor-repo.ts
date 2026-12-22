@@ -9,10 +9,14 @@ import {
   type TaskCompletionLedger,
 } from '../domain.js';
 import {
-  supportedExecutionBackends,
+  DEFAULT_EXECUTION_NODE,
+  executionProfileSchema,
+  isSupportedExecutionBackend,
+  normalizeExecutionNode,
   workerExecutionIdentitySchema,
   type ExecutionBackend,
   type ExecutionProfile,
+  type ExecutionRoute,
   type WorkerExecutionIdentity,
   type WorkerExecutionMigration,
 } from '../execution.js';
@@ -49,10 +53,12 @@ const actorRowSchema = z.object({
   execution_backend: z.enum(['codex', 'agy']).nullable(),
   execution_model: z.string().nullable(),
   execution_effort: z.enum(['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh']).nullable(),
+  execution_node: z.string().nullable().optional(),
   chat_id: z.string().nullable(),
   group_generation: z.number(),
   thread_id: z.string().nullable(),
   thread_backend: z.enum(['codex', 'agy']).nullable(),
+  thread_node: z.string().nullable().optional(),
   turn_id: z.string().nullable(),
   last_handled_turn_id: z.string().nullable(),
   session_generation: z.number(),
@@ -94,6 +100,7 @@ const completionRowSchema = z.object({
   caller_actor_id: z.string(),
   request_id: z.string(),
   outcome: z.enum(['delivered', 'terminated']),
+  delivery_ready: z.number().int().min(0).max(1).optional(),
   summary: z.string(),
   delivery_references_json: z.string(),
   inbox_watermark_seq: z.number(),
@@ -105,6 +112,7 @@ const threadHistoryRowSchema = z.object({
   thread_id: z.string(),
   actor_id: z.string(),
   backend: z.enum(['codex', 'agy']),
+  node: z.string().optional(),
   session_generation: z.number(),
   archive_reason: z.enum(['coordinator_rotation', 'execution_migration']),
   archived_at: z.number(),
@@ -143,11 +151,14 @@ const migrationRowSchema = z.object({
   from_backend: z.enum(['codex', 'agy']).nullable(),
   from_model: z.string().nullable(),
   from_effort: z.enum(['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh']).nullable(),
+  from_node: z.string().nullable().optional(),
   to_backend: z.enum(['codex', 'agy']),
   to_model: z.string(),
   to_effort: z.enum(['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh']),
+  to_node: z.string().optional(),
   previous_thread_id: z.string().nullable(),
   previous_thread_backend: z.string().nullable(),
+  previous_thread_node: z.string().nullable().optional(),
   new_generation: z.number(),
   migrated_at: z.number(),
 });
@@ -165,6 +176,7 @@ const executionEventRowSchema = z.object({
   actor_id: z.string(),
   thread_id: z.string(),
   thread_backend: z.string(),
+  thread_node: z.string().optional(),
   turn_id: z.string().nullable(),
   item_id: z.string().nullable(),
   event_key: z.string(),
@@ -188,10 +200,19 @@ export interface BackfillState {
   failure: BackfillFailureState | null;
 }
 
+export interface CoordinatorSessionWorkload {
+  completedTurns: number;
+  toolCalls: number;
+  eventChars: number;
+  inputChars: number;
+  totalChars: number;
+}
+
 export interface ArchivedThreadRecord {
   threadId: string;
   actorId: string;
   backend: ExecutionBackend;
+  node: string;
   sessionGeneration: number;
   archiveReason: 'coordinator_rotation' | 'execution_migration';
   archivedAt: number;
@@ -209,8 +230,22 @@ export interface SavedMigrationRecord {
   toProfile: ExecutionProfile;
   previousThreadId: string | null;
   previousThreadBackend: string | null;
+  previousThreadNode: string | null;
   generation: number;
   migratedAt: number;
+}
+
+function storedProfile(backend: string, node: string | null | undefined, model: string, reasoningEffort: string): ExecutionProfile {
+  return executionProfileSchema.parse({ backend, node: normalizeExecutionNode(node), model, reasoningEffort });
+}
+
+function savedMigrationProfiles(row: z.infer<typeof migrationRowSchema>): { from: ExecutionProfile | null; to: ExecutionProfile } {
+  return {
+    from: row.from_backend && row.from_model && row.from_effort
+      ? storedProfile(row.from_backend, row.from_node, row.from_model, row.from_effort)
+      : null,
+    to: storedProfile(row.to_backend, row.to_node, row.to_model, row.to_effort),
+  };
 }
 
 export interface CreateCoordinatorInput {
@@ -310,12 +345,14 @@ export class ActorRepository {
       .all(actorId)
       .flatMap(raw => {
         const row = migrationRowSchema.parse(raw);
-        if (!row.from_backend || !row.from_model || !row.from_effort) return [];
+        const { from, to } = savedMigrationProfiles(row);
+        if (!from) return [];
         return [{
-          from: { backend: row.from_backend, model: row.from_model, reasoningEffort: row.from_effort },
-          to: { backend: row.to_backend, model: row.to_model, reasoningEffort: row.to_effort },
+          from,
+          to,
           previousThreadId: row.previous_thread_id,
           previousThreadBackend: row.previous_thread_backend,
+          previousThreadNode: row.previous_thread_node ?? (row.previous_thread_id !== null ? DEFAULT_EXECUTION_NODE : null),
           requestId: row.request_id,
           actor: row.operator_actor,
           migratedAt: row.migrated_at,
@@ -332,11 +369,7 @@ export class ActorRepository {
     if (row.role === 'worker') {
       const migrations = this.loadWorkerMigrations(row.id);
       workerExecution = workerExecutionIdentitySchema.parse({
-        profile: {
-          backend: row.execution_backend!,
-          model: row.execution_model!,
-          reasoningEffort: row.execution_effort!,
-        },
+        profile: storedProfile(row.execution_backend!, row.execution_node, row.execution_model!, row.execution_effort!),
         source: {
           kind: 'dispatch',
           coordinatorTaskId: row.dispatched_by_actor_id!,
@@ -356,6 +389,7 @@ export class ActorRepository {
       chatId: row.chat_id,
       threadId: row.thread_id,
       threadBackend: row.thread_backend,
+      threadNode: row.thread_id !== null ? normalizeExecutionNode(row.thread_node) : null,
       turnId: row.turn_id,
       ...(workerExecution ? { workerExecution } : {}),
       executionStatus: row.execution_status,
@@ -394,14 +428,14 @@ export class ActorRepository {
         lifecycle_status, execution_status, reason,
         delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
         issue_id, business_task_id, predecessor_actor_id,
-        execution_backend, execution_model, execution_effort,
+        execution_backend, execution_model, execution_effort, execution_node,
         created_at, updated_at
-      ) VALUES (?, ?, ?, 'worker', ?, ?, 'pending', 'unbound', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, 'worker', ?, ?, 'pending', 'unbound', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       input.id, input.projectId, input.sourceId, input.contextDirectory, input.skillPath,
       input.prompt, input.dispatchedAt, input.dispatchRequestId, input.dispatchedByActorId,
       input.issueId ?? null, input.businessTaskId ?? null, input.predecessorActorId ?? null,
-      input.execution.backend, input.execution.model, input.execution.reasoningEffort,
+      input.execution.backend, input.execution.model, input.execution.reasoningEffort, normalizeExecutionNode(input.execution.node),
       now, now,
     );
     this.updateThreadIndex(input.id, null);
@@ -413,11 +447,7 @@ export class ActorRepository {
     if (!existingRaw) throw new Error(`Unknown task ${task.id}`);
     const existing = actorRowSchema.parse(existingRaw);
     if (existing.role === 'worker') {
-      const currentProfile: ExecutionProfile = {
-        backend: existing.execution_backend!,
-        model: existing.execution_model!,
-        reasoningEffort: existing.execution_effort!,
-      };
+      const currentProfile = storedProfile(existing.execution_backend!, existing.execution_node, existing.execution_model!, existing.execution_effort!);
       const currentSource = {
         kind: 'dispatch' as const,
         coordinatorTaskId: existing.dispatched_by_actor_id!,
@@ -434,6 +464,7 @@ export class ActorRepository {
       }
     }
     const threadBackend = task.threadId !== null ? (task.threadBackend ?? 'codex') : null;
+    const threadNode = task.threadId !== null ? normalizeExecutionNode(task.threadNode) : null;
     this.db.transaction(() => {
       this.db.prepare(`
         UPDATE actors SET
@@ -443,6 +474,7 @@ export class ActorRepository {
           chat_id = ?,
           thread_id = ?,
           thread_backend = ?,
+          thread_node = ?,
           turn_id = ?,
           last_handled_turn_id = ?,
           recovery_attempts = ?,
@@ -459,6 +491,7 @@ export class ActorRepository {
         task.chatId,
         task.threadId,
         threadBackend,
+        threadNode,
         task.turnId,
         task.lastHandledTurnId,
         task.recovery.attempts,
@@ -713,19 +746,50 @@ export class ActorRepository {
     return typeof row?.session_turn_count === 'number' ? row.session_turn_count : 0;
   }
 
-  rotateCoordinatorSession(actorId: string, archivedThreadId: string, archivedBackend: ExecutionBackend): number {
+  coordinatorSessionWorkload(actorId: string, threadId: string): CoordinatorSessionWorkload {
+    const completedTurns = this.coordinatorTurnCount(actorId);
+    const evRow = this.db.prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN kind = 'tool_end' THEN 1 ELSE 0 END), 0) AS tool_calls,
+        COALESCE(SUM(LENGTH(text)), 0) AS event_chars
+      FROM execution_events
+      WHERE actor_id = ? AND thread_id = ?
+    `).get(actorId, threadId) as { tool_calls?: unknown; event_chars?: unknown } | undefined;
+    const archivedRow = this.db.prepare(
+      'SELECT COALESCE(MAX(archived_at), 0) AS last_archived_at FROM actor_thread_history WHERE actor_id = ?',
+    ).get(actorId) as { last_archived_at?: unknown } | undefined;
+    const sinceArchivedAt = typeof archivedRow?.last_archived_at === 'number' ? archivedRow.last_archived_at : 0;
+    const inputRow = this.db.prepare(`
+      SELECT COALESCE(SUM(LENGTH(text)), 0) AS input_chars
+      FROM actor_mailbox
+      WHERE actor_id = ? AND status = 'delivered' AND updated_at > ?
+    `).get(actorId, sinceArchivedAt) as { input_chars?: unknown } | undefined;
+    const toolCalls = typeof evRow?.tool_calls === 'number' ? evRow.tool_calls : 0;
+    const eventChars = typeof evRow?.event_chars === 'number' ? evRow.event_chars : 0;
+    const inputChars = typeof inputRow?.input_chars === 'number' ? inputRow.input_chars : 0;
+    return {
+      completedTurns,
+      toolCalls,
+      eventChars,
+      inputChars,
+      totalChars: eventChars + inputChars,
+    };
+  }
+
+  rotateCoordinatorSession(actorId: string, archivedThreadId: string, archivedRoute: ExecutionRoute): number {
     return this.db.transaction(() => {
       const currentGen = this.sessionGeneration(actorId);
       const nextGen = currentGen + 1;
       const now = Date.now();
       this.db.prepare(`
-        INSERT OR IGNORE INTO actor_thread_history (thread_id, actor_id, backend, session_generation, archive_reason, archived_at)
-        VALUES (?, ?, ?, ?, 'coordinator_rotation', ?)
-      `).run(archivedThreadId, actorId, archivedBackend, currentGen, now);
+        INSERT OR IGNORE INTO actor_thread_history (thread_id, actor_id, backend, node, session_generation, archive_reason, archived_at)
+        VALUES (?, ?, ?, ?, ?, 'coordinator_rotation', ?)
+      `).run(archivedThreadId, actorId, archivedRoute.backend, archivedRoute.node, currentGen, now);
       this.db.prepare(`
         UPDATE actors SET
           thread_id = NULL,
           thread_backend = NULL,
+          thread_node = NULL,
           turn_id = NULL,
           last_handled_turn_id = NULL,
           delivered_instructions_hash = NULL,
@@ -751,20 +815,28 @@ export class ActorRepository {
       threadId: row.thread_id,
       actorId: row.actor_id,
       backend: row.backend,
+      node: normalizeExecutionNode(row.node),
       sessionGeneration: row.session_generation,
       archiveReason: row.archive_reason,
       archivedAt: row.archived_at,
     };
   }
 
-  resolveThreadBackend(threadId: string): ExecutionBackend | null {
+  resolveThreadRoute(threadId: string): ExecutionRoute | null {
     if (!this.db.isAvailable()) return null;
-    const active = this.db.prepare('SELECT thread_backend FROM actors WHERE thread_id = ?').get(threadId) as { thread_backend?: unknown } | undefined;
-    if (typeof active?.thread_backend === 'string' && (supportedExecutionBackends as readonly string[]).includes(active.thread_backend)) {
-      return active.thread_backend as ExecutionBackend;
+    const query = this.db.dbSchemaVersion >= 9
+      ? 'SELECT thread_backend, thread_node FROM actors WHERE thread_id = ?'
+      : 'SELECT thread_backend FROM actors WHERE thread_id = ?';
+    const active = this.db.prepare(query).get(threadId) as
+      { thread_backend?: unknown; thread_node?: unknown } | undefined;
+    if (typeof active?.thread_backend === 'string' && isSupportedExecutionBackend(active.thread_backend)) {
+      return {
+        backend: active.thread_backend,
+        node: normalizeExecutionNode(typeof active.thread_node === 'string' ? active.thread_node : null),
+      };
     }
     const archived = this.archivedThread(threadId);
-    return archived?.backend ?? null;
+    return archived ? { backend: archived.backend, node: archived.node } : null;
   }
 
   findMigration(actorId: string, requestId: string): SavedMigrationRecord | null {
@@ -772,6 +844,7 @@ export class ActorRepository {
     const raw = this.db.prepare('SELECT * FROM execution_migrations WHERE actor_id = ? AND request_id = ?').get(actorId, requestId);
     if (!raw) return null;
     const row = migrationRowSchema.parse(raw);
+    const { from, to } = savedMigrationProfiles(row);
     return {
       id: row.id,
       actorId: row.actor_id,
@@ -780,12 +853,11 @@ export class ActorRepository {
       operatorActor: row.operator_actor,
       reason: row.reason,
       forceOfflineAbandon: row.force_offline_abandon === 1,
-      fromProfile: row.from_backend && row.from_model && row.from_effort
-        ? { backend: row.from_backend, model: row.from_model, reasoningEffort: row.from_effort }
-        : null,
-      toProfile: { backend: row.to_backend, model: row.to_model, reasoningEffort: row.to_effort },
+      fromProfile: from,
+      toProfile: to,
       previousThreadId: row.previous_thread_id,
       previousThreadBackend: row.previous_thread_backend,
+      previousThreadNode: row.previous_thread_node ?? (row.previous_thread_id !== null ? DEFAULT_EXECUTION_NODE : null),
       generation: row.new_generation,
       migratedAt: row.migrated_at,
     };
@@ -802,23 +874,24 @@ export class ActorRepository {
     fromProfile: ExecutionProfile | null;
     toProfile: ExecutionProfile;
     oldThreadId: string | null;
-    oldThreadBackend: ExecutionBackend | null;
+    oldThreadRoute: ExecutionRoute | null;
     now: number;
   }): number {
     return this.db.transaction(() => {
       const currentGen = this.sessionGeneration(input.actorId);
       const nextGen = currentGen + 1;
-      if (input.oldThreadId && input.oldThreadBackend) {
+      if (input.oldThreadId && input.oldThreadRoute) {
         this.db.prepare(`
-          INSERT OR IGNORE INTO actor_thread_history (thread_id, actor_id, backend, session_generation, archive_reason, archived_at)
-          VALUES (?, ?, ?, ?, 'execution_migration', ?)
-        `).run(input.oldThreadId, input.actorId, input.oldThreadBackend, currentGen, input.now);
+          INSERT OR IGNORE INTO actor_thread_history (thread_id, actor_id, backend, node, session_generation, archive_reason, archived_at)
+          VALUES (?, ?, ?, ?, ?, 'execution_migration', ?)
+        `).run(input.oldThreadId, input.actorId, input.oldThreadRoute.backend, input.oldThreadRoute.node, currentGen, input.now);
       }
       if (input.role === 'worker') {
         this.db.prepare(`
           UPDATE actors SET
             thread_id = NULL,
             thread_backend = NULL,
+            thread_node = NULL,
             turn_id = NULL,
             last_handled_turn_id = NULL,
             delivered_instructions_hash = NULL,
@@ -826,6 +899,7 @@ export class ActorRepository {
             execution_backend = ?,
             execution_model = ?,
             execution_effort = ?,
+            execution_node = ?,
             execution_status = 'unbound',
             lifecycle_status = 'paused',
             reason = ?,
@@ -841,6 +915,7 @@ export class ActorRepository {
           input.toProfile.backend,
           input.toProfile.model,
           input.toProfile.reasoningEffort,
+          normalizeExecutionNode(input.toProfile.node),
           input.reason ?? 'Execution backend migrated; awaiting explicit resume',
           input.now,
           input.actorId,
@@ -850,6 +925,7 @@ export class ActorRepository {
           UPDATE actors SET
             thread_id = NULL,
             thread_backend = NULL,
+            thread_node = NULL,
             turn_id = NULL,
             last_handled_turn_id = NULL,
             delivered_instructions_hash = NULL,
@@ -876,10 +952,10 @@ export class ActorRepository {
       this.db.prepare(`
         INSERT INTO execution_migrations (
           id, actor_id, request_id, fingerprint, operator_actor, reason, force_offline_abandon,
-          from_backend, from_model, from_effort,
-          to_backend, to_model, to_effort,
-          previous_thread_id, previous_thread_backend, new_generation, migrated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          from_backend, from_model, from_effort, from_node,
+          to_backend, to_model, to_effort, to_node,
+          previous_thread_id, previous_thread_backend, previous_thread_node, new_generation, migrated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         `migration:${input.actorId}:${input.requestId}`,
         input.actorId,
@@ -891,11 +967,14 @@ export class ActorRepository {
         input.fromProfile?.backend ?? null,
         input.fromProfile?.model ?? null,
         input.fromProfile?.reasoningEffort ?? null,
+        input.fromProfile ? normalizeExecutionNode(input.fromProfile.node) : null,
         input.toProfile.backend,
         input.toProfile.model,
         input.toProfile.reasoningEffort,
+        normalizeExecutionNode(input.toProfile.node),
         input.oldThreadId,
-        input.oldThreadBackend,
+        input.oldThreadRoute?.backend ?? null,
+        input.oldThreadRoute?.node ?? null,
         nextGen,
         input.now,
       );
@@ -920,6 +999,7 @@ export class ActorRepository {
     const history = rows.map(row => ({
       kind: 'completed' as const,
       outcome: row.outcome,
+      deliveryReady: row.outcome === 'delivered' && row.delivery_ready === 1,
       summary: row.summary,
       deliveryReferences: z.array(z.string()).parse(JSON.parse(row.delivery_references_json)),
       at: row.completed_at,
@@ -934,6 +1014,7 @@ export class ActorRepository {
       ? {
         kind: 'completed' as const,
         outcome: latest.outcome,
+        deliveryReady: latest.deliveryReady,
         summary: latest.summary,
         deliveryReferences: latest.deliveryReferences,
         at: latest.at,
@@ -965,7 +1046,20 @@ export class ActorRepository {
   }
 
   reopenCompletion(actorId: string): void {
-    this.db.prepare("UPDATE actors SET completion_state = 'open', updated_at = ? WHERE id = ?").run(Date.now(), actorId);
+    this.db.transaction(() => {
+      const now = Date.now();
+      this.db.prepare("UPDATE actors SET completion_state = 'open', updated_at = ? WHERE id = ?").run(now, actorId);
+      const actor = this.db.prepare('SELECT business_task_id FROM actors WHERE id = ?').get(actorId) as
+        | { business_task_id: string | null }
+        | undefined;
+      if (actor?.business_task_id) {
+        this.db.prepare(`
+          UPDATE business_tasks
+          SET delivery_state = 'none', delivery_state_at = NULL, updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END
+          WHERE id = ? AND delivery_state = 'queued'
+        `).run(now, now, actor.business_task_id);
+      }
+    });
   }
 
   pauseActorOffline(actorId: string, reason = 'Operator paused'): { actorId: string; status: Task['status']; heldInputs: number; reason: string } {
@@ -1010,6 +1104,7 @@ export class ActorRepository {
     projectId: string;
     requestId: string;
     outcome: 'delivered' | 'terminated';
+    deliveryReady?: boolean;
     summary: string;
     deliveryReferences: string[];
     inboxSequence: number;
@@ -1017,9 +1112,13 @@ export class ActorRepository {
     at?: number;
     operationId?: string;
   }): { operationId: string; taskId: string } {
+    const deliveryReady = input.deliveryReady ?? false;
+    if (input.outcome === 'terminated' && deliveryReady) {
+      throw new Error('deliveryReady cannot be true when outcome is "terminated"');
+    }
     return this.db.transaction(() => {
-      const actor = this.db.prepare('SELECT project_id, role FROM actors WHERE id = ?').get(input.taskId) as
-        | { project_id: string; role: string }
+      const actor = this.db.prepare('SELECT project_id, role, business_task_id FROM actors WHERE id = ?').get(input.taskId) as
+        | { project_id: string; role: string; business_task_id: string | null }
         | undefined;
       if (!actor) throw new Error(`Unknown task ${input.taskId}`);
       if (actor.project_id !== input.projectId) throw new Error('Task project identity changed');
@@ -1030,7 +1129,13 @@ export class ActorRepository {
       if (existingRaw) {
         const existing = completionRowSchema.parse(existingRaw);
         const existingRefs = z.array(z.string()).parse(JSON.parse(existing.delivery_references_json));
-        if (existing.outcome !== input.outcome || existing.summary !== input.summary || !isDeepStrictEqual(existingRefs, input.deliveryReferences)) {
+        const existingDeliveryReady = existing.outcome === 'delivered' && existing.delivery_ready === 1;
+        if (
+          existing.outcome !== input.outcome
+          || existingDeliveryReady !== deliveryReady
+          || existing.summary !== input.summary
+          || !isDeepStrictEqual(existingRefs, input.deliveryReferences)
+        ) {
           throw new Error('Completion request has different content');
         }
         return { operationId: existing.operation_id, taskId: input.taskId };
@@ -1040,9 +1145,9 @@ export class ActorRepository {
       this.db.prepare(`
         INSERT INTO actor_completions (
           operation_id, actor_id, project_id, caller_actor_id, request_id,
-          outcome, summary, delivery_references_json, inbox_watermark_seq,
+          outcome, delivery_ready, summary, delivery_references_json, inbox_watermark_seq,
           retained_pending_input_ids_json, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         operationId,
         input.taskId,
@@ -1050,6 +1155,7 @@ export class ActorRepository {
         input.callerId,
         input.requestId,
         input.outcome,
+        deliveryReady ? 1 : 0,
         input.summary,
         JSON.stringify(input.deliveryReferences),
         input.inboxSequence,
@@ -1058,6 +1164,42 @@ export class ActorRepository {
       );
       this.db.prepare('UPDATE actors SET completion_state = ?, updated_at = ? WHERE id = ?')
         .run(input.outcome, at, input.taskId);
+      if (actor.business_task_id) {
+        const biz = this.db.prepare('SELECT lifecycle_kind, delivery_state FROM business_tasks WHERE id = ?').get(actor.business_task_id) as
+          | { lifecycle_kind: string; delivery_state: string }
+          | undefined;
+        if (biz && biz.lifecycle_kind === 'active') {
+          if (input.outcome === 'delivered' && deliveryReady) {
+            const hasBlockingWorker = this.db.prepare(`
+              SELECT 1 FROM actors
+              WHERE business_task_id = ?
+                AND (
+                  completion_state = 'open'
+                  OR lifecycle_status IN ('running', 'pending', 'paused', 'failed')
+                  OR execution_status IN ('running', 'interrupted', 'failed')
+                )
+              LIMIT 1
+            `).get(actor.business_task_id) !== undefined;
+            if (!hasBlockingWorker) {
+              this.db.prepare(`
+                UPDATE business_tasks
+                SET delivery_state = 'queued',
+                    delivery_state_at = ?,
+                    updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END
+                WHERE id = ? AND lifecycle_kind = 'active'
+              `).run(at, at, at, actor.business_task_id);
+            }
+          } else if (biz.delivery_state === 'queued') {
+            this.db.prepare(`
+              UPDATE business_tasks
+              SET delivery_state = 'none',
+                  delivery_state_at = NULL,
+                  updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END
+              WHERE id = ? AND delivery_state = 'queued'
+            `).run(at, at, actor.business_task_id);
+          }
+        }
+      }
       return { operationId, taskId: input.taskId };
     });
   }
@@ -1105,19 +1247,32 @@ export class ActorRepository {
       .run(error, Date.now(), id);
   }
 
+  deleteOperation(id: string): number {
+    const result = this.db.prepare('DELETE FROM durable_operations WHERE id = ?').run(id);
+    return Number(result.changes ?? 0);
+  }
+
+  clearUncertainEmptyThreadOperations(actorId: string): number {
+    const result = this.db.prepare(
+      "DELETE FROM durable_operations WHERE actor_id = ? AND status = 'uncertain' AND result IS NULL AND (kind = 'thread' OR kind LIKE 'thread:%')",
+    ).run(actorId);
+    return Number(result.changes ?? 0);
+  }
+
   private upsertExecutionEvent(input: {
-    actorId: string; threadId: string; threadBackend: string; turnId: string | null; itemId: string | null;
+    actorId: string; threadId: string; route: ExecutionRoute; turnId: string | null; itemId: string | null;
     key: string; kind: ExecutionEvent['kind']; label: string; text: string; isFinalAnswer?: boolean; createdAt: number | null;
   }): void {
     this.db.prepare(`
       INSERT INTO execution_events (
-        actor_id, thread_id, thread_backend, turn_id, item_id, event_key, seq, kind, label, text, is_final_answer, created_at
+        actor_id, thread_id, thread_backend, thread_node, turn_id, item_id, event_key, seq, kind, label, text, is_final_answer, created_at
       ) VALUES (
-        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?,
         (SELECT COALESCE(MAX(seq), 0) + 1 FROM execution_events WHERE actor_id = ?),
         ?, ?, ?, ?, ?
       ) ON CONFLICT(actor_id, thread_id, event_key) DO UPDATE SET
         thread_backend = excluded.thread_backend,
+        thread_node = excluded.thread_node,
         turn_id = excluded.turn_id,
         item_id = excluded.item_id,
         kind = excluded.kind,
@@ -1131,7 +1286,7 @@ export class ActorRepository {
         OR (execution_events.kind = 'turn_end' AND excluded.kind = 'turn_start')
       )
     `).run(
-      input.actorId, input.threadId, input.threadBackend, input.turnId, input.itemId, input.key,
+      input.actorId, input.threadId, input.route.backend, input.route.node, input.turnId, input.itemId, input.key,
       input.actorId, input.kind, input.label, boundedExecutionText(input.text), input.isFinalAnswer ? 1 : 0, input.createdAt,
     );
   }
@@ -1145,12 +1300,12 @@ export class ActorRepository {
     `).run(actorId, actorId, executionEventRetentionLimit);
   }
 
-  recordExecutionEvent(actorId: string, threadBackend: string, event: ExecutionEvent): void {
+  recordExecutionEvent(actorId: string, route: ExecutionRoute, event: ExecutionEvent): void {
     if (event.kind === 'tool_output' || event.kind === 'agent_delta') return;
     this.upsertExecutionEvent({
       actorId,
       threadId: event.threadId,
-      threadBackend,
+      route,
       turnId: event.turnId,
       itemId: event.itemId,
       key: executionKey(event),
@@ -1163,7 +1318,7 @@ export class ActorRepository {
     this.pruneExecutionEvents(actorId);
   }
 
-  recordExecutionHistory(actorId: string, threadId: string, threadBackend: string, history: ExecutionHistory): void {
+  recordExecutionHistory(actorId: string, threadId: string, route: ExecutionRoute, history: ExecutionHistory): void {
     if (this.db.readOnly || !history.length) return;
     this.db.transaction(() => {
       for (const entry of history) {
@@ -1171,7 +1326,7 @@ export class ActorRepository {
         this.upsertExecutionEvent({
           actorId,
           threadId,
-          threadBackend,
+          route,
           turnId: entry.turnId,
           itemId: entry.itemId,
           key: entry.key || executionKey({ ...entry, threadId }),
@@ -1186,11 +1341,38 @@ export class ActorRepository {
     });
   }
 
-  readExecutionEvents(actorId: string, options?: { threadId?: string | null }): VisibleExecution[] {
+  completionStatsByActor(): Map<string, string> {
+    const result = new Map<string, string>();
+    if (!this.db.isAvailable()) return result;
+    const readyPart = this.db.dbSchemaVersion >= 8 ? " || ':' || coalesce(sum(delivery_ready), 0)" : '';
+    const rows = this.db.prepare(
+      `SELECT actor_id, count(*) || ':' || coalesce(max(completed_at), 0) || ':' || coalesce(sum(length(summary)), 0)${readyPart} AS sig FROM actor_completions GROUP BY actor_id`,
+    ).all() as { actor_id: string; sig: string }[];
+    for (const row of rows) result.set(row.actor_id, row.sig);
+    return result;
+  }
+
+  latestExecutionSeqByActor(): Map<string, number> {
+    const result = new Map<string, number>();
+    if (!this.db.isAvailable()) return result;
+    // Use per-actor correlated max(seq) so SQLite performs one right-edge index seek on idx_execution_events_actor_seq.
+    const rows = this.db.prepare(
+      'SELECT a.id AS actor_id, coalesce((SELECT max(e.seq) FROM execution_events e WHERE e.actor_id = a.id), 0) AS max_seq FROM actors a WHERE a.thread_id IS NOT NULL',
+    ).all() as { actor_id: string; max_seq: number }[];
+    for (const row of rows) result.set(row.actor_id, row.max_seq);
+    return result;
+  }
+
+  readExecutionEvents(actorId: string, options?: { threadId?: string | null; excludeThreadId?: string | null }): VisibleExecution[] {
     if (!this.db.isAvailable() || options?.threadId === null) return [];
-    const rows = options?.threadId !== undefined
-      ? this.db.prepare('SELECT * FROM execution_events WHERE actor_id = ? AND thread_id = ? ORDER BY seq ASC').all(actorId, options.threadId)
-      : this.db.prepare('SELECT * FROM execution_events WHERE actor_id = ? ORDER BY seq ASC').all(actorId);
+    let rows: unknown[];
+    if (options?.threadId !== undefined) {
+      rows = this.db.prepare('SELECT * FROM execution_events WHERE actor_id = ? AND thread_id = ? ORDER BY seq ASC').all(actorId, options.threadId);
+    } else if (options?.excludeThreadId !== undefined && options.excludeThreadId !== null) {
+      rows = this.db.prepare('SELECT * FROM execution_events WHERE actor_id = ? AND thread_id != ? ORDER BY seq ASC').all(actorId, options.excludeThreadId);
+    } else {
+      rows = this.db.prepare('SELECT * FROM execution_events WHERE actor_id = ? ORDER BY seq ASC').all(actorId);
+    }
     return rows.map(visibleExecutionFromRow);
   }
 
@@ -1199,10 +1381,24 @@ export class ActorRepository {
     return this.db.prepare('SELECT 1 FROM execution_events WHERE actor_id = ? AND thread_id = ? LIMIT 1').get(actorId, threadId) !== undefined;
   }
 
-  latestExecutionEvent(actorId: string, threadId: string | null): VisibleExecution | null {
+  latestExecutionEvent(
+    actorId: string,
+    threadId: string | null,
+    options?: { kinds?: readonly ExecutionEvent['kind'][]; nonEmptyText?: boolean },
+  ): VisibleExecution | null {
     if (!this.db.isAvailable() || threadId === null) return null;
-    const row = this.db.prepare('SELECT * FROM execution_events WHERE actor_id = ? AND thread_id = ? ORDER BY seq DESC LIMIT 1')
-      .get(actorId, threadId);
+    if (options?.kinds && options.kinds.length === 0) return null;
+    const clauses = ['actor_id = ?', 'thread_id = ?'];
+    const params: string[] = [actorId, threadId];
+    if (options?.kinds?.length) {
+      clauses.push(`kind IN (${options.kinds.map(() => '?').join(', ')})`);
+      params.push(...options.kinds);
+    }
+    if (options?.nonEmptyText) {
+      clauses.push("trim(text, ' ' || char(9) || char(10) || char(13)) != ''");
+    }
+    const row = this.db.prepare(`SELECT * FROM execution_events WHERE ${clauses.join(' AND ')} ORDER BY seq DESC LIMIT 1`)
+      .get(...params);
     return row ? visibleExecutionFromRow(row) : null;
   }
 }

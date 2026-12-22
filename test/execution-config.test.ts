@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
-import { ExecutionConfigWatcher, configSchema, loadConfig } from '../src/config.js';
+import { ExecutionConfigWatcher, applyReloadableConfig, configSchema, loadConfig } from '../src/config.js';
+import { DEFAULT_COORDINATOR_ROTATION, resolveCoordinatorRotation } from '../src/execution.js';
 
 const execution = {
   coordinator: { backend: 'codex', model: 'coordinator-a', reasoningEffort: 'high' as const },
@@ -138,4 +139,48 @@ test('execution watcher hot-reloads engineering.coordinatorPromptPath while pres
   await writeFile(minimalPath, JSON.stringify({ execution, feishu: { userOpenId: 'owner' } }));
   await waitFor(() => minimalTarget.engineering === undefined);
   assert.equal(diagnostics.length, 2);
+});
+
+test('execution.coordinatorRotation validates composite turn/tool/char thresholds, defaults cleanly, and hot-reloads', () => {
+  const base = configSchema.parse({ execution, feishu: { userOpenId: 'owner' } });
+  assert.equal(base.execution.coordinatorRotation, undefined);
+  assert.deepEqual(resolveCoordinatorRotation(base.execution.coordinatorRotation), DEFAULT_COORDINATOR_ROTATION);
+
+  const partial = configSchema.parse({
+    execution: { ...execution, coordinatorRotation: { maxTurns: 18, maxToolCalls: null, maxContextTokens: 180_000 } },
+    feishu: { userOpenId: 'owner' },
+  });
+  assert.deepEqual(resolveCoordinatorRotation(partial.execution.coordinatorRotation), {
+    maxTurns: 18,
+    maxToolCalls: null,
+    maxChars: DEFAULT_COORDINATOR_ROTATION.maxChars,
+    maxContextTokens: 180_000,
+    maxCompactions: DEFAULT_COORDINATOR_ROTATION.maxCompactions,
+  });
+
+  applyReloadableConfig(base, partial);
+  assert.deepEqual(resolveCoordinatorRotation(base.execution.coordinatorRotation), {
+    maxTurns: 18,
+    maxToolCalls: null,
+    maxChars: DEFAULT_COORDINATOR_ROTATION.maxChars,
+    maxContextTokens: 180_000,
+    maxCompactions: DEFAULT_COORDINATOR_ROTATION.maxCompactions,
+  });
+
+  for (const bad of [
+    { maxTurns: 0 },
+    { maxTurns: -1 },
+    { maxTurns: 1.5 },
+    { maxToolCalls: 0 },
+    { maxChars: -100 },
+    { maxContextTokens: 0 },
+    { maxCompactions: 0 },
+    { maxCompactions: 101 },
+    { maxTurns: 10, unknownField: 1 },
+  ]) {
+    assert.equal(
+      configSchema.safeParse({ execution: { ...execution, coordinatorRotation: bad }, feishu: { userOpenId: 'owner' } }).success,
+      false,
+    );
+  }
 });

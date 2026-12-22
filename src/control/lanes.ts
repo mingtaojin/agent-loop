@@ -8,6 +8,7 @@ export interface RuntimeLifecycle {
   isRunning(): boolean;
   isStarted(): boolean;
   isStopping(): boolean;
+  isDraining?(): boolean;
 }
 
 export class KeyedLaneQueue {
@@ -25,6 +26,10 @@ export class KeyedLaneQueue {
 
   has(key: string): boolean {
     return this.lanes.has(key);
+  }
+
+  get size(): number {
+    return this.lanes.size;
   }
 
   async drain(): Promise<void> {

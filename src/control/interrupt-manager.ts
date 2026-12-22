@@ -1,6 +1,6 @@
 import type { Config } from '../config.js';
-import { errorMessage, type ApprovalAction, type ExecutionSnapshot, type InterruptCardRecord, type Task } from '../domain.js';
-import type { FeishuPort, RunningActivity } from '../ports.js';
+import { errorMessage, idSchema, type ApprovalAction, type ExecutionSnapshot, type InterruptCardRecord, type Task } from '../domain.js';
+import type { FeishuPort, NativeApprovalCommandInput, RunningActivity } from '../ports.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
 import type { ControlPlaneStore } from '../storage/index.js';
 import { assertGroupBinding, GroupManager, groupGeneration } from './group-manager.js';
@@ -143,46 +143,94 @@ export class InterruptManager {
     }
   }
 
-  async approve(action: ApprovalAction): Promise<void> {
-    if (this.lifecycle.isStopping()) throw new Error('Agent Loop is closing');
-    if (action.senderId !== this.config.feishu.userOpenId) throw new Error('Approval actor is not authorized');
-    const task = this.store.actors.task(action.taskId);
-    this.prompts.requireMember(task);
-    const generation = groupGeneration(this.store, task.id);
-    const card = this.store.outbox.interruptCardForRequest(action.requestId, {
-      actorId: task.id,
-      connectionEpoch: action.epoch,
+  private lookupInterruptCard(taskId: string, requestId: string, epoch: string): InterruptCardRecord | null {
+    const generation = groupGeneration(this.store, taskId);
+    return this.store.outbox.interruptCardForRequest(requestId, {
+      actorId: taskId,
+      connectionEpoch: epoch,
       groupGeneration: generation,
-    }) ?? this.store.outbox.interruptCardForRequest(action.requestId, {
-      actorId: task.id,
-      connectionEpoch: action.epoch,
-    }) ?? this.store.outbox.interruptCardForRequest(action.requestId, {
-      actorId: task.id,
+    }) ?? this.store.outbox.interruptCardForRequest(requestId, {
+      actorId: taskId,
+      connectionEpoch: epoch,
+    }) ?? this.store.outbox.interruptCardForRequest(requestId, {
+      actorId: taskId,
     });
-    if (card?.kind === 'native_approval' && card.messageId && action.messageId && card.messageId !== action.messageId) {
-      throw new Error('Approval card identity expired');
+  }
+
+  private async ensureCardNotExpired(task: Task, card: InterruptCardRecord | null, requestId: string, epoch: string): Promise<void> {
+    if (!card || Date.now() <= card.expiresAt) return;
+    const liveRequest = task.requests.find(item =>
+      item.id === requestId && item.connectionEpoch === epoch && ['approval', 'permissions'].includes(item.kind));
+    if (liveRequest) await this.rejectExpiredNativeRequest(task.id, liveRequest);
+    if (card.status === 'queued' || card.status === 'pending') {
+      await this.expireCard(card, '审批卡片已过期', '审批请求已过期，卡片已关闭');
     }
-    if (card && Date.now() > card.expiresAt) {
-      const liveRequest = task.requests.find(item =>
-        item.id === action.requestId && item.connectionEpoch === action.epoch && ['approval', 'permissions'].includes(item.kind));
-      if (liveRequest) await this.rejectExpiredNativeRequest(task.id, liveRequest);
-      if (card.status === 'queued' || card.status === 'pending') {
-        await this.expireCard(card, '审批卡片已过期', '审批请求已过期，卡片已关闭');
-      }
-      throw new Error('Approval card expired');
-    }
-    const request = task.requests.find(item => item.id === action.requestId && item.connectionEpoch === action.epoch);
-    if (task.status === 'paused' || task.status === 'failed' || task.chatId !== action.chatId || task.threadId !== action.threadId
-      || task.turnId !== action.turnId || !request || !['approval', 'permissions'].includes(request.kind)) {
-      throw new Error('Approval task association expired');
-    }
+    throw new Error('Approval card expired');
+  }
+
+  private enqueueAndWakeApproval(taskId: string, action: ApprovalAction, card: InterruptCardRecord | null): void {
     if (!this.store.outbox.queueApproval(action)) throw new Error('Approval action was already received');
     if (card && card.status === 'pending' && card.sequence < 1) {
       this.store.outbox.updateInterruptCard(card.id, { sequence: 1 });
     }
     if (this.lifecycle.isRunning() || !this.lifecycle.isStarted()) {
-      void this.wakeup.advance(task.id).catch(error => this.reportProblem(task.id, error));
+      void this.wakeup.advance(taskId).catch(error => this.reportProblem(taskId, error));
     }
+  }
+
+  async approve(action: ApprovalAction): Promise<void> {
+    if (this.lifecycle.isStopping()) throw new Error('Agent Loop is closing');
+    if (action.senderId !== this.config.feishu.userOpenId) throw new Error('Approval actor is not authorized');
+    const task = this.store.actors.task(action.taskId);
+    this.prompts.requireMember(task);
+    const card = this.lookupInterruptCard(task.id, action.requestId, action.epoch);
+    if (card?.kind === 'native_approval' && card.messageId && action.messageId && card.messageId !== action.messageId) {
+      throw new Error('Approval card identity expired');
+    }
+    await this.ensureCardNotExpired(task, card, action.requestId, action.epoch);
+    const request = task.requests.find(item => item.id === action.requestId && item.connectionEpoch === action.epoch);
+    if (task.status === 'paused' || task.status === 'failed' || task.chatId !== action.chatId || task.threadId !== action.threadId
+      || task.turnId !== action.turnId || !request || !['approval', 'permissions'].includes(request.kind)) {
+      throw new Error('Approval task association expired');
+    }
+    this.enqueueAndWakeApproval(task.id, action, card);
+  }
+
+  async approveFromCommand(input: NativeApprovalCommandInput): Promise<void> {
+    if (this.lifecycle.isStopping()) throw new Error('Agent Loop is closing');
+    const channel = idSchema.parse(input.channel);
+    const actorIdentity = idSchema.parse(input.actorIdentity);
+    if (channel === 'feishu_card' && actorIdentity !== this.config.feishu.userOpenId) {
+      throw new Error('Approval actor is not authorized');
+    }
+    const task = this.store.actors.task(input.taskId);
+    this.prompts.requireMember(task);
+    const card = this.lookupInterruptCard(task.id, input.requestId, input.epoch);
+    await this.ensureCardNotExpired(task, card, input.requestId, input.epoch);
+    const request = task.requests.find(item =>
+      item.id === input.requestId
+      && item.connectionEpoch === input.epoch
+      && item.threadId === input.threadId
+      && item.turnId === input.turnId
+      && ['approval', 'permissions'].includes(item.kind));
+    if (task.status === 'paused' || task.status === 'failed' || task.threadId !== input.threadId
+      || task.turnId !== input.turnId || !request) {
+      throw new Error('Approval task association expired');
+    }
+    const action: ApprovalAction = {
+      id: `approval:${task.id}:${input.epoch}:${input.requestId}`,
+      taskId: task.id,
+      threadId: input.threadId,
+      turnId: input.turnId,
+      requestId: input.requestId,
+      epoch: input.epoch,
+      decision: input.decision,
+      chatId: task.chatId ?? '',
+      senderId: `${channel}:${actorIdentity}`,
+      ...(card?.cardId ? { cardId: card.cardId } : {}),
+      ...(card?.messageId ? { messageId: card.messageId } : {}),
+    };
+    this.enqueueAndWakeApproval(task.id, action, card);
   }
 
   async processApprovals(task: Task, snapshot: Pick<ExecutionSnapshot, 'requests'>): Promise<void> {

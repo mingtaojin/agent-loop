@@ -4,6 +4,7 @@ import { access, mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promise
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -33,6 +34,13 @@ test('doctor reports configured project directories without requiring local repo
   assert.equal(output.ready, true);
   assert.equal(output.coordinatorPromptPath, null);
   assert.deepEqual(output.execution, { coordinator: execution.coordinator, worker: [execution.worker] });
+  assert.deepEqual(output.coordinatorRotation, {
+    maxTurns: 24,
+    maxToolCalls: 80,
+    maxChars: 80_000,
+    maxContextTokens: 250_000,
+    maxCompactions: 1,
+  });
   assert.deepEqual(output.projects, [{
     id: 'multi-repo', name: 'Multi Repo', directory: projectDir, repositories: ['explicit/issues'], exists: true,
   }]);
@@ -215,7 +223,7 @@ async function runFixture(t: TestContext, options: {
     } });`);
   const env: NodeJS.ProcessEnv = { ...process.env, FIXTURE_FEISHU_APP: 'fixture-app', FIXTURE_FEISHU_SECRET: 'fixture-secret' };
   delete env.UNSET_MANUAL_ONLY_GITHUB;
-  const child = spawn(process.execPath, ['--import', resolve('node_modules/tsx/dist/loader.mjs'), '--import', hook, entry, options.command ?? 'run', '--config', 'config.json'], { cwd: root, env, timeout: 20_000, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, ['--no-warnings=ExperimentalWarning', '--import', pathToFileURL(resolve('node_modules/tsx/dist/loader.mjs')).href, '--import', pathToFileURL(hook).href, entry, options.command ?? 'run', '--config', 'config.json'], { cwd: root, env, timeout: 20_000, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   let stdout = ''; let stderr = '';
   child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
   child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
@@ -230,7 +238,11 @@ async function runFixture(t: TestContext, options: {
     stdout: () => stdout, stderr: () => stderr };
 }
 
-for (const signal of ['SIGINT', 'SIGTERM'] as const) test(`actual CLI run serves dashboard and releases runtime resources on ${signal}`, async t => {
+const skipPosixSignals = process.platform === 'win32'
+  ? 'Windows TerminateProcess does not deliver POSIX SIGINT/SIGTERM to child processes'
+  : false;
+
+for (const signal of ['SIGINT', 'SIGTERM'] as const) test(`actual CLI run serves dashboard and releases runtime resources on ${signal}`, { skip: skipPosixSignals }, async t => {
   const fixture = await runFixture(t);
   await waitFor(() => {
     assert.equal(fixture.child.exitCode, null, fixture.stderr());
@@ -278,7 +290,7 @@ for (const closeFails of [false, true]) test(`CLI startup failure closes dashboa
   const store = new ControlPlaneStore(join(fixture.root, 'data')); store.close();
 });
 
-test('CLI repeated signals during runtime startup close both services without announcing started', async t => {
+test('CLI repeated signals during runtime startup close both services without announcing started', { skip: skipPosixSignals }, async t => {
   const fixture = await runFixture(t, { startup: 'slow' });
   await waitFor(() => access(join(fixture.root, 'feishu-started')).then(() => true, () => false));
   await waitFor(() => fetch(fixture.url).then(response => { void response.body?.cancel(); return response.status === 200; }, () => false));
@@ -294,7 +306,7 @@ test('CLI repeated signals during runtime startup close both services without an
   finally { store.close(); }
 });
 
-test('CLI signal while dashboard binding is pending still closes it and skips runtime startup', async t => {
+test('CLI signal while dashboard binding is pending still closes it and skips runtime startup', { skip: skipPosixSignals }, async t => {
   const fixture = await runFixture(t, { signalWhileBinding: true });
   assert.deepEqual(await fixture.exited, { code: 0, signal: null });
   assert.equal(fixture.stdout(), ''); assert.equal(fixture.stderr(), '');

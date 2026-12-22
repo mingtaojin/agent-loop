@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { z } from 'zod';
 import { errorMessage } from '../domain.js';
+import { isWildcardHost } from '../execution.js';
 import { coordinatorToolCallSchema, hostToolNames, toolDescription, workerToolCallSchema, type HostToolName, type ProjectRole } from '../tools.js';
 
 export const agyHostToolNames = hostToolNames;
@@ -41,7 +42,23 @@ export interface AgyMcpToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
+export interface AgyMcpPermissionToolCall {
+  name?: string | undefined;
+  args?: Record<string, unknown> | undefined;
+  rawInput?: unknown;
+}
+
 const maxRequestBodyBytes = 4 * 1024 * 1024;
+
+export interface AgyMcpBridgeOptions {
+  listenHost?: string;
+  listenPort?: number;
+  publicHost?: string;
+}
+
+function formatUrlHost(host: string): string {
+  return host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+}
 
 const jsonRpcRequestSchema = z.object({
   jsonrpc: z.literal('2.0').optional(),
@@ -80,6 +97,38 @@ const agyHostToolNameSet = new Set<string>(agyHostToolNames);
 
 function isHostToolName(name: string): name is AgyMcpToolName {
   return agyHostToolNameSet.has(name);
+}
+
+function readStrictAliasString(
+  record: Record<string, unknown>,
+  keys: readonly string[],
+): string | null | undefined {
+  let found: string | undefined;
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+    const value = record[key];
+    if (typeof value !== 'string' || !value) return null;
+    if (found !== undefined && found !== value) return null;
+    found = value;
+  }
+  return found;
+}
+
+function extractCallMcpToolTarget(payload: unknown): { serverName: string; toolName: string } | null {
+  let candidate: unknown = payload;
+  if (typeof candidate === 'string') {
+    try {
+      candidate = JSON.parse(candidate);
+    } catch {
+      return null;
+    }
+  }
+  if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return null;
+  const record = candidate as Record<string, unknown>;
+  const serverName = readStrictAliasString(record, ['ServerName', 'serverName']);
+  const toolName = readStrictAliasString(record, ['ToolName', 'toolName']);
+  if (!serverName || !toolName) return null;
+  return { serverName, toolName };
 }
 
 function extractRequestToken(request: IncomingMessage): { token: string | null; mismatch: boolean } {
@@ -145,18 +194,78 @@ export class AgyMcpBridge {
   private starting: Promise<number> | undefined;
   private closing: Promise<void> | undefined;
   private closed = false;
+  private readonly listenHost: string;
+  private readonly listenPort: number;
+  private publicHost: string;
 
-  constructor(onToolCall?: AgyMcpToolHandler) {
+  constructor(onToolCall?: AgyMcpToolHandler, options: AgyMcpBridgeOptions = {}) {
     this.onToolCall = onToolCall;
     this.ownPermissionToolNames = new Set(agyHostToolNames.map(tool => `mcp_${this.serverName}_${tool}`));
+    this.listenHost = options.listenHost ?? '127.0.0.1';
+    this.listenPort = options.listenPort ?? 0;
+    if (!Number.isInteger(this.listenPort) || this.listenPort < 0 || this.listenPort > 65535) {
+      throw new Error(`Invalid Agy MCP listen port: ${this.listenPort}`);
+    }
+    const publicHost = options.publicHost ?? this.listenHost;
+    if (isWildcardHost(publicHost)) {
+      throw new Error(`Agy MCP bridge listening on ${this.listenHost} requires a reachable, non-wildcard publicHost`);
+    }
+    this.publicHost = publicHost;
   }
 
   setToolHandler(handler: AgyMcpToolHandler): void {
     this.onToolCall = handler;
   }
 
+  currentPublicHost(): string {
+    return this.publicHost;
+  }
+
+  listeningPort(): number | null {
+    return this.port ?? null;
+  }
+
+  ensureBridgeListening(): Promise<number> {
+    if (this.closed) return Promise.reject(new Error('Agy MCP bridge is closed'));
+    return this.ensureListening();
+  }
+
+  setPublicHost(nextHost: string): boolean {
+    const trimmed = nextHost.trim();
+    if (!trimmed || isWildcardHost(trimmed)) {
+      throw new Error(`Agy MCP bridge listening on ${this.listenHost} requires a reachable, non-wildcard publicHost`);
+    }
+    if (this.publicHost === trimmed) return false;
+    this.publicHost = trimmed;
+    return true;
+  }
+
   isOwnMcpPermissionTool(toolName: string): boolean {
     return this.ownPermissionToolNames.has(toolName);
+  }
+
+  isOwnMcpPermissionRequest(toolCall: AgyMcpPermissionToolCall): boolean {
+    const name = toolCall.name ?? '';
+    if (this.ownPermissionToolNames.has(name)) return true;
+    if (name !== 'call_mcp_tool') return false;
+
+    const hasArgs = toolCall.args !== undefined;
+    const hasRawInput = toolCall.rawInput !== undefined && toolCall.rawInput !== null;
+    if (!hasArgs && !hasRawInput) return false;
+
+    const argsTarget = hasArgs ? extractCallMcpToolTarget(toolCall.args) : null;
+    if (hasArgs && !argsTarget) return false;
+
+    const rawTarget = hasRawInput ? extractCallMcpToolTarget(toolCall.rawInput) : null;
+    if (hasRawInput && !rawTarget) return false;
+
+    if (argsTarget && rawTarget
+      && (argsTarget.serverName !== rawTarget.serverName || argsTarget.toolName !== rawTarget.toolName)) {
+      return false;
+    }
+
+    const target = argsTarget ?? rawTarget;
+    return target !== null && target.serverName === this.serverName && isHostToolName(target.toolName);
   }
 
   async issueSessionServer(binding: {
@@ -180,7 +289,7 @@ export class AgyMcpBridge {
       config: {
         type: 'http',
         name: this.serverName,
-        url: `http://127.0.0.1:${port}/mcp/${token}`,
+        url: `http://${formatUrlHost(this.publicHost)}:${port}/mcp/${token}`,
         headers: [{ name: 'Authorization', value: `Bearer ${token}` }],
       },
     };
@@ -244,13 +353,13 @@ export class AgyMcpBridge {
         reject(error);
       };
       server.once('error', onError);
-      server.listen(0, '127.0.0.1', () => {
+      server.listen(this.listenPort, this.listenHost.replace(/^\[(.*)\]$/, '$1'), () => {
         server.off('error', onError);
         const address = server.address() as AddressInfo | null;
         if (!address || typeof address.port !== 'number') {
           server.close();
           this.starting = undefined;
-          reject(new Error('Failed to bind Agy MCP loopback server'));
+          reject(new Error(`Failed to bind Agy MCP server on ${this.listenHost}`));
           return;
         }
         this.server = server;

@@ -274,3 +274,39 @@ test('canonical turn identities exclude merged live turns and failed reads', asy
   unavailable = true;
   assert.deepEqual((await feed.read('task', 'thread')).canonicalTurnIds, []);
 });
+
+test('a gap or evicted gap on one task invalidates only that task and unscoped readers, not other tasks', async () => {
+  const feed = new LiveExecution({
+    readHistory: async threadId => [{ ...event('partial', 'agent_delta'), threadId, key: executionKey({ ...event('partial', 'agent_delta'), threadId }), createdAt: null }],
+  }, 1);
+  const before = feed.cursor;
+  const resetNotifications: Array<string | undefined> = [];
+  feed.subscribe(change => {
+    if (change.event === null) resetNotifications.push(change.taskId);
+  });
+
+  // Unanchored delta on task-a triggers a gap scoped to task-a
+  feed.publish('task-a', { ...event(' orphan'), threadId: 'thread-a' });
+  assert.equal(feed.since(before, 'task-a'), null);
+  assert.equal(feed.since(before), null);
+  assert.deepEqual(feed.since(before, 'task-b'), []);
+  assert.deepEqual(resetNotifications, ['task-a']);
+
+  // Evicting task-a's unresolved gap keeps task-b's read healthy while task-a stays unavailable
+  feed.publish('task-c', { ...event('ok', 'agent_message', 'c1'), threadId: 'thread-c' });
+  const readA = await feed.read('task-a', 'thread-a');
+  const readB = await feed.read('task-b', 'thread-b');
+  assert.equal(readA.history.kind, 'unavailable');
+  assert.equal(readB.history.kind, 'available');
+
+  // Oversized message on task-a also isolates task-b
+  const beforeOversized = feed.cursor;
+  feed.publish('task-a', { ...event('z'.repeat(40000), 'agent_message', 'big'), threadId: 'thread-a' });
+  assert.equal(feed.since(beforeOversized, 'task-a'), null);
+  assert.deepEqual(feed.since(beforeOversized, 'task-b'), []);
+
+  // Global reset still invalidates every task
+  const beforeGlobal = feed.cursor;
+  feed.reset();
+  assert.equal(feed.since(beforeGlobal, 'task-b'), null);
+});

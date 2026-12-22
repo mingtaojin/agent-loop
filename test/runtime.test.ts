@@ -290,25 +290,25 @@ test('Worker groups see each complete answer and the current turn status across 
   const scope = { threadId: snapshot.threadId, turnId: snapshot.turnId };
   snapshot.outputs.push({ ...scope, id: 'questions', phase: 'progress', text: question });
   await f.loop.tick();
-  assert.deepEqual(sent(), ['处理中', question, '处理中']);
+  assert.deepEqual(sent(), ['处理中', question]);
   await f.restart();
   snapshot.outputs.push({ ...scope, id: 'partial-answer', phase: 'progress', text: answer });
   await f.loop.tick(); await f.loop.tick();
-  const running = ['处理中', question, '处理中', answer, '处理中'];
+  const running = ['处理中', question, answer];
   assert.deepEqual(sent(), running);
 
   snapshot.outputs.push({ ...scope, id: 'final', phase: 'final', text: summary });
   await f.loop.tick();
-  const awaitingTurnEnd = [...running, summary, '处理中'];
-  assert.deepEqual(sent(), awaitingTurnEnd);
+  const finalDelivered = [...running, `${summary}\n\n---\n本轮已结束`];
+  assert.deepEqual(sent(), finalDelivered);
   f.codex.complete(snapshot.threadId, null);
   await f.loop.tick(); await f.restart(); await f.loop.tick();
-  assert.deepEqual(sent(), [...awaitingTurnEnd, '本轮已结束']);
+  assert.deepEqual(sent(), finalDelivered);
   assert.equal(f.task().status, 'idle');
 
   await f.loop.receive(f.message('next-turn', 'I confirm both.', task.chatId, 'group'));
   await f.loop.tick();
-  assert.deepEqual(sent(), [...awaitingTurnEnd, '本轮已结束', '处理中']);
+  assert.deepEqual(sent(), [...finalDelivered, '处理中']);
 });
 
 test('a completed Worker message reaches its group before the next poll and survives repeated events', { timeout: 5000 }, async t => {
@@ -335,7 +335,7 @@ test('a completed Worker message reaches its group before the next poll and surv
   await delivered.promise;
   f.codex.onEvent({ ...item, kind: 'agent_message', text });
   await f.loop.tick(); await f.restart();
-  assert.deepEqual(f.feishu.sent.slice(before).filter(message => message.chatId === task.chatId).map(message => message.text), [text, '处理中']);
+  assert.deepEqual(f.feishu.sent.slice(before).filter(message => message.chatId === task.chatId).map(message => message.text), [text]);
 });
 
 test('final answers route once per task and uncertain sends are never blindly replayed', async t => {
@@ -350,17 +350,17 @@ test('final answers route once per task and uncertain sends are never blindly re
   }
   const send = f.feishu.send.bind(f.feishu);
   f.feishu.send = async input => {
-    if (input.chatId === first.chatId && input.text === `Answer for ${first.id}`) f.feishu.loseSendAck = true;
+    if (input.chatId === first.chatId && input.text === `Answer for ${first.id}\n\n---\n本轮已结束`) f.feishu.loseSendAck = true;
     await send(input);
   };
   await f.loop.tick(); await f.restart(); await f.loop.tick();
   for (const task of [first, second]) {
     assert.equal(f.feishu.sent.filter(output => output.text === `Progress for ${task.id}` && output.chatId === task.chatId).length, 1);
-    assert.equal(f.feishu.sent.filter(output => output.text === `Answer for ${task.id}` && output.chatId === task.chatId).length, 1);
+    assert.equal(f.feishu.sent.filter(output => output.text === `Answer for ${task.id}\n\n---\n本轮已结束` && output.chatId === task.chatId).length, 1);
   }
   assert.ok(f.loop.store.outbox.outputs(first.id).some(output => output.text === `Answer for ${first.id}` && output.status === 'uncertain'));
   assert.equal(f.feishu.sent.filter(output => output.chatId === first.chatId && output.text === '本轮已结束').length, 0);
-  assert.equal(f.feishu.sent.filter(output => output.chatId === second.chatId && output.text === '本轮已结束').length, 1);
+  assert.equal(f.feishu.sent.filter(output => output.chatId === second.chatId && output.text === '本轮已结束').length, 0);
 });
 
 for (const status of ['interrupted', 'failed'] as const) test(`confirmed ${status} execution recovers only within configured limit`, async t => {

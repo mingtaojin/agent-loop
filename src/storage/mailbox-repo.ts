@@ -44,7 +44,7 @@ const mailboxRowSchema = z.object({
   seq: z.number(),
   id: z.string(),
   actor_id: z.string(),
-  provenance_kind: z.enum(['user', 'agent_message', 'agent', 'github_issue', 'github_comment', 'reminder', 'recovery']),
+  provenance_kind: z.enum(['user', 'decision_resolution', 'agent_message', 'agent', 'github_issue', 'github_comment', 'reminder', 'recovery']),
   sender_id: z.string(),
   source_chat_id: z.string().nullable(),
   chat_type: z.enum(['group', 'p2p']),
@@ -96,9 +96,9 @@ export interface DownloadedAttachmentRecord {
 }
 
 function originFilterClause(origin: MailboxOrigin): string {
-  if (origin === 'user') return "provenance_kind = 'user'";
+  if (origin === 'user') return "provenance_kind IN ('user', 'decision_resolution')";
   if (origin === 'resume') return "provenance_kind = 'recovery'";
-  return "provenance_kind NOT IN ('user', 'recovery')";
+  return "provenance_kind NOT IN ('user', 'decision_resolution', 'recovery')";
 }
 
 function hydrateReminder(raw: unknown): Reminder {
@@ -122,7 +122,11 @@ function hydrateReminder(raw: unknown): Reminder {
 }
 
 export class MailboxRepository {
-  constructor(private readonly db: ControlPlaneDatabase, private readonly actors: ActorRepository) {}
+  constructor(
+    private readonly db: ControlPlaneDatabase,
+    private readonly actors: ActorRepository,
+    private readonly onActorMessage?: (actorId: string) => void,
+  ) {}
 
   private loadAttachmentsForItems(ids: string[]): Map<string, Attachment[]> {
     const map = new Map<string, Attachment[]>();
@@ -225,6 +229,10 @@ export class MailboxRepository {
         message.attachments.forEach((attachment, index) => {
           insertAttachment.run(message.id, index, attachment.key, attachment.name, attachment.kind);
         });
+      }
+      if (inserted && this.onActorMessage) {
+        const notify = this.onActorMessage;
+        this.db.afterCommit(() => notify(actorId));
       }
       return inserted;
     });
@@ -336,6 +344,88 @@ export class MailboxRepository {
     });
   }
 
+  loadAttachmentDownloads(mailboxItemIds: readonly string[]): Map<string, Map<string, DownloadedAttachmentRecord>> {
+    const result = new Map<string, Map<string, DownloadedAttachmentRecord>>();
+    if (!this.db.isAvailable() || !mailboxItemIds.length) return result;
+    const chunkSize = 500;
+    for (let offset = 0; offset < mailboxItemIds.length; offset += chunkSize) {
+      const chunk = mailboxItemIds.slice(offset, offset + chunkSize);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db.prepare(`
+        SELECT mailbox_item_id, ordinal, attachment_key, name, kind, local_path, size_bytes, sha256, downloaded_at
+        FROM mailbox_attachments
+        WHERE mailbox_item_id IN (${placeholders}) AND local_path IS NOT NULL
+        ORDER BY mailbox_item_id, ordinal ASC
+      `).all(...chunk);
+      for (const raw of rows) {
+        const row = attachmentRowSchema.parse(raw);
+        if (!row.local_path || row.size_bytes === null || !row.sha256 || row.downloaded_at === null) continue;
+        let byKey = result.get(row.mailbox_item_id);
+        if (!byKey) {
+          byKey = new Map();
+          result.set(row.mailbox_item_id, byKey);
+        }
+        byKey.set(row.attachment_key, {
+          path: row.local_path,
+          name: row.name,
+          size: row.size_bytes,
+          sha256: row.sha256,
+          downloadedAt: row.downloaded_at,
+        });
+      }
+    }
+    return result;
+  }
+
+  findDownloadedAttachmentByKey(attachmentKey: string): DownloadedAttachmentRecord | null {
+    if (!this.db.isAvailable()) return null;
+    const raw = this.db.prepare(`
+      SELECT mailbox_item_id, ordinal, attachment_key, name, kind, local_path, size_bytes, sha256, downloaded_at
+      FROM mailbox_attachments
+      WHERE attachment_key = ? AND local_path IS NOT NULL
+      ORDER BY downloaded_at DESC
+      LIMIT 1
+    `).get(attachmentKey);
+    if (!raw) return null;
+    const row = attachmentRowSchema.parse(raw);
+    if (!row.local_path || row.size_bytes === null || !row.sha256 || row.downloaded_at === null) return null;
+    return {
+      path: row.local_path,
+      name: row.name,
+      size: row.size_bytes,
+      sha256: row.sha256,
+      downloadedAt: row.downloaded_at,
+    };
+  }
+
+  listActorDownloadedImages(actorId: string, limit = 100): Array<{ attachment: Attachment; downloaded: DownloadedAttachmentRecord }> {
+    if (!this.db.isAvailable()) return [];
+    const rows = this.db.prepare(`
+      SELECT a.mailbox_item_id, a.ordinal, a.attachment_key, a.name, a.kind, a.local_path, a.size_bytes, a.sha256, a.downloaded_at
+      FROM mailbox_attachments a
+      JOIN actor_mailbox m ON m.id = a.mailbox_item_id
+      WHERE m.actor_id = ? AND a.kind = 'image' AND a.local_path IS NOT NULL
+      ORDER BY a.downloaded_at DESC, a.ordinal ASC
+      LIMIT ?
+    `).all(actorId, limit);
+    const items: Array<{ attachment: Attachment; downloaded: DownloadedAttachmentRecord }> = [];
+    for (const raw of rows) {
+      const row = attachmentRowSchema.parse(raw);
+      if (!row.local_path || row.size_bytes === null || !row.sha256 || row.downloaded_at === null) continue;
+      items.push({
+        attachment: attachmentSchema.parse({ key: row.attachment_key, name: row.name, kind: row.kind }),
+        downloaded: {
+          path: row.local_path,
+          name: row.name,
+          size: row.size_bytes,
+          sha256: row.sha256,
+          downloadedAt: row.downloaded_at,
+        },
+      });
+    }
+    return items;
+  }
+
   attachmentDownload(mailboxItemId: string, attachmentKey: string): DownloadedAttachmentRecord | null {
     if (!this.db.isAvailable()) return null;
     const raw = this.db.prepare(`
@@ -393,6 +483,13 @@ export class MailboxRepository {
     const row = this.db.prepare('SELECT * FROM actor_reminders WHERE project_id = ? AND actor_id = ? AND id = ?')
       .get(owner.projectId, owner.taskId, owner.reminderId);
     return row ? hydrateReminder(row) : null;
+  }
+
+  scheduledReminders(): Reminder[] {
+    if (!this.db.isAvailable()) return [];
+    return this.db.prepare(
+      "SELECT * FROM actor_reminders WHERE status = 'scheduled' ORDER BY due_at ASC, id ASC",
+    ).all().map(hydrateReminder);
   }
 
   reminders(owner: { projectId: string; taskId: string; offset: number; limit: number }) {

@@ -1099,9 +1099,9 @@ test('AgyAppServer and CodexAppServer inherit full host and .env credentials wit
   const acpDumpPath = join(dir, 'acp-env.json');
   const titleDumpPath = join(dir, 'title-env.json');
   const codexDumpPath = join(dir, 'codex-env.json');
-  const stubPath = join(dir, 'backend-env-stub.mjs');
+  const stubScriptPath = join(dir, 'backend-env-stub.mjs');
   await writeFile(
-    stubPath,
+    stubScriptPath,
     [
       `#!${process.execPath}`,
       `import { writeFileSync } from 'node:fs';`,
@@ -1135,7 +1135,13 @@ test('AgyAppServer and CodexAppServer inherit full host and .env credentials wit
     ].join('\n') + '\n',
     'utf8',
   );
-  await chmod(stubPath, 0o755);
+  let stubPath = stubScriptPath;
+  if (process.platform === 'win32') {
+    stubPath = join(dir, 'backend-env-stub.cmd');
+    await writeFile(stubPath, `@echo off\r\n"${process.execPath}" "${stubScriptPath}" %*\r\n`, 'utf8');
+  } else {
+    await chmod(stubScriptPath, 0o755);
+  }
 
   const agy = new AgyAppServer({
     executable: stubPath,
@@ -1184,10 +1190,14 @@ test('AgyAppServer and CodexAppServer inherit full host and .env credentials wit
   const titleEnv = JSON.parse(await readFile(titleDumpPath, 'utf8')) as Record<string, string>;
   const codexEnv = JSON.parse(await readFile(codexDumpPath, 'utf8')) as Record<string, string>;
 
-  for (const [key, value] of Object.entries(expectedEnv)) {
-    assert.equal(acpEnv[key], value, `agy ACP child must inherit ${key}`);
-    assert.equal(titleEnv[key], value, `agy title child must inherit ${key}`);
-    assert.equal(codexEnv[key], value, `codex child must inherit ${key}`);
+  // Non-secret dotenv variables are inherited, while remote write secrets are stripped.
+  assert.equal(acpEnv.CUSTOM_DOTENV_KEY, expectedEnv.CUSTOM_DOTENV_KEY);
+  assert.equal(titleEnv.CUSTOM_DOTENV_KEY, expectedEnv.CUSTOM_DOTENV_KEY);
+  assert.equal(codexEnv.CUSTOM_DOTENV_KEY, expectedEnv.CUSTOM_DOTENV_KEY);
+  for (const secretKey of ['FEISHU_APP_SECRET', 'GITHUB_TOKEN'] as const) {
+    assert.equal(acpEnv[secretKey], undefined, `agy ACP child must strip ${secretKey}`);
+    assert.equal(titleEnv[secretKey], undefined, `agy title child must strip ${secretKey}`);
+    assert.equal(codexEnv[secretKey], undefined, `codex child must strip ${secretKey}`);
   }
 });
 
@@ -1357,27 +1367,30 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
   };
   const agyConnectionsBeforeDashboard = agyHarness.connections;
   const readOnlyStore = new ControlPlaneStore(root, { readOnly: true });
-  t.after(() => readOnlyStore.close());
-  const readOnlyLive = new LiveExecution(offlineHistoryPort, 4096, readOnlyStore);
-  const reader = new ProjectDashboardReader(readOnlyStore, readOnlyLive);
+  try {
+    const readOnlyLive = new LiveExecution(offlineHistoryPort, 4096, readOnlyStore);
+    const reader = new ProjectDashboardReader(readOnlyStore, readOnlyLive);
 
-  const overview = reader.overview();
-  const cardCoord = overview.tasks.find(item => item.id === coordId);
-  const cardAgyWorker = overview.tasks.find(item => item.id === agyWorkerId);
-  const cardCodexWorker = overview.tasks.find(item => item.id === legacyWorkerId);
-  assert.equal(cardCoord?.threadBackend, 'agy');
-  assert.equal(cardAgyWorker?.threadBackend, 'agy');
-  assert.equal(cardCodexWorker?.threadBackend, 'codex');
+    const overview = reader.overview();
+    const cardCoord = overview.tasks.find(item => item.id === coordId);
+    const cardAgyWorker = overview.tasks.find(item => item.id === agyWorkerId);
+    const cardCodexWorker = overview.tasks.find(item => item.id === legacyWorkerId);
+    assert.equal(cardCoord?.threadBackend, 'agy');
+    assert.equal(cardAgyWorker?.threadBackend, 'agy');
+    assert.equal(cardCodexWorker?.threadBackend, 'codex');
 
-  const agyDetail = await reader.taskDetail(agyWorkerId);
-  const codexDetail = await reader.taskDetail(legacyWorkerId);
-  assert.equal(agyDetail?.history.kind, 'available');
-  assert.equal(codexDetail?.history.kind, 'available');
-  assert.ok((agyDetail?.timeline.length ?? 0) > 0);
-  assert.ok(agyDetail?.events.some(e => e.kind === 'agent_message' && e.text.includes('agy-response')));
-  assert.ok(codexDetail?.events.some(e => e.kind === 'agent_message' && e.text.includes('Codex worker confirmed API schema.')));
-  assert.equal(forbiddenHistoryCalls, 0, 'read-only dashboard must read normalized SQLite projection without touching offline backends');
-  assert.equal(agyHarness.connections, agyConnectionsBeforeDashboard, 'dashboard reads must never spawn agy workers');
+    const agyDetail = await reader.taskDetail(agyWorkerId);
+    const codexDetail = await reader.taskDetail(legacyWorkerId);
+    assert.equal(agyDetail?.history.kind, 'available');
+    assert.equal(codexDetail?.history.kind, 'available');
+    assert.ok((agyDetail?.timeline.length ?? 0) > 0);
+    assert.ok(agyDetail?.events.some(e => e.kind === 'agent_message' && e.text.includes('agy-response')));
+    assert.ok(codexDetail?.events.some(e => e.kind === 'agent_message' && e.text.includes('Codex worker confirmed API schema.')));
+    assert.equal(forbiddenHistoryCalls, 0, 'read-only dashboard must read normalized SQLite projection without touching offline backends');
+    assert.equal(agyHarness.connections, agyConnectionsBeforeDashboard, 'dashboard reads must never spawn agy workers');
+  } finally {
+    readOnlyStore.close();
+  }
 });
 
 test('explicit paused-task cross-backend migration (codex -> agy) enforces immutability/preconditions, preserves multi-generation history, and supports forceOfflineAbandon', async t => {
@@ -1405,7 +1418,9 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
     codex,
     agy,
   }, new ControlPlaneStore(root));
+  let readStore: ControlPlaneStore | undefined;
   t.after(async () => {
+    readStore?.close();
     await loop.close();
     await rm(root, { recursive: true, force: true });
   });
@@ -1574,8 +1589,7 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
   assert.equal(loop.store.actors.archivedThread(oldCodexThreadId)?.backend, 'codex');
   assert.ok(codex.releasedThreads.includes(oldCodexThreadId));
 
-  const readStore = new ControlPlaneStore(root, { readOnly: true });
-  t.after(() => readStore.close());
+  readStore = new ControlPlaneStore(root, { readOnly: true });
   const reader = new ProjectDashboardReader(readStore, new LiveExecution(undefined, 4096, readStore));
   const detailWhileUnbound = await reader.taskDetail(workerId);
   assert.equal(detailWhileUnbound?.threadId, null);
@@ -1651,10 +1665,6 @@ test('AGY restart recovery restores project cwd across fresh adapter instance an
   const root = await realpath(await mkdtemp(join(tmpdir(), 'agent-agy-restart-cwd-')));
   const projectDir = await realpath(await mkdtemp(join(tmpdir(), 'agent-agy-project-dir-')));
   const anchorDir = join(root, 'agy-runtime-cwd');
-  t.after(async () => {
-    await rm(root, { recursive: true, force: true });
-    await rm(projectDir, { recursive: true, force: true });
-  });
 
   const config = configSchema.parse({
     dataDir: root,
@@ -1672,7 +1682,11 @@ test('AGY restart recovery restores project cwd across fresh adapter instance an
     { transportFactory: agyHarness.transportFactory, titleRunner: stubTitleRunner },
   );
   let loop = new ControlPlaneRuntime(config, { github, feishu, agy }, new ControlPlaneStore(root));
-  t.after(async () => { await loop.close(); });
+  t.after(async () => {
+    await loop.close();
+    await rm(root, { recursive: true, force: true });
+    await rm(projectDir, { recursive: true, force: true });
+  });
 
   await loop.collect();
   await loop.tick();

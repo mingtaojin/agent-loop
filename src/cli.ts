@@ -1,17 +1,30 @@
 import { parseArgs } from 'node:util';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { access, stat } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
-import { ExecutionConfigWatcher, loadConfig, type Config } from './config.js';
+import { homedir } from 'node:os';
+import { join, posix, resolve } from 'node:path';
+import { ExecutionConfigWatcher, loadConfig, remoteNodeAgySettings, type Config } from './config.js';
 import { ControlPlaneRuntime } from './control/runtime.js';
+import { createRemoteExecution, syncRemoteExecutionRuntime } from './control/remote-sync.js';
+import { removeRuntimeControlFileIfOwned, writeRuntimeControlFile } from './control/planned-restart.js';
 import { GitHubAdapter } from './adapters/github.js';
 import { FeishuAdapter } from './adapters/feishu.js';
 import { CodexAppServer } from './adapters/codex.js';
 import { AgyAppServer } from './adapters/agy.js';
-import { executionProfileSchema } from './execution.js';
+import {
+  executionProfileSchema,
+  remoteDataRoot,
+  remoteProjectDirectory,
+  remoteSkillPath,
+  resolveCoordinatorRotation,
+} from './execution.js';
+import { resolveUserHome } from './process-utils.js';
 import { ControlPlaneStore } from './storage/index.js';
-import { errorMessage } from './domain.js';
+import { errorMessage, type GracefulShutdownOptions } from './domain.js';
+import { LoopbackCsrfGuard } from './dashboard/auth-guard.js';
 import { startDashboard } from './dashboard/server.js';
+import { createIntakeRulesController } from './dashboard/intake-rules.js';
+import { createRemoteNodesController } from './dashboard/remote-nodes.js';
 
 function output(value: unknown): void { process.stdout.write(`${JSON.stringify(value, null, 2)}\n`); }
 function secret(name: string): string { const value = process.env[name]; if (!value) throw new Error(`缺少环境变量 ${name}`); return value; }
@@ -28,7 +41,7 @@ const usage = `Agent Loop
   npm start -- pause --config config.json --task-id <id> [--reason <text>]
   npm start -- resume --config config.json --task-id <id>
   npm start -- retry-attachment --config config.json --task-id <id> --input-id <id>
-  npm start -- migrate-execution --config config.json --task-id <id> --backend <codex|agy> --model <model> --effort <effort> [--request-id <id>] [--force-offline-abandon]
+  npm start -- migrate-execution --config config.json --task-id <id> --backend <codex|agy> [--node <name>] --model <model> --effort <effort> [--request-id <id>] [--force-offline-abandon]
   npm start -- release-uncertain --config config.json --task-id <id> [--reason <text>]
 
 doctor validates local configuration without starting execution.
@@ -41,6 +54,45 @@ retry-attachment requeues a failed attachment input while the service is stopped
 migrate-execution explicitly migrates a paused or offline failed actor to a target execution profile.
 release-uncertain explicitly drops uncertain/delivering mailbox barriers for an actor while the service is stopped.
 `;
+
+function describeExecutionNodes(config: Config) {
+  const localHome = resolveUserHome() ?? homedir();
+  const skillPath = config.engineering?.skillPath;
+  const warnings: string[] = [];
+  const executionNodes = Object.entries(config.execution.nodes ?? {}).map(([name, node]) => {
+    const mappedSkillPath = skillPath ? remoteSkillPath(node, skillPath, localHome) : null;
+    if (mappedSkillPath && !posix.isAbsolute(mappedSkillPath)) {
+      warnings.push(
+        `Remote execution node "${name}" skillPath "${mappedSkillPath}" is not an absolute POSIX path; configure execution.nodes.${name}.remoteSkillPath or remoteHome`,
+      );
+    }
+    const projects = config.projects.map(project => {
+      const remoteDirectory = remoteProjectDirectory(node, project.id, project.directory, localHome);
+      if (!posix.isAbsolute(remoteDirectory)) {
+        warnings.push(
+          `Remote execution node "${name}" project "${project.id}" directory "${remoteDirectory}" is not an absolute POSIX path; configure execution.nodes.${name}.projectDirectories.${project.id}`,
+        );
+      }
+      return {
+        id: project.id,
+        localDirectory: project.directory,
+        remoteDirectory,
+      };
+    });
+    return {
+      name,
+      transport: node.transport,
+      sshTarget: node.sshTarget,
+      host: node.host ?? null,
+      sshArgs: node.sshArgs,
+      agyExecutable: remoteNodeAgySettings(config.execution, node).executable,
+      remoteDataDir: remoteDataRoot(node),
+      skillPath: mappedSkillPath,
+      projects,
+    };
+  });
+  return { executionNodes, warnings };
+}
 
 async function doctor(config: Config): Promise<void> {
   const credentials = [
@@ -58,6 +110,7 @@ async function doctor(config: Config): Promise<void> {
   }));
   const userConfigured = !config.feishu.userOpenId.startsWith('REPLACE_');
   const ready = credentials.every(item => item.present) && projects.every(item => item.exists) && userConfigured;
+  const { executionNodes, warnings } = describeExecutionNodes(config);
   output({
     ready,
     node: process.version,
@@ -67,7 +120,13 @@ async function doctor(config: Config): Promise<void> {
     credentials,
     feishuUserConfigured: userConfigured,
     execution: { coordinator: config.execution.coordinator, worker: config.execution.worker },
-    note: '此检查未验证远端权限，也未创建群或启动执行任务。',
+    coordinatorRotation: resolveCoordinatorRotation(config.execution.coordinatorRotation),
+    executionNodes,
+    mcpCallback: config.execution.nodes && Object.keys(config.execution.nodes).length
+      ? { listenHost: config.execution.backends.agy.mcpHost, listenPort: config.execution.backends.agy.mcpPort, publicHost: config.execution.backends.agy.mcpPublicHost ?? null }
+      : null,
+    ...(warnings.length ? { warnings } : {}),
+    note: '此检查未验证远端权限和远端节点连通性，也未创建群或启动执行任务。',
   });
   if (!ready) process.exitCode = 1;
 }
@@ -82,6 +141,7 @@ async function main(): Promise<void> {
       'task-id': { type: 'string' },
       'input-id': { type: 'string' },
       backend: { type: 'string' },
+      node: { type: 'string' },
       model: { type: 'string' },
       effort: { type: 'string' },
       reason: { type: 'string' },
@@ -95,8 +155,8 @@ async function main(): Promise<void> {
   if (args.positionals.length !== 1) throw new Error('多余的位置参数');
   if (args.values['request-id'] && command !== 'migrate-execution') throw new Error('--request-id 只适用于 migrate-execution');
   if (args.values['input-id'] && command !== 'retry-attachment') throw new Error('--input-id 只适用于 retry-attachment');
-  if (command !== 'migrate-execution' && (args.values.backend || args.values.model || args.values.effort || args.values['force-offline-abandon'])) {
-    throw new Error('--backend/--model/--effort/--force-offline-abandon 只适用于 migrate-execution');
+  if (command !== 'migrate-execution' && (args.values.backend || args.values.node || args.values.model || args.values.effort || args.values['force-offline-abandon'])) {
+    throw new Error('--backend/--node/--model/--effort/--force-offline-abandon 只适用于 migrate-execution');
   }
   if (!['pause', 'resume', 'retry-attachment', 'migrate-execution', 'release-uncertain'].includes(command) && args.values['task-id']) {
     throw new Error('--task-id 只适用于 pause、resume、retry-attachment、migrate-execution 或 release-uncertain');
@@ -174,6 +234,7 @@ async function main(): Promise<void> {
   if (command === 'migrate-execution') {
     const taskId = args.values['task-id']?.trim();
     const backend = args.values.backend?.trim();
+    const node = args.values.node?.trim();
     const model = args.values.model?.trim();
     const effort = args.values.effort?.trim();
     if (!taskId || !backend || !model || !effort) {
@@ -181,22 +242,37 @@ async function main(): Promise<void> {
     }
     migrationRequest = {
       taskId,
-      targetProfile: executionProfileSchema.parse({ backend, model, reasoningEffort: effort }),
+      targetProfile: executionProfileSchema.parse({ backend, ...(node ? { node } : {}), model, reasoningEffort: effort }),
       requestId: args.values['request-id']?.trim() || `cli-migrate:${randomUUID()}`,
       ...(args.values.reason?.trim() ? { reason: args.values.reason.trim() } : {}),
       forceOfflineAbandon: args.values['force-offline-abandon'],
     };
   }
-  const token = command === 'migrate-execution' ? '' : (hasGitHubRepositories(config) ? secret(config.github.tokenEnv) : '');
+  const token = command === 'migrate-execution'
+    ? ''
+    : (hasGitHubRepositories(config) ? secret(config.github.tokenEnv) : (process.env[config.github.tokenEnv] ?? ''));
   if (command === 'run' && config.feishu.userOpenId.startsWith('REPLACE_')) throw new Error('请先配置飞书用户 open_id');
   const appId = command === 'run' ? secret(config.feishu.appIdEnv) : '';
   const appSecret = command === 'run' ? secret(config.feishu.appSecretEnv) : '';
   const store = new ControlPlaneStore(config.dataDir);
+  const remote = createRemoteExecution(config);
   const loop = new ControlPlaneRuntime(config, {
     github: new GitHubAdapter({ token, apiUrl: config.github.apiUrl, requestTimeoutMs: config.github.requestTimeoutMs }),
-    feishu: new FeishuAdapter({ appId, appSecret, userOpenId: config.feishu.userOpenId }),
+    feishu: new FeishuAdapter({
+      appId,
+      appSecret,
+      userOpenId: config.feishu.userOpenId,
+      isCollaborativeChat: chatId => {
+        if (!config.feishu.collaborativeChatIds.includes(chatId)) return false;
+        const task = store.actors.taskForChat(chatId);
+        if (!task || task.status === 'paused') return false;
+        return store.actors.membership(task.id)?.role === 'worker' && !store.actors.isCompleted(task.id);
+      },
+    }),
     codex: new CodexAppServer(config.execution.backends.codex),
     agy: new AgyAppServer({ ...config.execution.backends.agy, anchorCwd: join(config.dataDir, 'agy-runtime-cwd') }),
+    routes: remote.routes,
+    remoteFiles: remote.remoteFiles,
   }, store);
 
   if (migrationRequest) {
@@ -225,15 +301,46 @@ async function main(): Promise<void> {
   }
 
   let dashboardStart: ReturnType<typeof startDashboard> | undefined;
-  const executionWatcher = new ExecutionConfigWatcher(configPath, config, error => process.stderr.write(`execution config reload rejected: ${errorMessage(error)}\n`));
+  const executionWatcher = new ExecutionConfigWatcher(
+    configPath,
+    config,
+    error => process.stderr.write(`execution config reload rejected: ${errorMessage(error)}\n`),
+    changes => {
+      if (changes.remoteExecutionChanged) {
+        void syncRemoteExecutionRuntime(config, loop.executionRouter, remote.remoteFiles)
+          .catch(error => loop.store.diagnostic('remote_reload', errorMessage(error)));
+      }
+      for (const projectId of changes.deliveryChangedProjectIds) {
+        const project = config.projects.find(item => item.id === projectId);
+        if (!project) continue;
+        void loop.notifyDeliveryPolicyUpdated(projectId, project.delivery)
+          .catch(error => loop.store.diagnostic('policy_reload', errorMessage(error)));
+      }
+    },
+  );
+  const controlToken = randomBytes(32).toString('hex');
+  const authGuard = new LoopbackCsrfGuard(controlToken);
   let closing: Promise<void> | undefined;
-  const close = () => {
+  const close = (shutdownOptions?: GracefulShutdownOptions) => {
     closing ??= (async () => {
-      const results = await Promise.allSettled([
-        loop.close(),
-        Promise.resolve(executionWatcher.close()),
-        dashboardStart?.then(dashboard => dashboard.close(), () => undefined),
-      ]);
+      const results: PromiseSettledResult<unknown>[] = [];
+      if (shutdownOptions) {
+        const [shutdownResult] = await Promise.allSettled([loop.gracefulShutdown(shutdownOptions)]);
+        results.push(shutdownResult);
+        results.push(...await Promise.allSettled([
+          Promise.resolve(executionWatcher.close()),
+          dashboardStart?.then(dashboard => dashboard.close(), () => undefined),
+        ]));
+      } else {
+        results.push(...await Promise.allSettled([
+          loop.close(),
+          Promise.resolve(executionWatcher.close()),
+          dashboardStart?.then(dashboard => dashboard.close(), () => undefined),
+        ]));
+      }
+      results.push(...await Promise.allSettled([
+        removeRuntimeControlFileIfOwned(config.dataDir, process.pid),
+      ]));
       process.off('SIGINT', stop); process.off('SIGTERM', stop);
       for (const result of results) if (result.status === 'rejected') {
         process.stderr.write(`${errorMessage(result.reason)}\n`); process.exitCode = 1;
@@ -241,12 +348,71 @@ async function main(): Promise<void> {
     })();
     return closing;
   };
-  const stop = () => { void close(); };
+  const stop = () => { void close({ intent: 'stop', mode: 'immediate', reason: 'signal' }); };
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
   try {
-    dashboardStart = startDashboard({ execution: loop.execution, dataDir: config.dataDir, host: config.dashboard.host, port: config.dashboard.port });
+    dashboardStart = startDashboard({
+      execution: loop.execution,
+      commands: loop.commandPort(),
+      authGuard,
+      runtimeControl: {
+        getLifecycle: () => loop.lifecycleSnapshot(),
+        requestShutdown: async options => {
+          const receipt = loop.reserveShutdown(options);
+          if (!receipt.alreadyStopping && !closing) {
+            setImmediate(() => {
+              void close(options);
+            });
+          }
+          return receipt;
+        },
+      },
+      getProjectConfigs: () => config.projects,
+      dataDir: config.dataDir,
+      host: config.dashboard.host,
+      port: config.dashboard.port,
+      intakeRules: createIntakeRulesController({
+        config,
+        configPath,
+        hasGitHubToken: Boolean(token),
+        onSaved: async event => {
+          if (event.repositoriesChanged) {
+            void loop.collect().catch(error => loop.store.diagnostic('collection', errorMessage(error)));
+          }
+          if (event.deliveryChanged) {
+            const notifiedCoordinator = await loop.notifyDeliveryPolicyUpdated(event.projectId, event.delivery)
+              .catch(error => {
+                loop.store.diagnostic('policy_reload', errorMessage(error));
+                return false;
+              });
+            return { notifiedCoordinator };
+          }
+          return undefined;
+        },
+      }),
+      remoteNodes: createRemoteNodesController({
+        config,
+        configPath,
+        executionRouter: loop.executionRouter,
+        remoteFiles: remote.remoteFiles,
+      }),
+    });
     const dashboard = await dashboardStart;
     if (closing) { await closing; return; }
+    const listeningPort = Number(new URL(dashboard.url).port);
+    await writeRuntimeControlFile(config.dataDir, {
+      version: 1,
+      pid: process.pid,
+      port: listeningPort,
+      url: dashboard.url,
+      token: controlToken,
+      startedAt: new Date().toISOString(),
+    });
+    if (closing) {
+      await closing;
+      await removeRuntimeControlFileIfOwned(config.dataDir, process.pid).catch(() => undefined);
+      return;
+    }
     executionWatcher.start();
     await loop.start();
     if (closing) { await closing; return; }

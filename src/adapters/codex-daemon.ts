@@ -1,9 +1,9 @@
-import { execFile } from 'node:child_process';
 import { connect } from 'node:net';
-import { promisify } from 'node:util';
 import WebSocket from 'ws';
 import { z } from 'zod';
 import { daemonSettingsSchema, normalizeDaemonSettings, type DaemonSettings } from '../execution.js';
+import { execFileHidden } from '../process-utils.js';
+import { buildIsolatedAgentEnv } from '../security.js';
 
 export { daemonSettingsSchema, normalizeDaemonSettings, type DaemonSettings };
 
@@ -12,30 +12,30 @@ export interface CodexConnection {
   close(): Promise<void>;
 }
 export type CodexConnector = (handlers: { message: (message: string) => void; error: (error: Error) => void }) => Promise<CodexConnection>;
-const execute = promisify(execFile);
 const statusSchema = z.object({ status: z.string(), socketPath: z.string().nullish() });
 const starts = new Map<string, Promise<void>>();
 
-export function sharedDaemonConnector(settings: DaemonSettings, timeoutMs: number, env: NodeJS.ProcessEnv = process.env): CodexConnector {
+export function sharedDaemonConnector(settings: DaemonSettings, timeoutMs: number, env?: NodeJS.ProcessEnv): CodexConnector {
   return async handlers => {
+    const isolatedEnv = buildIsolatedAgentEnv(env ?? process.env);
     let socketPath = settings.socketPath;
     if (!socketPath) {
       const status = async () => {
-        const { stdout } = await execute(settings.executable, ['app-server', 'daemon', 'version'], { env, timeout: timeoutMs, maxBuffer: 1024 * 1024, windowsHide: true });
+        const { stdout } = await execFileHidden(settings.executable, ['app-server', 'daemon', 'version'], { env: isolatedEnv, timeout: timeoutMs, maxBuffer: 1024 * 1024 });
         try { return statusSchema.parse(JSON.parse(stdout)); }
         catch { throw new Error('Codex daemon discovery returned an incompatible response. Install a CLI with app-server daemon support.'); }
       };
       let discovered = await status();
       if (discovered.status !== 'running') {
         if (!['stopped', 'notRunning', 'not_running'].includes(discovered.status)) throw new Error(`Codex daemon reported unsupported status ${discovered.status}`);
-        const key = `${settings.executable}\0${env.CODEX_HOME ?? ''}\0${env.HOME ?? ''}`;
+        const key = `${settings.executable}\0${isolatedEnv.CODEX_HOME ?? ''}\0${isolatedEnv.HOME ?? isolatedEnv.USERPROFILE ?? ''}`;
         let starting = starts.get(key);
         if (!starting) {
           starting = (async () => {
             const current = await status();
             if (current.status === 'running') return;
             if (!['stopped', 'notRunning', 'not_running'].includes(current.status)) throw new Error(`Codex daemon reported unsupported status ${current.status}`);
-            await execute(settings.executable, ['app-server', 'daemon', 'start'], { env, timeout: timeoutMs, maxBuffer: 1024 * 1024, windowsHide: true });
+            await execFileHidden(settings.executable, ['app-server', 'daemon', 'start'], { env: isolatedEnv, timeout: timeoutMs, maxBuffer: 1024 * 1024 });
           })();
           starts.set(key, starting);
           void starting.finally(() => { if (starts.get(key) === starting) starts.delete(key); }).catch(() => undefined);

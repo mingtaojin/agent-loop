@@ -1,4 +1,23 @@
-import type { AgentOutput, AgentInput, ApprovalAction, Attachment, CollectionRepository, ExecutionSnapshot, IncomingMessage, PendingRequest, Source, SourceComment } from './domain.js';
+import type {
+  AgentInput,
+  AgentOutput,
+  ApprovalAction,
+  Attachment,
+  BusinessTask,
+  BusinessTaskId,
+  CollectionRepository,
+  DecisionDelivery,
+  DecisionInterrupt,
+  DecisionResolutionAction,
+  DecisionSubmission,
+  ExecutionSnapshot,
+  IncomingMessage,
+  PendingRequest,
+  ResolveDecisionResult,
+  Source,
+  SourceComment,
+  TrustLevel,
+} from './domain.js';
 import type { ExecutionEvent, ExecutionHistory } from './execution-events.js';
 import type { ProjectRole, ProjectToolCall } from './tools.js';
 import type { ExecutionBackend, ExecutionCapabilities, ReasoningEffort } from './execution.js';
@@ -22,17 +41,210 @@ export interface ProjectRequest {
   connectionEpoch: string;
 }
 
+export interface GitHubListOptions {
+  since?: string;
+}
+
+export interface GitHubCommentsOptions {
+  sourceId?: string;
+  since?: string;
+}
+
+export class GitHubRateLimitError extends Error {
+  readonly status: number;
+  readonly retryAtMs: number;
+  constructor(status: number, retryAtMs: number, detail?: string) {
+    const suffix = detail ? ` (${detail})` : ' (rate limited)';
+    super(`GitHub request failed with HTTP ${status}${suffix}`);
+    this.name = 'GitHubRateLimitError';
+    this.status = status;
+    this.retryAtMs = retryAtMs;
+  }
+}
+
 export interface GitHubPort {
-  list(repository: CollectionRepository): AsyncIterable<Source>;
+  list(repository: CollectionRepository, options?: GitHubListOptions): AsyncIterable<Source>;
   get(repository: string, number: number): Promise<Source>;
-  comments(repository: string, number: number): AsyncIterable<SourceComment>;
+  comments(repository: string, number: number, options?: GitHubCommentsOptions): AsyncIterable<SourceComment>;
+}
+
+export type FeishuSendRenderMode = 'auto' | 'plain';
+
+export interface FeishuDecisionCallbackAction {
+  decisionId: string;
+  expectedVersion: number;
+  action: DecisionResolutionAction;
+  optionId?: string;
+  note?: string;
+  chatId: string;
+  senderId: string;
+  messageId?: string;
+  cardId?: string;
+}
+
+export interface FeishuDecisionCallbackResponse {
+  toastType: 'info' | 'success' | 'warning' | 'error';
+  toastContent: string;
+}
+
+export interface FeishuDecisionCardDelivery {
+  cardId: string;
+  messageId: string;
+  sequence: number;
+  uuid: string;
+}
+
+export interface DecisionChannelTarget {
+  targetKey: string;
+}
+
+export interface DecisionChannelDeliveryResult {
+  externalCardId: string;
+  externalMessageId: string;
+  sequence: number;
+}
+
+export interface DecisionChannelAdapter {
+  readonly channel: string;
+  isEnabled(): boolean;
+  resolveTarget(decision: DecisionInterrupt): Promise<DecisionChannelTarget | null>;
+  deliver(decision: DecisionInterrupt, delivery: DecisionDelivery): Promise<DecisionChannelDeliveryResult>;
+  closeDelivery(decision: DecisionInterrupt, delivery: DecisionDelivery): Promise<void>;
+}
+
+export interface NativeApprovalCommandInput {
+  taskId: string;
+  requestId: string;
+  epoch: string;
+  threadId: string;
+  turnId: string;
+  decision: 'approve' | 'reject';
+  channel: 'local_web' | 'mobile_app' | (string & {});
+  actorIdentity: string;
+}
+
+export interface UpdateTrustCommandInput {
+  businessTaskId: BusinessTaskId;
+  trustLevel: TrustLevel;
+  channel: string;
+  actorIdentity: string;
+}
+
+export interface SendActorMessageInput {
+  taskId: string;
+  text: string;
+  channel: string;
+  actorIdentity: string;
+  idempotencyKey?: string;
+}
+
+export interface SendActorMessageReceipt {
+  inputId: string;
+  taskId: string;
+  accepted: boolean;
+  queuedAt: number;
+}
+
+export interface SideThreadMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  streaming?: boolean;
+  createdAt: number;
+}
+
+export interface SideThreadSnapshot {
+  id: string;
+  scopeKey: string;
+  projectId: string | null;
+  anchorLabel: string;
+  status: 'idle' | 'running' | 'error';
+  error: string | null;
+  backend: ExecutionBackend | null;
+  model: string | null;
+  reasoningEffort: ReasoningEffort | null;
+  readOnly: true;
+  createdAt: number;
+  updatedAt: number;
+  messages: SideThreadMessage[];
+}
+
+export interface CreateSideThreadInput {
+  scopeKey: string;
+  taskId?: string;
+  projectId?: string;
+  anchorLabel: string;
+  contextSummary: string;
+  initialMessage?: string;
+  channel: string;
+  actorIdentity: string;
+}
+
+export interface SendSideThreadMessageInput {
+  sideThreadId: string;
+  text: string;
+  channel: string;
+  actorIdentity: string;
+}
+
+export interface RecoverActorInput {
+  taskId: string;
+  clearUncertainThread?: boolean;
+  channel: string;
+  actorIdentity: string;
+}
+
+export interface RecoverActorReceipt {
+  taskId: string;
+  clearedOperations: number;
+}
+
+export type TriggerDeliveryActionInput =
+  | {
+      kind: 'trigger_batch';
+      projectId: string;
+      repository?: string;
+      businessTaskIds?: string[];
+      channel: string;
+      actorIdentity: string;
+      idempotencyKey?: string;
+    }
+  | {
+      kind: 'split_single';
+      projectId: string;
+      businessTaskId: string;
+      channel: string;
+      actorIdentity: string;
+      idempotencyKey?: string;
+    };
+
+export interface TriggerDeliveryActionReceipt {
+  ok: true;
+  inputId: string;
+  coordinatorTaskId: string;
+  accepted: boolean;
+  queuedAt: number;
+  summary: string;
+}
+
+export interface CommandPort {
+  resolveDecision(input: DecisionSubmission): Promise<ResolveDecisionResult>;
+  resolveNativeApproval(input: NativeApprovalCommandInput): Promise<void>;
+  updateBusinessTaskTrust(input: UpdateTrustCommandInput): Promise<BusinessTask>;
+  sendActorMessage?(input: SendActorMessageInput): Promise<SendActorMessageReceipt>;
+  recoverActor?(input: RecoverActorInput): Promise<RecoverActorReceipt>;
+  triggerDeliveryAction?(input: TriggerDeliveryActionInput): Promise<TriggerDeliveryActionReceipt>;
+  listSideThreads?(scopeKey?: string): SideThreadSnapshot[];
+  createSideThread?(input: CreateSideThreadInput): Promise<SideThreadSnapshot>;
+  sendSideThreadMessage?(input: SendSideThreadMessageInput): Promise<SideThreadSnapshot>;
+  deleteSideThread?(sideThreadId: string): Promise<boolean>;
 }
 
 export interface FeishuPort {
   ensureGroup(input: { taskId: string; title: string; sourceUrl: string; generation?: number; reconcileOnly?: boolean }): Promise<string>;
   verifyGroup(chatId: string): Promise<void>;
   dissolveGroup(chatId: string): Promise<void>;
-  send(input: { chatId: string; text: string; id: string }): Promise<{ messageId: string } | void>;
+  send(input: { chatId: string; text: string; id: string; renderMode?: FeishuSendRenderMode }): Promise<{ messageId: string } | void>;
   download(input: { messageId: string; attachment: Attachment; destination: string; maxBytes: number }): Promise<void>;
   history(input: { chatId: string; since: number }): Promise<IncomingMessage[]>;
   start(
@@ -40,10 +252,22 @@ export interface FeishuPort {
     onError: (error: unknown) => void,
     onAction?: (action: ApprovalAction) => Promise<void>,
     onReconnect?: (event: FeishuReconnectEvent) => void,
+    onDecisionAction?: (action: FeishuDecisionCallbackAction) => Promise<FeishuDecisionCallbackResponse>,
   ): Promise<void>;
   sendApproval(input: { chatId: string; id: string; taskId: string; request: PendingRequest }): Promise<FeishuCardDelivery | void>;
   updateCard?(input: { cardId: string; sequence: number; uuid: string; content: string; closed?: boolean }): Promise<void>;
+  sendDecisionCard?(input: { chatId: string; decision: DecisionInterrupt; localUrl: string }): Promise<FeishuDecisionCardDelivery>;
+  closeDecisionCard?(input: { cardId: string; sequence: number; uuid: string; decision: DecisionInterrupt; summaryText: string; localUrl?: string }): Promise<void>;
+  createStatusCard?(input: { chatId: string; id: string; cardJson: string }): Promise<FeishuStatusCardDelivery>;
+  updateStatusCard?(input: { cardId: string; sequence: number; uuid: string; cardJson: string }): Promise<void>;
+  putChatTopNotice?(input: { chatId: string; messageId: string }): Promise<void>;
   close(): Promise<void>;
+}
+
+export interface FeishuStatusCardDelivery {
+  cardId: string;
+  messageId: string;
+  uuid: string;
 }
 
 export interface FeishuCardDelivery {
@@ -64,12 +288,22 @@ export interface FeishuReconnectEvent {
 export class FeishuApiError extends Error {
   constructor(readonly code: number, message: string) { super(`Feishu API error ${code}: ${message}`); }
 }
+export class FeishuRateLimitError extends FeishuApiError {
+  constructor(code: number, message: string, readonly retryAfterMs: number | null) { super(code, message); }
+}
+export class StatusCardUnrecoverableError extends FeishuApiError {}
+export class TopNoticePermissionError extends FeishuApiError {}
 export class TaskGroupUnavailable extends FeishuApiError {}
 export class GroupCreationRejected extends FeishuApiError {}
 export class TaskGroupBindingChanged extends Error {}
 
+export interface RemoteFilesPort {
+  ensureDirectory(node: string, path: string): Promise<void>;
+  stageFile(node: string, localPath: string, remotePath: string): Promise<void>;
+}
+
 export interface ExecutionHistoryPort {
-  readHistory(threadId: string, options?: { taskId?: string; backend?: string }): Promise<ExecutionHistory>;
+  readHistory(threadId: string, options?: { taskId?: string; backend?: string; node?: string }): Promise<ExecutionHistory>;
   ownsCanonicalHistory?(backend?: string): boolean;
 }
 
@@ -81,7 +315,16 @@ export interface ExecutionPort extends ExecutionHistoryPort {
   summarizeTitle?(input: { taskId: string; cwd: string; text: string; signal?: AbortSignal }): Promise<string>;
   setObservationResetHandler?(handler: () => void): void;
   setEventHandler?(handler: (event: ExecutionEvent) => void): void;
-  createThread(input: { taskId?: string; cwd: string; instructions: string; role?: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort }): Promise<string>;
+  createThread(input: {
+    taskId?: string;
+    cwd: string;
+    instructions: string;
+    role?: ProjectRole;
+    model?: string;
+    reasoningEffort?: ReasoningEffort;
+    readOnly?: boolean;
+    ephemeral?: boolean;
+  }): Promise<string>;
   inspect(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort, taskId?: string, role?: ProjectRole, cwd?: string): Promise<ExecutionSnapshot>;
   executionUse?(threadId: string): Promise<'idle' | 'busy' | 'unknown'>;
   assertThreadCompletionAllowed?(threadId: string): void;

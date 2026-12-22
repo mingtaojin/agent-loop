@@ -1,7 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import type { Config } from '../config.js';
-import { errorMessage, isContinuationProvenance, type ExecutionSnapshot, type Task } from '../domain.js';
+import {
+  errorMessage,
+  ExecutionBackendMismatchError,
+  isCollaboratorProvenance,
+  isContinuationProvenance,
+  type ExecutionSnapshot,
+  type InputProvenance,
+  type Task,
+} from '../domain.js';
+import { InvalidExecutionProfileError, type ExecutionRoute } from '../execution.js';
 import { TaskGroupUnavailable, type FeishuPort, type RunningActivity, type TurnIdentity } from '../ports.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
 import type { ControlPlaneStore } from '../storage/index.js';
@@ -10,10 +19,21 @@ import type { InterruptManager } from './interrupt-manager.js';
 import type { KeyedLaneQueue, RuntimeLifecycle } from './lanes.js';
 import type { MailboxDriver } from './mailbox-driver.js';
 import type { OutboxDispatcher } from './outbox-dispatcher.js';
+import {
+  buildNativeRequestBridgePrompt,
+  buildPlannedRestartResumePrompt,
+  PlannedRestartStore,
+  type PlannedRestartActorEntry,
+} from './planned-restart.js';
 import type { ProjectCommandService } from './project-commands.js';
 import { sha256Hex, type PromptAssembler } from './prompt-assembler.js';
 
 const recoveryState = () => ({ attempts: 0, nextAttemptAt: null, lastError: null, interruptedTurnId: null, lastUserInputSeq: null });
+const quotaFailurePattern = /配额耗尽|quota|rate.?limit/i;
+
+function isOwnerOrControlContinuation(provenance: InputProvenance): boolean {
+  return isContinuationProvenance(provenance) && !isCollaboratorProvenance(provenance);
+}
 
 export type ControlAction = 'pause' | 'resume' | 'status' | 'release_uncertain';
 
@@ -21,11 +41,63 @@ type ThreadReleaseDecision =
   | { kind: 'keep' }
   | { kind: 'release'; reason: 'worker_completed' | 'business_task_historical'; threadId: string };
 
+export type RestartReconciliationDecision =
+  | { kind: 'attach_live' }
+  | { kind: 'bridge_native_request'; entry: PlannedRestartActorEntry }
+  | { kind: 'resume_planned_restart'; entry: PlannedRestartActorEntry }
+  | { kind: 'coerce_interrupted' }
+  | { kind: 'normal' };
+
+export interface RestartReconciliationInput {
+  status: ExecutionSnapshot['status'] | 'running';
+  error: string | null;
+  statusSource?: ExecutionSnapshot['statusSource'];
+  requestsCount: number;
+  wasRunningBeforeObserve: boolean;
+  hadPendingRequestsBeforeObserve: boolean;
+  reconcile: boolean;
+  plannedEntry: PlannedRestartActorEntry | null;
+  hasSafetyLock: boolean;
+}
+
+export function computeRestartReconciliation(input: RestartReconciliationInput): RestartReconciliationDecision {
+  if (input.hasSafetyLock) {
+    return { kind: 'normal' };
+  }
+  if (input.plannedEntry) {
+    if (input.status === 'running') {
+      return { kind: 'attach_live' };
+    }
+    if (input.plannedEntry.reason === 'pending_native_request' && input.requestsCount === 0) {
+      return { kind: 'bridge_native_request', entry: input.plannedEntry };
+    }
+    if (input.plannedEntry.reason === 'active_turn') {
+      if (input.status === 'failed' && input.error && quotaFailurePattern.test(input.error)) {
+        return { kind: 'normal' };
+      }
+      return { kind: 'resume_planned_restart', entry: input.plannedEntry };
+    }
+    return { kind: 'normal' };
+  }
+  if (
+    input.reconcile
+    && input.wasRunningBeforeObserve
+    && !input.hadPendingRequestsBeforeObserve
+    && input.status === 'completed'
+    && input.statusSource === 'replayed_heuristic'
+  ) {
+    return { kind: 'coerce_interrupted' };
+  }
+  return { kind: 'normal' };
+}
+
 export class ActorReconciler {
   private readonly sweeps = new Map<string, Promise<void>>();
   private readonly sweepConcurrency = 4;
   private readonly settledCompletedAt = new Map<string, number>();
   private readonly pendingThreadReleases = new Set<string>();
+  private readonly pendingArchivedThreadReleases = new Map<string, { actorId: string; route: ExecutionRoute }>();
+  private readonly releasingArchivedThreads = new Set<string>();
   private urgentCursor = 0;
   private sweepCursor = 0;
 
@@ -43,7 +115,50 @@ export class ActorReconciler {
     private readonly lanes: KeyedLaneQueue,
     private readonly lifecycle: RuntimeLifecycle,
     private readonly reportProblem: (scope: string, error: unknown) => void,
+    private readonly plannedRestart: PlannedRestartStore = new PlannedRestartStore(
+      config.dataDir,
+      note => reportProblem('planned-restart', note),
+    ),
   ) {}
+
+  private hasUncertainDurableOperations(actorId: string): boolean {
+    if (!this.store.db.isAvailable()) return false;
+    return this.store.db.prepare(
+      "SELECT 1 FROM durable_operations WHERE actor_id = ? AND status IN ('attempting', 'uncertain') LIMIT 1",
+    ).get(actorId) !== undefined;
+  }
+
+  private hasUncertainThreadOperations(actorId: string): boolean {
+    if (!this.store.db.isAvailable()) return false;
+    return this.store.db.prepare(
+      "SELECT 1 FROM durable_operations WHERE actor_id = ? AND status IN ('attempting', 'uncertain') AND (kind = 'thread' OR kind LIKE 'thread:%') LIMIT 1",
+    ).get(actorId) !== undefined;
+  }
+
+  private hasActorSafetyLock(task: Task): boolean {
+    if (this.mailbox.hasUnknownInput(task)) return true;
+    if (this.store.outbox.approvals(task.id).some(item => item.status === 'processing' || item.status === 'uncertain')) return true;
+    if (this.hasUncertainDurableOperations(task.id)) return true;
+    return false;
+  }
+
+  private isRetryableRecoveryFailure(task: Task, error: unknown): boolean {
+    if (error instanceof InvalidExecutionProfileError) return false;
+    if (error instanceof ExecutionBackendMismatchError) return false;
+    if (!this.store.actors.membership(task.id) || !this.projects.config(task.id)) return false;
+    const message = errorMessage(error);
+    if (/Task is not registered in a project|Task does not belong to this project|Formal execution requires|execution project is unavailable|Task has no execution role/i.test(message)) {
+      return false;
+    }
+    if (!task.threadId && (this.hasUncertainThreadOperations(task.id) || /操作结果不确定.*未重复创建/.test(message))) {
+      return false;
+    }
+    return true;
+  }
+
+  hasActiveSweeps(): boolean {
+    return this.sweeps.size > 0;
+  }
 
   persist(task: Task): void {
     const latest = this.store.actors.task(task.id);
@@ -70,7 +185,7 @@ export class ActorReconciler {
     if (!task) throw new Error('Unbound Thread');
     const instructions = await this.prompts.instructions(task);
     const profile = this.prompts.executionProfile(task);
-    this.prompts.assertThreadBackendMatches(task, profile);
+    this.prompts.assertThreadRouteMatches(task, profile);
     const role = this.store.actors.membership(task.id)?.role;
     const cwd = this.prompts.executionDirectory(task);
     return this.executionRouter.inspect(threadId, instructions, profile.model, profile.reasoningEffort, task.id, role, cwd);
@@ -81,7 +196,7 @@ export class ActorReconciler {
     if (!reconcile && task.executionStatus === 'running' && !this.mailbox.hasUnknownInput(task)
       && !this.store.outbox.approvals(task.id).some(approval => approval.status === 'processing' || approval.status === 'uncertain')) {
       const profile = this.prompts.executionProfile(task);
-      this.prompts.assertThreadBackendMatches(task, profile);
+      this.prompts.assertThreadRouteMatches(task, profile);
       const role = this.store.actors.membership(task.id)?.role;
       const cwd = this.prompts.executionDirectory(task);
       const activity = await this.executionRouter.activity(
@@ -104,7 +219,7 @@ export class ActorReconciler {
     task.reason = message;
     task.recovery.lastError = message;
     task.recovery.interruptedTurnId = turnId;
-    if (task.recovery.attempts >= this.config.recovery.maxAttempts || !task.threadId) {
+    if (task.recovery.attempts >= this.config.recovery.maxAttempts || !this.isRetryableRecoveryFailure(task, error)) {
       task.status = 'failed';
       task.recovery.nextAttemptAt = null;
       task.recovery.lastUserInputSeq = this.store.mailbox.inputs(task.id)
@@ -112,7 +227,8 @@ export class ActorReconciler {
         .at(-1)?.seq ?? 0;
       this.outbox.notify(task, `任务恢复已停止，保留现场。\n${message}`, `recovery-exhausted:${sha256Hex(message)}`);
     } else {
-      task.recovery.nextAttemptAt = Date.now() + this.config.recovery.retryDelayMs;
+      const delayMs = Math.min(30_000, this.config.recovery.retryDelayMs * (2 ** Math.min(task.recovery.attempts, 5)));
+      task.recovery.nextAttemptAt = Date.now() + delayMs;
     }
     this.persist(task);
     this.reportProblem(task.id, error);
@@ -143,7 +259,7 @@ export class ActorReconciler {
   private reopenOnInput(taskId: string): boolean {
     if (!this.store.actors.isCompleted(taskId) || this.store.actors.task(taskId).status === 'paused') return false;
     const fresh = this.mailbox.pendingInputs(taskId)
-      .some(input => (input.status === 'pending' || input.status === 'held') && isContinuationProvenance(input.provenance));
+      .some(input => (input.status === 'pending' || input.status === 'held') && isOwnerOrControlContinuation(input.provenance));
     if (!fresh) return false;
     this.store.actors.reopenCompletion(taskId);
     return true;
@@ -162,7 +278,7 @@ export class ActorReconciler {
     if (this.store.actors.isCompleted(task.id)) {
       const hasContinuation = this.mailbox.pendingInputs(task.id).some(
         input => (input.status === 'pending' || (task.status !== 'paused' && input.status === 'held'))
-          && isContinuationProvenance(input.provenance),
+          && isOwnerOrControlContinuation(input.provenance),
       );
       if (hasContinuation) return { kind: 'keep' };
       return { kind: 'release', reason: 'worker_completed', threadId: task.threadId };
@@ -182,8 +298,8 @@ export class ActorReconciler {
       this.pendingThreadReleases.delete(task.id);
       return false;
     }
-    const backend = this.prompts.threadBackend(task);
-    if (!this.executionRouter.hasBackend(backend)) {
+    const route = this.prompts.threadRoute(task);
+    if (!this.executionRouter.hasBackend(route.backend, route.node)) {
       this.pendingThreadReleases.delete(task.id);
       return true;
     }
@@ -195,6 +311,26 @@ export class ActorReconciler {
       this.pendingThreadReleases.add(task.id);
       this.reportProblem(task.id, error);
       return false;
+    }
+  }
+
+  private async releaseArchivedThread(actorId: string, threadId: string, route: ExecutionRoute): Promise<boolean> {
+    if (this.releasingArchivedThreads.has(threadId)) return false;
+    if (!this.executionRouter.hasBackend(route.backend, route.node)) {
+      this.pendingArchivedThreadReleases.delete(threadId);
+      return true;
+    }
+    this.releasingArchivedThreads.add(threadId);
+    try {
+      await this.executionRouter.releaseThread(threadId);
+      this.pendingArchivedThreadReleases.delete(threadId);
+      return true;
+    } catch (error) {
+      this.pendingArchivedThreadReleases.set(threadId, { actorId, route });
+      this.reportProblem(actorId, error);
+      return false;
+    } finally {
+      this.releasingArchivedThreads.delete(threadId);
     }
   }
 
@@ -220,7 +356,7 @@ export class ActorReconciler {
     try {
       this.prompts.requireMember(task);
       if (task.status === 'failed' && this.store.mailbox.inputs(task.id, { statuses: ['pending'] }).some(input =>
-        isContinuationProvenance(input.provenance)
+        isOwnerOrControlContinuation(input.provenance)
         && (task.recovery.lastUserInputSeq === null ? input.message.createdAt > task.updatedAt : input.seq > task.recovery.lastUserInputSeq))) {
         task.status = task.threadId ? 'idle' : 'pending';
         task.reason = null;
@@ -248,11 +384,29 @@ export class ActorReconciler {
         task.recovery.attempts++;
         task.recovery.nextAttemptAt = null;
         this.persist(task);
-        if (task.threadId) await this.executionRouter.recover(this.prompts.threadBackend(task));
+        if (task.chatId) {
+          try { await this.feishu.verifyGroup(task.chatId); }
+          catch (error) {
+            if (error instanceof TaskGroupUnavailable) {
+              this.groups.retire(task);
+              task = this.store.actors.task(id);
+            } else {
+              throw error;
+            }
+          }
+        }
+        if (task.threadId) {
+          const route = this.prompts.threadRoute(task);
+          await this.executionRouter.recover(route.backend, route.node);
+        }
         reconcile = true;
       }
+      if (reconcile && !this.plannedRestart.isLoaded()) {
+        await this.plannedRestart.load();
+      }
       const needsSetup = task.status === 'pending'
-        || (task.status === 'idle' && !task.threadId && this.mailbox.pendingInputs(task.id).some(input => input.status === 'pending'));
+        || (task.status === 'idle' && !task.threadId && this.mailbox.pendingInputs(task.id).some(input => input.status === 'pending'))
+        || (task.status === 'running' && !task.threadId && Boolean(this.plannedRestart.get(task.id)));
       if (needsSetup && !await this.mailbox.setup(task, target => this.persist(target))) {
         await this.outbox.flush(this.store.actors.task(id));
         return;
@@ -260,21 +414,33 @@ export class ActorReconciler {
       task = this.store.actors.task(id);
       if (task.threadId) {
         const snapshot = await this.observation(task, reconcile);
-        const status = 'kind' in snapshot ? snapshot.kind : snapshot.status;
         await this.interrupts.processApprovals(task, snapshot);
-        await this.observe(task, snapshot);
+        const observationResult = await this.observe(task, snapshot, reconcile);
         task = this.store.actors.task(id);
         if (this.threadReleaseDecision(task).kind === 'release') {
           await this.releaseTerminalThread(task);
           await this.outbox.flush(this.store.actors.task(id));
           return;
         }
+        const rotatedThreadId = task.threadId;
+        const rotatedRoute = task.threadBackend ? this.prompts.threadRoute(task) : null;
         if (this.projects.rotateIfThresholdReached(task)) {
+          if (rotatedThreadId && rotatedRoute) {
+            await this.releaseArchivedThread(task.id, rotatedThreadId, rotatedRoute);
+          }
           await this.outbox.flush(this.store.actors.task(id));
           return;
         }
-        if (!completed && ['interrupted', 'failed'].includes(status) && task.status === 'running' && snapshot.turnId && !this.mailbox.hasUnknownInput(task)
-          && !this.mailbox.pendingInputs(task.id).some(input => input.status === 'pending' && isContinuationProvenance(input.provenance))) {
+        if (
+          !completed
+          && !this.lifecycle.isDraining?.()
+          && (observationResult.decision.kind === 'normal' || observationResult.decision.kind === 'coerce_interrupted')
+          && ['interrupted', 'failed'].includes(observationResult.effectiveStatus)
+          && task.status === 'running'
+          && snapshot.turnId
+          && !this.mailbox.hasUnknownInput(task)
+          && !this.mailbox.pendingInputs(task.id).some(input => input.status === 'pending' && isContinuationProvenance(input.provenance))
+        ) {
           if (task.recovery.interruptedTurnId !== snapshot.turnId) {
             this.fault(task, new Error('已确认原执行中断，等待有限恢复'), snapshot.turnId);
           } else {
@@ -307,50 +473,169 @@ export class ActorReconciler {
     await this.outbox.flush(this.store.actors.task(id));
   }
 
-  private async observe(task: Task, snapshot: ExecutionSnapshot | RunningActivity): Promise<void> {
-    const status = 'kind' in snapshot ? snapshot.kind : snapshot.status;
+  private async observe(
+    task: Task,
+    snapshot: ExecutionSnapshot | RunningActivity,
+    reconcile: boolean,
+  ): Promise<{ effectiveStatus: ExecutionSnapshot['status']; decision: RestartReconciliationDecision }> {
+    const rawStatus = 'kind' in snapshot ? snapshot.kind : snapshot.status;
     const error = 'error' in snapshot ? snapshot.error : null;
+    const statusSource = 'statusSource' in snapshot ? snapshot.statusSource : undefined;
     const previousStatus = task.executionStatus;
     const previousTurnId = task.lastHandledTurnId;
-    task.turnId = snapshot.turnId;
-    task.executionStatus = status;
+    const wasRunningBeforeObserve = task.status === 'running' || task.executionStatus === 'running';
     const waitingForRequest = task.requests.length > 0;
     const oldRequests = new Set(task.requests.map(request => `${request.connectionEpoch}:${request.id}`));
+    const planned = this.plannedRestart.get(task.id);
+    const hasSafetyLock = this.hasActorSafetyLock(task);
+    const decision = computeRestartReconciliation({
+      status: rawStatus,
+      error,
+      statusSource,
+      requestsCount: snapshot.requests.length,
+      wasRunningBeforeObserve,
+      hadPendingRequestsBeforeObserve: waitingForRequest,
+      reconcile,
+      plannedEntry: planned?.entry ?? null,
+      hasSafetyLock,
+    });
+    const effectiveStatus: ExecutionSnapshot['status'] = decision.kind === 'coerce_interrupted'
+      ? 'interrupted'
+      : (decision.kind === 'bridge_native_request' || decision.kind === 'resume_planned_restart')
+        ? (rawStatus === 'completed' || rawStatus === 'idle' ? 'interrupted' : rawStatus)
+        : rawStatus;
+
+    task.turnId = snapshot.turnId;
+    task.executionStatus = effectiveStatus;
     task.requests = snapshot.requests;
-    this.outbox.publishWorkerSnapshot(task, snapshot);
-    const processOutputs = !('kind' in snapshot) && (snapshot.turnId !== previousTurnId || previousStatus !== status);
-    for (const output of processOutputs ? snapshot.outputs : []) {
-      if (output.threadId !== task.threadId) throw new Error('Agent output thread identity changed');
-      if (output.phase !== 'final' || 'kind' in snapshot) continue;
-      if (output.text.trim() && this.store.actors.lastFinalSummary(task.id) !== output.text) {
-        this.store.actors.setLastFinalSummary(task.id, output.text);
+
+    if (decision.kind === 'bridge_native_request' || decision.kind === 'resume_planned_restart') {
+      if (!('kind' in snapshot) && snapshot.outputs.length > 0) {
+        const progressOnly: ExecutionSnapshot = {
+          ...snapshot,
+          status: 'running',
+          outputs: snapshot.outputs.map(output => ({ ...output, phase: 'progress' as const })),
+        };
+        this.outbox.publishWorkerSnapshot(task, progressOnly);
+      }
+    } else if (decision.kind === 'coerce_interrupted') {
+      this.outbox.publishWorkerSnapshot(
+        task,
+        'kind' in snapshot ? snapshot : { ...snapshot, status: 'interrupted' },
+      );
+    } else {
+      this.outbox.publishWorkerSnapshot(task, snapshot);
+      const processOutputs = !('kind' in snapshot) && (snapshot.turnId !== previousTurnId || previousStatus !== rawStatus);
+      for (const output of processOutputs ? snapshot.outputs : []) {
+        if (output.threadId !== task.threadId) throw new Error('Agent output thread identity changed');
+        if (output.phase !== 'final' || 'kind' in snapshot) continue;
+        if (output.text.trim() && this.store.actors.lastFinalSummary(task.id) !== output.text) {
+          this.store.actors.setLastFinalSummary(task.id, output.text);
+        }
       }
     }
-    await this.interrupts.syncRequests(task, snapshot, oldRequests, status, target => this.persist(target));
+
+    await this.interrupts.syncRequests(task, snapshot, oldRequests, effectiveStatus, target => this.persist(target));
     if (task.status === 'paused') {
+      if (planned) await this.plannedRestart.consume(task.id);
       this.persist(task);
-      return;
+      return { effectiveStatus, decision: { kind: 'normal' } };
     }
-    if (status === 'running') {
+
+    if (decision.kind === 'attach_live') {
+      await this.plannedRestart.consume(task.id);
       if (task.status !== 'failed') task.status = 'running';
-    } else if (status === 'completed' || status === 'idle') {
+      task.reason = null;
+      task.recovery = recoveryState();
+      this.persist(task);
+      return { effectiveStatus, decision };
+    }
+
+    if (decision.kind === 'bridge_native_request') {
+      await this.plannedRestart.consume(task.id);
+      if (task.status !== 'failed') task.status = 'running';
+      task.reason = null;
+      task.recovery = recoveryState();
+      this.persist(task);
+      const previousRefTurnId = decision.entry.turnId ?? task.turnId ?? task.lastHandledTurnId ?? 'unbound';
+      this.store.mailbox.receive(
+        task.id,
+        {
+          id: `planned-restart-approval:${planned!.restartId}:${task.id}`,
+          chatId: task.chatId ?? '',
+          senderId: 'runtime:planned-restart',
+          chatType: 'group',
+          text: buildNativeRequestBridgePrompt(decision.entry),
+          attachments: [],
+          createdAt: Date.now(),
+        },
+        'resume',
+        { kind: 'recovery', previousTurnId: previousRefTurnId },
+      );
+      return { effectiveStatus, decision };
+    }
+
+    if (decision.kind === 'resume_planned_restart') {
+      await this.plannedRestart.consume(task.id);
+      if (task.status !== 'failed') task.status = 'running';
+      task.reason = null;
+      task.recovery = recoveryState();
+      this.persist(task);
+      const hasPendingContinuation = this.mailbox.pendingInputs(task.id)
+        .some(input => input.status === 'pending' && isContinuationProvenance(input.provenance));
+      if (!hasPendingContinuation) {
+        const previousRefTurnId = decision.entry.turnId ?? task.turnId ?? task.lastHandledTurnId ?? 'unbound';
+        this.store.mailbox.receive(
+          task.id,
+          {
+            id: `planned-restart:${planned!.restartId}:${task.id}`,
+            chatId: task.chatId ?? '',
+            senderId: 'runtime:planned-restart',
+            chatType: 'group',
+            text: buildPlannedRestartResumePrompt(decision.entry),
+            attachments: [],
+            createdAt: Date.now(),
+          },
+          'resume',
+          { kind: 'recovery', previousTurnId: previousRefTurnId },
+        );
+      }
+      return { effectiveStatus, decision };
+    }
+
+    if (decision.kind === 'coerce_interrupted') {
+      if (task.status !== 'failed') task.status = 'running';
+      this.persist(task);
+      this.projects.observe(task, `execution:${snapshot.turnId}:interrupted`, 'interrupted', 'execution_status');
+      return { effectiveStatus, decision };
+    }
+
+    if (planned) await this.plannedRestart.consume(task.id);
+    if (rawStatus === 'running') {
+      if (task.status !== 'failed') task.status = 'running';
+      if (!hasSafetyLock) {
+        task.reason = null;
+        task.recovery = recoveryState();
+      }
+    } else if (rawStatus === 'completed' || rawStatus === 'idle') {
       if (task.status !== 'failed') task.status = 'idle';
       if (snapshot.turnId && snapshot.turnId !== previousTurnId) this.projects.recordCompletedTurn(task.id, snapshot.turnId);
       task.lastHandledTurnId = snapshot.turnId;
       task.reason = null;
       task.recovery = recoveryState();
-    } else if (status === 'interrupted' && waitingForRequest) {
+    } else if (rawStatus === 'interrupted' && waitingForRequest) {
       task.status = 'idle';
       task.lastHandledTurnId = snapshot.turnId;
       task.recovery = recoveryState();
-    } else if (status === 'failed') {
+    } else if (rawStatus === 'failed') {
       task.status = 'running';
       task.reason = error ?? 'Agent execution failed';
     }
     this.persist(task);
-    if (status === 'failed' || status === 'interrupted') {
-      this.projects.observe(task, `execution:${snapshot.turnId}:${status}`, error ?? status, 'execution_status');
+    if (rawStatus === 'failed' || rawStatus === 'interrupted') {
+      this.projects.observe(task, `execution:${snapshot.turnId}:${rawStatus}`, error ?? rawStatus, 'execution_status');
     }
+    return { effectiveStatus, decision };
   }
 
   private sweep(taskId: string): Promise<void> {
@@ -373,7 +658,7 @@ export class ActorReconciler {
       const task = this.store.actors.task(taskId);
       const now = Date.now();
       if (!retryRelease && task.status === 'failed'
-        && !this.store.mailbox.inputs(taskId, { statuses: ['pending'] }).some(input => isContinuationProvenance(input.provenance)
+        && !this.store.mailbox.inputs(taskId, { statuses: ['pending'] }).some(input => isOwnerOrControlContinuation(input.provenance)
           && (task.recovery.lastUserInputSeq === null ? input.message.createdAt > task.updatedAt : input.seq > task.recovery.lastUserInputSeq))
         && !this.store.outbox.hasActionableOutputs(taskId, now)) return;
       if (!retryRelease && task.status === 'idle' && task.executionStatus === 'completed'
@@ -416,8 +701,12 @@ export class ActorReconciler {
   }
 
   async tick(): Promise<void> {
-    if (this.lifecycle.isStopping()) return;
+    if (this.lifecycle.isStopping() || this.lifecycle.isDraining?.()) return;
     this.store.mailbox.fireDueReminders(Date.now());
+    for (const [threadId, pending] of [...this.pendingArchivedThreadReleases.entries()]) {
+      if (this.lifecycle.isStopping()) break;
+      await this.releaseArchivedThread(pending.actorId, threadId, pending.route);
+    }
     const tasks = this.sweepBatch(this.store.actors.tasks());
     let next = 0;
     const worker = async () => {
@@ -430,6 +719,7 @@ export class ActorReconciler {
   }
 
   async recover(): Promise<void> {
+    await this.plannedRestart.load();
     await this.projects.ensure();
     this.store.mailbox.fireDueReminders(Date.now());
     const priority = (task: Task) => {
@@ -458,11 +748,23 @@ export class ActorReconciler {
         }
         await this.advance(task.id, true);
       } catch (error) {
+        if (this.lifecycle.isStopping()) return;
         const failed = this.store.actors.task(task.id);
-        if (failed.status !== 'paused' || failed.reason !== 'Operator paused') {
-          failed.status = 'failed';
-          failed.reason = errorMessage(error);
+        if (failed.status === 'paused' && failed.reason === 'Operator paused') {
+          failed.recovery.nextAttemptAt = null;
+          failed.recovery.lastError = errorMessage(error);
+          this.persist(failed);
+          this.reportProblem(task.id, error);
+          await this.outbox.flush(failed);
+          return;
         }
+        if (this.isRetryableRecoveryFailure(failed, error) && failed.recovery.attempts < this.config.recovery.maxAttempts) {
+          this.fault(failed, error);
+          await this.outbox.flush(this.store.actors.task(task.id));
+          return;
+        }
+        failed.status = 'failed';
+        failed.reason = errorMessage(error);
         failed.recovery.nextAttemptAt = null;
         failed.recovery.lastError = errorMessage(error);
         failed.recovery.lastUserInputSeq = this.store.mailbox.inputs(task.id)

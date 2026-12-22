@@ -179,6 +179,8 @@ test('project actions are discriminated strict shapes with role-scoped coordinat
     { action: 'complete_task', requestId: 'done', taskId: 'worker-1', outcome: 'delivered', summary: 'Done.', deliveryReferences: [] },
     { action: 'open_group', requestId: 'grp', taskId: 'worker-1' },
     { action: 'record', requestId: 'n', key: 'decision', text: 'CSV.', expectedVersion: 0 },
+    { action: 'record', requestId: 'n-pin', key: 'iron-rule', text: 'PR only.', expectedVersion: 0, scope: { kind: 'project' }, pinned: true },
+    { action: 'record', requestId: 'n-arch', key: 'old-rule', text: 'Retired.', expectedVersion: 1, scope: { kind: 'coordinator' }, archived: true },
   ];
   for (const action of actions) {
     assert.deepEqual(projectActionSchema.parse(action), action);
@@ -192,6 +194,8 @@ test('project actions are discriminated strict shapes with role-scoped coordinat
   for (const scope of [{ kind: 'project' }, { kind: 'coordinator' }]) {
     assert.equal(workerActionSchema.safeParse({ action: 'record', requestId: 'n', key: 'note', text: 'Global.', expectedVersion: 0, scope }).success, false);
   }
+  assert.equal(workerActionSchema.safeParse({ action: 'record', requestId: 'n', key: 'note', text: 'Pinned.', expectedVersion: 0, pinned: true }).success, false);
+  assert.equal(workerActionSchema.safeParse({ action: 'record', requestId: 'n', key: 'note', text: 'Archived.', expectedVersion: 0, archived: true }).success, false);
   for (const coordinatorOnly of actions.filter(item => ['dispatch', 'set_business_task_lifecycle', 'complete_task'].includes(item.action))) {
     assert.equal(workerActionSchema.safeParse(coordinatorOnly).success, false);
   }
@@ -224,6 +228,8 @@ test('project actions reject blank or oversized payloads, retired actions and in
     { action: 'record', requestId: 'n', key: 'decision', text: 'CSV.', expectedVersion: -1 },
     { action: 'record', requestId: 'n', key: 'decision', text: 'CSV.', expectedVersion: 0.5 },
     { action: 'record', requestId: 'n', key: 'decision', text: 'CSV.', expectedVersion: Number.MAX_SAFE_INTEGER + 1 },
+    { action: 'record', requestId: 'n', key: 'conflict', text: 'Both.', expectedVersion: 0, pinned: true, archived: true },
+    { action: 'record', requestId: 'n', key: 'task-pin', text: 'Pin task.', expectedVersion: 0, scope: { kind: 'task', taskId: 'w' }, pinned: true },
     { action: 'open_group', requestId: ' ' },
     { action: 'cleanup_artifacts', requestId: 'r', taskId: 'w', scopeIds: [] },
     { action: 'list_reminders' },
@@ -469,18 +475,21 @@ test('reads and returned snapshots do not alias persisted state', t => {
 test('an open reader observes committed project changes and rejects uncommitted rollbacks', t => {
   const fx = fixture(t); fx.create(); fx.projects.issue('alpha', source());
   const reader = new ControlPlaneStore(fx.directory, { readOnly: true });
-  t.after(() => reader.close());
-  assert.equal(reader.projects.project('alpha')?.name, 'alpha');
-  fx.store.db.prepare('UPDATE projects SET name = ? WHERE id = ?').run('Renamed project', 'alpha');
-  assert.equal(reader.projects.project('alpha')?.name, 'Renamed project');
-  assert.throws(() => fx.write(() => {
-    fx.store.db.prepare('UPDATE projects SET name = ? WHERE id = ?').run('Uncommitted rename', 'alpha');
-    assert.equal(fx.state().name, 'Uncommitted rename');
+  try {
+    assert.equal(reader.projects.project('alpha')?.name, 'alpha');
+    fx.store.db.prepare('UPDATE projects SET name = ? WHERE id = ?').run('Renamed project', 'alpha');
     assert.equal(reader.projects.project('alpha')?.name, 'Renamed project');
-    throw new Error('Abort rename');
-  }));
-  assert.equal(fx.state().name, 'Renamed project');
-  assert.equal(reader.projects.project('alpha')?.name, 'Renamed project');
+    assert.throws(() => fx.write(() => {
+      fx.store.db.prepare('UPDATE projects SET name = ? WHERE id = ?').run('Uncommitted rename', 'alpha');
+      assert.equal(fx.state().name, 'Uncommitted rename');
+      assert.equal(reader.projects.project('alpha')?.name, 'Renamed project');
+      throw new Error('Abort rename');
+    }));
+    assert.equal(fx.state().name, 'Renamed project');
+    assert.equal(reader.projects.project('alpha')?.name, 'Renamed project');
+  } finally {
+    reader.close();
+  }
 });
 
 test('routing snapshots contain only independent project identity and ownership facts', t => {
@@ -527,7 +536,10 @@ test('routing snapshots observe local commits, rollbacks and external updates', 
   fx.addWorker('alpha', 'worker', 'issue-1');
   assert.equal(fx.projects.routing('alpha')?.members.length, 2);
   const external = new DatabaseSync(join(fx.directory, 'tasks.sqlite'));
-  t.after(() => external.close());
-  external.prepare("UPDATE projects SET canonical_directory = '/external/alpha' WHERE id = 'alpha'").run();
-  assert.equal(fx.projects.routing('alpha')?.directory, '/external/alpha');
+  try {
+    external.prepare("UPDATE projects SET canonical_directory = '/external/alpha' WHERE id = 'alpha'").run();
+    assert.equal(fx.projects.routing('alpha')?.directory, '/external/alpha');
+  } finally {
+    external.close();
+  }
 });

@@ -178,6 +178,68 @@ test('AGY backend without mid-turn steer queues pending input during active turn
   assert.equal(fx.loop.store.mailbox.input(worker.id, 'agy-queued')?.status, 'delivered');
 });
 
+test('non-steering AGY backend batches queued inputs within limits and reconciles lost-ack batches cleanly', async t => {
+  const fx = await createFixture(t, { agyWorker: true });
+  await fx.loop.projects.ensure();
+  await fx.loop.tick();
+  const coordinatorId = fx.loop.store.projects.project('mb')!.coordinatorTaskId;
+  const receipt = await fx.loop.projectAction(coordinatorId, {
+    action: 'dispatch',
+    requestId: 'agy-batch-dispatch',
+    role: 'worker',
+    prompt: 'Run batch test on AGY.',
+    execution: fx.agyWorkerProfile,
+  }) as { taskId: string };
+  await fx.loop.projectAction(coordinatorId, {
+    action: 'open_group',
+    requestId: 'agy-batch-group',
+    taskId: receipt.taskId,
+  });
+  await tickWithCoordinator(fx.loop);
+
+  const worker = fx.loop.store.actors.task(receipt.taskId);
+  assert.ok(worker.threadId && worker.chatId && fx.agy);
+  assert.equal(fx.agy.starts.length, 1);
+
+  await fx.loop.receive(fx.message('b1', worker.chatId, 'First queued note'));
+  await fx.loop.receive(fx.message('b2', worker.chatId, 'Second queued note'));
+  await fx.loop.receive(fx.message('b3', worker.chatId, 'Third queued note'));
+  await fx.loop.receive(fx.message('b4-huge', worker.chatId, 'x'.repeat(24_000)));
+  await fx.loop.tick();
+
+  assert.equal(fx.agy.starts.length, 1);
+  fx.agy.complete(worker.threadId, 'Turn 1 done.');
+  await fx.loop.tick();
+
+  assert.equal(fx.agy.starts.length, 2);
+  const batched = fx.agy.starts[1]!;
+  assert.equal(batched.deliveryId, 'b1');
+  assert.deepEqual(batched.additionalDeliveryIds, ['b2', 'b3']);
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'b1')?.status, 'delivered');
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'b2')?.status, 'delivered');
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'b3')?.status, 'delivered');
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'b4-huge')?.status, 'pending');
+
+  fx.agy.complete(worker.threadId, 'Turn 2 done.');
+  await fx.loop.tick();
+  assert.equal(fx.agy.starts.length, 3);
+  assert.equal(fx.agy.starts[2]?.deliveryId, 'b4-huge');
+  assert.equal(fx.agy.starts[2]?.additionalDeliveryIds, undefined);
+
+  await fx.loop.receive(fx.message('u1', worker.chatId, 'Lost ack 1'));
+  await fx.loop.receive(fx.message('u2', worker.chatId, 'Lost ack 2'));
+  fx.agy.loseInputAck = true;
+  fx.agy.complete(worker.threadId, 'Turn 3 done.');
+  await fx.loop.tick();
+
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'u1')?.status, 'uncertain');
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'u2')?.status, 'uncertain');
+
+  await fx.loop.tick();
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'u1')?.status, 'delivered');
+  assert.equal(fx.loop.store.mailbox.input(worker.id, 'u2')?.status, 'delivered');
+});
+
 test('attachment download writes relational mailbox_attachments row and supports explicit retry after failure', async t => {
   const fx = await createFixture(t);
   const worker = await dispatchWorker(fx.loop, 'Inspect uploaded evidence', { requestId: 'mb-w4', openGroup: true });
@@ -261,15 +323,16 @@ test('CLI release-uncertain drops uncertain barrier, restores held inputs, and r
 
   await fx.loop.close();
 
-  const tsxBin = resolve('node_modules/.bin/tsx');
+  const tsxCli = resolve('node_modules/tsx/dist/cli.mjs');
   const cliEntry = resolve('src/cli.ts');
 
   await assert.rejects(
-    () => execFileAsync(tsxBin, [cliEntry, 'release-uncertain', '--config', configPath]),
+    () => execFileAsync(process.execPath, [tsxCli, cliEntry, 'release-uncertain', '--config', configPath]),
     /release-uncertain 需要提供 --task-id/,
   );
 
-  const { stdout } = await execFileAsync(tsxBin, [
+  const { stdout } = await execFileAsync(process.execPath, [
+    tsxCli,
     cliEntry,
     'release-uncertain',
     '--config',
@@ -312,24 +375,24 @@ test('CLI pause, resume, and retry-attachment complete offline operator control 
   }));
   await fx.loop.close();
 
-  const tsxBin = resolve('node_modules/.bin/tsx');
+  const tsxCli = resolve('node_modules/tsx/dist/cli.mjs');
   const cliEntry = resolve('src/cli.ts');
 
-  const paused = JSON.parse((await execFileAsync(tsxBin, [cliEntry, 'pause', '--config', configPath, '--task-id', worker.id, '--reason', 'Maintenance window'])).stdout) as {
+  const paused = JSON.parse((await execFileAsync(process.execPath, [tsxCli, cliEntry, 'pause', '--config', configPath, '--task-id', worker.id, '--reason', 'Maintenance window'])).stdout) as {
     status: string; heldInputs: number; reason: string;
   };
   assert.equal(paused.status, 'paused');
   assert.equal(paused.heldInputs, 1);
   assert.equal(paused.reason, 'Maintenance window');
 
-  const resumed = JSON.parse((await execFileAsync(tsxBin, [cliEntry, 'resume', '--config', configPath, '--task-id', worker.id])).stdout) as {
+  const resumed = JSON.parse((await execFileAsync(process.execPath, [tsxCli, cliEntry, 'resume', '--config', configPath, '--task-id', worker.id])).stdout) as {
     previousStatus: string; status: string; resumedInputs: number;
   };
   assert.equal(resumed.previousStatus, 'paused');
   assert.equal(resumed.status, 'idle');
   assert.equal(resumed.resumedInputs, 1);
 
-  const retried = JSON.parse((await execFileAsync(tsxBin, [cliEntry, 'retry-attachment', '--config', configPath, '--task-id', worker.id, '--input-id', 'cli-failed-att'])).stdout) as {
+  const retried = JSON.parse((await execFileAsync(process.execPath, [tsxCli, cliEntry, 'retry-attachment', '--config', configPath, '--task-id', worker.id, '--input-id', 'cli-failed-att'])).stdout) as {
     taskId: string; inputId: string; status: string;
   };
   assert.equal(retried.taskId, worker.id);

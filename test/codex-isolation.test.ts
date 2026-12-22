@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
@@ -84,7 +85,7 @@ createInterface({ input: process.stdin }).on('line', line => {
 `;
 
 async function adapter(t: TestContext) {
-  const root = await mkdtemp('/tmp/agent-loop-isolation-');
+  const root = await mkdtemp(join(tmpdir(), 'agent-loop-isolation-'));
   const settings = (value: object) => writeFile(join(root, 'settings.json'), JSON.stringify(value));
   await settings({});
   const server = new CodexAppServer({ command: [process.execPath, '-e', fixture, root], approvalPolicy: 'on-request', sandbox: 'read-only', requestTimeoutMs: 150 });

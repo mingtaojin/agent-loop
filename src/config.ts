@@ -1,12 +1,40 @@
 import { access, readFile, stat } from 'node:fs/promises';
 import { constants, watch, type FSWatcher } from 'node:fs';
-import { basename, dirname, isAbsolute, resolve } from 'node:path';
+import { basename, dirname, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { projectConfigSchema } from './domain.js';
-import { assertSupportedExecutionBackends, daemonSettingsSchema, executionConfigSchema, normalizeDaemonSettings } from './execution.js';
+import {
+  agyAppDataDirSchema,
+  agyPermissionModeSchema,
+  assertSupportedExecutionBackends,
+  coordinatorRotationConfigSchema,
+  daemonSettingsSchema,
+  DEFAULT_EXECUTION_NODE,
+  executionConfigSchema,
+  executionNodesSchema,
+  isWildcardHost,
+  normalizeDaemonSettings,
+  normalizeExecutionNode,
+  type ExecutionNodeConfig,
+} from './execution.js';
 
 const environmentName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'Use an environment variable name, not a credential');
 const positiveMilliseconds = z.number().int().positive();
+
+export const statusSurfaceConfigSchema = z.strictObject({
+  enabled: z.boolean().default(true),
+  pinTopNotice: z.boolean().default(true),
+  debounceMs: positiveMilliseconds.default(2_000),
+  minUpdateIntervalMs: positiveMilliseconds.default(5_000),
+  urgentDebounceMs: positiveMilliseconds.default(500),
+  activeElapsedRefreshMs: positiveMilliseconds.default(60_000),
+  rotateAfterDays: z.number().int().min(1).max(13).default(12),
+});
+
+export const decisionCardsConfigSchema = z.strictObject({
+  enabled: z.boolean().default(true),
+});
 
 export const configSchema = z.strictObject({
   dataDir: z.string().min(1).default('./data'),
@@ -43,8 +71,14 @@ export const configSchema = z.strictObject({
     appIdEnv: environmentName.default('FEISHU_APP_ID'),
     appSecretEnv: environmentName.default('FEISHU_APP_SECRET'),
     userOpenId: z.string().min(1),
+    collaborativeChatIds: z.array(z.string().trim().min(1)).default([]),
+    quietStatusChatIds: z.array(z.string().trim().min(1)).default([]),
+    statusSurface: statusSurfaceConfigSchema.prefault({}),
+    decisionCards: decisionCardsConfigSchema.prefault({}),
   }),
   execution: executionConfigSchema.extend({
+    coordinatorRotation: coordinatorRotationConfigSchema.optional(),
+    nodes: executionNodesSchema.optional(),
     backends: z.strictObject({
       codex: z.strictObject({
         ...daemonSettingsSchema.shape,
@@ -58,20 +92,48 @@ export const configSchema = z.strictObject({
       }).prefault({}),
       agy: z.strictObject({
         executable: z.string().min(1).default('agy'),
-        permissionMode: z.enum(['bypass', 'default', 'accept-edits', 'auto']).default('default'),
+        permissionMode: agyPermissionModeSchema.default('default'),
         sandbox: z.boolean().default(false),
         includeDefaultCustomizations: z.boolean().default(true),
-        appDataDir: z.string().min(1).refine(
-          value => value.trim().length > 0 && value !== '.' && !isAbsolute(value) && !value.includes('..') && !value.includes('/') && !value.includes('\\'),
-          'execution.backends.agy.appDataDir must be a relative directory name',
-        ).optional(),
+        appDataDir: agyAppDataDirSchema.optional(),
         requestTimeoutMs: positiveMilliseconds.default(120_000),
         titleTimeoutMs: positiveMilliseconds.default(60_000),
+        mcpHost: z.string().trim().min(1).default('0.0.0.0'),
+        mcpPort: z.number().int().min(0).max(65535).default(0),
+        mcpPublicHost: z.string().trim().min(1).optional(),
       }).prefault({}),
     }).prefault({ codex: {}, agy: {} }),
   }).superRefine((execution, context) => {
     try { assertSupportedExecutionBackends(execution); }
     catch (error) { context.addIssue({ code: 'custom', message: error instanceof Error ? error.message : String(error), path: ['coordinator'] }); }
+    const nodes = execution.nodes ?? {};
+    const profiles = [['coordinator', execution.coordinator] as const, ...execution.worker.map((profile, index) => [`worker[${index}]`, profile] as const)];
+    for (const [role, profile] of profiles) {
+      const node = normalizeExecutionNode(profile.node);
+      if (node === DEFAULT_EXECUTION_NODE) continue;
+      if (!nodes[node]) {
+        context.addIssue({ code: 'custom', message: `${role} references undeclared execution node "${node}"`, path: ['nodes'] });
+      } else if (profile.backend !== 'agy') {
+        context.addIssue({ code: 'custom', message: `${role} uses backend "${profile.backend}" on remote node "${node}"; remote SSH nodes support only agy`, path: ['nodes', node] });
+      }
+    }
+    const remoteNodes = Object.keys(nodes);
+    if (remoteNodes.length === 0) return;
+    const publicHost = execution.backends.agy.mcpPublicHost;
+    if (!publicHost || isWildcardHost(publicHost)) {
+      context.addIssue({
+        code: 'custom',
+        message: 'execution.backends.agy.mcpPublicHost must name a LAN address of this host that remote execution nodes can reach',
+        path: ['backends', 'agy', 'mcpPublicHost'],
+      });
+    }
+    if (remoteNodes.length > 1 && execution.backends.agy.mcpPort !== 0) {
+      context.addIssue({
+        code: 'custom',
+        message: 'execution.backends.agy.mcpPort must be 0 when several remote nodes are configured, because each node bridge listens on its own port',
+        path: ['backends', 'agy', 'mcpPort'],
+      });
+    }
   }),
   pollIntervalMs: positiveMilliseconds.default(30_000),
   executionPollMs: positiveMilliseconds.default(2_000),
@@ -79,6 +141,18 @@ export const configSchema = z.strictObject({
 });
 
 export type Config = z.infer<typeof configSchema>;
+
+export function isQuietStatusChat(
+  feishu: Pick<Config['feishu'], 'quietStatusChatIds'>,
+  chatId: string,
+): boolean {
+  return feishu.quietStatusChatIds.includes(chatId);
+}
+
+export function remoteNodeAgySettings(execution: Config['execution'], node: ExecutionNodeConfig) {
+  const { mcpHost: _host, mcpPort: _port, mcpPublicHost: _publicHost, ...inherited } = execution.backends.agy;
+  return { ...inherited, ...node.agy };
+}
 
 export async function loadConfig(path: string): Promise<Config> {
   const configPath = resolve(path);
@@ -104,7 +178,17 @@ export async function loadConfig(path: string): Promise<Config> {
   return config;
 }
 
-export function applyReloadableConfig(target: Config, next: Config): void {
+export interface ReloadedConfigChanges {
+  deliveryChangedProjectIds: string[];
+  instructionsChangedProjectIds: string[];
+  remoteExecutionChanged?: boolean;
+}
+
+export function applyReloadableConfig(target: Config, next: Config): ReloadedConfigChanges {
+  const remoteExecutionChanged = !isDeepStrictEqual(target.execution.nodes ?? {}, next.execution.nodes ?? {})
+    || target.execution.backends.agy.mcpPublicHost !== next.execution.backends.agy.mcpPublicHost
+    || target.execution.backends.agy.mcpHost !== next.execution.backends.agy.mcpHost
+    || target.execution.backends.agy.mcpPort !== next.execution.backends.agy.mcpPort;
   target.execution = next.execution;
   const nextPromptPath = next.engineering?.coordinatorPromptPath;
   if (nextPromptPath !== undefined) {
@@ -113,6 +197,31 @@ export function applyReloadableConfig(target: Config, next: Config): void {
     const { coordinatorPromptPath: _removed, ...rest } = target.engineering;
     target.engineering = Object.values(rest).some(value => value !== undefined) ? rest : undefined;
   }
+  target.feishu.decisionCards = structuredClone(next.feishu.decisionCards);
+  target.feishu.collaborativeChatIds = [...next.feishu.collaborativeChatIds];
+  target.feishu.quietStatusChatIds = [...next.feishu.quietStatusChatIds];
+  const deliveryChangedProjectIds: string[] = [];
+  const instructionsChangedProjectIds: string[] = [];
+  const nextById = new Map(next.projects.map(project => [project.id, project]));
+  for (const existing of target.projects) {
+    const updated = nextById.get(existing.id);
+    if (!updated || updated.directory !== existing.directory) continue;
+    existing.repositories = structuredClone(updated.repositories);
+    existing.trust = structuredClone(updated.trust);
+    if (!isDeepStrictEqual(existing.delivery, updated.delivery)) {
+      deliveryChangedProjectIds.push(existing.id);
+    }
+    existing.delivery = structuredClone(updated.delivery);
+    if (existing.instructions !== updated.instructions) {
+      instructionsChangedProjectIds.push(existing.id);
+    }
+    existing.instructions = updated.instructions;
+  }
+  return {
+    deliveryChangedProjectIds,
+    instructionsChangedProjectIds,
+    ...(remoteExecutionChanged ? { remoteExecutionChanged: true } : {}),
+  };
 }
 
 export class ExecutionConfigWatcher {
@@ -120,7 +229,12 @@ export class ExecutionConfigWatcher {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private loading = false;
   private dirty = false;
-  constructor(private readonly path: string, private readonly target: Config, private readonly diagnostic: (error: unknown) => void) {}
+  constructor(
+    private readonly path: string,
+    private readonly target: Config,
+    private readonly diagnostic: (error: unknown) => void,
+    private readonly onReloaded?: (changes: ReloadedConfigChanges) => void,
+  ) {}
   start(): void {
     const directory = dirname(this.path), filename = basename(this.path);
     this.watcher = watch(directory, { persistent: false }, (_event, changed) => {
@@ -146,7 +260,14 @@ export class ExecutionConfigWatcher {
     this.loading = true;
     try {
       const next = await loadConfig(this.path);
-      applyReloadableConfig(this.target, next);
+      const changes = applyReloadableConfig(this.target, next);
+      if (
+        changes.deliveryChangedProjectIds.length > 0
+        || changes.instructionsChangedProjectIds.length > 0
+        || changes.remoteExecutionChanged
+      ) {
+        this.onReloaded?.(changes);
+      }
     } catch (error) {
       this.diagnostic(error);
     } finally {

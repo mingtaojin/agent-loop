@@ -1,0 +1,81 @@
+{
+  "dataDir": "./data",
+  "dashboard": {
+    "host": "127.0.0.1",
+    "port": 8787
+  },
+  "projects": [
+    {
+      "id": "example-windows-project",
+      "name": "Example Project",
+      "directory": "<path-to-your-project-root>",
+      "repositories": [
+        {
+          "name": "owner/repo",
+          "criteria": {
+            "states": ["open"],
+            "assigneesAny": [],
+            "taskTypes": ["bug"],
+            "labelsAll": [],
+            "labelsAny": [],
+            "labelsNone": [],
+            "nativeTypes": {
+              "Bug": "bug",
+              "Feature": "feature"
+            },
+            "typeLabels": {
+              "bug": "bug",
+              "enhancement": "feature"
+            }
+          }
+        }
+      ],
+      "instructions": ""
+    }
+  ],
+  "github": {
+    "tokenEnv": "GITHUB_TOKEN",
+    "apiUrl": "https://api.github.com",
+    "requestTimeoutMs": 30000
+  },
+  "feishu": {
+    "appIdEnv": "FEISHU_APP_ID",
+    "appSecretEnv": "FEISHU_APP_SECRET",
+    "userOpenId": "REPLACE_WITH_YOUR_OPEN_ID"
+  },
+  "execution": {
+    "coordinator": {
+      "backend": "agy",
+      "model": "gemini-4-neon",
+      "reasoningEffort": "xhigh"
+    },
+    "worker": [
+      {
+        "backend": "agy",
+        "model": "gemini-4-neon",
+        "reasoningEffort": "xhigh"
+      }
+    ],
+    "backends": {
+      "agy": {
+        "executable": "agy",
+        "permissionMode": "default",
+        "sandbox": false,
+        "includeDefaultCustomizations": true,
+        "requestTimeoutMs": 120000,
+        "titleTimeoutMs": 60000
+      }
+    }
+  },
+  "pollIntervalMs": 30000,
+  "executionPollMs": 2000,
+  "maxAttachmentBytes": 20971520,
+  "engineering": {
+    "coordinatorPromptPath": "./prompts/coordinator.md",
+    "skillPath": "<user-home>/.gemini/config/skills/poteto-mode/SKILL.md"
+  },
+  "recovery": {
+    "maxAttempts": 3,
+    "retryDelayMs": 1000
+  }
+}

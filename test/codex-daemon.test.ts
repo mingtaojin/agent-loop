@@ -1,7 +1,9 @@
 import { testExecution } from './test-config.js';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
@@ -18,13 +20,23 @@ type Turn = { id: string; status: 'inProgress' | 'completed' | 'interrupted' | '
 type Thread = { id: string; status: { type: 'idle' | 'active' | 'systemError' | 'notLoaded' }; turns: Turn[] };
 
 async function fixture(t: TestContext, initialStatus = 'running') {
-  const root = await mkdtemp('/tmp/shared-codex-');
-  const socketPath = join(root, 'daemon.sock');
+  const root = await mkdtemp(join(tmpdir(), 'shared-codex-'));
+  const socketPath = process.platform === 'win32'
+    ? `\\\\.\\pipe\\shared-codex-${randomUUID().slice(0, 12)}`
+    : join(root, 'daemon.sock');
   const statePath = join(root, 'state.json');
   const callsPath = join(root, 'control.jsonl');
-  const executable = join(root, 'codex');
+  const scriptSource = `#!/usr/bin/env node\nconst fs = require('node:fs');\nconst path = ${JSON.stringify(statePath)};\nconst args = process.argv.slice(2);\nfs.appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(args) + '\\n');\nif (args.join(' ') === 'app-server daemon version') process.stdout.write(fs.readFileSync(path, 'utf8'));\nelse if (args.join(' ') === 'app-server daemon start') { const value = JSON.parse(fs.readFileSync(path, 'utf8')); if (value.failStart) process.exit(9); setTimeout(() => { value.status = 'running'; fs.writeFileSync(path, JSON.stringify(value)); }, 30); }\nelse process.exit(10);\n`;
+  let executable = join(root, 'codex');
   await writeFile(statePath, JSON.stringify({ status: initialStatus, socketPath }));
-  await writeFile(executable, `#!/usr/bin/env node\nconst fs = require('node:fs');\nconst path = ${JSON.stringify(statePath)};\nconst args = process.argv.slice(2);\nfs.appendFileSync(${JSON.stringify(callsPath)}, JSON.stringify(args) + '\\n');\nif (args.join(' ') === 'app-server daemon version') process.stdout.write(fs.readFileSync(path, 'utf8'));\nelse if (args.join(' ') === 'app-server daemon start') { const value = JSON.parse(fs.readFileSync(path, 'utf8')); if (value.failStart) process.exit(9); setTimeout(() => { value.status = 'running'; fs.writeFileSync(path, JSON.stringify(value)); }, 30); }\nelse process.exit(10);\n`, { mode: 0o700 });
+  if (process.platform === 'win32') {
+    const scriptPath = join(root, 'codex.cjs');
+    executable = join(root, 'codex.cmd');
+    await writeFile(scriptPath, scriptSource);
+    await writeFile(executable, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+  } else {
+    await writeFile(executable, scriptSource, { mode: 0o700 });
+  }
   const http = createServer();
   const service = new WebSocketServer({ server: http });
   await new Promise<void>(resolve => http.listen(socketPath, resolve));

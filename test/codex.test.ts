@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { z } from 'zod';
@@ -258,7 +260,7 @@ createInterface({ input: process.stdin }).on('line', line => {
 const wireCallSchema = z.object({ method: z.string(), params: z.object({ itemsView: z.string().optional(), includeTurns: z.boolean().optional() }).passthrough().optional(), bytes: z.number() });
 
 async function settledAdapter(t: TestContext, mode = 'settled') {
-  const directory = await mkdtemp('/tmp/agent-loop-settled-');
+  const directory = await mkdtemp(join(tmpdir(), 'agent-loop-settled-'));
   const logFile = `${directory}/wire.jsonl`;
   const server = new CodexAppServer({ command: [process.execPath, '-e', settledFixture, mode, logFile], approvalPolicy: 'on-request', sandbox: 'read-only', requestTimeoutMs: 2000 });
   t.after(async () => { await server.close(); await rm(directory, { recursive: true, force: true }); });
@@ -473,7 +475,7 @@ test('a newly created thread can be inspected before its first user turn', async
 });
 
 for (const mode of ['paginated-start-idle', 'paginated-start-completed', 'paginated-start-timeout']) test(`${mode} retains accepted-turn uncertainty until native history materializes`, async t => {
-  const directory = await mkdtemp('/tmp/agent-loop-materializing-');
+  const directory = await mkdtemp(join(tmpdir(), 'agent-loop-materializing-'));
   const stateFile = `${directory}/state`;
   const server = new CodexAppServer({ command: [process.execPath, '-e', fixture, mode, stateFile], approvalPolicy: 'never', sandbox: 'read-only', requestTimeoutMs: 2000 });
   t.after(async () => { await server.close(); await rm(directory, { recursive: true, force: true }); });
@@ -622,7 +624,7 @@ test('missing executable rejects initialization and closes cleanly', async () =>
 });
 
 test('close interrupts a live turn and reads terminal history before killing the process', async () => {
-  const directory = await mkdtemp('/tmp/agent-loop-close-');
+  const directory = await mkdtemp(join(tmpdir(), 'agent-loop-close-'));
   const marker = `${directory}/terminal`;
   const server = new CodexAppServer({ command: [process.execPath, '-e', fixture, 'graceful-close', marker], approvalPolicy: 'never', sandbox: 'read-only', requestTimeoutMs: 2000 });
   try {
@@ -697,7 +699,7 @@ test('inspection replaces historical developer instructions using the current ru
 });
 
 test('concurrent recovery replaces one transport and resumes the original thread without creating another', async () => {
-  const directory = await mkdtemp('/tmp/agent-loop-recover-');
+  const directory = await mkdtemp(join(tmpdir(), 'agent-loop-recover-'));
   const stateFile = `${directory}/state.json`;
   const server = new CodexAppServer({ command: [process.execPath, '-e', fixture, 'recover', stateFile], approvalPolicy: 'never', sandbox: 'read-only', requestTimeoutMs: 2000 });
   try {
@@ -749,7 +751,7 @@ test('transport loss after approval write cannot become confirmation', async t =
 });
 
 test('recover invalidates prior request epochs even when the native RPC ID is reused', async () => {
-  const directory = await mkdtemp('/tmp/agent-loop-request-recover-');
+  const directory = await mkdtemp(join(tmpdir(), 'agent-loop-request-recover-'));
   const server = new CodexAppServer({ command: [process.execPath, '-e', fixture, 'recover-request', `${directory}/state`], approvalPolicy: 'on-request', sandbox: 'read-only', requestTimeoutMs: 2000 });
   try {
     const active = await start(server);
@@ -899,7 +901,7 @@ createInterface({ input: process.stdin }).on('line', line => {
 
 const policyWireSchema = z.object({ id: z.union([z.string(), z.number()]).optional(), method: z.string().optional(), params: z.unknown().optional(), result: z.unknown().optional(), error: z.object({ code: z.number(), message: z.string() }).optional() });
 async function nativePolicyAdapter(t: TestContext) {
-  const root = await mkdtemp('/tmp/agent-loop-native-policy-');
+  const root = await mkdtemp(join(tmpdir(), 'agent-loop-native-policy-'));
   const server = new CodexAppServer({ command: [process.execPath, '-e', nativePolicyFixture, root], approvalPolicy: 'on-request', sandbox: 'read-only', requestTimeoutMs: 1500 });
   t.after(async () => { await server.close(); await rm(root, { recursive: true, force: true }); });
   const active = await start(server), observer = await server.createThread({ cwd: '/tmp', instructions: 'Observe protocol only' });

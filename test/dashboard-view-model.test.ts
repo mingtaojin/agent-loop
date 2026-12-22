@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import {
   OPERATIONAL_STATUS_META,
@@ -10,10 +11,10 @@ import {
   type ActorOperationalInput,
 } from '../src/dashboard/view-model.js';
 import { ProjectDashboardReader } from '../src/dashboard/reader.js';
-import { ControlPlaneStore } from '../src/storage/index.js';
+import { ControlPlaneStore, V5_SCHEMA_DDL } from '../src/storage/index.js';
 import { ExecutionFixture } from './execution-fixture.js';
 import { testExecution } from './test-config.js';
-import type { BusinessTask, PendingRequest, Task } from '../src/domain.js';
+import { businessTaskIdSchema, type BusinessTask, type DecisionInterrupt, type PendingRequest, type Task } from '../src/domain.js';
 
 function actorInput(patch: Partial<ActorOperationalInput> = {}): ActorOperationalInput {
   return {
@@ -280,7 +281,7 @@ test('ProjectDashboardReader projects execution profile, interruptCards, nextRem
 
   const cardA = overview.tasks.find(item => item.id === workerA.id);
   assert.ok(cardA);
-  assert.deepEqual(cardA.execution, testExecution.worker);
+  assert.deepEqual(cardA.execution, { ...testExecution.worker, node: 'local' });
   assert.equal(cardA.interruptCards.length, 1);
   assert.equal(cardA.interruptCards[0]?.cardId, 'IC-9001');
   assert.equal(cardA.operational.status, 'attention');
@@ -301,6 +302,251 @@ test('ProjectDashboardReader projects execution profile, interruptCards, nextRem
   assert.deepEqual(bizCard.rollup.counts, { attention: 1, failed: 0, running: 0, idle: 1, completed: 0 });
   assert.equal('status' in bizCard, false);
   assert.equal('percentage' in bizCard, false);
-  assert.deepEqual(bizCard.workers[0]?.execution, testExecution.worker);
+  assert.deepEqual(bizCard.workers[0]?.execution, { ...testExecution.worker, node: 'local' });
   assert.deepEqual(bizCard.workers[0]?.operational, cardA.operational);
+  assert.equal(bizCard.trustLevel, 'supervised');
+  assert.equal(bizCard.trustSource, 'project_default');
+  assert.equal(bizCard.openDecision, null);
+  assert.deepEqual(bizCard.recentDecisions, []);
+  assert.equal(overview.pendingNativeApprovals.length, 1);
+  assert.equal(overview.pendingNativeApprovals[0]?.requestId, 'req-ddl');
+  assert.equal(overview.pendingNativeApprovals[0]?.businessTaskId, biz.id);
+  assert.equal(overview.pendingNativeApprovals[0]?.cardId, 'IC-9001');
+  assert.deepEqual(reader.inbox('app').pendingNativeApprovals, overview.pendingNativeApprovals);
+  assert.deepEqual(reader.inbox('other-project').pendingNativeApprovals, []);
+});
+
+test('deriveBusinessRollup classifies open decisions with descriptive subLabels and actionGuidance while preserving native and failed states', () => {
+  const active: BusinessTask['lifecycle'] = { kind: 'active', summary: 'In progress', at: 100, authorTaskId: 'coord' };
+  const historicalDelivered: BusinessTask['lifecycle'] = { kind: 'historical', outcome: 'delivered', summary: 'Accepted', at: 200, authorTaskId: 'coord' };
+  const makeDecision = (patch: Partial<DecisionInterrupt>): DecisionInterrupt => ({
+    id: 'dec-1',
+    projectId: 'app',
+    businessTaskId: businessTaskIdSchema.parse('bt-1'),
+    coordinatorId: 'coord',
+    kind: 'review',
+    reviewStage: 'plan',
+    title: 'Confirm implementation plan',
+    summary: 'Proceed with Option A over Option B',
+    recommendation: 'Option A',
+    escalationReason: null,
+    brief: null,
+    options: [],
+    artifacts: [],
+    requestId: 'req-1',
+    version: 1,
+    status: 'open',
+    supersededById: null,
+    resolutionAction: null,
+    resolutionOption: null,
+    resolutionNote: null,
+    resolvedChannel: null,
+    resolvedActor: null,
+    resolvedRef: null,
+    resolvedAt: null,
+    createdAt: 100,
+    updatedAt: 100,
+    ...patch,
+  });
+
+  const runningWorker = deriveActorOperational(actorInput({ status: 'running' }));
+  const failedWorker = deriveActorOperational(actorInput({ status: 'failed' }));
+
+  const planRollup = deriveBusinessRollup(active, [runningWorker], makeDecision({ kind: 'review', reviewStage: 'plan' }));
+  assert.equal(planRollup.status, 'attention');
+  assert.equal(planRollup.subLabel, '方案拍板');
+  assert.equal(planRollup.rank, 5);
+  assert.equal(planRollup.actionGuidance?.kind, 'decision');
+  assert.equal(planRollup.actionGuidance?.destinations[0]?.kind, 'local-inbox');
+  assert.match(planRollup.actionGuidance?.destinations[0]?.url ?? '', /dec-1/);
+
+  const mergeRollup = deriveBusinessRollup(active, [failedWorker], makeDecision({ kind: 'review', reviewStage: 'merge' }));
+  assert.equal(mergeRollup.status, 'attention');
+  assert.equal(mergeRollup.subLabel, '合并把关');
+  assert.equal(mergeRollup.counts.failed, 1);
+
+  const questionRollup = deriveBusinessRollup(active, [], makeDecision({ kind: 'question', reviewStage: null }));
+  assert.equal(questionRollup.status, 'attention');
+  assert.equal(questionRollup.subLabel, '业务追问');
+
+  const scopeRollup = deriveBusinessRollup(active, [], makeDecision({ kind: 'review', reviewStage: 'scope' }));
+  assert.equal(scopeRollup.status, 'attention');
+  assert.equal(scopeRollup.subLabel, '范围变更');
+
+  const legacyMdRollup = deriveBusinessRollup(active, [], makeDecision({
+    summary: '**【自动档升级原因】** 触发安全边界\n\n## 结论\n采用 `Option A` 方案。第二句不进入标题。',
+  }));
+  assert.equal(legacyMdRollup.note, '结论 采用 Option A 方案。');
+  assert.equal(legacyMdRollup.actionGuidance?.prompt, '结论 采用 Option A 方案。');
+
+  const structuredRollup = deriveBusinessRollup(active, [], makeDecision({
+    summary: 'Raw multi-line **fallback** summary',
+    brief: {
+      headline: '切换至 `brief.headline` 纯文本结论。',
+    },
+  }));
+  assert.equal(structuredRollup.note, '切换至 brief.headline 纯文本结论。');
+  assert.equal(structuredRollup.actionGuidance?.prompt, '切换至 brief.headline 纯文本结论。');
+
+  const historicalWithOpen = deriveBusinessRollup(historicalDelivered, [], makeDecision({ kind: 'review', reviewStage: 'plan' }));
+  assert.equal(historicalWithOpen.status, 'completed');
+  assert.equal(historicalWithOpen.subLabel, '已交付');
+});
+
+test('ProjectDashboardReader projects trust levels, decisions, and inbox and degrades gracefully on read-only v5 databases', async t => {
+  const v6Root = await mkdtemp(join(tmpdir(), 'dashboard-decisions-v6-'));
+  const v5Root = await mkdtemp(join(tmpdir(), 'dashboard-decisions-v5-'));
+  const feed = new ExecutionFixture();
+  t.after(async () => {
+    await rm(v6Root, { recursive: true, force: true });
+    await rm(v5Root, { recursive: true, force: true });
+  });
+
+  const store = new ControlPlaneStore(v6Root);
+  try {
+    store.projects.ensureProjectRow({ id: 'app', name: 'App', directory: v6Root, repositories: [], instructions: '' });
+    const coord = store.actors.createCoordinator({
+      id: 'coord', projectId: 'app', sourceId: 'coord:src', prompt: 'Coordinate App', contextDirectory: v6Root, skillPath: null, createdAt: 10,
+    });
+    const biz = store.projects.createBusinessTask('app', coord.id, {
+      kind: 'coordinator-goal', coordinatorTaskId: coord.id, version: 1, key: 'k1', text: 'Build inbox API', createdAt: 15,
+    }, { trustLevel: 'auto', trustSource: 'project_default' });
+    store.projects.updateBusinessTaskTrust(biz.id, 'manual', 'manual_override', 25);
+
+    const resolvedOld = store.decisions.createDecision({
+      id: 'dec-old',
+      projectId: 'app',
+      businessTaskId: biz.id,
+      coordinatorId: coord.id,
+      kind: 'question',
+      title: 'Clarify edge case',
+      summary: 'Should empty payload fail?',
+      recommendation: 'Return 400',
+      requestId: 'r-old',
+      now: 30,
+    }).decision;
+    store.decisions.resolveDecision({
+      decisionId: resolvedOld.id,
+      expectedVersion: 1,
+      action: 'answer',
+      note: 'Yes return 400',
+      channel: 'local_web',
+      actorIdentity: 'local:owner',
+      idempotencyKey: 'idem-old',
+      now: 40,
+    });
+
+    const openDec = store.decisions.createDecision({
+      id: 'dec-open',
+      projectId: 'app',
+      businessTaskId: biz.id,
+      coordinatorId: coord.id,
+      kind: 'review',
+      reviewStage: 'merge',
+      title: 'Ready to merge',
+      summary: 'All checks passed, merge to main?',
+      recommendation: 'Approve merge',
+      escalationReason: 'Requires final merge review',
+      brief: {
+        headline: 'All checks passed, ready to merge to main.',
+        facts: [{ label: 'Branch', value: 'feat/stream-b', mono: true, tone: 'info' }],
+        changes: [{ label: 'UI', text: 'Structured decision drawer' }],
+        verification: [{ label: 'Targeted tests', status: 'pass', detail: '12/12 passed' }],
+        risks: [{ kind: 'side_effect', text: 'Merges into shared main branch', severity: 'high' }],
+        recommendedOptionId: 'opt-merge',
+      },
+      options: [{ id: 'opt-merge', title: 'Merge PR' }],
+      requestId: 'r-open',
+      now: 50,
+    }).decision;
+
+    const reader = new ProjectDashboardReader(store, feed.execution);
+    const overview = reader.overview();
+    assert.equal(overview.openDecisions.length, 1);
+    assert.equal(overview.openDecisions[0]?.id, openDec.id);
+    assert.equal(overview.openDecisions[0]?.presentation.stageLabel, '合并把关');
+    assert.equal(overview.openDecisions[0]?.presentation.statusTone, 'warn');
+    assert.equal(overview.openDecisions[0]?.presentation.list.lead, 'All checks passed, ready to merge to main.');
+    assert.equal(overview.openDecisions[0]?.presentation.list.hasEscalation, true);
+    assert.equal(overview.openDecisions[0]?.presentation.list.hasSideEffects, true);
+    assert.equal(overview.openDecisions[0]?.presentation.list.hasHighRisk, true);
+    assert.equal(overview.openDecisions[0]?.presentation.detail.sbar.legacySummary, null);
+    assert.equal(overview.openDecisions[0]?.presentation.detail.recommendationDisclosure.recommendedOptionId, 'opt-merge');
+
+    const legacyClosed = overview.recentDecisions.find(d => d.id === 'dec-old');
+    assert.ok(legacyClosed);
+    assert.equal(legacyClosed.presentation.stageLabel, '业务追问');
+    assert.equal(legacyClosed.presentation.statusTone, 'ok');
+    assert.equal(legacyClosed.presentation.list.lead, 'Should empty payload fail?');
+
+    const card = overview.businessTasks.find(item => item.id === biz.id);
+    assert.ok(card);
+    assert.equal(card.trustLevel, 'manual');
+    assert.equal(card.trustSource, 'manual_override');
+    assert.equal(card.openDecision?.id, openDec.id);
+    assert.deepEqual(card.openDecision?.presentation, overview.openDecisions[0]?.presentation);
+    assert.deepEqual(card.recentDecisions?.map(d => d.id), ['dec-open', 'dec-old']);
+    assert.deepEqual(card.recentDecisions?.[0]?.presentation, overview.openDecisions[0]?.presentation);
+    assert.equal(card.rollup.status, 'attention');
+    assert.equal(card.rollup.subLabel, '合并把关');
+    assert.equal(card.rollup.note, 'All checks passed, ready to merge to main.');
+
+    const unfilteredInbox = reader.inbox();
+    assert.equal(unfilteredInbox.openDecisions, overview.openDecisions);
+
+    const inbox = reader.inbox('app');
+    assert.deepEqual(inbox.openDecisions, overview.openDecisions);
+    assert.equal(inbox.recentDecisions.length, 2);
+    assert.equal(inbox.recentDecisions[0]?.presentation.list.lead, 'All checks passed, ready to merge to main.');
+    assert.equal(inbox.businessTasks.length, 1);
+  } finally {
+    store.close();
+  }
+
+  // Legacy v5 read-only database must degrade gracefully with default trust & empty decisions
+  const raw = new DatabaseSync(join(v5Root, 'tasks.sqlite'));
+  raw.exec(V5_SCHEMA_DDL);
+  raw.exec('PRAGMA user_version = 5;');
+  raw.prepare("INSERT INTO projects (id, name, canonical_directory, created_at, updated_at) VALUES ('p5', 'Proj 5', ?, 100, 100)").run(v5Root);
+  raw.prepare(`
+    INSERT INTO actors (
+      id, project_id, source_id, role, context_directory, skill_path,
+      lifecycle_status, execution_status, coordinator_prompt, created_at, updated_at
+    ) VALUES ('coord-5', 'p5', 'project:p5', 'coordinator', ?, NULL, 'idle', 'idle', 'Coordinate p5.', 100, 100)
+  `).run(v5Root);
+  raw.prepare(`
+    INSERT INTO business_tasks (
+      id, project_id, coordinator_actor_id, title, source_kind, source_identity, source_json,
+      lifecycle_kind, lifecycle_outcome, lifecycle_summary, lifecycle_at, lifecycle_author_actor_id,
+      version, created_at, updated_at
+    ) VALUES (
+      'bt-v5-1', 'p5', 'coord-5', 'Legacy v5 task', 'coordinator-goal', '["coordinator-goal","coord-5","1"]',
+      '{"kind":"coordinator-goal","coordinatorTaskId":"coord-5","version":1,"key":"g1","text":"Legacy v5 task","createdAt":100}',
+      'active', NULL, 'Active', 100, 'coord-5', 1, 100, 100
+    )
+  `).run();
+  raw.prepare(`
+    INSERT INTO business_task_events (
+      business_task_id, version, event_kind, worker_actor_id, lifecycle_kind, lifecycle_outcome, lifecycle_summary, author_actor_id, at
+    ) VALUES ('bt-v5-1', 1, 'created', NULL, NULL, NULL, NULL, 'coord-5', 100)
+  `).run();
+  raw.close();
+
+  const roV5 = new ControlPlaneStore(v5Root, { readOnly: true });
+  try {
+    const v5Reader = new ProjectDashboardReader(roV5, feed.execution);
+    const v5Overview = v5Reader.overview();
+    assert.deepEqual(v5Overview.openDecisions, []);
+    assert.equal(v5Overview.businessTasks.length, 1);
+    assert.equal(v5Overview.businessTasks[0]?.trustLevel, 'supervised');
+    assert.equal(v5Overview.businessTasks[0]?.trustSource, 'project_default');
+    assert.equal(v5Overview.businessTasks[0]?.openDecision, null);
+    assert.deepEqual(v5Overview.businessTasks[0]?.recentDecisions, []);
+    const v5Inbox = v5Reader.inbox();
+    assert.deepEqual(v5Inbox.openDecisions, []);
+    assert.deepEqual(v5Inbox.recentDecisions, []);
+    assert.deepEqual(v5Inbox.pendingNativeApprovals, []);
+  } finally {
+    roV5.close();
+  }
 });

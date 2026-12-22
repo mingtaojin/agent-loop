@@ -7,8 +7,30 @@ import {
   type InterruptCardSummary,
   type NextReminderSummary,
 } from './view-model.js';
-import { presentTaskSource, type BusinessTask, type ProjectState, type Task, type TaskCompletionLedger } from '../domain.js';
-import type { VisibleExecution } from '../execution-events.js';
+import {
+  buildBusinessDisplayModel,
+  buildIssueLookup,
+  buildTaskDisplayModel,
+  type BusinessDisplayModel,
+  type IssueLookupEntry,
+  type IssueLookupMap,
+  type TaskDisplayModel,
+} from './presentation.js';
+import {
+  currentCycleWorkerIds,
+  presentTaskSource,
+  type BusinessDeliveryState,
+  type BusinessTask,
+  type DecisionInterrupt,
+  type ProjectState,
+  type Task,
+  type TaskCompletionLedger,
+  type TrustLevel,
+  type TrustSource,
+} from '../domain.js';
+import { projectDecisionForDashboard, type DecisionPresentation } from '../decision-content.js';
+import { normalizeExecutionNode } from '../execution.js';
+import { isSummaryExecutionEvent, summaryExecutionEventKinds, type VisibleExecution } from '../execution-events.js';
 import type { ControlPlaneStore, DiagnosticEntry, Inbox, Outbox } from '../storage/index.js';
 
 export const visibleTextLimit = 32_768;
@@ -70,6 +92,7 @@ export interface ProjectTaskCard {
   workSummary: DashboardWorkSummary;
   threadId: string | null;
   threadBackend: string | null;
+  threadNode: string | null;
   turnId: string | null;
   chatId: string | null;
   currentTurn: string | null;
@@ -81,10 +104,18 @@ export interface ProjectTaskCard {
   updatedAt: number;
   completion: TaskCompletionLedger['lifecycle'];
   completionHistory: TaskCompletionLedger['completionHistory'];
-  execution: { backend: string; model: string; reasoningEffort: string } | null;
+  execution: DashboardExecutionIdentity | null;
   interruptCards: InterruptCardSummary[];
   nextReminder: NextReminderSummary | null;
   operational: ActorOperationalView;
+  display?: TaskDisplayModel;
+}
+
+export interface DashboardExecutionIdentity {
+  backend: string;
+  node: string;
+  model: string;
+  reasoningEffort: string;
 }
 
 export interface ProjectDashboard {
@@ -103,10 +134,46 @@ export interface BusinessWorkerRow {
   status: Task['status'];
   executionStatus: Task['executionStatus'];
   formalCompletion: 'open' | 'delivered' | 'terminated';
+  deliveryReady?: boolean;
+  createdAt?: number;
+  completedAt?: number | null;
+  assignedInCurrentCycle?: boolean;
   summary: { kind: DashboardWorkSummary['kind']; source: string; text: string; at: number | null };
   updatedAt: number;
-  execution: { backend: string; model: string; reasoningEffort: string } | null;
+  threadNode?: string | null;
+  execution: DashboardExecutionIdentity | null;
   operational: ActorOperationalView;
+  completionSummary?: string | null;
+  deliveryReferences?: readonly string[];
+  display?: TaskDisplayModel;
+}
+
+export interface PendingNativeApprovalSummary {
+  id: string;
+  requestId: string;
+  taskId: string;
+  taskTitle: string;
+  projectId: string | null;
+  businessTaskId: BusinessTask['id'] | null;
+  kind: 'approval' | 'permissions';
+  prompt: string;
+  method: string;
+  epoch: string;
+  threadId: string;
+  turnId: string;
+  chatId: string | null;
+  cardId: string | null;
+  expiresAt: number | null;
+  updatedAt: number;
+}
+
+export type DashboardDecision = DecisionInterrupt & { presentation: DecisionPresentation };
+
+function toDashboardDecision(decision: DecisionInterrupt): DashboardDecision {
+  return {
+    ...decision,
+    presentation: projectDecisionForDashboard(decision),
+  };
 }
 
 export interface BusinessTaskCard {
@@ -116,6 +183,12 @@ export interface BusinessTaskCard {
   source: BusinessTask['source'];
   lifecycle: BusinessTask['lifecycle'];
   version: number;
+  deliveryState?: BusinessDeliveryState;
+  deliveryStateAt?: number | null;
+  trustLevel?: TrustLevel;
+  trustSource?: TrustSource;
+  openDecision?: DashboardDecision | null;
+  recentDecisions?: DashboardDecision[];
   owner: { taskId: string; title: string };
   project: Pick<ProjectDashboard, 'id' | 'name' | 'directory'>;
   workers: BusinessWorkerRow[];
@@ -126,6 +199,7 @@ export interface BusinessTaskCard {
   };
   rollup: BusinessRollupView;
   updatedAt: number;
+  display?: BusinessDisplayModel;
 }
 
 export interface DashboardOverview {
@@ -133,20 +207,44 @@ export interface DashboardOverview {
   projects: ProjectDashboard[];
   businessTasks: BusinessTaskCard[];
   unassociatedWorkers: ProjectTaskCard[];
+  openDecisions: DashboardDecision[];
+  recentDecisions: DashboardDecision[];
+  pendingNativeApprovals: PendingNativeApprovalSummary[];
+}
+
+export interface DashboardInbox {
+  openDecisions: DashboardDecision[];
+  recentDecisions: DashboardDecision[];
+  pendingNativeApprovals: PendingNativeApprovalSummary[];
+  businessTasks: BusinessTaskCard[];
 }
 
 const compactText = (value: string) => value.length > 240 ? value.slice(0, 240) + '…' : value;
-function businessWorker(task: ProjectTaskCard): BusinessWorkerRow {
+const boundedReceiptText = (value: string) => value.length > 8_192 ? value.slice(0, 8_192) + '\n…' : value;
+function businessWorker(task: ProjectTaskCard, assignedInCurrentCycle = true): BusinessWorkerRow {
   const work = task.workSummary;
   const summary: BusinessWorkerRow['summary'] = work.kind === 'event'
     ? { kind: work.kind, source: '最近可见事件 · ' + work.event.label, text: compactText(work.event.text), at: work.event.createdAt }
     : work.kind === 'waiting'
       ? { kind: work.kind, source: '等待或阻塞原因', text: compactText(work.text), at: null }
       : { kind: work.kind, source: '无可用记录', text: '', at: null };
+  const completionSummary = task.lifecycle.kind === 'completed' ? task.lifecycle.summary : null;
+  const deliveryReferences = task.lifecycle.kind === 'completed' ? task.lifecycle.deliveryReferences : [];
+  const deliveryReady = task.lifecycle.kind === 'completed' ? task.lifecycle.deliveryReady : false;
+  const completedAt = task.lifecycle.kind === 'completed' ? task.lifecycle.at : null;
   return {
     id: task.id, title: compactText(task.title), role: 'worker', status: task.status, executionStatus: task.executionStatus,
-    formalCompletion: task.lifecycle.kind === 'completed' ? task.lifecycle.outcome : 'open', summary, updatedAt: task.updatedAt,
+    formalCompletion: task.lifecycle.kind === 'completed' ? task.lifecycle.outcome : 'open',
+    deliveryReady,
+    createdAt: task.createdAt,
+    completedAt,
+    assignedInCurrentCycle,
+    summary, updatedAt: task.updatedAt,
+    threadNode: task.threadNode,
     execution: task.execution, operational: task.operational,
+    completionSummary,
+    deliveryReferences,
+    display: task.display,
   };
 }
 
@@ -186,70 +284,262 @@ function dashboardEvent(event: VisibleExecution): DashboardExecutionEvent | null
 }
 
 type DashboardOwnership = { projectId: string; role: 'coordinator' | 'worker'; issueId?: string };
+type DashboardIssueRef = IssueLookupEntry & { id: string };
+interface DashboardProjectState {
+  id: string;
+  name: string;
+  directory: string;
+  coordinatorTaskId: string;
+  members: ProjectState['members'];
+  issues: DashboardIssueRef[];
+}
 interface DashboardContext {
   tasks: Task[];
-  states: Map<string, ProjectState>;
+  states: Map<string, DashboardProjectState>;
   ownership: Map<string, DashboardOwnership>;
   coordinatorChatIds: Map<string, string | null>;
+  issueLookups: Map<string, IssueLookupMap>;
+  issuesById: Map<string, Map<string, DashboardIssueRef>>;
+}
+interface OverviewAuxMaps {
+  completionStats: Map<string, string>;
+  openInterruptCards: Map<string, InterruptCardSummary[]>;
+  nextReminders: Map<string, NextReminderSummary>;
+  eeSeqByActor: Map<string, number>;
+  businessTasksSig: string;
+  issuesSig: string;
+  decisionsSig: string;
+}
+interface CachedTaskCard {
+  key: string;
+  activity: VisibleExecution | null;
+  summary: VisibleExecution | null;
+  card: ProjectTaskCard;
+  summaryText: string | null;
+}
+interface CachedBusinessCard {
+  key: string;
+  workerCards: ProjectTaskCard[];
+  card: BusinessTaskCard;
+}
+interface CachedPersistedEvents {
+  threadId: string | null;
+  maxSeq: number;
+  activity: VisibleExecution | null;
+  summary: VisibleExecution | null;
+  summaryLoaded: boolean;
+}
+interface CachedOverview {
+  dataVersion: number;
+  localChanges: number;
+  fingerprint: string;
+  cursor: string;
+  value: DashboardOverview;
 }
 
-export class ProjectDashboardReader {
-  constructor(private readonly store: ControlPlaneStore, private readonly execution = new LiveExecution()) {}
+const EMPTY_ISSUE_LOOKUP: IssueLookupMap = new Map();
+const EMPTY_INTERRUPT_CARDS: InterruptCardSummary[] = [];
+const normalizeEvent = (event: VisibleExecution): VisibleExecution => (
+  event.kind === 'agent_start' ? { ...event, kind: 'agent_delta' } : event
+);
 
-  private context(tasks: Task[]): DashboardContext {
-    const states = new Map<string, ProjectState>();
+export class ProjectDashboardReader {
+  private overviewCache: CachedOverview | null = null;
+  private cachedCompletionSig: string | null = null;
+  private cachedCompletionStats = new Map<string, string>();
+  private cachedEeSig: string | null = null;
+  private cachedEeSeqByActor = new Map<string, number>();
+  private cachedBusinessTasksSig: string | null = null;
+  private cachedBusinessTasksByProject = new Map<string, BusinessTask[]>();
+  private readonly persistedEventCache = new Map<string, CachedPersistedEvents>();
+  private readonly cardCache = new Map<string, CachedTaskCard>();
+  private readonly businessCardCache = new Map<string, CachedBusinessCard>();
+
+  constructor(
+    private readonly store: ControlPlaneStore,
+    private readonly execution = new LiveExecution(),
+    private readonly dataDir: string | null = null,
+  ) {}
+
+  invalidate(): void {
+    this.overviewCache = null;
+  }
+
+  private context(tasks: Task[], scanAllProjects = false): DashboardContext {
+    const states = new Map<string, DashboardProjectState>();
     const ownership = new Map<string, DashboardOwnership>();
     const byId = new Map(tasks.map(task => [task.id, task]));
-    for (const task of tasks) {
-      const member = this.store.actors.membership(task.id);
-      if (!member) continue;
-      ownership.set(task.id, member);
-      if (!states.has(member.projectId)) {
-        const state = this.store.projects.project(member.projectId);
-        if (state) states.set(member.projectId, state);
+    if (scanAllProjects) {
+      for (const projectId of this.store.projects.projectIds()) {
+        const state = this.store.projects.dashboardProject(projectId);
+        if (!state) continue;
+        states.set(projectId, state);
+        for (const member of state.members) {
+          ownership.set(member.taskId, {
+            projectId,
+            role: member.role,
+            ...(member.issueId !== undefined ? { issueId: member.issueId } : {}),
+          });
+        }
+      }
+    } else {
+      for (const task of tasks) {
+        const member = this.store.actors.membership(task.id);
+        if (!member) continue;
+        ownership.set(task.id, member);
+        if (!states.has(member.projectId)) {
+          const state = this.store.projects.dashboardProject(member.projectId);
+          if (state) states.set(member.projectId, state);
+        }
       }
     }
     const coordinatorChatIds = new Map<string, string | null>();
+    const issueLookups = new Map<string, IssueLookupMap>();
+    const issuesById = new Map<string, Map<string, DashboardIssueRef>>();
     for (const [projectId, state] of states) {
       const coordinator = byId.get(state.coordinatorTaskId) ?? this.store.actors.findTask(state.coordinatorTaskId);
       coordinatorChatIds.set(projectId, coordinator?.chatId ?? null);
+      issueLookups.set(projectId, buildIssueLookup(state.issues));
+      issuesById.set(projectId, new Map(state.issues.map(issue => [issue.id, issue])));
     }
-    return { tasks, states, ownership, coordinatorChatIds };
+    return { tasks, states, ownership, coordinatorChatIds, issueLookups, issuesById };
   }
 
-  private card(task: Task, context: DashboardContext, issueId: string | null = null): ProjectTaskCard {
+  private resolveLatestEvents(
+    task: Task,
+    eeSeqByActor?: Map<string, number>,
+  ): { latestActivity: VisibleExecution | null; latestSummary: VisibleExecution | null } {
+    if (task.threadId === null) return { latestActivity: null, latestSummary: null };
+    const liveActivity = this.execution.latestPublished(task.id, task.threadId, null);
+    let latestActivity = liveActivity;
+    if (!latestActivity) {
+      if (eeSeqByActor) {
+        const maxSeq = eeSeqByActor.get(task.id) ?? 0;
+        let cached = this.persistedEventCache.get(task.id);
+        if (!cached || cached.threadId !== task.threadId || cached.maxSeq !== maxSeq) {
+          const persisted = maxSeq > 0 ? this.store.actors.latestExecutionEvent(task.id, task.threadId) : null;
+          cached = {
+            threadId: task.threadId,
+            maxSeq,
+            activity: persisted ? normalizeEvent(persisted) : null,
+            summary: null,
+            summaryLoaded: false,
+          };
+          this.persistedEventCache.set(task.id, cached);
+        }
+        latestActivity = cached.activity;
+      } else {
+        latestActivity = this.execution.latestPublished(task.id, task.threadId, this.store);
+      }
+    }
+    if (latestActivity && isSummaryExecutionEvent(latestActivity)) {
+      return { latestActivity, latestSummary: latestActivity };
+    }
+    const liveSummary = this.execution.latestSummaryPublished(task.id, task.threadId, null);
+    if (liveSummary) return { latestActivity, latestSummary: liveSummary };
+    if (eeSeqByActor) {
+      const maxSeq = eeSeqByActor.get(task.id) ?? 0;
+      let cached = this.persistedEventCache.get(task.id);
+      if (!cached || cached.threadId !== task.threadId || cached.maxSeq !== maxSeq) {
+        cached = {
+          threadId: task.threadId,
+          maxSeq,
+          activity: latestActivity,
+          summary: null,
+          summaryLoaded: false,
+        };
+        this.persistedEventCache.set(task.id, cached);
+      }
+      if (!cached.summaryLoaded) {
+        const persisted = maxSeq > 0
+          ? this.store.actors.latestExecutionEvent(task.id, task.threadId, {
+            kinds: summaryExecutionEventKinds,
+            nonEmptyText: true,
+          })
+          : null;
+        cached.summary = persisted ? normalizeEvent(persisted) : null;
+        cached.summaryLoaded = true;
+      }
+      return { latestActivity, latestSummary: cached.summary };
+    }
+    return { latestActivity, latestSummary: this.execution.latestSummaryPublished(task.id, task.threadId, this.store) };
+  }
+
+  private card(
+    task: Task,
+    context: DashboardContext,
+    issueId: string | null = null,
+    summaryTexts?: Map<string, string | null>,
+    aux?: OverviewAuxMaps,
+  ): ProjectTaskCard {
     const ownership = context.ownership.get(task.id);
     const projectId = ownership?.projectId ?? null;
     const role = ownership?.role ?? null;
-    const state = projectId ? context.states.get(projectId) : null;
-    const issue = issueId ? state?.issues.find(item => item.id === issueId) ?? null : null;
-    const latestActivity = this.execution.latestPublished(task.id, task.threadId, this.store);
+    const projectName = projectId ? (context.states.get(projectId)?.name ?? null) : null;
+    const effectiveIssueId = role === 'coordinator' ? null : issueId;
+    const issue = effectiveIssueId && projectId ? (context.issuesById.get(projectId)?.get(effectiveIssueId) ?? null) : null;
+    const { latestActivity, latestSummary } = this.resolveLatestEvents(task, aux?.eeSeqByActor);
+    const source = presentTaskSource(task.source, 200);
+    const coordinatorChatId = projectId ? (context.coordinatorChatIds.get(projectId) ?? null) : null;
+    const interruptCards: InterruptCardSummary[] = aux
+      ? (aux.openInterruptCards.get(task.id) ?? EMPTY_INTERRUPT_CARDS)
+      : this.store.outbox.openInterruptCardsForActor(task.id).map(card => ({
+        id: card.id,
+        requestId: card.requestId,
+        chatId: card.chatId,
+        cardId: card.cardId,
+        status: card.status,
+        expiresAt: card.expiresAt,
+      }));
+    const nextReminder: NextReminderSummary | null = aux
+      ? (aux.nextReminders.get(`${projectId ?? ''}\0${task.id}`) ?? null)
+      : (() => {
+        const scheduledReminder = projectId
+          ? this.store.mailbox.reminders({ projectId, taskId: task.id, offset: 0, limit: 20 }).reminders.find(item => item.status === 'scheduled') ?? null
+          : null;
+        return scheduledReminder
+          ? { dueAt: scheduledReminder.dueAt, text: boundedDashboardText(scheduledReminder.text) }
+          : null;
+      })();
+    const profile = task.workerExecution?.profile ?? null;
+    let cardKey: string | null = null;
+    if (aux) {
+      const completionSig = aux.completionStats.get(task.id) ?? '';
+      cardKey = JSON.stringify([
+        task.id, task.status, task.executionStatus, task.threadId, task.threadBackend ?? null, task.threadNode ?? null,
+        task.turnId, task.chatId, task.reason, task.createdAt, task.updatedAt,
+        source.label, source.title, source.url, task.source.kind,
+        projectId, projectName, role, effectiveIssueId, coordinatorChatId,
+        issue ? [issue.repository, issue.number, issue.title, issue.url] : null,
+        profile ? [profile.backend, normalizeExecutionNode(profile.node), profile.model, profile.reasoningEffort] : null,
+        task.recovery.attempts, task.recovery.lastError, task.recovery.nextAttemptAt,
+        task.requests,
+        completionSig,
+        interruptCards,
+        nextReminder,
+        aux.issuesSig,
+      ]);
+      const cached = this.cardCache.get(task.id);
+      if (cached && cached.key === cardKey && cached.activity === latestActivity && cached.summary === latestSummary) {
+        summaryTexts?.set(task.id, cached.summaryText);
+        return cached.card;
+      }
+    }
     const visibleActivity = latestActivity ? dashboardEvent(latestActivity) : null;
+    const visibleSummary = latestSummary === latestActivity
+      ? visibleActivity
+      : (latestSummary ? dashboardEvent(latestSummary) : null);
+    const latestSummaryText = visibleSummary ? boundedReceiptText(visibleSummary.text) : null;
+    summaryTexts?.set(task.id, latestSummaryText);
     const waiting = task.requests.map(request => `${request.kind}: ${boundedDashboardText(request.prompt)}`);
     const waitingReason = waiting[0] ?? (task.reason ? boundedDashboardText(task.reason) : null) ?? (task.recovery.lastError ? boundedDashboardText(task.recovery.lastError) : null);
-    const workSummary: DashboardWorkSummary = visibleActivity ? { kind: 'event', event: visibleActivity }
-      : waitingReason ? { kind: 'waiting', text: waitingReason, createdAt: null } : { kind: 'no-record' };
-    const source = presentTaskSource(task.source, 200);
     const completion = this.store.actors.readCompletion(task.id);
-    const profile = task.workerExecution?.profile ?? null;
-    const execution = profile ? { backend: profile.backend, model: profile.model, reasoningEffort: profile.reasoningEffort } : null;
-    const interruptCards: InterruptCardSummary[] = this.store.outbox.openInterruptCardsForActor(task.id).map(card => ({
-      id: card.id,
-      requestId: card.requestId,
-      chatId: card.chatId,
-      cardId: card.cardId,
-      status: card.status,
-      expiresAt: card.expiresAt,
-    }));
-    const scheduledReminder = projectId
-      ? this.store.mailbox.reminders({ projectId, taskId: task.id, offset: 0, limit: 20 }).reminders.find(item => item.status === 'scheduled') ?? null
-      : null;
-    const nextReminder: NextReminderSummary | null = scheduledReminder
-      ? { dueAt: scheduledReminder.dueAt, text: boundedDashboardText(scheduledReminder.text) }
+    const execution = profile
+      ? { backend: profile.backend, node: normalizeExecutionNode(profile.node), model: profile.model, reasoningEffort: profile.reasoningEffort }
       : null;
     const reason = task.reason ? boundedDashboardText(task.reason) : null;
     const requests = task.requests.map(request => ({ kind: request.kind, prompt: boundedDashboardText(request.prompt) }));
-    const sourceUrl = issue?.url ?? source.url;
+    const sourceUrl = role === 'coordinator' ? null : (issue?.url ?? source.url);
     const formalCompletion = completion.lifecycle.kind === 'completed' ? completion.lifecycle.outcome : 'open';
     const operational = deriveActorOperational({
       role,
@@ -260,32 +550,132 @@ export class ProjectDashboardReader {
       requests,
       recovery: task.recovery,
       chatId: task.chatId,
-      coordinatorChatId: projectId ? (context.coordinatorChatIds.get(projectId) ?? null) : null,
+      coordinatorChatId,
       sourceUrl,
       interruptCards,
       nextReminder,
     });
-    return {
+    const issueLookup = projectId ? (context.issueLookups.get(projectId) ?? EMPTY_ISSUE_LOOKUP) : EMPTY_ISSUE_LOOKUP;
+    const completionSummary = completion.lifecycle.kind === 'completed' ? completion.lifecycle.summary : null;
+    const deliveryReferences = completion.lifecycle.kind === 'completed' ? completion.lifecycle.deliveryReferences : [];
+    const display = buildTaskDisplayModel({
+      task,
+      role,
+      projectName,
+      operational,
+      formalCompletion,
+      completionSummary,
+      deliveryReferences,
+      latestEventText: latestSummaryText,
+      latestEventLabel: visibleSummary?.label ?? null,
+      latestEventKind: visibleSummary?.kind ?? null,
+      waitingReason,
+      nextReminderText: nextReminder?.text ?? null,
+      issueLookup,
+      explicitIssue: issue ? { repository: issue.repository, number: issue.number, title: issue.title, url: issue.url } : null,
+      dataDir: this.dataDir,
+    });
+    const workSummary: DashboardWorkSummary = visibleActivity ? { kind: 'event', event: visibleActivity }
+      : waitingReason ? { kind: 'waiting', text: waitingReason, createdAt: null } : { kind: 'no-record' };
+    const card: ProjectTaskCard = {
       completion: completion.lifecycle,
       completionHistory: completion.completionHistory,
       id: task.id, projectId, role,
-      title: source.title, sourceLabel: issue ? 'GitHub' : source.label, sourceKind: task.source.kind,
-      sourceUrl, repository: issue?.repository ?? null, issueId,
+      title: role === 'coordinator' ? display.displayTitle : source.title,
+      sourceLabel: issue ? 'GitHub' : source.label, sourceKind: task.source.kind,
+      sourceUrl, repository: issue?.repository ?? null, issueId: effectiveIssueId,
       status: task.status, executionStatus: task.executionStatus, currentTurn: task.turnId,
       reason, lifecycle: completion.lifecycle, workSummary,
-      threadId: task.threadId, threadBackend: task.threadBackend ?? null, turnId: task.turnId, chatId: task.chatId,
+      threadId: task.threadId, threadBackend: task.threadBackend ?? null,
+      threadNode: task.threadId !== null ? normalizeExecutionNode(task.threadNode) : (task.threadNode ?? null),
+      turnId: task.turnId, chatId: task.chatId,
       latestActivity: visibleActivity, waitingReason,
       requests,
       recovery: task.recovery, createdAt: task.createdAt, updatedAt: task.updatedAt,
-      execution, interruptCards, nextReminder, operational,
+      execution, interruptCards, nextReminder, operational, display,
+    };
+    if (cardKey !== null) {
+      this.cardCache.set(task.id, { key: cardKey, activity: latestActivity, summary: latestSummary, card, summaryText: latestSummaryText });
+    }
+    return card;
+  }
+
+  private loadOverviewAux(fp: ReturnType<ControlPlaneStore['overviewFingerprint']>): OverviewAuxMaps {
+    if (this.cachedCompletionSig !== fp.completions) {
+      this.cachedCompletionStats = this.store.actors.completionStatsByActor();
+      this.cachedCompletionSig = fp.completions;
+    }
+    if (this.cachedEeSig !== fp.executionEvents) {
+      this.cachedEeSeqByActor = this.store.actors.latestExecutionSeqByActor();
+      this.cachedEeSig = fp.executionEvents;
+    }
+    const openInterruptCards = new Map<string, InterruptCardSummary[]>();
+    for (const card of this.store.outbox.openInterruptCards()) {
+      let list = openInterruptCards.get(card.taskId);
+      if (!list) {
+        list = [];
+        openInterruptCards.set(card.taskId, list);
+      }
+      list.push({
+        id: card.id,
+        requestId: card.requestId,
+        chatId: card.chatId,
+        cardId: card.cardId,
+        status: card.status,
+        expiresAt: card.expiresAt,
+      });
+    }
+    const nextReminders = new Map<string, NextReminderSummary>();
+    for (const reminder of this.store.mailbox.scheduledReminders()) {
+      const key = `${reminder.projectId}\0${reminder.taskId}`;
+      if (!nextReminders.has(key)) {
+        nextReminders.set(key, { dueAt: reminder.dueAt, text: boundedDashboardText(reminder.text) });
+      }
+    }
+    return {
+      completionStats: this.cachedCompletionStats,
+      openInterruptCards,
+      nextReminders,
+      eeSeqByActor: this.cachedEeSeqByActor,
+      businessTasksSig: fp.businessTasks,
+      issuesSig: fp.issues,
+      decisionsSig: fp.decisions,
     };
   }
 
-  overview(tasks = this.store.actors.tasks()): DashboardOverview {
-    const context = this.context(tasks);
+  overview(explicitTasks?: Task[]): DashboardOverview {
+    const canCacheOverview = explicitTasks === undefined;
+    let dataVersion = 0;
+    let localChanges = 0;
+    const cursor = this.execution.cursor;
+    let fp: ReturnType<ControlPlaneStore['overviewFingerprint']> | null = null;
+    if (canCacheOverview) {
+      dataVersion = this.store.dataVersion();
+      localChanges = this.store.localChangeCount();
+      if (
+        this.overviewCache
+        && this.overviewCache.dataVersion === dataVersion
+        && this.overviewCache.localChanges === localChanges
+        && this.overviewCache.cursor === cursor
+      ) {
+        return this.overviewCache.value;
+      }
+      fp = this.store.overviewFingerprint();
+      if (this.overviewCache && this.overviewCache.fingerprint === fp.key && this.overviewCache.cursor === cursor) {
+        this.overviewCache.dataVersion = dataVersion;
+        this.overviewCache.localChanges = localChanges;
+        return this.overviewCache.value;
+      }
+    } else {
+      fp = this.store.overviewFingerprint();
+    }
+    const tasks = explicitTasks ?? this.store.actors.tasks();
+    const aux = this.loadOverviewAux(fp);
+    const context = this.context(tasks, canCacheOverview);
+    const summaryTexts = new Map<string, string | null>();
     const projected = tasks.map(task => {
       const ownership = context.ownership.get(task.id);
-      return this.card(task, context, ownership?.issueId ?? null);
+      return this.card(task, context, ownership?.issueId ?? null, summaryTexts, aux);
     });
     const projects = [...context.states.values()].sort((a, b) => a.name.localeCompare(b.name)).map(state => ({
       id: state.id, name: state.name, directory: state.directory, coordinatorTaskId: state.coordinatorTaskId,
@@ -293,42 +683,251 @@ export class ProjectDashboardReader {
       tasks: projected.filter(task => task.projectId === state.id).sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)),
     }));
     const byTask = new Map(projected.map(task => [task.id, task]));
-    const businessTasks = projects.flatMap(project => this.store.projects.listBusinessTasks(project.id).map((business): BusinessTaskCard => {
-      const workers = business.workerTaskIds.map(id => {
+    const rawOpenDecisions = this.store.decisions.listOpen();
+    const openDecisions = rawOpenDecisions.map(toDashboardDecision);
+    const recentDecisions = this.store.decisions.listRecent(undefined, 50).map(toDashboardDecision);
+    const rawOpenDecisionByTask = new Map(rawOpenDecisions.map(decision => [decision.businessTaskId, decision]));
+    const openDecisionByTask = new Map(openDecisions.map(decision => [decision.businessTaskId, decision]));
+    if (this.cachedBusinessTasksSig !== aux.businessTasksSig) {
+      this.cachedBusinessTasksByProject.clear();
+      this.cachedBusinessTasksSig = aux.businessTasksSig;
+    }
+    const activeBusinessIds = new Set<string>();
+    const businessTasks = projects.flatMap(project => {
+      let projectBusinesses = this.cachedBusinessTasksByProject.get(project.id);
+      if (!projectBusinesses) {
+        projectBusinesses = this.store.projects.listBusinessTasks(project.id);
+        this.cachedBusinessTasksByProject.set(project.id, projectBusinesses);
+      }
+      return projectBusinesses.map((business): BusinessTaskCard => {
+      activeBusinessIds.add(business.id);
+      const workerCards = business.workerTaskIds.map(id => {
         const task = byTask.get(id);
         if (!task || task.projectId !== project.id || task.role !== 'worker') throw new Error('Inconsistent business task Worker assignment');
-        return businessWorker(task);
+        return task;
       });
+      const rawOpenDecision = rawOpenDecisionByTask.get(business.id) ?? null;
+      const openDecision = openDecisionByTask.get(business.id) ?? null;
+      const ownerTitle = byTask.get(project.coordinatorTaskId)?.title ?? project.coordinatorTaskId;
+      const bizKey = JSON.stringify([
+        business.id, business.version, business.updatedAt, business.title,
+        business.lifecycle, business.deliveryState ?? 'none', business.deliveryStateAt ?? null,
+        business.trustLevel ?? 'supervised', business.trustSource ?? 'project_default',
+        business.source, business.workerTaskIds, business.history.length,
+        project.id, project.name, project.directory, project.coordinatorTaskId, ownerTitle,
+        openDecision ? [openDecision.id, openDecision.version, openDecision.status, openDecision.updatedAt] : null,
+        aux.decisionsSig, aux.issuesSig,
+      ]);
+      const cachedBiz = this.businessCardCache.get(business.id);
+      if (
+        cachedBiz
+        && cachedBiz.key === bizKey
+        && cachedBiz.workerCards.length === workerCards.length
+        && cachedBiz.workerCards.every((card, index) => card === workerCards[index])
+      ) {
+        return cachedBiz.card;
+      }
+      const cycleWorkerIds = currentCycleWorkerIds(business);
+      const workers = workerCards.map(taskCard => businessWorker(taskCard, cycleWorkerIds.has(taskCard.id)));
       const counts: BusinessTaskCard['counts'] = {
         taskStatus: { pending: 0, running: 0, idle: 0, paused: 0, failed: 0 },
         executionStatus: { unbound: 0, idle: 0, running: 0, completed: 0, interrupted: 0, failed: 0, unknown: 0 },
         formalCompletion: { open: 0, delivered: 0, terminated: 0 },
       };
       for (const worker of workers) { counts.taskStatus[worker.status]++; counts.executionStatus[worker.executionStatus]++; counts.formalCompletion[worker.formalCompletion]++; }
-      const rollup = deriveBusinessRollup(business.lifecycle, workers.map(worker => worker.operational));
-      const updatedAt = Math.max(business.updatedAt, ...workers.map(worker => worker.updatedAt));
-      return {
+      const taskDecisions = [...this.store.decisions.listByBusinessTask(business.id)]
+        .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt || a.id.localeCompare(b.id))
+        .slice(0, 20)
+        .map(toDashboardDecision);
+      const currentCycleWorkers = workers.filter(worker => worker.assignedInCurrentCycle !== false);
+      const latestCurrentCycleWorker = [...currentCycleWorkers].sort((a, b) => {
+        const aAt = a.completedAt ?? a.updatedAt;
+        const bAt = b.completedAt ?? b.updatedAt;
+        if (bAt !== aAt) return bAt - aAt;
+        return (b.createdAt ?? 0) - (a.createdAt ?? 0);
+      })[0] ?? null;
+      const rollup = deriveBusinessRollup(
+        business.lifecycle,
+        workers.map(worker => worker.operational),
+        rawOpenDecision,
+        {
+          deliveryState: business.deliveryState ?? 'none',
+          hasCurrentCycleWorkers: currentCycleWorkers.length > 0,
+          latestCurrentCycleCompletion: latestCurrentCycleWorker
+            ? {
+                outcome: latestCurrentCycleWorker.formalCompletion,
+                deliveryReady: latestCurrentCycleWorker.deliveryReady ?? false,
+              }
+            : null,
+        },
+      );
+      const updatedAt = Math.max(business.updatedAt, openDecision?.updatedAt ?? 0, ...workers.map(worker => worker.updatedAt));
+      const issueLookup = context.issueLookups.get(project.id) ?? EMPTY_ISSUE_LOOKUP;
+      const display = buildBusinessDisplayModel({
+        business,
+        rollup,
+        workers: workers.map((worker, index) => {
+          const fullCard = workerCards[index]!;
+          return {
+            id: worker.id,
+            operational: worker.operational,
+            formalCompletion: worker.formalCompletion,
+            completionSummary: worker.completionSummary ?? null,
+            deliveryReferences: worker.deliveryReferences ?? [],
+            latestEventText: summaryTexts.get(worker.id) ?? null,
+            nextReminderText: fullCard.nextReminder?.text ?? null,
+            display: fullCard.display!,
+          };
+        }),
+        issueLookup,
+        dataDir: this.dataDir,
+      });
+      const card: BusinessTaskCard = {
         id: business.id, projectId: project.id, title: business.title, source: business.source,
         lifecycle: business.lifecycle, version: business.version,
-        owner: { taskId: project.coordinatorTaskId, title: byTask.get(project.coordinatorTaskId)?.title ?? project.coordinatorTaskId },
-        project: { id: project.id, name: project.name, directory: project.directory }, workers, counts, rollup, updatedAt,
+        deliveryState: business.deliveryState ?? 'none',
+        deliveryStateAt: business.deliveryStateAt ?? null,
+        trustLevel: business.trustLevel ?? 'supervised',
+        trustSource: business.trustSource ?? 'project_default',
+        openDecision,
+        recentDecisions: taskDecisions,
+        owner: { taskId: project.coordinatorTaskId, title: ownerTitle },
+        project: { id: project.id, name: project.name, directory: project.directory }, workers, counts, rollup, updatedAt, display,
       };
-    }));
+      this.businessCardCache.set(business.id, { key: bizKey, workerCards, card });
+      return card;
+      });
+    });
+    if (canCacheOverview) {
+      if (this.cardCache.size > byTask.size + 16) {
+        for (const key of this.cardCache.keys()) if (!byTask.has(key)) this.cardCache.delete(key);
+      }
+      if (this.persistedEventCache.size > byTask.size + 16) {
+        for (const key of this.persistedEventCache.keys()) if (!byTask.has(key)) this.persistedEventCache.delete(key);
+      }
+      if (this.businessCardCache.size > activeBusinessIds.size + 16) {
+        for (const key of this.businessCardCache.keys()) if (!activeBusinessIds.has(key)) this.businessCardCache.delete(key);
+      }
+    }
+    const workerToBusinessTaskId = new Map<string, BusinessTask['id']>();
+    for (const business of businessTasks) {
+      for (const worker of business.workers) {
+        workerToBusinessTaskId.set(worker.id, business.id);
+      }
+    }
+    const pendingNativeApprovals: PendingNativeApprovalSummary[] = [];
+    for (const task of tasks) {
+      const approvalRequests = task.requests.filter(
+        (req): req is typeof req & { kind: 'approval' | 'permissions' } => req.kind === 'approval' || req.kind === 'permissions',
+      );
+      if (approvalRequests.length === 0) continue;
+      const queuedApprovals = this.store.outbox.approvals(task.id);
+      const taskCard = byTask.get(task.id);
+      for (const req of approvalRequests) {
+        if (queuedApprovals.some(item => item.action.requestId === req.id && item.action.epoch === req.connectionEpoch)) {
+          continue;
+        }
+        const interruptCard = this.store.outbox.interruptCardForRequest(req.id, {
+          actorId: task.id,
+          connectionEpoch: req.connectionEpoch,
+        });
+        if (interruptCard && interruptCard.status !== 'queued' && interruptCard.status !== 'pending') {
+          continue;
+        }
+        pendingNativeApprovals.push({
+          id: interruptCard?.id ?? `native:${task.id}:${req.connectionEpoch}:${req.id}`,
+          requestId: req.id,
+          taskId: task.id,
+          taskTitle: taskCard?.display?.displayTitle ?? taskCard?.title ?? task.id,
+          projectId: taskCard?.projectId ?? null,
+          businessTaskId: workerToBusinessTaskId.get(task.id) ?? null,
+          kind: req.kind,
+          prompt: boundedDashboardText(req.prompt),
+          method: req.method,
+          epoch: req.connectionEpoch,
+          threadId: req.threadId,
+          turnId: req.turnId,
+          chatId: interruptCard?.chatId ?? task.chatId ?? null,
+          cardId: interruptCard?.cardId ?? null,
+          expiresAt: interruptCard?.expiresAt ?? null,
+          updatedAt: interruptCard?.updatedAt ?? task.updatedAt,
+        });
+      }
+    }
+    pendingNativeApprovals.sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
     const assigned = new Set(businessTasks.flatMap(task => task.workers.map(worker => worker.id)));
-    return { tasks: projected, projects, businessTasks, unassociatedWorkers: projected.filter(task => task.role === 'worker' && !assigned.has(task.id)) };
+    const result: DashboardOverview = {
+      tasks: projected,
+      projects,
+      businessTasks,
+      unassociatedWorkers: projected.filter(task => task.role === 'worker' && !assigned.has(task.id)),
+      openDecisions,
+      recentDecisions,
+      pendingNativeApprovals,
+    };
+    if (canCacheOverview) {
+      this.overviewCache = { dataVersion, localChanges, fingerprint: fp.key, cursor, value: result };
+    }
+    return result;
   }
 
-  projects(tasks = this.store.actors.tasks()): ProjectDashboard[] { return this.overview(tasks).projects; }
+  inbox(projectId?: string, tasks?: Task[]): DashboardInbox {
+    const overview = this.overview(tasks);
+    const targetProjectId = projectId?.trim() || undefined;
+    if (!targetProjectId) {
+      return {
+        openDecisions: overview.openDecisions,
+        recentDecisions: overview.recentDecisions,
+        pendingNativeApprovals: overview.pendingNativeApprovals,
+        businessTasks: overview.businessTasks,
+      };
+    }
+    return {
+      openDecisions: overview.openDecisions.filter(decision => decision.projectId === targetProjectId),
+      recentDecisions: this.store.decisions.listRecent(targetProjectId, 50).map(toDashboardDecision),
+      pendingNativeApprovals: overview.pendingNativeApprovals.filter(item => item.projectId === targetProjectId),
+      businessTasks: overview.businessTasks.filter(item => item.projectId === targetProjectId),
+    };
+  }
+
+  projects(tasks?: Task[]): ProjectDashboard[] { return this.overview(tasks).projects; }
   project(projectId: string): ProjectDashboard | null { return this.projects().find(project => project.id === projectId) ?? null; }
 
-  timeline(taskId: string, events: VisibleExecution[] = [], limit = 500): DashboardTimelineEntry[] {
+  timeline(
+    taskId: string,
+    events: VisibleExecution[] = [],
+    limit = 500,
+    preloadedInputs?: Inbox[],
+    preloadedOutputs?: Outbox[],
+  ): DashboardTimelineEntry[] {
     const task = this.store.actors.findTask(taskId);
     if (!task) return [];
     const detailEvents: DashboardTimelineEntry[] = events.flatMap(raw => {
       const event = dashboardEvent(raw);
       return event ? [{ ...event, id: 'event:' + event.key, phase: null }] : [];
     });
-    const inputs = this.store.mailbox.inputs(taskId).map((input, index): DashboardTimelineEntry => ({
+    const turnRanges = new Map<string, { min: number; max: number }>();
+    for (const event of detailEvents) {
+      if (!event.turnId || typeof event.createdAt !== 'number') continue;
+      const existing = turnRanges.get(event.turnId);
+      if (!existing) turnRanges.set(event.turnId, { min: event.createdAt, max: event.createdAt });
+      else {
+        if (event.createdAt < existing.min) existing.min = event.createdAt;
+        if (event.createdAt > existing.max) existing.max = event.createdAt;
+      }
+    }
+    const resolveTurnId = (createdAt: number): string | null => {
+      let best: { turnId: string; min: number; span: number } | null = null;
+      for (const [turnId, range] of turnRanges) {
+        if (createdAt < range.min || createdAt > range.max) continue;
+        const span = range.max - range.min;
+        if (!best || range.min > best.min || (range.min === best.min && span < best.span)) {
+          best = { turnId, min: range.min, span };
+        }
+      }
+      return best?.turnId ?? null;
+    };
+    const inputs = (preloadedInputs ?? this.store.mailbox.inputs(taskId)).map((input, index): DashboardTimelineEntry => ({
       id: 'input:' + input.id, seq: -(index + 1), taskId, threadId: null, turnId: null, itemId: null,
       type: 'INPUT', label: input.origin === 'user' ? '用户输入' : '任务输入', text: boundedDashboardText(input.message.text), createdAt: input.message.createdAt, phase: null,
     }));
@@ -336,36 +935,58 @@ export class ProjectDashboardReader {
       id: 'waiting:' + taskId + ':' + index, seq: -(inputs.length + index + 1), taskId, threadId: null, turnId: task.turnId, itemId: null,
       type: request.kind === 'question' ? 'WAITING' : 'BLOCKER', label: request.kind === 'question' ? '等待回答' : '等待审批', text: boundedDashboardText(request.prompt), createdAt: task.updatedAt, phase: null,
     }));
-    return [...inputs, ...waiting, ...detailEvents]
+    const groupOutputs = (preloadedOutputs ?? this.store.outbox.outputs(taskId))
+      .filter(output => output.kind === 'explicit_group' && output.status !== 'dropped' && output.text.trim().length > 0)
+      .map((output, index): DashboardTimelineEntry => ({
+        id: 'group-out:' + output.id,
+        seq: -(inputs.length + waiting.length + index + 1),
+        taskId,
+        threadId: null,
+        turnId: resolveTurnId(output.created_at),
+        itemId: null,
+        type: 'OUTPUT',
+        label: output.status === 'sent'
+          ? '已发飞书群'
+          : output.status === 'uncertain'
+            ? '飞书群状态待确认'
+            : '飞书群发送中',
+        text: boundedDashboardText(output.text),
+        createdAt: output.created_at,
+        phase: null,
+      }));
+    return [...inputs, ...waiting, ...groupOutputs, ...detailEvents]
       .sort((a, b) => (a.createdAt ?? Infinity) - (b.createdAt ?? Infinity) || a.seq - b.seq)
       .slice(-limit);
   }
 
-  async taskDetail(taskId: string, tasks = this.store.actors.tasks()): Promise<DashboardTaskDetail | null> {
-    const task = tasks.find(candidate => candidate.id === taskId);
+  async taskDetail(taskId: string, tasks?: Task[]): Promise<DashboardTaskDetail | null> {
+    const task = tasks ? tasks.find(candidate => candidate.id === taskId) ?? null : this.store.actors.findTask(taskId);
     if (!task) return null;
     const threadBackend = task.threadBackend ?? null;
+    const threadNode = task.threadId !== null ? normalizeExecutionNode(task.threadNode) : (task.threadNode ?? null);
     const observation: ExecutionObservation = task.threadId
-      ? await this.execution.read(taskId, task.threadId, { backend: threadBackend ?? undefined, store: this.store })
+      ? await this.execution.read(taskId, task.threadId, { backend: threadBackend ?? undefined, node: threadNode ?? undefined, store: this.store })
       : { cursor: this.execution.cursor, canonicalTurnIds: [], history: { kind: 'available' }, entries: [] };
     const current = this.store.actors.findTask(taskId);
     if (!current) return null;
     const currentBackend = current.threadBackend ?? null;
-    if (current.threadId !== task.threadId || currentBackend !== threadBackend) return this.taskDetail(taskId);
-    const archived = this.store.actors.readExecutionEvents(taskId)
-      .filter(event => event.threadId !== task.threadId)
-      .map(event => event.kind === 'agent_start' ? { ...event, kind: 'agent_delta' as const } : event);
+    const currentNode = current.threadId !== null ? normalizeExecutionNode(current.threadNode) : (current.threadNode ?? null);
+    if (current.threadId !== task.threadId || currentBackend !== threadBackend || currentNode !== threadNode) return this.taskDetail(taskId);
+    const archived = this.store.actors.readExecutionEvents(taskId, { excludeThreadId: task.threadId })
+      .map(normalizeEvent);
     const entries = archived.length
       ? [...archived, ...observation.entries].map((event, index) => ({ ...event, seq: index + 1 }))
       : observation.entries;
-    const context = this.context(tasks);
+    const context = this.context([task], false);
     const ownership = context.ownership.get(taskId);
+    const inputs = this.store.mailbox.inputs(taskId);
+    const outputs = this.store.outbox.outputs(taskId);
     return {
       task: this.card(task, context, ownership?.issueId ?? null),
       threadId: task.threadId, projectId: ownership?.projectId ?? null,
-      inputs: this.store.mailbox.inputs(taskId), outputs: this.store.outbox.outputs(taskId), cursor: observation.cursor, history: observation.history,
+      inputs, outputs, cursor: observation.cursor, history: observation.history,
       events: entries.flatMap(event => { const visible = dashboardEvent(event); return visible ? [visible] : []; }),
-      timeline: this.timeline(taskId, entries),
+      timeline: this.timeline(taskId, entries, 500, inputs, outputs),
       diagnostics: this.store.diagnostics().filter(row => row.scope === taskId || row.scope.endsWith(':' + taskId)),
     };
   }

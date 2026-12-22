@@ -1,6 +1,7 @@
 import { testExecution } from './test-config.js';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
@@ -113,12 +114,17 @@ function signal() {
 }
 
 async function adapter(t: TestContext, settings: object = {}) {
-  const root = await mkdtemp('/tmp/agent-loop-project-codex-');
+  const root = await mkdtemp(join(tmpdir(), 'agent-loop-project-codex-'));
   const logFile = join(root, 'requests.jsonl');
   const settingsFile = join(root, 'settings.json');
   await writeFile(settingsFile, JSON.stringify(settings));
   const server = new CodexAppServer({ command: [process.execPath, '-e', fixture, settingsFile, logFile], approvalPolicy: 'never', sandbox: 'read-only', requestTimeoutMs: 2000 });
-  t.after(async () => { await server.close(); await rm(root, { recursive: true, force: true }); });
+  const cleanups: Array<() => Promise<void> | void> = [];
+  t.after(async () => {
+    for (const fn of [...cleanups].reverse()) await fn();
+    await server.close();
+    await rm(root, { recursive: true, force: true });
+  });
   const records = async () => (await readFile(logFile, 'utf8').catch(() => '')).trim().split('\n').filter(Boolean).map(line => rowSchema.parse(JSON.parse(line)));
   const results = async (count = 1) => {
     for (let attempt = 0; attempt < 100; attempt++) {
@@ -134,7 +140,7 @@ async function adapter(t: TestContext, settings: object = {}) {
     const turnId = await server.startTurn({ threadId, input: [{ kind: 'text', text: 'Project coordination' }], deliveryId: 'delivery' });
     return { threadId, turnId };
   };
-  return { server, root, records, results, create, start };
+  return { server, root, records, results, create, start, onCleanup(fn: () => Promise<void> | void) { cleanups.push(fn); } };
 }
 
 test('project tools register only on new formal threads after a handler is installed', async t => {
@@ -198,8 +204,8 @@ test('coordinator and worker threads receive distinct role-scoped dynamic tool s
   const coordinatorActions = actionBranches(coordinatorProjectTool.inputSchema);
   const workerActions = actionBranches(workerProjectTool.inputSchema);
   assert.deepEqual(coordinatorActions.map(item => item.name).sort(), [
-    'cancel_reminder', 'complete_task', 'dispatch',
-    'open_group', 'record', 'schedule_reminder', 'set_business_task_lifecycle', 'status',
+    'cancel_decision', 'cancel_reminder', 'complete_task', 'dispatch',
+    'open_group', 'record', 'request_decision', 'schedule_reminder', 'set_business_task_lifecycle', 'status',
   ]);
   assert.deepEqual(workerActions.map(item => item.name).sort(), [
     'cancel_reminder', 'open_group', 'record', 'schedule_reminder', 'status',
@@ -212,7 +218,7 @@ test('coordinator and worker threads receive distinct role-scoped dynamic tool s
 
   const workerSerialized = JSON.stringify(workerTools);
   const coordinatorSerialized = JSON.stringify(coordinatorTools);
-  for (const coordinatorOnly of ['dispatch', 'set_business_task_lifecycle', 'complete_task']) {
+  for (const coordinatorOnly of ['dispatch', 'set_business_task_lifecycle', 'complete_task', 'request_decision', 'cancel_decision']) {
     assert.equal(workerSerialized.includes(`"${coordinatorOnly}"`), false, `Worker schema leaked coordinator action ${coordinatorOnly}`);
   }
   for (const retired of [
@@ -258,7 +264,7 @@ test('worker thread opens its own group without taskId and rejects every coordin
     feishu,
     github: new GitHubFake(),
   }, new ControlPlaneStore(dataDir));
-  t.after(() => loop.close());
+  f.onCleanup(() => loop.close());
 
   await loop.projects.ensure();
   await loop.tick();
@@ -272,7 +278,7 @@ test('worker thread opens its own group without taskId and rejects every coordin
   const coordTool = starts[0]?.find(tool => tool.name === 'project_action');
   const workerTool = starts[1]?.find(tool => tool.name === 'project_action');
   assert.ok(coordTool && workerTool);
-  assert.equal(actionBranches(coordTool.inputSchema).length, 8);
+  assert.equal(actionBranches(coordTool.inputSchema).length, 10);
   assert.equal(actionBranches(workerTool.inputSchema).length, 5);
 
   const project = loop.store.projects.project('app');

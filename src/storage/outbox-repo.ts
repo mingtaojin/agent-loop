@@ -12,6 +12,10 @@ import type { ControlPlaneDatabase } from './database.js';
 
 export type OutboxKind = 'system_notice' | 'explicit_group' | 'worker_body' | 'worker_working' | 'worker_ended' | 'approval_card';
 export type OutboxStatus = 'pending' | 'sending' | 'sent' | 'uncertain' | 'dropped';
+export const USER_MIRROR_OUTBOX_PREFIX = 'mirror:';
+export const isUserMirrorOutboxId = (id: string): boolean => id.startsWith(USER_MIRROR_OUTBOX_PREFIX);
+export const WORKER_FINAL_OUTBOX_PREFIX = 'worker-final:';
+export const isWorkerFinalOutboxId = (id: string): boolean => id.startsWith(WORKER_FINAL_OUTBOX_PREFIX);
 
 export interface Outbox {
   seq: number;
@@ -28,6 +32,8 @@ export interface Outbox {
   feishu_message_id: string | null;
   worker_turn_key: string | null;
   interrupt_card_id: string | null;
+  created_at: number;
+  updated_at: number;
 }
 
 export interface GroupDelivery {
@@ -38,11 +44,17 @@ export interface GroupDelivery {
   message_id: string | null;
 }
 
+export interface UserMirrorDelivery {
+  chat_id: string;
+  generation: number;
+}
+
 export interface WorkerDelivery {
   chat_id: string | null;
   generation?: number | null;
   turn_key: string;
   kind: 'body' | 'working' | 'ended';
+  is_final?: boolean;
 }
 
 export interface ApprovalActionRow {
@@ -67,6 +79,8 @@ const outboxRowSchema = z.object({
   feishu_message_id: z.string().nullable(),
   worker_turn_key: z.string().nullable(),
   interrupt_card_id: z.string().nullable(),
+  created_at: z.number(),
+  updated_at: z.number(),
 });
 
 const interruptCardRowSchema = z.object({
@@ -128,6 +142,8 @@ function hydrateOutbox(raw: unknown): Outbox {
     feishu_message_id: row.feishu_message_id,
     worker_turn_key: row.worker_turn_key,
     interrupt_card_id: row.interrupt_card_id,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
   };
 }
 
@@ -159,29 +175,54 @@ function hydrateCard(raw: unknown): InterruptCardRecord {
 }
 
 export class OutboxRepository {
-  constructor(private readonly db: ControlPlaneDatabase) {}
+  constructor(
+    private readonly db: ControlPlaneDatabase,
+    private readonly onActorMessage?: (actorId: string) => void,
+  ) {}
+
+  private notifyActorMessage(actorId: string): void {
+    const notify = this.onActorMessage;
+    if (notify) this.db.afterCommit(() => notify(actorId));
+  }
 
   enqueue(actorId: string, text: string, key: string): string {
     const id = outboxKeyId(actorId, key);
     const now = Date.now();
-    this.db.prepare(`
+    const inserted = this.db.prepare(`
       INSERT OR IGNORE INTO actor_outbox (
         id, actor_id, kind, text, status, error, created_at, updated_at
       ) VALUES (?, ?, 'system_notice', ?, 'pending', NULL, ?, ?)
-    `).run(id, actorId, text, now, now);
+    `).run(id, actorId, text, now, now).changes > 0;
+    if (inserted) this.notifyActorMessage(actorId);
+    return id;
+  }
+
+  // Enqueues a mirror of a non-Feishu user input into the actor's bound group.
+  // Skips notifyActorMessage because callers invoke it alongside mailbox.receive in the same transaction.
+  enqueueUserMirror(actorId: string, text: string, inputId: string, delivery: UserMirrorDelivery): string {
+    const id = `${USER_MIRROR_OUTBOX_PREFIX}${outboxKeyId(actorId, `user-mirror:${inputId}`)}`;
+    const now = Date.now();
+    this.db.prepare(`
+      INSERT OR IGNORE INTO actor_outbox (
+        id, actor_id, kind, text, status, error,
+        target_chat_id, target_group_generation,
+        created_at, updated_at
+      ) VALUES (?, ?, 'system_notice', ?, 'pending', NULL, ?, ?, ?, ?)
+    `).run(id, actorId, text, delivery.chat_id, delivery.generation, now, now);
     return id;
   }
 
   enqueueGroupMessage(actorId: string, text: string, delivery: Omit<GroupDelivery, 'message_id'>): string {
     const id = outboxKeyId(actorId, `group-message:${delivery.request_id}`);
     const now = Date.now();
-    this.db.prepare(`
+    const inserted = this.db.prepare(`
       INSERT OR IGNORE INTO actor_outbox (
         id, actor_id, kind, text, status, error,
         target_chat_id, target_group_generation, project_id, request_id,
         created_at, updated_at
       ) VALUES (?, ?, 'explicit_group', ?, 'pending', NULL, ?, ?, ?, ?, ?, ?)
-    `).run(id, actorId, text, delivery.chat_id, delivery.generation, delivery.project_id, delivery.request_id, now, now);
+    `).run(id, actorId, text, delivery.chat_id, delivery.generation, delivery.project_id, delivery.request_id, now, now).changes > 0;
+    if (inserted) this.notifyActorMessage(actorId);
     return id;
   }
 
@@ -205,17 +246,27 @@ export class OutboxRepository {
   }
 
   enqueueWorkerOutput(actorId: string, text: string, key: string, delivery: WorkerDelivery): void {
-    const id = outboxKeyId(actorId, key);
+    const baseId = outboxKeyId(actorId, key);
+    const id = delivery.kind === 'body' && delivery.is_final ? `${WORKER_FINAL_OUTBOX_PREFIX}${baseId}` : baseId;
+    if (delivery.kind === 'body' && this.hasWorkerOutput(actorId, key)) return;
     const kind: OutboxKind = delivery.kind === 'body' ? 'worker_body' : delivery.kind === 'working' ? 'worker_working' : 'worker_ended';
     const status: OutboxStatus = delivery.chat_id ? 'pending' : 'dropped';
     const error = delivery.chat_id ? null : '任务当前无群，不补发历史';
     const generation = delivery.chat_id ? (delivery.generation ?? null) : null;
     const now = Date.now();
-    this.db.prepare(`
+    const inserted = this.db.prepare(`
       INSERT OR IGNORE INTO actor_outbox (
         id, actor_id, kind, text, status, error, target_chat_id, target_group_generation, worker_turn_key, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, actorId, kind, text, status, error, delivery.chat_id, generation, delivery.turn_key, now, now);
+    `).run(id, actorId, kind, text, status, error, delivery.chat_id, generation, delivery.turn_key, now, now).changes > 0;
+    if (inserted && status !== 'dropped') this.notifyActorMessage(actorId);
+  }
+
+  hasWorkerOutput(actorId: string, key: string): boolean {
+    if (!this.db.isAvailable()) return false;
+    const baseId = outboxKeyId(actorId, key);
+    return this.db.prepare('SELECT 1 FROM actor_outbox WHERE id IN (?, ?) LIMIT 1')
+      .get(baseId, `${WORKER_FINAL_OUTBOX_PREFIX}${baseId}`) !== undefined;
   }
 
   isWorkerTurnEnded(actorId: string, turnKey: string): boolean {
@@ -229,6 +280,18 @@ export class OutboxRepository {
     return this.db.prepare(
       "SELECT 1 FROM actor_outbox WHERE worker_turn_key = ? AND target_chat_id = ? AND kind = 'worker_body' AND status != 'sent' LIMIT 1",
     ).get(turnKey, chatId) !== undefined;
+  }
+
+  hasDeliveredWorkerFinalBody(turnKey: string, chatId: string, generation?: number | null): boolean {
+    if (!this.db.isAvailable()) return false;
+    if (generation !== undefined && generation !== null) {
+      return this.db.prepare(
+        "SELECT 1 FROM actor_outbox WHERE worker_turn_key = ? AND target_chat_id = ? AND kind = 'worker_body' AND status = 'sent' AND id LIKE ? AND (target_group_generation IS NULL OR target_group_generation = ?) LIMIT 1",
+      ).get(turnKey, chatId, `${WORKER_FINAL_OUTBOX_PREFIX}%`, generation) !== undefined;
+    }
+    return this.db.prepare(
+      "SELECT 1 FROM actor_outbox WHERE worker_turn_key = ? AND target_chat_id = ? AND kind = 'worker_body' AND status = 'sent' AND id LIKE ? LIMIT 1",
+    ).get(turnKey, chatId, `${WORKER_FINAL_OUTBOX_PREFIX}%`) !== undefined;
   }
 
   enqueueApprovalCard(input: {
@@ -277,7 +340,7 @@ export class OutboxRepository {
         fingerprint,
         now,
       );
-      this.db.prepare(`
+      const inserted = this.db.prepare(`
         INSERT OR IGNORE INTO actor_outbox (
           id, actor_id, kind, text, status, error,
           target_chat_id, target_group_generation, interrupt_card_id, created_at, updated_at
@@ -291,7 +354,8 @@ export class OutboxRepository {
         cardId,
         now,
         now,
-      );
+      ).changes > 0;
+      if (inserted) this.notifyActorMessage(input.actorId);
     });
     return { outputId, cardId };
   }
@@ -338,8 +402,14 @@ export class OutboxRepository {
   }
 
   markOutput(id: string, status: OutboxStatus, error: string | null = null): void {
+    const notifyTarget = (status === 'sent' || status === 'uncertain' || status === 'dropped')
+      ? this.db.prepare(
+        "SELECT actor_id FROM actor_outbox WHERE id = ? AND kind = 'explicit_group' AND status != ?",
+      ).get(id, status) as { actor_id: string } | undefined
+      : undefined;
     this.db.prepare('UPDATE actor_outbox SET status = ?, error = ?, updated_at = ? WHERE id = ?')
       .run(status, error, Date.now(), id);
+    if (notifyTarget) this.notifyActorMessage(notifyTarget.actor_id);
   }
 
   dropPendingNonApprovalOutputs(actorId: string, reason: string): void {
@@ -380,6 +450,13 @@ export class OutboxRepository {
   interruptCards(): InterruptCardRecord[] {
     if (!this.db.isAvailable()) return [];
     return this.db.prepare('SELECT * FROM interrupt_cards ORDER BY rowid ASC').all().map(hydrateCard);
+  }
+
+  openInterruptCards(): InterruptCardRecord[] {
+    if (!this.db.isAvailable()) return [];
+    return this.db.prepare(
+      "SELECT * FROM interrupt_cards WHERE status IN ('queued', 'pending') ORDER BY rowid ASC",
+    ).all().map(hydrateCard);
   }
 
   openInterruptCardsForActor(actorId: string): InterruptCardRecord[] {

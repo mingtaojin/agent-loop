@@ -86,6 +86,8 @@ function makeTaskCard(input: {
   formalCompletion?: 'open' | 'delivered' | 'terminated';
   nextReminder?: ProjectTaskCard['nextReminder'];
   workSummary?: ProjectTaskCard['workSummary'];
+  threadNode?: string | null;
+  execution?: ProjectTaskCard['execution'];
 }): ProjectTaskCard {
   const executionStatus = input.executionStatus ?? (input.status === 'running' ? 'running' : input.status === 'failed' ? 'failed' : 'idle');
   const formalCompletion = input.formalCompletion ?? 'open';
@@ -94,7 +96,7 @@ function makeTaskCard(input: {
   const nextReminder = input.nextReminder ?? null;
   const lifecycle: ProjectTaskCard['lifecycle'] = formalCompletion === 'open'
     ? { kind: 'open' }
-    : { kind: 'completed', outcome: formalCompletion, summary: 'Done', deliveryReferences: [], at: 100, operationId: 'op', inboxSequence: 0, pendingInputIds: [] };
+    : { kind: 'completed', outcome: formalCompletion, deliveryReady: false, summary: 'Done', deliveryReferences: [], at: 100, operationId: 'op', inboxSequence: 0, pendingInputIds: [] };
   const operational = deriveActorOperational({
     role: input.role,
     status: input.status,
@@ -122,7 +124,8 @@ function makeTaskCard(input: {
     lifecycle,
     workSummary: input.workSummary ?? { kind: 'no-record' },
     threadId: 'thr-' + input.id,
-    threadBackend: 'codex',
+    threadBackend: input.execution?.backend ?? 'codex',
+    threadNode: input.threadNode !== undefined ? input.threadNode : (input.execution?.node ?? 'local'),
     turnId: null,
     chatId: 'oc_' + input.id,
     currentTurn: null,
@@ -134,7 +137,7 @@ function makeTaskCard(input: {
     updatedAt: input.updatedAt ?? 100,
     completion: lifecycle,
     completionHistory: [],
-    execution: { backend: 'codex', model: 'gpt-5.4', reasoningEffort: 'high' },
+    execution: input.execution !== undefined ? input.execution : { backend: 'codex', node: 'local', model: 'gpt-5.4', reasoningEffort: 'high' },
     interruptCards: [],
     nextReminder,
     operational,
@@ -157,6 +160,7 @@ function workerRowFromCard(card: ProjectTaskCard): BusinessWorkerRow {
     formalCompletion: card.lifecycle.kind === 'completed' ? card.lifecycle.outcome : 'open',
     summary,
     updatedAt: card.updatedAt,
+    threadNode: card.threadNode,
     execution: card.execution,
     operational: card.operational,
   };
@@ -388,14 +392,14 @@ test('business task overview opens without fetching task detail until a Worker o
   assert.equal(page.element('inspector-drawer').hidden, false);
   assert.equal(page.element('business-overview').hidden, false);
   assert.equal(page.requests.filter(url => url.startsWith('/api/tasks/')).length, 0);
-  assert.equal(page.streams.length, 0);
+  assert.equal(page.streams.filter(url => url.includes('taskId=')).length, 0);
 
   const liveTab = page.element('drawer-tabs').descendants().find(el => el.dataset.drawerTab === 'live');
   assert.ok(liveTab);
   liveTab.click();
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(page.requests.filter(url => url === '/api/tasks/w-release').length, 1);
-  assert.equal(page.streams.length, 1);
+  assert.equal(page.streams.filter(url => url.includes('taskId=')).length, 1);
 
   const coordPill = page.element('coordinator-strip-list').descendants().find(el => el.dataset.selectActor === 'coord-proj-orchid');
   assert.ok(coordPill);
@@ -590,4 +594,92 @@ test('idle business rows surface scheduled reminder and Chinese fallbacks while 
 
   reminderEntry.row.click();
   assert.match(page.element('business-overview').innerText, /Registered by coordinator/);
+});
+
+test('remote execution node badges render on list rows, worker cards, drawer header, and metadata while search matches node and backend@node', async () => {
+  const orchid = { id: 'proj-orchid', name: 'Orchid' };
+  const remoteWorker = makeTaskCard({
+    id: 'w-mac-ydk',
+    projectId: orchid.id,
+    role: 'worker',
+    title: 'Run macOS build on mac-ydk',
+    status: 'running',
+    executionStatus: 'running',
+    updatedAt: 500,
+    threadNode: 'mac-ydk',
+    execution: { backend: 'agy', node: 'mac-ydk', model: 'gemini-4-neon', reasoningEffort: 'high' },
+  });
+  const localWorker = makeTaskCard({
+    id: 'w-local-win',
+    projectId: orchid.id,
+    role: 'worker',
+    title: 'Run local Windows check',
+    status: 'running',
+    executionStatus: 'running',
+    updatedAt: 450,
+    threadNode: 'local',
+    execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high' },
+  });
+  const remoteBiz = makeBusiness(
+    'biz-remote-mac',
+    'Mac remote verification',
+    orchid,
+    [remoteWorker],
+    { kind: 'active', summary: 'Dispatch to mac-ydk', at: 500, authorTaskId: 'coord-proj-orchid' },
+  );
+  const localBiz = makeBusiness(
+    'biz-local-win',
+    'Local check',
+    orchid,
+    [localWorker],
+    { kind: 'active', summary: 'Run locally', at: 450, authorTaskId: 'coord-proj-orchid' },
+  );
+
+  const page = await browser({
+    extraTasks: [remoteWorker, localWorker],
+    extraBusinessTasks: [remoteBiz, localBiz],
+  });
+
+  // Running lane shows distinct remote node badge on remote business row and keeps local row uncluttered.
+  const remoteRow = page.laneById('lane-running')!.descendants().find(el => el.dataset.selectBusiness === 'biz-remote-mac');
+  assert.ok(remoteRow, 'missing remote business row');
+  const remoteRowBadges = remoteRow.descendants().filter(el => el.classList.contains('node-badge-remote'));
+  assert.equal(remoteRowBadges.length, 1);
+  assert.equal(remoteRowBadges[0]!.textContent, 'mac-ydk');
+  assert.equal(remoteRowBadges[0]!.dataset.node, 'mac-ydk');
+
+  const localRow = page.laneById('lane-running')!.descendants().find(el => el.dataset.selectBusiness === 'biz-local-win');
+  assert.ok(localRow, 'missing local business row');
+  assert.equal(localRow.descendants().filter(el => el.classList.contains('node-badge')).length, 0);
+
+  // Business drawer displays remote node badge in header and worker article card with backend@node identity.
+  remoteRow.click();
+  const headerBadge = page.element('task-node-badge');
+  assert.equal(headerBadge.hidden, false);
+  assert.equal(headerBadge.textContent, 'mac-ydk');
+  assert.ok(headerBadge.classList.contains('node-badge-remote'));
+
+  const overviewBadges = page.element('business-overview').descendants().filter(el => el.classList.contains('node-badge-remote'));
+  assert.equal(overviewBadges.length, 1);
+  assert.equal(overviewBadges[0]!.textContent, 'mac-ydk');
+  assert.match(page.element('business-overview').innerText, /agy@mac-ydk · gemini-4-neon \(high\)/);
+
+  // Clicking into the worker actor updates drawer header badge, identity chip, and metadata node row.
+  const openWorkerBtn = page.element('business-overview').descendants().find(el => el.dataset.selectActor === 'w-mac-ydk');
+  assert.ok(openWorkerBtn, 'missing worker live log button');
+  openWorkerBtn.click();
+  assert.equal(page.element('task-node-badge').hidden, false);
+  assert.equal(page.element('task-node-badge').textContent, 'mac-ydk');
+  assert.equal(page.element('task-identity').textContent, 'agy@mac-ydk · gemini-4-neon (high)');
+
+  // Search filter matches both bare node name and backend@node route key.
+  page.element('search').value = 'mac-ydk';
+  page.element('search').dispatch('input');
+  const runningIdsByNode = page.laneById('lane-running')!.descendants().map(el => el.dataset.selectBusiness).filter(Boolean);
+  assert.deepEqual(runningIdsByNode, ['biz-remote-mac']);
+
+  page.element('search').value = 'agy@mac-ydk';
+  page.element('search').dispatch('input');
+  const runningIdsByRoute = page.laneById('lane-running')!.descendants().map(el => el.dataset.selectBusiness).filter(Boolean);
+  assert.deepEqual(runningIdsByRoute, ['biz-remote-mac']);
 });

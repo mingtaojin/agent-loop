@@ -66,6 +66,7 @@ async function browser(options: { threadId: string | null; unavailable?: boolean
   const element = (id: string) => { let result = elements.get(id); if (!result) { result = new Element(); elements.set(id, result); } return result; };
   const requests: string[] = [];
   const streams: Stream[] = [];
+  const controlStreams: Stream[] = [];
   class Stream {
     static readonly CONNECTING = 0;
     static readonly OPEN = 1;
@@ -75,7 +76,10 @@ async function browser(options: { threadId: string | null; unavailable?: boolean
     onopen = () => {};
     onerror = () => {};
     listeners = new Map<string, (message: { data: string }) => void>();
-    constructor(readonly url: string) { streams.push(this); }
+    constructor(readonly url: string) {
+      if (url.includes('taskId=')) streams.push(this);
+      else controlStreams.push(this);
+    }
     close() { this.closed = true; this.readyState = Stream.CLOSED; }
     open() { this.readyState = Stream.OPEN; this.onopen(); }
     disconnect() { this.readyState = Stream.CONNECTING; this.onerror(); }
@@ -101,11 +105,12 @@ async function browser(options: { threadId: string | null; unavailable?: boolean
   runInContext(dashboardScript, context);
   await new Promise<void>(resolve => setImmediate(resolve));
   return {
-    streams, requests, element,
+    streams, controlStreams, requests, element,
     async select() { await runInContext('selectTask("task")', context); },
     failSnapshot() { snapshotUnavailable = true; },
     recoverSnapshot() { snapshotUnavailable = false; },
     recover() { unavailable = false; },
+    degrade() { unavailable = true; },
     rebind(threadId: string) { task.threadId = threadId; unavailable = true; },
     async refresh(elapsed = 0) { now += elapsed; await runInContext('refresh()', context); },
   };
@@ -142,42 +147,50 @@ test('reset notifications do not create an immediate detail subscription loop fo
   assert.equal(page.streams.length, 2);
 });
 
-test('reset retains business messages and shows recovery through snapshot polling before retry', async () => {
+test('reset retains visible timeline and business messages during silent same-thread resync', async () => {
   const page = await browser({ threadId: 'thread' });
   await page.select();
   const first = page.streams[0]!;
   first.open();
-  assert.match(page.element('stream-status').textContent, /LIVE/);
+  assert.match(page.element('stream-status').textContent, /实时同步中/);
   assert.match(page.element('output').innerText, /Recovered answer/);
   first.emit('reset');
   await page.refresh(500);
   assert.match(page.element('history').innerText, /Business input/);
   assert.match(page.element('history').innerText, /Business output/);
-  assert.match(page.element('drawer-guidance-slot').innerText, /业务消息与诊断仍可查阅/);
-  assert.equal(page.element('event-count').textContent, '0 条事件');
-  assert.doesNotMatch(page.element('output').innerText, /Recovered answer/);
-  assert.equal(page.element('page-error').hidden, false);
-  assert.match(page.element('page-error').textContent, /不可用|重新读取/);
+  assert.equal(page.element('event-count').textContent, '1 条事件');
+  assert.match(page.element('output').innerText, /Recovered answer/);
+  assert.equal(page.element('page-error').hidden, true);
   assert.match(page.element('connection-text').textContent, /重连|重新读取/);
-  assert.match(page.element('stream-status').textContent, /RECONNECTING/);
+  assert.match(page.element('stream-status').textContent, /重连中/);
   assert.equal(first.closed, true);
   assert.equal(page.streams.length, 1);
   assert.equal(page.requests.filter(url => url === '/api/tasks/task').length, 1);
 
   first.onopen();
-  assert.match(page.element('stream-status').textContent, /RECONNECTING/);
+  assert.match(page.element('stream-status').textContent, /重连中/);
   first.onerror();
   first.emit('execution', { taskId: 'task', threadId: 'thread', key: 'late', turnId: 'turn', kind: 'agent_message', text: 'Closed stream answer', createdAt: 1 });
-  assert.equal(page.element('event-count').textContent, '0 条事件');
-  assert.match(page.element('stream-status').textContent, /RECONNECTING/);
+  assert.equal(page.element('event-count').textContent, '1 条事件');
+  assert.doesNotMatch(page.element('output').innerText, /Closed stream answer/);
+  assert.match(page.element('stream-status').textContent, /重连中/);
 
   await page.refresh(500);
   assert.equal(page.streams.length, 2);
   page.streams[1]!.open();
   assert.equal(page.element('page-error').hidden, true);
-  assert.match(page.element('stream-status').textContent, /LIVE/);
+  assert.match(page.element('stream-status').textContent, /实时同步中/);
   assert.match(page.element('output').innerText, /Recovered answer/);
   assert.doesNotMatch(page.element('output').innerText, /Closed stream answer/);
+
+  // When the retry detail reload actually returns unavailable, surface degraded guidance while retaining messages
+  page.degrade();
+  page.streams[1]!.emit('reset');
+  await page.refresh(1000);
+  assert.equal(page.element('page-error').hidden, false);
+  assert.match(page.element('drawer-guidance-slot').innerText, /业务消息与诊断仍可查阅/);
+  assert.match(page.element('output').innerText, /Recovered answer/);
+  assert.match(page.element('history').innerText, /Business input/);
 });
 
 test('Thread rebind during reset recovery retains business facts while the new detail is loading', async () => {
@@ -202,7 +215,7 @@ test('Thread rebind during reset recovery retains business facts while the new d
     first.onopen();
     first.emit('execution', { taskId: 'task', threadId: 'thread-a', key: 'late', turnId: 'turn', kind: 'agent_message', text: 'Previous Thread answer', createdAt: 1 });
     assert.equal(page.element('event-count').textContent, '0 条事件');
-    assert.match(page.element('stream-status').textContent, /RECONNECTING/);
+    assert.match(page.element('stream-status').textContent, /重连中/);
   } finally {
     releaseDetail();
     await refresh;
@@ -216,7 +229,7 @@ test('Thread rebind during reset recovery retains business facts while the new d
   await page.refresh(1000);
   page.streams[2]!.open();
   assert.equal(page.element('page-error').hidden, true);
-  assert.match(page.element('stream-status').textContent, /LIVE/);
+  assert.match(page.element('stream-status').textContent, /实时同步中/);
   assert.doesNotMatch(page.element('output').innerText, /Previous Thread answer/);
 });
 
@@ -246,6 +259,7 @@ test('overview polling reads no task history before explicit task selection', as
   await page.refresh(1000);
   assert.deepEqual(page.requests, ['/api/snapshot', '/api/snapshot', '/api/snapshot']);
   assert.equal(page.streams.length, 0);
+  assert.equal(page.controlStreams.length, 1);
   await page.select();
   assert.equal(page.requests.filter(url => url === '/api/tasks/task').length, 1);
   await page.refresh(1000);
@@ -277,7 +291,7 @@ test('snapshot recovery restores the live connection indicator without reopening
   assert.match(page.element('connection-dot').className, /amber/);
   assert.match(page.element('task-badge').textContent, /最后已知/);
   assert.equal(page.element('page-error').hidden, false);
-  assert.match(page.element('stream-status').textContent, /LIVE/);
+  assert.match(page.element('stream-status').textContent, /实时同步中/);
 
   page.recoverSnapshot();
   await page.refresh(1000);
@@ -287,7 +301,7 @@ test('snapshot recovery restores the live connection indicator without reopening
   assert.equal(page.element('page-error').hidden, true);
   assert.equal(page.element('task-id').textContent, 'task');
   assert.match(page.element('output').innerText, /Recovered answer/);
-  assert.match(page.element('stream-status').textContent, /LIVE/);
+  assert.match(page.element('stream-status').textContent, /实时同步中/);
   assert.equal(page.streams.length, 1);
   assert.equal(stream.closed, false);
   await page.refresh(1000);
@@ -305,10 +319,10 @@ test('SSE open and error events retain the stale snapshot warning until snapshot
   assert.match(page.element('connection-dot').className, /amber/);
   assert.match(page.element('task-badge').textContent, /最后已知/);
   assert.equal(page.element('page-error').hidden, false);
-  assert.match(page.element('stream-status').textContent, /LIVE/);
+  assert.match(page.element('stream-status').textContent, /实时同步中/);
   stream.disconnect();
   assert.match(page.element('connection-text').textContent, /数据不可用.*最后已知状态/);
-  assert.match(page.element('stream-status').textContent, /RECONNECTING/);
+  assert.match(page.element('stream-status').textContent, /重连中/);
   stream.open();
   assert.match(page.element('connection-text').textContent, /数据不可用.*最后已知状态/);
 
@@ -324,14 +338,14 @@ test('successful snapshot polling keeps a reconnecting selected Worker amber unt
   const stream = page.streams[0]!;
   stream.open();
   stream.disconnect();
-  assert.match(page.element('stream-status').textContent, /RECONNECTING/);
+  assert.match(page.element('stream-status').textContent, /重连中/);
   page.failSnapshot();
   await page.refresh(1000);
   page.recoverSnapshot();
   await page.refresh(1000);
   assert.match(page.element('connection-text').textContent, /正在重连/);
   assert.match(page.element('connection-dot').className, /amber/);
-  assert.match(page.element('stream-status').textContent, /RECONNECTING/);
+  assert.match(page.element('stream-status').textContent, /重连中/);
   assert.equal(page.element('page-error').hidden, true);
   assert.doesNotMatch(page.element('task-badge').textContent, /最后已知/);
   assert.equal(page.element('task-id').textContent, 'task');
@@ -340,7 +354,7 @@ test('successful snapshot polling keeps a reconnecting selected Worker amber unt
   stream.open();
   assert.equal(page.element('connection-text').textContent, '实时连接已建立');
   assert.match(page.element('connection-dot').className, /green/);
-  assert.match(page.element('stream-status').textContent, /LIVE/);
+  assert.match(page.element('stream-status').textContent, /实时同步中/);
   await page.refresh(1000);
   assert.equal(page.element('connection-text').textContent, '实时连接已建立');
 });

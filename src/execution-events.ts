@@ -9,6 +9,10 @@ export type ExecutionEvent = z.infer<typeof executionEventSchema>;
 export type VisibleExecution = Omit<ExecutionEvent, 'createdAt'> & { key: string; seq: number; taskId: string; createdAt: number | null };
 export type ExecutionHistory = Omit<VisibleExecution, 'taskId' | 'seq'>[];
 export const executionTextLimit = 32_768;
+export const summaryExecutionEventKinds = ['agent_message', 'error'] as const;
+export function isSummaryExecutionEvent(event: Pick<ExecutionEvent, 'kind' | 'text'>): boolean {
+  return (event.kind === 'agent_message' || event.kind === 'error') && event.text.trim().length > 0;
+}
 export function boundedExecutionText(text: string): string {
   if (text.length <= executionTextLimit) return text;
   let end = executionTextLimit;

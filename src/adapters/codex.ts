@@ -118,7 +118,7 @@ type PendingCall = { kind: 'pending'; method: string; resolve: (value: unknown) 
   | { kind: 'timed-out'; method: string; settled: (outcome: RpcOutcome) => void };
 type ThreadLoad = { kind: 'unloaded' } | { kind: 'ready' } | { kind: 'pending'; request: Promise<void> }
   | { kind: 'uncertain'; error: Error } | { kind: 'failed'; error: Error };
-type ThreadEntry = { load: ThreadLoad; untouched: boolean; instructions: string | undefined; role: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort };
+type ThreadEntry = { load: ThreadLoad; untouched: boolean; instructions: string | undefined; role: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort; readOnly?: boolean };
 class RpcTimeoutError extends UncertainOperationError {}
 type NativeResponse = { kind: 'result'; value: unknown } | { kind: 'error'; value: { code: number; message: string } };
 type CompletedHistory = { turnId: string; status: 'completed'; error: string | null; seenInputIds: string[]; digest: string };
@@ -458,16 +458,19 @@ export class CodexAppServer implements ExecutionPort {
     };
   }
 
-  async createThread(input: { taskId?: string; cwd: string; instructions: string; role?: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort }): Promise<string> {
+  async createThread(input: { taskId?: string; cwd: string; instructions: string; role?: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort; readOnly?: boolean; ephemeral?: boolean }): Promise<string> {
     if (input.reasoningEffort === 'default') throw new InvalidExecutionProfileError('Codex backend does not support reasoningEffort "default"');
     await this.ready();
     const role: ProjectRole = input.role ?? 'worker';
-    const dynamicTools = !this.projectHandler ? [] : (role === 'coordinator' ? coordinatorProjectTools : workerProjectTools);
-    const { thread } = threadResponseSchema.parse(await this.rpc('thread/start', { ...this.config(), ...(input.model ? { model: input.model } : {}),
+    const readOnly = input.readOnly === true;
+    const dynamicTools = readOnly || !this.projectHandler ? [] : (role === 'coordinator' ? coordinatorProjectTools : workerProjectTools);
+    const { thread } = threadResponseSchema.parse(await this.rpc('thread/start', { ...this.config(),
+      ...(readOnly ? { approvalPolicy: 'never', sandbox: 'read-only' } : {}),
+      ...(input.model ? { model: input.model } : {}),
       ...(input.reasoningEffort ? { config: { model_reasoning_effort: input.reasoningEffort } } : {}),
-      allowProviderModelFallback: false, cwd: input.cwd, developerInstructions: input.instructions, dynamicTools, ephemeral: false }));
+      allowProviderModelFallback: false, cwd: input.cwd, developerInstructions: input.instructions, dynamicTools, ephemeral: input.ephemeral ?? false }));
     if (thread.status.type !== 'idle' || thread.turns.length) throw new UncertainOperationError('New Codex thread was not empty and idle');
-    this.threads.set(thread.id, { load: { kind: 'ready' }, untouched: true, instructions: input.instructions, role, model: input.model, reasoningEffort: input.reasoningEffort });
+    this.threads.set(thread.id, { load: { kind: 'ready' }, untouched: true, instructions: input.instructions, role, model: input.model, reasoningEffort: input.reasoningEffort, ...(readOnly ? { readOnly: true } : {}) });
     return thread.id;
   }
 
@@ -677,6 +680,7 @@ export class CodexAppServer implements ExecutionPort {
     const epoch = this.epoch;
     const starting = this.rpc('turn/start', {
       ...(entry?.reasoningEffort ? { effort: entry.reasoningEffort } : {}),
+      ...(entry?.readOnly ? { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly' } } : {}),
       threadId: input.threadId, input: wireInput(input.input, input.deliveryId, input.additionalDeliveryIds), clientUserMessageId: input.deliveryId,
       additionalContext: this.runtimeContext(input.threadId, input.additionalContext),
     }).then(value => {

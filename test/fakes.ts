@@ -1,8 +1,20 @@
 import { executionKey, type ExecutionEvent, type ExecutionHistory } from '../src/execution-events.js';
 import { writeFile } from 'node:fs/promises';
-import { TurnChangedError, UncertainOperationError, type ApprovalAction, type ExecutionSnapshot, type IncomingMessage, type PendingRequest, type Source, type SourceComment } from '../src/domain.js';
+import { TurnChangedError, UncertainOperationError, type ApprovalAction, type DecisionInterrupt, type ExecutionSnapshot, type IncomingMessage, type PendingRequest, type Source, type SourceComment } from '../src/domain.js';
 export interface LegacyReport { status: 'waiting_user' | 'awaiting_review' | 'failed'; summary: string; question: string | null; prUrl: string | null; validation: string[]; limitations: string[] }
-import { TaskGroupUnavailable, type Activity, type TurnIdentity, type ExecutionPort, type FeishuPort, type GitHubPort, type FeishuReconnectEvent } from '../src/ports.js';
+import {
+  TaskGroupUnavailable,
+  type Activity,
+  type ExecutionPort,
+  type FeishuDecisionCallbackAction,
+  type FeishuDecisionCallbackResponse,
+  type FeishuDecisionCardDelivery,
+  type FeishuPort,
+  type FeishuReconnectEvent,
+  type FeishuStatusCardDelivery,
+  type GitHubPort,
+  type TurnIdentity,
+} from '../src/ports.js';
 
 export function issue(number: number, changes: Partial<Source> = {}): Source {
   return {
@@ -16,13 +28,30 @@ export function issue(number: number, changes: Partial<Source> = {}): Source {
 export class GitHubFake implements GitHubPort {
   sources: Source[] = [];
   sourceComments: SourceComment[] = [];
-  async *comments(repository: string, number: number): AsyncIterable<SourceComment> {
+  readonly listCalls: Array<{ repository: string; since?: string }> = [];
+  readonly getCalls: Array<{ repository: string; number: number }> = [];
+  readonly commentCalls: Array<{ repository: string; number: number; sourceId?: string; since?: string }> = [];
+  commentsError: Error | null = null;
+  async *comments(
+    repository: string,
+    number: number,
+    options?: { sourceId?: string; since?: string },
+  ): AsyncIterable<SourceComment> {
+    this.commentCalls.push({ repository, number, ...(options?.sourceId ? { sourceId: options.sourceId } : {}), ...(options?.since ? { since: options.since } : {}) });
+    if (this.commentsError) throw this.commentsError;
     const source = this.sources.find(item => item.repository === repository && item.number === number);
-    for (const comment of this.sourceComments.filter(item => item.sourceId === source?.id)) yield structuredClone(comment);
+    const targetId = options?.sourceId ?? source?.id;
+    for (const comment of this.sourceComments.filter(item => item.sourceId === targetId)) yield structuredClone(comment);
   }
   listFailureAfter: number | null = null;
+  listError: Error | null = null;
   getError: Error | null = null;
-  async *list(repository: Parameters<GitHubPort['list']>[0]): AsyncIterable<Source> {
+  async *list(
+    repository: Parameters<GitHubPort['list']>[0],
+    options?: { since?: string },
+  ): AsyncIterable<Source> {
+    this.listCalls.push({ repository: repository.name, ...(options?.since ? { since: options.since } : {}) });
+    if (this.listError) throw this.listError;
     let emitted = 0;
     for (const source of this.sources.filter(source => source.repository === repository.name)) {
       if (emitted === this.listFailureAfter) throw new Error('GitHub collection interrupted');
@@ -31,6 +60,7 @@ export class GitHubFake implements GitHubPort {
     }
   }
   async get(repository: string, number: number): Promise<Source> {
+    this.getCalls.push({ repository, number });
     if (this.getError) throw this.getError;
     const source = this.sources.find(source => source.repository === repository && source.number === number);
     if (!source) throw new Error('Issue unavailable');
@@ -43,8 +73,83 @@ export class FeishuFake implements FeishuPort {
   readonly sent: Parameters<FeishuPort['send']>[0][] = [];
   readonly approvals: Parameters<FeishuPort['sendApproval']>[0][] = [];
   readonly cardUpdates: Parameters<NonNullable<FeishuPort['updateCard']>>[0][] = [];
+  readonly decisionCardsSent: Array<{
+    chatId: string;
+    decision: DecisionInterrupt;
+    localUrl: string;
+    cardId: string;
+    messageId: string;
+    sequence: number;
+    uuid: string;
+  }> = [];
+  readonly decisionCardsClosed: Array<{
+    cardId: string;
+    sequence: number;
+    uuid: string;
+    decision: DecisionInterrupt;
+    summaryText: string;
+    localUrl?: string;
+  }> = [];
+  readonly statusCardsCreated: Array<{ chatId: string; id: string; cardJson: string; cardId: string; messageId: string; uuid: string }> = [];
+  readonly statusCardsUpdated: Array<{ cardId: string; sequence: number; uuid: string; cardJson: string }> = [];
+  readonly topNotices: Array<{ chatId: string; messageId: string }> = [];
+  private readonly statusCardSequences = new Map<string, number>();
+  private statusCardSeq = 0;
+  private decisionCardSeq = 0;
+  decisionCardSendError: Error | null = null;
+  decisionCardCloseError: Error | null = null;
+  statusCardCreateError: Error | null = null;
+  statusCardUpdateError: Error | null = null;
+  topNoticeError: Error | null = null;
   async sendApproval(input: Parameters<FeishuPort['sendApproval']>[0]): ReturnType<FeishuPort['sendApproval']> { this.approvals.push(structuredClone(input)); }
   async updateCard(input: Parameters<NonNullable<FeishuPort['updateCard']>>[0]): Promise<void> { this.cardUpdates.push(structuredClone(input)); }
+  async sendDecisionCard(input: { chatId: string; decision: DecisionInterrupt; localUrl: string }): Promise<FeishuDecisionCardDelivery> {
+    if (this.decisionCardSendError) throw this.decisionCardSendError;
+    const seq = ++this.decisionCardSeq;
+    const cardId = `ck_decision_${seq}`;
+    const messageId = `om_decision_${seq}`;
+    const uuid = `uuid_decision_${seq}`;
+    this.decisionCardsSent.push({ ...structuredClone(input), cardId, messageId, sequence: 0, uuid });
+    return { cardId, messageId, sequence: 0, uuid };
+  }
+  async closeDecisionCard(input: {
+    cardId: string;
+    sequence: number;
+    uuid: string;
+    decision: DecisionInterrupt;
+    summaryText: string;
+    localUrl?: string;
+  }): Promise<void> {
+    if (this.decisionCardCloseError) throw this.decisionCardCloseError;
+    this.decisionCardsClosed.push(structuredClone(input));
+  }
+  async triggerDecisionAction(action: FeishuDecisionCallbackAction): Promise<FeishuDecisionCallbackResponse> {
+    if (!this.decisionAction) throw new Error('No decision action handler registered on FeishuFake');
+    return this.decisionAction(structuredClone(action));
+  }
+  async createStatusCard(input: { chatId: string; id: string; cardJson: string }): Promise<FeishuStatusCardDelivery> {
+    if (this.statusCardCreateError) throw this.statusCardCreateError;
+    const seq = ++this.statusCardSeq;
+    const cardId = `ck_status_${seq}`;
+    const messageId = `om_status_${seq}`;
+    const uuid = `uuid_status_${seq}`;
+    this.statusCardSequences.set(cardId, 0);
+    this.statusCardsCreated.push({ ...structuredClone(input), cardId, messageId, uuid });
+    return { cardId, messageId, uuid };
+  }
+  async updateStatusCard(input: { cardId: string; sequence: number; uuid: string; cardJson: string }): Promise<void> {
+    const previous = this.statusCardSequences.get(input.cardId) ?? 0;
+    if (input.sequence <= previous) {
+      throw new Error(`Status card sequence must strictly increase for ${input.cardId}: previous=${previous}, next=${input.sequence}`);
+    }
+    this.statusCardSequences.set(input.cardId, input.sequence);
+    if (this.statusCardUpdateError) throw this.statusCardUpdateError;
+    this.statusCardsUpdated.push(structuredClone(input));
+  }
+  async putChatTopNotice(input: { chatId: string; messageId: string }): Promise<void> {
+    if (this.topNoticeError) throw this.topNoticeError;
+    this.topNotices.push(structuredClone(input));
+  }
   readonly downloads: Parameters<FeishuPort['download']>[0][] = [];
   readonly resources = new Map<string, Uint8Array>();
   readonly downloadFailures = new Set<string>();
@@ -56,6 +161,7 @@ export class FeishuFake implements FeishuPort {
   loseSendAck = false;
   receiver: ((message: IncomingMessage) => Promise<void>) | null = null;
   reconnect: ((event: FeishuReconnectEvent) => void) | null = null;
+  decisionAction: ((action: FeishuDecisionCallbackAction) => Promise<FeishuDecisionCallbackResponse>) | null = null;
   async ensureGroup(input: Parameters<FeishuPort['ensureGroup']>[0]): Promise<string> {
     const key = input.generation ? `${input.taskId}:${input.generation}` : input.taskId;
     const group = this.groups.get(key) ?? `chat-${input.taskId}-${input.generation ?? 0}`;
@@ -86,7 +192,17 @@ export class FeishuFake implements FeishuPort {
     if (this.historyError) throw this.historyError;
     return this.offline.filter(message => message.chatId === input.chatId && message.createdAt >= input.since);
   }
-  async start(onMessage: (message: IncomingMessage) => Promise<void>, _onError?: (error: unknown) => void, _onAction?: (action: ApprovalAction) => Promise<void>, onReconnect?: (event: FeishuReconnectEvent) => void): Promise<void> { this.receiver = onMessage; this.reconnect = onReconnect ?? null; }
+  async start(
+    onMessage: (message: IncomingMessage) => Promise<void>,
+    _onError?: (error: unknown) => void,
+    _onAction?: (action: ApprovalAction) => Promise<void>,
+    onReconnect?: (event: FeishuReconnectEvent) => void,
+    onDecisionAction?: (action: FeishuDecisionCallbackAction) => Promise<FeishuDecisionCallbackResponse>,
+  ): Promise<void> {
+    this.receiver = onMessage;
+    this.reconnect = onReconnect ?? null;
+    this.decisionAction = onDecisionAction ?? null;
+  }
   async close(): Promise<void> { this.receiver = null; }
 }
 

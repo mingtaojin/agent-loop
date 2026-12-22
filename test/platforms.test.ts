@@ -14,7 +14,7 @@ import { configSchema } from '../src/config.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { CodexAppServer } from './helpers/codex.js';
 import { GitHubFake } from './fakes.js';
-import { FeishuApiError, GroupCreationRejected, TaskGroupUnavailable } from '../src/ports.js';
+import { FeishuApiError, GitHubRateLimitError, GroupCreationRejected, TaskGroupUnavailable } from '../src/ports.js';
 
 const repository = collectionRepositorySchema.parse({ name: 'owner/repo' });
 const issue = { node_id: 'I_1', number: 1, html_url: 'https://github.com/owner/repo/issues/1', title: 'Broken',
@@ -316,6 +316,80 @@ test('Feishu write response loss is uncertain and never retried by the adapter',
   api.chat.create = async () => ({ code: 0 });
   await assert.rejects(adapter.ensureGroup({ taskId: 'task', title: 'task', sourceUrl: 'source' }), UncertainOperationError);
 });
+
+test('Feishu hybrid send delivers post md for short markdown, Card JSON 2.0 for structured reports, and falls back to text only on format rejection', async () => {
+  const api = fakeApi();
+  const requests: Array<{ msgType: string; content: string; uuid?: string }> = [];
+  api.message.create = async payload => {
+    assert.ok(payload);
+    requests.push({ msgType: payload.data.msg_type, content: payload.data.content, uuid: payload.data.uuid });
+    return { code: 0, data: { message_id: `om_${requests.length}` } };
+  };
+  const adapter = new FeishuAdapter(options, { api });
+
+  await adapter.send({ id: 'status-1', chatId: 'oc_1', text: '**处理中**', renderMode: 'plain' });
+  await adapter.send({ id: 'short-md', chatId: 'oc_1', text: '已确认 **Issue #769** 的 `timeout` 原因。' });
+  await adapter.send({
+    id: 'report-1',
+    chatId: 'oc_1',
+    text: '**Issue #769 调查汇报 **\n\n### 1. 根因\n- 循环重复解析\n\n### 2. 修复\n- 复用请求缓存',
+  });
+
+  assert.equal(requests[0]?.msgType, 'text');
+  assert.equal(requests[1]?.msgType, 'post');
+  assert.deepEqual(JSON.parse(requests[1]!.content), {
+    zh_cn: { content: [[{ tag: 'md', text: '已确认 **Issue #769** 的 `timeout` 原因。' }]] },
+  });
+  assert.equal(requests[2]?.msgType, 'interactive');
+  const card = JSON.parse(requests[2]!.content) as { schema: string; header: { title: { content: string } } };
+  assert.equal(card.schema, '2.0');
+  assert.equal(card.header.title.content, 'Issue #769 调查汇报');
+
+  // Format rejection (230099) on interactive card falls back cleanly to plain text with a distinct stable UUID.
+  const fallbackRequests: Array<{ msgType: string; content: string; uuid?: string }> = [];
+  api.message.create = async payload => {
+    assert.ok(payload);
+    fallbackRequests.push({ msgType: payload.data.msg_type, content: payload.data.content, uuid: payload.data.uuid });
+    if (payload.data.msg_type === 'interactive') {
+      return { code: 230099, msg: 'Failed to create card content' };
+    }
+    return { code: 0, data: { message_id: 'om_fallback' } };
+  };
+  const fallbackResult = await adapter.send({
+    id: 'report-fallback',
+    chatId: 'oc_1',
+    text: '# 调查汇报\n\n### 1. 根因\n- 详情\n\n### 2. 方案\n- 修复',
+  });
+  assert.equal(fallbackResult.messageId, 'om_fallback');
+  assert.deepEqual(fallbackRequests.map(req => req.msgType), ['interactive', 'text']);
+  assert.notEqual(fallbackRequests[0]?.uuid, fallbackRequests[1]?.uuid);
+  assert.match(JSON.parse(fallbackRequests[1]!.content).text as string, /调查汇报/);
+
+  // Non-format errors (rate limit, dissolved group, or transport error) must never fall back or retry.
+  let rateLimitCalls = 0;
+  api.message.create = async () => { rateLimitCalls++; return { code: 99991400, msg: 'rate limited' }; };
+  await assert.rejects(
+    adapter.send({ id: 'rate-limited', chatId: 'oc_1', text: '请检查 **配置**' }),
+    error => error instanceof FeishuApiError && error.code === 99991400,
+  );
+  assert.equal(rateLimitCalls, 1);
+
+  let dissolvedCalls = 0;
+  api.message.create = async () => { dissolvedCalls++; return { code: 232009, msg: 'group dissolved' }; };
+  await assert.rejects(
+    adapter.send({ id: 'dissolved', chatId: 'oc_1', text: '请检查 **配置**' }),
+    TaskGroupUnavailable,
+  );
+  assert.equal(dissolvedCalls, 1);
+
+  let transportCalls = 0;
+  api.message.create = async () => { transportCalls++; throw new Error('socket closed'); };
+  await assert.rejects(
+    adapter.send({ id: 'lost-md', chatId: 'oc_1', text: '请检查 **配置**' }),
+    UncertainOperationError,
+  );
+  assert.equal(transportCalls, 1);
+});
 test('Feishu history backfill retains reply metadata from the message list', async () => {
   const api = fakeApi();
   api.message.list = async () => ({ code: 0, data: { items: [{ ...historyItem, parent_id: 'om_parent', root_id: 'om_root', thread_id: 'omt_1', upper_message_id: 'om_upper' }], has_more: false } });
@@ -558,25 +632,31 @@ test('Feishu approval cards require native approvals and preserve uncertain deli
 test('Feishu CardKit callback marks waiting for executor confirmation and does not prematurely close the card', async () => {
   const api = fakeApi();
   let createdCardPayload = '';
-  const elementUpdates: Array<{ cardId: string; content: string; sequence: number }> = [];
-  const settingsCalls: unknown[] = [];
+  const elementUpdates: Array<{ cardId: string; elementId: string; content: string; sequence: number }> = [];
+  const deletedElements: Array<{ cardId: string; elementId: string; sequence: number }> = [];
   const cardkit: NonNullable<FeishuDependencies['cardkit']> = {
     card: {
       create: async input => {
         createdCardPayload = String(input?.data?.data ?? '');
         return { code: 0, data: { card_id: 'ck_card_1' } };
       },
-      settings: async input => {
-        settingsCalls.push(input);
-        return { code: 0, data: {} };
-      },
       idConvert: async () => ({ code: 0, data: { card_id: 'ck_card_1' } }),
     },
     cardElement: {
-      content: async input => {
+      patch: async input => {
+        const partial = JSON.parse(String(input?.data?.partial_element ?? '{}')) as { content?: string };
         elementUpdates.push({
           cardId: input?.path?.card_id ?? '',
-          content: input?.data?.content ?? '',
+          elementId: input?.path?.element_id ?? '',
+          content: partial.content ?? '',
+          sequence: input?.data?.sequence ?? -1,
+        });
+        return { code: 0, data: {} };
+      },
+      delete: async input => {
+        deletedElements.push({
+          cardId: input?.path?.card_id ?? '',
+          elementId: input?.path?.element_id ?? '',
           sequence: input?.data?.sequence ?? -1,
         });
         return { code: 0, data: {} };
@@ -585,18 +665,36 @@ test('Feishu CardKit callback marks waiting for executor confirmation and does n
   };
   const sender = new FeishuAdapter(options, { api, cardkit, cardkitNative: true });
   await sender.sendApproval({ chatId: 'oc_1', id: 'approval-cardkit', taskId: 'task-1', request: nativeApproval });
-  const parsed = JSON.parse(createdCardPayload) as { body: { elements: Array<{ tag: string; actions?: Array<{ value: { agent_loop_approval: string } }> }> } };
-  const approveValue = parsed.body.elements.find(el => el.tag === 'action')?.actions?.[0]?.value;
+  const parsed = JSON.parse(createdCardPayload) as {
+    schema: string;
+    body: {
+      elements: Array<{
+        tag: string;
+        element_id?: string;
+        columns?: Array<{
+          elements: Array<{
+            tag: string;
+            behaviors?: Array<{ type: string; value: { agent_loop_approval: string } }>;
+          }>;
+        }>;
+      }>;
+    };
+  };
+  assert.equal(parsed.schema, '2.0');
+  assert.ok(parsed.body.elements.every(el => el.tag !== 'action'), 'Schema 2.0 card must not use deprecated action tag');
+  const actionColumns = parsed.body.elements.find(el => el.tag === 'column_set' && el.element_id === 'card_actions');
+  const approveValue = actionColumns?.columns?.[0]?.elements?.[0]?.behaviors?.[0]?.value;
   assert.ok(approveValue);
 
   const received: ApprovalAction[] = [];
+  let callbackResponse: unknown;
   const listener = new FeishuAdapter(options, {
     api,
     cardkit,
     cardkitNative: true,
     socket: {
       start: async ({ eventDispatcher }) => {
-        await eventDispatcher.invoke({
+        callbackResponse = await eventDispatcher.invoke({
           schema: '2.0',
           header: { event_type: 'card.action.trigger' },
           event: click(approveValue),
@@ -608,15 +706,24 @@ test('Feishu CardKit callback marks waiting for executor confirmation and does n
   await listener.start(async () => {}, error => { throw error; }, async action => { received.push(action); });
   assert.equal(received.length, 1);
   assert.equal(elementUpdates.length, 1);
+  assert.equal(elementUpdates[0]?.elementId, 'card_status');
   assert.equal(elementUpdates[0]?.sequence, 1);
   assert.match(elementUpdates[0]?.content ?? '', /等待执行器确认/);
   assert.doesNotMatch(elementUpdates[0]?.content ?? '', /已确认|已关闭/);
-  assert.equal(settingsCalls.length, 0, 'callback must not close CardKit card before executor confirmation');
+  assert.equal(deletedElements.length, 0, 'callback must not remove action buttons before executor confirmation');
+  const toastOnlySchema = z.strictObject({ toast: z.object({ type: z.literal('info'), content: z.string() }) });
+  assert.match(toastOnlySchema.parse(callbackResponse).toast.content, /等待执行器确认/);
+
+  await sender.updateCard({ cardId: 'ck_card_1', sequence: 2, uuid: 'u-close', content: '已批准', closed: true });
+  assert.equal(deletedElements.length, 1);
+  assert.equal(deletedElements[0]?.elementId, 'card_actions');
+  assert.equal(deletedElements[0]?.sequence, 3);
 
   const conflictCardkit: NonNullable<FeishuDependencies['cardkit']> = {
     card: cardkit.card,
     cardElement: {
-      content: async () => ({ code: 200810, msg: 'sequence out of order' }),
+      patch: async () => ({ code: 200810, msg: 'sequence out of order' }),
+      delete: async () => ({ code: 0, data: {} }),
     },
   };
   let raceResponse: unknown;
@@ -637,7 +744,7 @@ test('Feishu CardKit callback marks waiting for executor confirmation and does n
     },
   });
   await raceListener.start(async () => {}, error => { raceErrors.push(error); }, async () => {});
-  const parsedRace = approvalResponseSchema.parse(raceResponse);
+  const parsedRace = toastOnlySchema.parse(raceResponse);
   assert.match(parsedRace.toast.content, /已接收.*等待执行器确认/);
   assert.equal(raceErrors.length, 0, 'stale callback sequence conflict after accepted onAction must not fail click');
 });
@@ -680,4 +787,242 @@ test('GitHub comments reject repeated pages, credential escapes, malformed facts
   await assert.rejects(collectComments(new GitHubAdapter({ token: 'test' }, async url =>
     Response.json(String(url).endsWith('/issues/1') ? issue : [{ ...comment, node_id: '' }]))));
   await assert.rejects(collectComments(new GitHubAdapter({ token: 'test' }, async () => Response.json({ ...issue, pull_request: {} }))), /only accepts Issues/);
+});
+test('GitHub adapter caches ETags for 304 responses, skips get when sourceId provided, passes since, and classifies rate limits', async () => {
+  const seenUrls: string[] = [];
+  const seenIfNoneMatch: Array<string | null> = [];
+  let commentHits = 0;
+  const github = new GitHubAdapter({ token: 'test' }, async (url, options) => {
+    const href = String(url);
+    seenUrls.push(href);
+    const inm = new Headers(options?.headers).get('If-None-Match');
+    seenIfNoneMatch.push(inm);
+    if (href.includes('/issues/1/comments')) {
+      commentHits++;
+      if (inm === 'W/"c-etag-1"') return new Response(null, { status: 304 });
+      return new Response(JSON.stringify([comment]), { status: 200, headers: { etag: 'W/"c-etag-1"' } });
+    }
+    if (href.includes('since=')) {
+      return Response.json([issue]);
+    }
+    return Response.json([]);
+  });
+
+  // 1) comments with sourceId skips /issues/1 GET and uses ETag 304 on repeat
+  const first: unknown[] = [];
+  for await (const item of github.comments('owner/repo', 1, { sourceId: 'I_1' })) first.push(item);
+  const second: unknown[] = [];
+  for await (const item of github.comments('owner/repo', 1, { sourceId: 'I_1' })) second.push(item);
+  assert.equal(commentHits, 2);
+  assert.equal(seenUrls.some(u => u.endsWith('/issues/1')), false);
+  assert.equal(seenIfNoneMatch[0], null);
+  assert.equal(seenIfNoneMatch[1], 'W/"c-etag-1"');
+  assert.deepEqual(second, first);
+
+  // 2) list with since uses sort=updated&since=...
+  const listed: unknown[] = [];
+  for await (const item of github.list(repository, { since: '2026-12-18T10:00:00.000Z' })) listed.push(item);
+  assert.equal(listed.length, 1);
+  assert.ok(seenUrls.at(-1)?.includes('sort=updated'));
+  assert.ok(seenUrls.at(-1)?.includes('since=2026-12-18T10%3A00%3A00.000Z'));
+
+  // 3) 403 with x-ratelimit-remaining: 0 throws GitHubRateLimitError
+  const resetSec = Math.floor(Date.now() / 1000) + 180;
+  const limited = new GitHubAdapter({ token: 'test' }, async () => new Response('{"message":"API rate limit exceeded"}', {
+    status: 403,
+    headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(resetSec) },
+  }));
+  await assert.rejects(
+    async () => { for await (const _ of limited.list(repository)) { /* noop */ } },
+    err => err instanceof GitHubRateLimitError && err.status === 403 && err.retryAtMs >= resetSec * 1000,
+  );
+});
+
+test('Feishu collaborative parsing admits colleague text, post text+image, and standalone image while safely ignoring files and unsupported message types', async () => {
+  const colleague = 'ou_colleague_1';
+  const makeEvent = (messageType: string, contentObj: unknown, extra: { chatType?: 'group' | 'p2p'; senderType?: string; openId?: string; chatId?: string; messageId?: string } = {}) => ({
+    sender: {
+      sender_type: extra.senderType ?? 'user',
+      sender_id: extra.openId === undefined ? { open_id: colleague } : (extra.openId ? { open_id: extra.openId } : {}),
+    },
+    message: {
+      message_id: extra.messageId ?? `om_${messageType}`,
+      chat_id: extra.chatId ?? 'oc_collab',
+      chat_type: extra.chatType ?? 'group',
+      create_time: '1770000001000',
+      message_type: messageType,
+      content: typeof contentObj === 'string' ? contentObj : JSON.stringify(contentObj),
+    },
+  });
+
+  // Default 2-arg call keeps strict owner-only filtering.
+  assert.equal(parseFeishuEvent(makeEvent('text', { text: 'PR #1398 please check' }), owner), null);
+  // Private p2p from colleague is always rejected even with allowNonOwner.
+  assert.equal(parseFeishuEvent(makeEvent('text', { text: 'dm' }, { chatType: 'p2p' }), owner, { allowNonOwner: true }), null);
+  // Non-user sender or missing open_id is always rejected.
+  assert.equal(parseFeishuEvent(makeEvent('text', { text: 'bot' }, { senderType: 'app' }), owner, { allowNonOwner: true }), null);
+  assert.equal(parseFeishuEvent(makeEvent('text', { text: 'anon' }, { openId: '' }), owner, { allowNonOwner: true }), null);
+
+  // Colleague text, image, and post (preserving text & img, dropping file & unknown nodes) are admitted with real senderId.
+  const textMsg = parseFeishuEvent(makeEvent('text', { text: '请审批 PR #1398' }), owner, { allowNonOwner: true });
+  assert.equal(textMsg?.senderId, colleague);
+  assert.equal(textMsg?.text, '请审批 PR #1398');
+  assert.deepEqual(textMsg?.attachments, []);
+
+  const imgMsg = parseFeishuEvent(makeEvent('image', { image_key: 'img_collab_1' }), owner, { allowNonOwner: true });
+  assert.equal(imgMsg?.senderId, colleague);
+  assert.equal(imgMsg?.text, '');
+  assert.deepEqual(imgMsg?.attachments, [{ key: 'img_collab_1', name: 'image', kind: 'image' }]);
+
+  const postMsg = parseFeishuEvent(makeEvent('post', {
+    zh_cn: {
+      title: 'PR 截图',
+      content: [
+        [{ tag: 'text', text: '请看这张截图' }, { tag: 'img', image_key: 'img_post_1' }],
+        [{ tag: 'file', file_key: 'file_blocked_1', file_name: 'payload.exe' }, { tag: 'media', file_key: 'vid_1' }],
+      ],
+    },
+  }), owner, { allowNonOwner: true });
+  assert.equal(postMsg?.senderId, colleague);
+  assert.equal(postMsg?.text, 'PR 截图\n请看这张截图\n');
+  assert.deepEqual(postMsg?.attachments, [{ key: 'img_post_1', name: 'image', kind: 'image' }]);
+
+  // Post containing ONLY file attachment yields null instead of empty message or throwing.
+  assert.equal(parseFeishuEvent(makeEvent('post', {
+    content: [[{ tag: 'file', file_key: 'file_only_1', file_name: 'secret.zip' }]],
+  }), owner, { allowNonOwner: true }), null);
+
+  // Unsupported/blocked colleague message types and malformed JSON return null without throwing.
+  for (const [msgType, body] of [
+    ['file', { file_key: 'f1', file_name: 'a.txt' }],
+    ['sticker', { file_key: 's1' }],
+    ['audio', { file_key: 'a1' }],
+    ['media', { file_key: 'm1' }],
+    ['share_chat', { chat_id: 'oc_other' }],
+    ['merge_forward', {}],
+    ['interactive', { title: 'card' }],
+    ['system', { template: 'joined' }],
+    ['unknown_future_type', { foo: 'bar' }],
+    ['text', '{broken json'],
+  ] as const) {
+    assert.equal(parseFeishuEvent(makeEvent(msgType, body), owner, { allowNonOwner: true }), null);
+    const histItem = {
+      message_id: `om_hist_${msgType}`,
+      chat_id: 'oc_collab',
+      create_time: '1770000001000',
+      msg_type: msgType,
+      sender: { id: colleague, id_type: 'open_id', sender_type: 'user' },
+      body: { content: typeof body === 'string' ? body : JSON.stringify(body) },
+    };
+    assert.equal(parseFeishuHistory(histItem, owner, { allowNonOwner: true }), null);
+  }
+
+  // Adapter start() and history() enforce isCollaborativeChat per chatId and never poison backfill on sticker/file/merge_forward.
+  const api = fakeApi();
+  api.message.list = async input => {
+    const chatId = input?.params?.container_id ?? 'oc_collab';
+    return {
+      code: 0,
+      data: {
+        has_more: false,
+        items: [
+          {
+            message_id: 'om_h_sticker',
+            chat_id: chatId,
+            create_time: '1770000001000',
+            msg_type: 'sticker',
+            sender: { id: colleague, id_type: 'open_id', sender_type: 'user' },
+            body: { content: JSON.stringify({ file_key: 'st_1' }) },
+          },
+          {
+            message_id: 'om_h_file',
+            chat_id: chatId,
+            create_time: '1770000001500',
+            msg_type: 'file',
+            sender: { id: colleague, id_type: 'open_id', sender_type: 'user' },
+            body: { content: JSON.stringify({ file_key: 'f_1', file_name: 'x.zip' }) },
+          },
+          {
+            message_id: 'om_h_img',
+            chat_id: chatId,
+            create_time: '1770000002000',
+            msg_type: 'image',
+            sender: { id: colleague, id_type: 'open_id', sender_type: 'user' },
+            body: { content: JSON.stringify({ image_key: 'img_hist_1' }) },
+          },
+          {
+            message_id: 'om_h_text',
+            chat_id: chatId,
+            create_time: '1770000003000',
+            msg_type: 'text',
+            sender: { id: colleague, id_type: 'open_id', sender_type: 'user' },
+            body: { content: JSON.stringify({ text: 'backfilled colleague text' }) },
+          },
+        ],
+      },
+    };
+  };
+  let dispatchMsg: ((raw: unknown) => Promise<unknown>) | undefined;
+  let dispatchCard: ((raw: unknown) => Promise<unknown>) | undefined;
+  const received: Array<{ id: string; senderId: string; chatId: string }> = [];
+  const errors: unknown[] = [];
+  const adapter = new FeishuAdapter(
+    { ...options, isCollaborativeChat: chatId => chatId === 'oc_collab' },
+    {
+      api,
+      socket: {
+        start: async ({ eventDispatcher }) => {
+          const msgHandler = eventDispatcher.handles.get('im.message.receive_v1');
+          assert.ok(msgHandler);
+          dispatchMsg = async input => msgHandler(input);
+          dispatchCard = async input => eventDispatcher.invoke(
+            { schema: '2.0', header: { event_type: 'card.action.trigger' }, event: input },
+            { needCheck: false },
+          );
+        },
+        close: () => {},
+      },
+    },
+  );
+  await adapter.start(
+    async msg => { received.push({ id: msg.id, senderId: msg.senderId, chatId: msg.chatId }); },
+    error => { errors.push(error); },
+  );
+  assert.ok(dispatchMsg && dispatchCard);
+
+  // Collaborative chat accepts colleague text/image, ignores sticker/file without errors.
+  await dispatchMsg(makeEvent('sticker', { file_key: 'st_live' }, { chatId: 'oc_collab', messageId: 'om_live_sticker' }));
+  await dispatchMsg(makeEvent('file', { file_key: 'f_live', file_name: 'a.bin' }, { chatId: 'oc_collab', messageId: 'om_live_file' }));
+  await dispatchMsg(makeEvent('text', { text: 'hello from collab' }, { chatId: 'oc_collab', messageId: 'om_live_text' }));
+  // Non-collaborative chat drops colleague text.
+  await dispatchMsg(makeEvent('text', { text: 'hello from private' }, { chatId: 'oc_other', messageId: 'om_other_text' }));
+  assert.deepEqual(received, [{ id: 'om_live_text', senderId: colleague, chatId: 'oc_collab' }]);
+  assert.deepEqual(errors, []);
+
+  // History backfill recovers colleague image+text for oc_collab, skips sticker/file, and yields empty for oc_other.
+  const collabHistory = await adapter.history({ chatId: 'oc_collab', since: 1770000000000 });
+  assert.deepEqual(collabHistory.map(item => [item.id, item.senderId, item.attachments.length]), [
+    ['om_h_img', colleague, 1],
+    ['om_h_text', colleague, 0],
+  ]);
+  const otherHistory = await adapter.history({ chatId: 'oc_other', since: 1770000000000 });
+  assert.deepEqual(otherHistory, []);
+
+  // Approval & decision card callbacks remain strictly owner-only even when isCollaborativeChat returns true.
+  assert.deepEqual(
+    await dispatchCard({
+      operator: { open_id: colleague },
+      context: { open_chat_id: 'oc_collab' },
+      action: { value: { agent_loop_approval: 'opaque' } },
+    }),
+    { toast: { type: 'warning', content: '此操作仅限任务所有者' } },
+  );
+  assert.deepEqual(
+    await dispatchCard({
+      operator: { open_id: colleague },
+      context: { open_chat_id: 'oc_collab' },
+      action: { value: { agent_loop_decision: 'opaque' } },
+    }),
+    { toast: { type: 'warning', content: '此操作仅限项目所有者' } },
+  );
 });

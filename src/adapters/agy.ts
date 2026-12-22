@@ -1,10 +1,13 @@
-import { spawn, type ChildProcessByStdio } from 'node:child_process';
+import { type ChildProcessByStdio } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { readFile, rm } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
+import { resolveUserHome, spawnHidden, terminateProcessTree } from '../process-utils.js';
+import { buildIsolatedAgentEnv, detectProviderRuntimeError, sanitizeSecretText } from '../security.js';
 import {
   errorMessage,
   RejectedInputError,
@@ -26,11 +29,36 @@ import type { ExecutionEvent, ExecutionHistory } from '../execution-events.js';
 import type { Activity, ExecutionPort, ProjectRequest, TurnIdentity } from '../ports.js';
 import { coordinatorToolCallSchema, workerToolCallSchema, type ProjectRole } from '../tools.js';
 import { taskTitleInput, taskTitleInstructions, taskTitleOutputSchema } from '../task-title.js';
-import { AgyMcpBridge, type AgyMcpToolCallInput } from './agy-mcp.js';
+import { AgyMcpBridge, type AgyMcpBridgeOptions, type AgyMcpToolCallInput } from './agy-mcp.js';
+import { remoteExecCommand, remoteRemoveAgyConversationCommand, runSsh, sshArguments } from './ssh.js';
 
 export type AgyPermissionMode = 'bypass' | 'default' | 'accept-edits' | 'auto';
 
+export type AgyTransportSpec = { kind: 'local' } | { kind: 'ssh'; target: string; host?: string; args?: string[] };
+
+export interface AgyReconfigureOptions {
+  transport?: AgyTransportSpec;
+  mcp?: { publicHost?: string };
+  executable?: string;
+  permissionMode?: AgyPermissionMode;
+  sandbox?: boolean;
+  includeDefaultCustomizations?: boolean;
+  appDataDir?: string;
+  anchorCwd?: string;
+  requestTimeoutMs?: number;
+  titleTimeoutMs?: number;
+}
+
+export interface AgyReconfigureResult {
+  changed: boolean;
+  transportReset: boolean;
+  deferredReset: boolean;
+  activeWorkCount: number;
+}
+
 export interface AgyOptions {
+  transport?: AgyTransportSpec;
+  mcp?: AgyMcpBridgeOptions;
   executable?: string;
   permissionMode?: AgyPermissionMode;
   sandbox?: boolean;
@@ -256,9 +284,11 @@ interface ActiveTurnState {
   deliveryIds: string[];
   segmentIndex: number;
   currentText: string;
+  hadToolActivity: boolean;
   promptSettled: boolean;
   sawServerActivity: boolean;
   turnStartEmitted: boolean;
+  additionalContextHash: string | null;
   ackNotifiers: Set<(error?: Error) => void>;
 }
 
@@ -271,10 +301,12 @@ interface SessionEntry {
   model: string | undefined;
   reasoningEffort: ReasoningEffort | undefined;
   mcpToken: string | null;
+  readOnly?: boolean;
   load: SessionLoadState;
   untouched: boolean;
   activeTurn: ActiveTurnState | null;
   lastSnapshot: ExecutionSnapshot | null;
+  deliveredAdditionalContextHash: string | null;
   seenInputIds: Set<string>;
   outputs: Map<string, AgentOutput>;
 }
@@ -299,6 +331,20 @@ const imageMimeByExtension: Record<string, string> = {
 const safeConversationIdPattern = /^[A-Za-z0-9_-]+$/;
 const embeddedEffortSuffixPattern = /^.+-(low|medium|high|xhigh)$/;
 
+export function isUnrestrictedAgyMode(options: Pick<AgyOptions, 'permissionMode' | 'sandbox'>): boolean {
+  return (options.permissionMode ?? 'default') === 'bypass' && options.sandbox !== true;
+}
+
+export function resolveAgySubprocessEnv(
+  options: Pick<AgyOptions, 'transport' | 'permissionMode' | 'sandbox' | 'env'>,
+): NodeJS.ProcessEnv {
+  const baseEnv = options.env ?? process.env;
+  if (options.transport?.kind === 'ssh' || isUnrestrictedAgyMode(options)) {
+    return { ...baseEnv };
+  }
+  return buildIsolatedAgentEnv(baseEnv);
+}
+
 export function buildAgyAcpArgs(options: Pick<AgyOptions, 'permissionMode' | 'sandbox' | 'includeDefaultCustomizations' | 'appDataDir'>): string[] {
   const args = ['acp', '--process-per-session'];
   const permissionMode = options.permissionMode ?? 'default';
@@ -307,6 +353,24 @@ export function buildAgyAcpArgs(options: Pick<AgyOptions, 'permissionMode' | 'sa
   if (options.includeDefaultCustomizations === false) args.push('--include-default-customizations=false');
   if (options.appDataDir) args.push('--app-data-dir', options.appDataDir);
   return args;
+}
+
+export interface AgyProcessLaunch {
+  command: string;
+  args: string[];
+  localCwd: string | null;
+}
+
+export function buildAgyProcessLaunch(options: Pick<AgyOptions, 'transport' | 'executable' | 'anchorCwd'>, agyArgs: readonly string[]): AgyProcessLaunch {
+  const executable = options.executable ?? 'agy';
+  if (options.transport?.kind === 'ssh') {
+    return {
+      command: 'ssh',
+      args: sshArguments(options.transport, remoteExecCommand(options.anchorCwd, [executable, ...agyArgs])),
+      localCwd: null,
+    };
+  }
+  return { command: executable, args: [...agyArgs], localCwd: options.anchorCwd };
 }
 
 export function extractDeliveryIdsFromText(text: string): string[] {
@@ -659,6 +723,7 @@ export function reconcileReplayedUpdates(
         threadId: sessionId,
         turnId: null,
         status: 'idle',
+        statusSource: 'replayed_heuristic',
         requests: [],
         seenInputIds: [...seenInputIds],
         outputs: [],
@@ -721,6 +786,7 @@ export function reconcileReplayedUpdates(
         threadId: sessionId,
         turnId: reconciledTurnId,
         status: 'interrupted',
+        statusSource: 'replayed_heuristic',
         requests: [],
         seenInputIds: [...seenInputIds],
         outputs,
@@ -737,6 +803,31 @@ export function reconcileReplayedUpdates(
       .filter(update => update.sessionUpdate === 'agent_message_chunk')
       .map(extractUpdateText)
       .join('');
+    const providerErr = detectProviderRuntimeError(finalText, { hadToolActivity: toolStatuses.size > 0 });
+    if (providerErr) {
+      if (finalText) {
+        outputs.push({
+          id: `${sessionId}:${reconciledTurnId}:progress`,
+          threadId: sessionId,
+          turnId: reconciledTurnId,
+          phase: 'progress',
+          text: finalText,
+        });
+      }
+      return {
+        snapshot: {
+          threadId: sessionId,
+          turnId: reconciledTurnId,
+          status: 'failed',
+          statusSource: 'replayed_heuristic',
+          requests: [],
+          seenInputIds: [...seenInputIds],
+          outputs,
+          error: `上游代理配额耗尽（${providerErr.code}）：${providerErr.message}`,
+        },
+        outputs,
+      };
+    }
     if (finalText) {
       outputs.push({
         id: `${sessionId}:${reconciledTurnId}:final`,
@@ -751,6 +842,7 @@ export function reconcileReplayedUpdates(
         threadId: sessionId,
         turnId: reconciledTurnId,
         status: 'completed',
+        statusSource: 'replayed_heuristic',
         requests: [],
         seenInputIds: [...seenInputIds],
         outputs,
@@ -765,6 +857,7 @@ export function reconcileReplayedUpdates(
       threadId: sessionId,
       turnId: reconciledTurnId,
       status: 'interrupted',
+      statusSource: 'replayed_heuristic',
       requests: [],
       seenInputIds: [...seenInputIds],
       outputs: [],
@@ -789,9 +882,10 @@ function parseHeadlessTitleOutput(stdout: string): { title: string; conversation
 }
 
 async function cleanupHeadlessConversation(env: NodeJS.ProcessEnv, appDataDir: string | undefined, conversationId: string | null): Promise<void> {
-  if (!conversationId || !env.HOME) return;
+  const userHome = resolveUserHome(env);
+  if (!conversationId || !userHome) return;
   const appDirName = appDataDir ?? 'antigravity-cli';
-  const appRoot = join(env.HOME, '.gemini', appDirName);
+  const appRoot = join(userHome, '.gemini', appDirName);
   const targets = [
     join(appRoot, 'conversations', `${conversationId}.db`),
     join(appRoot, 'conversations', `${conversationId}.db-wal`),
@@ -801,17 +895,16 @@ async function cleanupHeadlessConversation(env: NodeJS.ProcessEnv, appDataDir: s
   await Promise.allSettled(targets.map(target => rm(target, { recursive: true, force: true })));
 }
 
-function createSpawnAgyTransportFactory(options: AgyOptions): AgyTransportFactory {
+function createSpawnAgyTransportFactory(getOptions: () => AgyOptions): AgyTransportFactory {
   return async handlers => {
-    mkdirSync(options.anchorCwd, { recursive: true });
-    const executable = options.executable ?? 'agy';
-    const args = buildAgyAcpArgs(options);
-    const env = options.env ?? process.env;
-    const child: ChildProcessByStdio<Writable, Readable, Readable> = spawn(executable, args, {
-      cwd: options.anchorCwd,
+    const options = getOptions();
+    const launch = buildAgyProcessLaunch(options, buildAgyAcpArgs(options));
+    if (launch.localCwd) mkdirSync(launch.localCwd, { recursive: true });
+    const env = resolveAgySubprocessEnv(options);
+    const child: ChildProcessByStdio<Writable, Readable, Readable> = spawnHidden(launch.command, launch.args, {
+      ...(launch.localCwd ? { cwd: launch.localCwd } : {}),
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
     });
 
     let closing = false;
@@ -828,7 +921,7 @@ function createSpawnAgyTransportFactory(options: AgyOptions): AgyTransportFactor
 
     const formatExitReason = (code: number | null, signal: NodeJS.Signals | null) => {
       const detail = signal ? `signal ${signal}` : `exit code ${code ?? 'unknown'}`;
-      const tail = stderrTail.length ? `\n${stderrTail.join('\n')}` : '';
+      const tail = stderrTail.length ? `\n${sanitizeSecretText(stderrTail.join('\n'))}` : '';
       return `agy acp process exited unexpectedly (${detail})${tail}`;
     };
 
@@ -930,21 +1023,19 @@ function createSpawnAgyTransportFactory(options: AgyOptions): AgyTransportFactor
           }
         };
         if (await waitWithTimeout(3_000)) return;
-        try { child.kill('SIGTERM'); } catch {}
-        if (await waitWithTimeout(2_000)) return;
-        try { child.kill('SIGKILL'); } catch {}
-        await waitWithTimeout(1_000);
+        await terminateProcessTree(child, { graceMs: 2_000, exitPromise });
       },
     };
   };
 }
 
-function createDefaultTitleRunner(options: AgyOptions): AgyTitleRunner {
+function createDefaultTitleRunner(getOptions: () => AgyOptions): AgyTitleRunner {
   return async input => {
+    const options = getOptions();
     input.signal?.throwIfAborted();
-    mkdirSync(options.anchorCwd, { recursive: true });
-    const executable = options.executable ?? 'agy';
-    const env = options.env ?? process.env;
+    const env = options.transport?.kind === 'ssh'
+      ? (options.env ?? process.env)
+      : buildIsolatedAgentEnv(options.env ?? process.env);
     const { $schema: _schema, ...titleSchema } = z.toJSONSchema(taskTitleOutputSchema, { io: 'input' }) as Record<string, unknown>;
     const promptBody = taskTitleInput(input.text).map(part => part.kind === 'text' ? part.text : '').join('\n');
     const args = [
@@ -959,15 +1050,16 @@ function createDefaultTitleRunner(options: AgyOptions): AgyTitleRunner {
       ...(options.appDataDir ? ['--app-data-dir', options.appDataDir] : []),
       `-p=${taskTitleInstructions}\n\n${promptBody}`,
     ];
+    const launch = buildAgyProcessLaunch(options, args);
+    if (launch.localCwd) mkdirSync(launch.localCwd, { recursive: true });
 
     let conversationId: string | null = null;
     try {
       const stdout = await new Promise<string>((resolve, reject) => {
-        const child = spawn(executable, args, {
-          cwd: options.anchorCwd,
+        const child = spawnHidden(launch.command, launch.args, {
+          ...(launch.localCwd ? { cwd: launch.localCwd } : {}),
           env,
           stdio: ['ignore', 'pipe', 'pipe'],
-          windowsHide: true,
         });
         let out = '';
         let err = '';
@@ -981,8 +1073,7 @@ function createDefaultTitleRunner(options: AgyOptions): AgyTitleRunner {
           else reject(outcome.error);
         };
         const terminateChild = () => {
-          try { child.kill('SIGTERM'); } catch {}
-          setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 1_000).unref();
+          void terminateProcessTree(child, { graceMs: 1_000 });
         };
         const onAbort = () => {
           terminateChild();
@@ -1009,9 +1100,19 @@ function createDefaultTitleRunner(options: AgyOptions): AgyTitleRunner {
       conversationId = parsed.conversationId;
       return parsed.title;
     } finally {
-      await cleanupHeadlessConversation(env, options.appDataDir, conversationId);
+      if (options.transport?.kind === 'ssh') {
+        if (conversationId) {
+          await runSsh(options.transport, remoteRemoveAgyConversationCommand(options.appDataDir, conversationId), { env }).catch(() => undefined);
+        }
+      } else {
+        await cleanupHeadlessConversation(env, options.appDataDir, conversationId);
+      }
     }
   };
+}
+
+function digestAdditionalContext(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
 }
 
 async function buildPromptBlocks(
@@ -1067,10 +1168,11 @@ export class AgyAppServer implements ExecutionPort {
     ownsCanonicalHistory: false,
   };
   readonly promptGuidance = 'The orchestrator provides project_action, send_agent_message, and send_group_message directly as MCP tools; invoke them directly rather than shell fallback scripts. Do not create background daemon schedules that outlive the current turn.';
-  readonly titleTimeoutMs: number;
+  titleTimeoutMs: number;
   readonly mcpBridge: AgyMcpBridge;
 
-  private readonly permissionMode: AgyPermissionMode;
+  private options: AgyOptions;
+  private permissionMode: AgyPermissionMode;
   private readonly promptAckDelayMs: number;
   private readonly transportFactory: AgyTransportFactory;
   private readonly titleRunner: AgyTitleRunner;
@@ -1096,7 +1198,7 @@ export class AgyAppServer implements ExecutionPort {
   private observationReset: (() => void) | undefined;
   private eventHandler: ((event: ExecutionEvent) => void) | undefined;
 
-  constructor(private readonly options: AgyOptions, deps: AgyAppServerDeps = {}) {
+  constructor(options: AgyOptions, deps: AgyAppServerDeps = {}) {
     if (!Number.isFinite(options.requestTimeoutMs) || options.requestTimeoutMs <= 0) {
       throw new Error('Positive agy requestTimeoutMs is required');
     }
@@ -1109,21 +1211,145 @@ export class AgyAppServer implements ExecutionPort {
     if (options.promptAckDelayMs !== undefined && (!Number.isFinite(options.promptAckDelayMs) || options.promptAckDelayMs < 0)) {
       throw new Error('Non-negative agy promptAckDelayMs is required');
     }
+    if (options.transport?.kind === 'ssh' && !deps.mcpBridge && !options.mcp?.publicHost) {
+      throw new Error('Remote agy over SSH requires an MCP publicHost reachable from the remote node');
+    }
 
+    this.options = {
+      ...options,
+      ...(options.transport ? { transport: structuredClone(options.transport) } : {}),
+      ...(options.mcp ? { mcp: { ...options.mcp } } : {}),
+    };
     this.permissionMode = options.permissionMode ?? 'default';
     this.titleTimeoutMs = options.titleTimeoutMs ?? defaultTitleTimeoutMs;
     this.promptAckDelayMs = options.promptAckDelayMs ?? defaultPromptAckDelayMs;
-    this.transportFactory = deps.transportFactory ?? createSpawnAgyTransportFactory(options);
-    this.titleRunner = deps.titleRunner ?? createDefaultTitleRunner(options);
-    this.mcpBridge = deps.mcpBridge ?? new AgyMcpBridge();
+    this.transportFactory = deps.transportFactory ?? createSpawnAgyTransportFactory(() => this.options);
+    this.titleRunner = deps.titleRunner ?? createDefaultTitleRunner(() => this.options);
+    this.mcpBridge = deps.mcpBridge ?? new AgyMcpBridge(undefined, options.mcp);
     this.mcpBridge.setToolHandler(call => this.handleMcpToolCall(call));
+  }
+
+  hasActiveWork(): boolean {
+    return this.activeTurns.size > 0 || this.requests.size > 0;
+  }
+
+  activeWorkCount(): number {
+    return this.activeTurns.size + this.requests.size;
+  }
+
+  currentMcpListeningPort(): number | null {
+    return this.mcpBridge.listeningPort();
+  }
+
+  ensureMcpBridgeListening(): Promise<number> {
+    return this.mcpBridge.ensureBridgeListening();
+  }
+
+  async reconfigure(next: AgyReconfigureOptions): Promise<AgyReconfigureResult> {
+    if (this.closed) {
+      throw new Error('Cannot reconfigure closed agy backend');
+    }
+    if (next.requestTimeoutMs !== undefined && (!Number.isFinite(next.requestTimeoutMs) || next.requestTimeoutMs <= 0)) {
+      throw new Error('Positive agy requestTimeoutMs is required');
+    }
+    if (next.anchorCwd !== undefined && !next.anchorCwd.trim()) {
+      throw new Error('agy anchorCwd is required');
+    }
+    if (next.titleTimeoutMs !== undefined && (!Number.isFinite(next.titleTimeoutMs) || next.titleTimeoutMs <= 0)) {
+      throw new Error('Positive agy titleTimeoutMs is required');
+    }
+
+    const nextTransport = next.transport !== undefined ? structuredClone(next.transport) : this.options.transport;
+    const nextPublicHost = next.mcp?.publicHost !== undefined ? next.mcp.publicHost.trim() : this.options.mcp?.publicHost;
+    if (nextTransport?.kind === 'ssh' && !nextPublicHost) {
+      throw new Error('Remote agy over SSH requires an MCP publicHost reachable from the remote node');
+    }
+
+    let mcpHostChanged = false;
+    if (next.mcp?.publicHost !== undefined) {
+      mcpHostChanged = this.mcpBridge.setPublicHost(next.mcp.publicHost);
+    }
+
+    const prev = this.options;
+    const updated: AgyOptions = {
+      ...prev,
+      ...(next.transport !== undefined ? { transport: structuredClone(next.transport) } : {}),
+      ...(next.executable !== undefined ? { executable: next.executable } : {}),
+      ...(next.permissionMode !== undefined ? { permissionMode: next.permissionMode } : {}),
+      ...(next.sandbox !== undefined ? { sandbox: next.sandbox } : {}),
+      ...(next.includeDefaultCustomizations !== undefined ? { includeDefaultCustomizations: next.includeDefaultCustomizations } : {}),
+      ...(next.appDataDir !== undefined ? { appDataDir: next.appDataDir } : {}),
+      ...(next.anchorCwd !== undefined ? { anchorCwd: next.anchorCwd } : {}),
+      ...(next.requestTimeoutMs !== undefined ? { requestTimeoutMs: next.requestTimeoutMs } : {}),
+      ...(next.titleTimeoutMs !== undefined ? { titleTimeoutMs: next.titleTimeoutMs } : {}),
+      ...(next.mcp?.publicHost !== undefined ? { mcp: { ...prev.mcp, publicHost: next.mcp.publicHost.trim() } } : {}),
+    };
+    if ('appDataDir' in next && next.appDataDir === undefined) {
+      delete updated.appDataDir;
+    }
+
+    const connectionChanged = !isDeepStrictEqual(prev.transport, updated.transport)
+      || prev.executable !== updated.executable
+      || prev.permissionMode !== updated.permissionMode
+      || prev.sandbox !== updated.sandbox
+      || prev.includeDefaultCustomizations !== updated.includeDefaultCustomizations
+      || prev.appDataDir !== updated.appDataDir
+      || prev.anchorCwd !== updated.anchorCwd
+      || mcpHostChanged;
+    const timeoutChanged = prev.requestTimeoutMs !== updated.requestTimeoutMs
+      || prev.titleTimeoutMs !== updated.titleTimeoutMs;
+    const changed = connectionChanged || timeoutChanged;
+
+    this.options = updated;
+    this.permissionMode = updated.permissionMode ?? 'default';
+    this.titleTimeoutMs = updated.titleTimeoutMs ?? defaultTitleTimeoutMs;
+
+    if (!connectionChanged) {
+      return { changed, transportReset: false, deferredReset: false, activeWorkCount: this.activeWorkCount() };
+    }
+
+    const activeCount = this.activeWorkCount();
+    if (activeCount > 0) {
+      return { changed: true, transportReset: false, deferredReset: true, activeWorkCount: activeCount };
+    }
+
+    if (this.transport || this.initialized || this.failure) {
+      await this.resetConnectionForReconfigure();
+      return { changed: true, transportReset: true, deferredReset: false, activeWorkCount: 0 };
+    }
+    return { changed: true, transportReset: false, deferredReset: false, activeWorkCount: 0 };
+  }
+
+  private async resetConnectionForReconfigure(): Promise<void> {
+    this.epoch = randomUUID();
+    const error = new UncertainOperationError('agy connection reconfigured');
+    for (const call of this.calls.values()) {
+      if (call.timer) clearTimeout(call.timer);
+      call.reject(error);
+    }
+    this.calls.clear();
+    this.seenRequestIds.clear();
+    this.replayCollectors.clear();
+    this.mcpBridge.revokeAll();
+    for (const entry of this.sessions.values()) {
+      entry.load = { kind: 'unloaded' };
+      entry.activeTurn = null;
+      entry.mcpToken = null;
+      entry.deliveredAdditionalContextHash = null;
+    }
+    const transport = this.transport;
+    this.transport = undefined;
+    this.initialized = undefined;
+    this.failure = undefined;
+    this.transportClosed = transport ? transport.close().then(() => undefined, () => undefined) : Promise.resolve();
+    await this.transportClosed;
   }
 
   setObservationResetHandler(handler: () => void): void { this.observationReset = handler; }
   setEventHandler(handler: (event: ExecutionEvent) => void): void { this.eventHandler = handler; }
   setProjectHandler(handler: Parameters<NonNullable<ExecutionPort['setProjectHandler']>>[0]): void { this.projectHandler = handler; }
 
-  async readHistory(_threadId: string, _options?: { taskId?: string; backend?: string }): Promise<ExecutionHistory> {
+  async readHistory(_threadId: string, _options?: { taskId?: string; backend?: string; node?: string }): Promise<ExecutionHistory> {
     return [];
   }
 
@@ -1157,13 +1383,16 @@ export class AgyAppServer implements ExecutionPort {
     role?: ProjectRole;
     model?: string;
     reasoningEffort?: ReasoningEffort;
+    readOnly?: boolean;
+    ephemeral?: boolean;
   }): Promise<string> {
     if (input.model !== undefined) {
       resolveRequestedProfile(input.model, input.reasoningEffort);
     }
     await this.ready();
     const epoch = this.epoch;
-    const mcp = await this.mcpBridge.issueSessionServer({
+    const readOnly = input.readOnly === true;
+    const mcp = readOnly ? null : await this.mcpBridge.issueSessionServer({
       ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
       ...(input.role !== undefined ? { role: input.role } : {}),
       connectionEpoch: epoch,
@@ -1174,7 +1403,7 @@ export class AgyAppServer implements ExecutionPort {
     try {
       const response = sessionOpenResultSchema.parse(await this.rpc('session/new', {
         cwd: input.cwd,
-        mcpServers: [mcp.config],
+        mcpServers: mcp ? [mcp.config] : [],
         _meta: { antigravity: { systemPrompt: { append: input.instructions } } },
       }));
       if (!response.sessionId) {
@@ -1186,15 +1415,15 @@ export class AgyAppServer implements ExecutionPort {
       sessionId = response.sessionId;
       initialConfigOptions = response.configOptions;
     } catch (error) {
-      this.mcpBridge.revokeSession(mcp.token);
+      if (mcp) this.mcpBridge.revokeSession(mcp.token);
       throw error;
     }
 
-    this.mcpBridge.bindSession(mcp.token, sessionId, input.taskId);
+    if (mcp) this.mcpBridge.bindSession(mcp.token, sessionId, input.taskId);
     try {
-      await this.applyAndVerifyConfig(sessionId, initialConfigOptions, input.model, input.reasoningEffort);
+      await this.applyAndVerifyConfig(sessionId, initialConfigOptions, input.model, input.reasoningEffort, readOnly);
     } catch (error) {
-      this.mcpBridge.revokeSession(mcp.token);
+      if (mcp) this.mcpBridge.revokeSession(mcp.token);
       if (epoch === this.epoch && !this.failure && !this.closed) {
         await this.rpc('session/close', { sessionId }).catch(() => undefined);
       }
@@ -1209,7 +1438,8 @@ export class AgyAppServer implements ExecutionPort {
       instructions: input.instructions,
       model: input.model,
       reasoningEffort: input.reasoningEffort,
-      mcpToken: mcp.token,
+      mcpToken: mcp ? mcp.token : null,
+      ...(readOnly ? { readOnly: true } : {}),
       load: { kind: 'ready' },
       untouched: true,
       activeTurn: null,
@@ -1222,6 +1452,7 @@ export class AgyAppServer implements ExecutionPort {
         outputs: [],
         error: null,
       },
+      deliveredAdditionalContextHash: null,
       seenInputIds: new Set(),
       outputs: new Map(),
     };
@@ -1330,13 +1561,19 @@ export class AgyAppServer implements ExecutionPort {
     }
 
     const deliveryIds = [input.deliveryId, ...(input.additionalDeliveryIds ?? [])];
+    const candidateContextHash = input.additionalContext !== undefined
+      ? digestAdditionalContext(input.additionalContext)
+      : null;
+    const shouldSendAdditionalContext = candidateContextHash !== null
+      && entry.deliveredAdditionalContextHash !== candidateContextHash;
+    const sentContextHash = shouldSendAdditionalContext ? candidateContextHash : null;
     const promptBlocks = await buildPromptBlocks(
       input.input,
       input.deliveryId,
       input.additionalDeliveryIds,
-      input.additionalContext,
+      shouldSendAdditionalContext ? input.additionalContext : undefined,
     );
-    return await this.dispatchPromptTurn(entry, deliveryIds, promptBlocks, true);
+    return await this.dispatchPromptTurn(entry, deliveryIds, promptBlocks, true, sentContextHash);
   }
 
   private async dispatchPromptTurn(
@@ -1344,6 +1581,7 @@ export class AgyAppServer implements ExecutionPort {
     deliveryIds: string[],
     promptBlocks: AcpPromptBlock[],
     allowSessionReload: boolean,
+    additionalContextHash: string | null,
   ): Promise<string> {
     const epoch = this.epoch;
     if (this.sessions.get(entry.sessionId) !== entry || entry.load.kind !== 'ready' || this.failure || this.closed) {
@@ -1360,9 +1598,11 @@ export class AgyAppServer implements ExecutionPort {
       deliveryIds,
       segmentIndex: 0,
       currentText: '',
+      hadToolActivity: false,
       promptSettled: false,
       sawServerActivity: false,
       turnStartEmitted: false,
+      additionalContextHash,
       ackNotifiers: new Set(),
     };
     entry.untouched = false;
@@ -1406,8 +1646,12 @@ export class AgyAppServer implements ExecutionPort {
 
     void promptRpc.then(
       rawResult => {
-        this.finalizePromptSuccess(entry, activeTurn, rawResult);
-        settleAck({ kind: 'ack' });
+        const providerError = this.finalizePromptSuccess(entry, activeTurn, rawResult);
+        if (providerError) {
+          settleAck({ kind: 'error', error: providerError });
+        } else {
+          settleAck({ kind: 'ack' });
+        }
       },
       rawError => {
         const error = rawError instanceof Error ? rawError : new Error(String(rawError));
@@ -1437,6 +1681,9 @@ export class AgyAppServer implements ExecutionPort {
     }
 
     if (outcome.kind === 'ack') {
+      if (additionalContextHash !== null) {
+        entry.deliveredAdditionalContextHash = additionalContextHash;
+      }
       this.ensureTurnStarted(entry, activeTurn);
       return turnId;
     }
@@ -1456,13 +1703,16 @@ export class AgyAppServer implements ExecutionPort {
 
     const seenCount = deliveryIds.filter(id => entry.seenInputIds.has(id)).length;
     if (seenCount === deliveryIds.length) {
+      if (additionalContextHash !== null) {
+        entry.deliveredAdditionalContextHash = additionalContextHash;
+      }
       return reconciled?.turnId ?? turnId;
     }
     if (seenCount > 0) {
       throw new UncertainOperationError(`agy session ${entry.sessionId} partially persisted delivery batch after reload`);
     }
 
-    return await this.dispatchPromptTurn(entry, deliveryIds, promptBlocks, false);
+    return await this.dispatchPromptTurn(entry, deliveryIds, promptBlocks, false, additionalContextHash);
   }
 
   async steer(_input: Parameters<ExecutionPort['steer']>[0]): Promise<void> {
@@ -1564,6 +1814,7 @@ export class AgyAppServer implements ExecutionPort {
         entry.load = { kind: 'unloaded' };
         entry.activeTurn = null;
         entry.mcpToken = null;
+        entry.deliveredAdditionalContextHash = null;
       }
       this.transport = undefined;
       this.initialized = undefined;
@@ -1680,6 +1931,7 @@ export class AgyAppServer implements ExecutionPort {
       }
       entry.load = { kind: 'unloaded' };
       entry.mcpToken = null;
+      entry.deliveredAdditionalContextHash = null;
     }
     this.epoch = randomUUID();
     const transport = this.transport;
@@ -1767,8 +2019,21 @@ export class AgyAppServer implements ExecutionPort {
       case 'agent_message_chunk': {
         const text = extractUpdateText(update);
         if (!text) return;
+        const isSegmentStart = activeTurn.currentText.length === 0;
         activeTurn.currentText += text;
         const itemId = `${activeTurn.turnId}:msg:${activeTurn.segmentIndex}`;
+        const createdAt = Date.now();
+        if (isSegmentStart) {
+          this.emitEvent({
+            threadId: sessionId,
+            turnId: activeTurn.turnId,
+            itemId,
+            kind: 'agent_start',
+            label: 'Agent',
+            text: '',
+            createdAt,
+          });
+        }
         this.emitEvent({
           threadId: sessionId,
           turnId: activeTurn.turnId,
@@ -1776,11 +2041,12 @@ export class AgyAppServer implements ExecutionPort {
           kind: 'agent_delta',
           label: 'Agent',
           text,
-          createdAt: Date.now(),
+          createdAt,
         });
         return;
       }
       case 'tool_call': {
+        activeTurn.hadToolActivity = true;
         this.flushAssistantSegment(entry, activeTurn, false);
         const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : `${activeTurn.turnId}:tool:${activeTurn.segmentIndex}`;
         const label = mapToolEventLabel(update);
@@ -1851,12 +2117,30 @@ export class AgyAppServer implements ExecutionPort {
       }
 
       const toolName = params.toolCall.name ?? '';
-      if (this.mcpBridge.isOwnMcpPermissionTool(toolName)) {
+      if (entry?.readOnly) {
         const epoch = this.epoch;
         void this.write({
           jsonrpc: '2.0',
           id: rpcId,
-          result: { outcome: { outcome: 'selected', optionId: allowOption.optionId } },
+          result: { outcome: { outcome: 'selected', optionId: rejectOption.optionId } },
+        }).catch(error => {
+          if (epoch === this.epoch) this.fail(error instanceof Error ? error : new Error(String(error)));
+        });
+        return;
+      }
+      const unrestrictedBypass = isUnrestrictedAgyMode({
+        permissionMode: this.permissionMode,
+        sandbox: this.options.sandbox,
+      });
+      if (unrestrictedBypass || this.mcpBridge.isOwnMcpPermissionRequest(params.toolCall)) {
+        const selectedAllowOption = unrestrictedBypass
+          ? (params.options.find(option => option.kind === 'allow_always') ?? allowOption)
+          : allowOption;
+        const epoch = this.epoch;
+        void this.write({
+          jsonrpc: '2.0',
+          id: rpcId,
+          result: { outcome: { outcome: 'selected', optionId: selectedAllowOption.optionId } },
         }).catch(error => {
           if (epoch === this.epoch) this.fail(error instanceof Error ? error : new Error(String(error)));
         });
@@ -2029,6 +2313,7 @@ export class AgyAppServer implements ExecutionPort {
       untouched: false,
       activeTurn: null,
       lastSnapshot: null,
+      deliveredAdditionalContextHash: null,
       seenInputIds: new Set(),
       outputs: new Map(),
     };
@@ -2107,6 +2392,7 @@ export class AgyAppServer implements ExecutionPort {
     initialConfigOptions: ConfigOption[] | undefined,
     model: string | undefined,
     reasoningEffort: ReasoningEffort | undefined,
+    readOnly = false,
   ): Promise<void> {
     let configOptions = initialConfigOptions ?? [];
     const targetModel = model ?? (reasoningEffort !== undefined
@@ -2188,7 +2474,7 @@ export class AgyAppServer implements ExecutionPort {
     }
 
     if (this.permissionMode !== 'bypass') {
-      await this.rpc('session/set_mode', { sessionId, modeId: this.permissionMode });
+      await this.rpc('session/set_mode', { sessionId, modeId: readOnly ? 'default' : this.permissionMode });
     }
   }
 
@@ -2229,14 +2515,25 @@ export class AgyAppServer implements ExecutionPort {
     });
   }
 
-  private finalizePromptSuccess(entry: SessionEntry, activeTurn: ActiveTurnState, rawResult: unknown): void {
-    if (activeTurn.promptSettled) return;
-    activeTurn.promptSettled = true;
+  private finalizePromptSuccess(entry: SessionEntry, activeTurn: ActiveTurnState, rawResult: unknown): Error | null {
+    if (activeTurn.promptSettled) return null;
     const parsed = promptResultSchema.safeParse(rawResult);
     const stopReason = parsed.success ? parsed.data.stopReason : undefined;
     const status: 'completed' | 'interrupted' = stopReason === 'cancelled' ? 'interrupted' : 'completed';
 
-    if (entry.activeTurn !== activeTurn) return;
+    if (status === 'completed' && entry.activeTurn === activeTurn) {
+      const providerErr = detectProviderRuntimeError(activeTurn.currentText, {
+        hadToolActivity: activeTurn.hadToolActivity,
+      });
+      if (providerErr) {
+        const err = new Error(`上游代理配额耗尽（${providerErr.code}）：${providerErr.message}`);
+        this.finalizePromptFailure(entry, activeTurn, err, { unloadSession: false });
+        return err;
+      }
+    }
+
+    activeTurn.promptSettled = true;
+    if (entry.activeTurn !== activeTurn) return null;
     this.ensureTurnStarted(entry, activeTurn);
     this.flushAssistantSegment(entry, activeTurn, status === 'completed');
     for (const id of activeTurn.deliveryIds) entry.seenInputIds.add(id);
@@ -2267,13 +2564,19 @@ export class AgyAppServer implements ExecutionPort {
       text: status,
       createdAt: Date.now(),
     });
+    return null;
   }
 
-  private finalizePromptFailure(entry: SessionEntry, activeTurn: ActiveTurnState, error: Error): void {
+  private finalizePromptFailure(
+    entry: SessionEntry,
+    activeTurn: ActiveTurnState,
+    error: Error,
+    options: { unloadSession?: boolean } = {},
+  ): void {
     if (activeTurn.promptSettled) return;
     activeTurn.promptSettled = true;
 
-    const message = error.message;
+    const message = sanitizeSecretText(error.message);
     if (activeTurn.connectionEpoch !== this.epoch || this.failure || this.closed) {
       return;
     }
@@ -2282,6 +2585,12 @@ export class AgyAppServer implements ExecutionPort {
 
     // Per-session failure (e.g. -32002 Session not found after per-session worker crash):
     // isolate strictly to this session without disturbing the ACP router or sibling sessions.
+    if (
+      activeTurn.additionalContextHash !== null
+      && entry.deliveredAdditionalContextHash === activeTurn.additionalContextHash
+    ) {
+      entry.deliveredAdditionalContextHash = null;
+    }
     if (entry.activeTurn === activeTurn) {
       this.flushAssistantSegment(entry, activeTurn, false);
       entry.activeTurn = null;
@@ -2290,11 +2599,13 @@ export class AgyAppServer implements ExecutionPort {
       this.activeTurns.delete(entry.sessionId);
     }
     this.clearRequestsForTurn(entry.sessionId, activeTurn.turnId, false);
-    if (entry.mcpToken) {
-      this.mcpBridge.revokeSession(entry.mcpToken);
-      entry.mcpToken = null;
+    if (options.unloadSession !== false) {
+      if (entry.mcpToken) {
+        this.mcpBridge.revokeSession(entry.mcpToken);
+        entry.mcpToken = null;
+      }
+      entry.load = { kind: 'unloaded' };
     }
-    entry.load = { kind: 'unloaded' };
     entry.lastSnapshot = {
       threadId: entry.sessionId,
       turnId: activeTurn.turnId,

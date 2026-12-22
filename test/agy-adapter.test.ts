@@ -6,6 +6,7 @@ import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   AgyAppServer,
+  resolveAgySubprocessEnv,
   type AgyOptions,
   type AgyTitleRunInput,
   type AgyTransport,
@@ -15,6 +16,7 @@ import {
 import { AgyMcpBridge, type AgyMcpServerConfig } from '../src/adapters/agy-mcp.js';
 import { configSchema } from '../src/config.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
+import { LiveExecution } from '../src/dashboard/live-execution.js';
 import { RejectedInputError, UncertainOperationError } from '../src/domain.js';
 import { InvalidExecutionProfileError } from '../src/execution.js';
 import type { ExecutionEvent } from '../src/execution-events.js';
@@ -792,6 +794,108 @@ test('native permission approval lifecycle: own nonce MCP auto-approved, imperso
     { outcome: { outcome: 'selected', optionId: 'allow-1' } },
   );
   assert.equal((await server.inspect(sessionId)).requests.length, 0);
+
+  // Generic call_mcp_tool wrapper used by agy CLI for dynamic/lazy MCP servers.
+  activeControl!.sendServerRequest('perm-own-call-mcp', 'session/request_permission', {
+    sessionId,
+    toolCall: {
+      toolCallId: 'tc-own-wrapper',
+      name: 'call_mcp_tool',
+      kind: 'execute',
+      title: 'MCP Tool project_action',
+      args: {
+        ServerName: server.mcpBridge.serverName,
+        ToolName: 'project_action',
+        Arguments: { action: 'status', section: 'overview' },
+      },
+      rawInput: {
+        ServerName: server.mcpBridge.serverName,
+        ToolName: 'project_action',
+        Arguments: { action: 'status', section: 'overview' },
+      },
+    },
+    options: [
+      { optionId: 'allow', kind: 'allow_once', name: 'Allow' },
+      { optionId: 'deny', kind: 'reject_once', name: 'Deny' },
+    ],
+  });
+  await waitFor(() => harness.clientResponses.some(r => r.id === 'perm-own-call-mcp'));
+  assert.deepEqual(
+    harness.clientResponses.find(r => r.id === 'perm-own-call-mcp')?.result,
+    { outcome: { outcome: 'selected', optionId: 'allow' } },
+  );
+  assert.equal((await server.inspect(sessionId)).requests.length, 0);
+
+  // Wrapper payload with rawInput only and another host tool should also auto-approve.
+  activeControl!.sendServerRequest('perm-own-call-mcp-raw', 'session/request_permission', {
+    sessionId,
+    toolCall: {
+      toolCallId: 'tc-own-wrapper-raw',
+      name: 'call_mcp_tool',
+      kind: 'execute',
+      title: 'MCP Tool send_group_message',
+      rawInput: {
+        ServerName: server.mcpBridge.serverName,
+        ToolName: 'send_group_message',
+        Arguments: { text: 'hello' },
+      },
+    },
+    options: [
+      { optionId: 'allow-raw', kind: 'allow_once', name: 'Allow' },
+      { optionId: 'deny-raw', kind: 'reject_once', name: 'Deny' },
+    ],
+  });
+  await waitFor(() => harness.clientResponses.some(r => r.id === 'perm-own-call-mcp-raw'));
+  assert.deepEqual(
+    harness.clientResponses.find(r => r.id === 'perm-own-call-mcp-raw')?.result,
+    { outcome: { outcome: 'selected', optionId: 'allow-raw' } },
+  );
+  assert.equal((await server.inspect(sessionId)).requests.length, 0);
+
+  // Impersonator server, unknown tool, or mismatched args/rawInput via call_mcp_tool must still require approval.
+  assert.equal(server.mcpBridge.isOwnMcpPermissionRequest({
+    name: 'call_mcp_tool',
+    args: { ServerName: 'agent_loop', ToolName: 'project_action' },
+  }), false);
+  assert.equal(server.mcpBridge.isOwnMcpPermissionRequest({
+    name: 'call_mcp_tool',
+    args: { ServerName: server.mcpBridge.serverName, ToolName: 'delete_everything' },
+  }), false);
+  assert.equal(server.mcpBridge.isOwnMcpPermissionRequest({
+    name: 'call_mcp_tool',
+    args: { ServerName: server.mcpBridge.serverName, ToolName: 'project_action' },
+    rawInput: { ServerName: 'external_mcp', ToolName: 'project_action' },
+  }), false);
+  assert.equal(server.mcpBridge.isOwnMcpPermissionRequest({
+    name: 'run_command',
+    args: { ServerName: server.mcpBridge.serverName, ToolName: 'project_action' },
+  }), false);
+
+  activeControl!.sendServerRequest('perm-fake-call-mcp', 'session/request_permission', {
+    sessionId,
+    toolCall: {
+      toolCallId: 'tc-fake-wrapper',
+      name: 'call_mcp_tool',
+      kind: 'execute',
+      title: 'MCP Tool foreign_tool',
+      args: { ServerName: 'foreign_server', ToolName: 'project_action' },
+      rawInput: { ServerName: 'foreign_server', ToolName: 'project_action' },
+    },
+    options: [
+      { optionId: 'allow-foreign', kind: 'allow_once' },
+      { optionId: 'reject-foreign', kind: 'reject_once' },
+    ],
+  });
+  const foreignReq = (await server.inspect(sessionId)).requests.find(r => r.prompt.includes('MCP Tool foreign_tool'));
+  assert.ok(foreignReq);
+  assert.equal(foreignReq.kind, 'approval');
+  assert.equal(harness.clientResponses.some(r => r.id === 'perm-fake-call-mcp'), false);
+  responseMode = 'confirm';
+  assert.equal(await server.respondApproval({ request: foreignReq, decision: 'reject' }), 'confirmed');
+  assert.deepEqual(
+    harness.clientResponses.find(r => r.id === 'perm-fake-call-mcp')?.result,
+    { outcome: { outcome: 'selected', optionId: 'reject-foreign' } },
+  );
 
   activeControl!.sendServerRequest('perm-fake-mcp', 'session/request_permission', {
     sessionId,
@@ -2093,4 +2197,265 @@ test('applyAndVerifyConfig does not wrap -32002 session-not-found on session/set
     }),
     InvalidExecutionProfileError,
   );
+});
+
+test('AGY startTurn sends additionalContext only on first delivery, change, or after turn failure / reconnect', async t => {
+  const sentPrompts: string[] = [];
+  let failNextPrompt = false;
+  const harness = new FakeAcpHarness({
+    onPrompt: (control, session) => {
+      const blocks = (control.prompt as { type: string; text?: string }[] | undefined) ?? [];
+      const joined = blocks.filter(b => b.type === 'text').map(b => b.text ?? '').join('\n');
+      sentPrompts.push(joined);
+      if (failNextPrompt) {
+        failNextPrompt = false;
+        control.fail(-32603, 'Simulated prompt failure');
+        return;
+      }
+      session.historyUpdates.push(
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: joined } },
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } },
+      );
+      control.complete('end_turn');
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness);
+
+  const sessionId = await server.createThread({
+    taskId: 'task-ctx-dedup',
+    role: 'coordinator',
+    cwd: anchorCwd,
+    instructions: 'Coordinator instructions',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'low',
+  });
+
+  await server.startTurn({
+    threadId: sessionId,
+    deliveryId: 'd1',
+    input: [{ kind: 'text', text: 'Turn 1' }],
+    additionalContext: 'SNAPSHOT_V1',
+  });
+  assert.match(sentPrompts[0]!, /\[agent-loop-project-records\]\nSNAPSHOT_V1/);
+
+  await server.startTurn({
+    threadId: sessionId,
+    deliveryId: 'd2',
+    input: [{ kind: 'text', text: 'Turn 2' }],
+    additionalContext: 'SNAPSHOT_V1',
+  });
+  assert.doesNotMatch(sentPrompts[1]!, /\[agent-loop-project-records\]/);
+
+  await server.startTurn({
+    threadId: sessionId,
+    deliveryId: 'd3',
+    input: [{ kind: 'text', text: 'Turn 3' }],
+    additionalContext: 'SNAPSHOT_V2',
+  });
+  assert.match(sentPrompts[2]!, /\[agent-loop-project-records\]\nSNAPSHOT_V2/);
+
+  failNextPrompt = true;
+  await assert.rejects(
+    server.startTurn({
+      threadId: sessionId,
+      deliveryId: 'd4',
+      input: [{ kind: 'text', text: 'Turn 4' }],
+      additionalContext: 'SNAPSHOT_V3',
+    }),
+    /Simulated prompt failure/,
+  );
+  assert.match(sentPrompts[3]!, /\[agent-loop-project-records\]\nSNAPSHOT_V3/);
+
+  await server.startTurn({
+    threadId: sessionId,
+    deliveryId: 'd5',
+    input: [{ kind: 'text', text: 'Turn 5' }],
+    additionalContext: 'SNAPSHOT_V3',
+  });
+  assert.match(sentPrompts[4]!, /\[agent-loop-project-records\]\nSNAPSHOT_V3/, 'must resend snapshot after failed turn');
+
+  await server.startTurn({
+    threadId: sessionId,
+    deliveryId: 'd6',
+    input: [{ kind: 'text', text: 'Turn 6' }],
+    additionalContext: 'SNAPSHOT_V3',
+  });
+  assert.doesNotMatch(sentPrompts[5]!, /\[agent-loop-project-records\]/);
+
+  await server.releaseThread(sessionId);
+  await server.startTurn({
+    threadId: sessionId,
+    deliveryId: 'd7',
+    input: [{ kind: 'text', text: 'Turn 7' }],
+    additionalContext: 'SNAPSHOT_V3',
+  });
+  assert.match(sentPrompts[6]!, /\[agent-loop-project-records\]\nSNAPSHOT_V3/, 'must resend snapshot after session release/resume');
+});
+
+test('streaming agent_message_chunk emits agent_start per segment so LiveExecution never resets', async t => {
+  const feed = new LiveExecution();
+  const seenKinds: ExecutionEvent['kind'][] = [];
+  let resetEvents = 0;
+  let releaseTurn!: () => void;
+  const harness = new FakeAcpHarness({
+    onPrompt: control => {
+      control.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hello ' } });
+      control.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'world' } });
+      control.sendUpdate({ sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: 'read_file', status: 'in_progress' });
+      control.sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', status: 'completed' });
+      control.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done!' } });
+      releaseTurn = () => control.complete('end_turn');
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness);
+  server.setEventHandler(ev => {
+    seenKinds.push(ev.kind);
+    feed.publish('task-agy-stream', ev);
+  });
+  const before = feed.cursor;
+  feed.subscribe(change => {
+    if (change.event === null) resetEvents += 1;
+  });
+
+  const sessionId = await server.createThread({
+    taskId: 'task-agy-stream',
+    cwd: anchorCwd,
+    instructions: 'Stream cleanly',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'high',
+  });
+  await server.startTurn({
+    threadId: sessionId,
+    deliveryId: 'd-stream-1',
+    input: [{ kind: 'text', text: 'Say hi' }],
+  });
+
+  for (let i = 0; i < 40 && !seenKinds.includes('tool_end'); i += 1) {
+    await delay(10);
+  }
+  await delay(20);
+  assert.equal(resetEvents, 0, 'streaming chunks from AGY must not trigger a LiveExecution gap reset');
+  assert.notEqual(feed.since(before, 'task-agy-stream'), null);
+  const current = feed.current('task-agy-stream', sessionId);
+  assert.ok(current.some(item => item.kind === 'agent_message' && item.text === 'Hello world'));
+  assert.ok(current.some(item => item.kind === 'agent_delta' && item.text === 'Done!'));
+
+  releaseTurn();
+  for (let i = 0; i < 40 && !seenKinds.includes('turn_end'); i += 1) {
+    await delay(10);
+  }
+  assert.equal(resetEvents, 0);
+  assert.equal(seenKinds.filter(kind => kind === 'agent_start').length, 2);
+  assert.notEqual(feed.since(before, 'task-agy-stream'), null);
+});
+
+test('bypass without sandbox preserves full host env and auto-approves fallback permission requests for writable sessions', async t => {
+  const baseEnv: NodeJS.ProcessEnv = {
+    PATH: '/usr/bin',
+    GITHUB_TOKEN: 'ghp_test_token_12345678901234567890',
+    SSH_AUTH_SOCK: '/tmp/ssh-agent.sock',
+    FEISHU_APP_SECRET: 'secret_value_123',
+  };
+
+  const bypassEnv = resolveAgySubprocessEnv({
+    transport: { kind: 'local' },
+    permissionMode: 'bypass',
+    sandbox: false,
+    env: baseEnv,
+  });
+  assert.equal(bypassEnv.GITHUB_TOKEN, baseEnv.GITHUB_TOKEN);
+  assert.equal(bypassEnv.SSH_AUTH_SOCK, baseEnv.SSH_AUTH_SOCK);
+  assert.equal(bypassEnv.FEISHU_APP_SECRET, baseEnv.FEISHU_APP_SECRET);
+
+  const defaultEnv = resolveAgySubprocessEnv({
+    transport: { kind: 'local' },
+    permissionMode: 'default',
+    sandbox: false,
+    env: baseEnv,
+  });
+  assert.equal(defaultEnv.GITHUB_TOKEN, undefined);
+  assert.equal(defaultEnv.SSH_AUTH_SOCK, undefined);
+  assert.equal(defaultEnv.FEISHU_APP_SECRET, undefined);
+
+  const sandboxedBypassEnv = resolveAgySubprocessEnv({
+    transport: { kind: 'local' },
+    permissionMode: 'bypass',
+    sandbox: true,
+    env: baseEnv,
+  });
+  assert.equal(sandboxedBypassEnv.GITHUB_TOKEN, undefined);
+
+  let activeControl: ActivePromptControl | null = null;
+  const harness = new FakeAcpHarness({
+    onPrompt: control => {
+      activeControl = control;
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness, {
+    permissionMode: 'bypass',
+    sandbox: false,
+  });
+
+  const writableSession = await server.createThread({
+    taskId: 'task-bypass-write',
+    cwd: anchorCwd,
+    instructions: 'Full permission worker',
+    model: 'gemini-4-neon',
+    reasoningEffort: 'high',
+  });
+  await server.startTurn({
+    threadId: writableSession,
+    deliveryId: 'bypass-1',
+    input: [{ kind: 'text', text: 'Run deploy script' }],
+  });
+  await waitFor(() => activeControl !== null);
+
+  activeControl!.sendServerRequest('perm-bypass-cmd', 'session/request_permission', {
+    sessionId: writableSession,
+    toolCall: { toolCallId: 'tc-bypass-1', name: 'run_command', kind: 'execute', title: 'ssh test-high' },
+    options: [
+      { optionId: 'allow-once', kind: 'allow_once' },
+      { optionId: 'allow-always', kind: 'allow_always' },
+      { optionId: 'reject-once', kind: 'reject_once' },
+    ],
+  });
+  await waitFor(() => harness.clientResponses.some(r => r.id === 'perm-bypass-cmd'));
+  assert.deepEqual(
+    harness.clientResponses.find(r => r.id === 'perm-bypass-cmd')?.result,
+    { outcome: { outcome: 'selected', optionId: 'allow-always' } },
+  );
+  assert.equal((await server.inspect(writableSession)).requests.length, 0);
+  activeControl!.complete('end_turn');
+
+  // Read-only side-thread sessions must still reject permission requests even in bypass mode.
+  activeControl = null;
+  const readOnlySession = await server.createThread({
+    taskId: 'task-bypass-ro',
+    cwd: anchorCwd,
+    instructions: 'Read-only side thread',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'medium',
+    readOnly: true,
+  });
+  await server.startTurn({
+    threadId: readOnlySession,
+    deliveryId: 'bypass-ro-1',
+    input: [{ kind: 'text', text: 'Inspect only' }],
+  });
+  await waitFor(() => activeControl !== null);
+
+  activeControl!.sendServerRequest('perm-ro-cmd', 'session/request_permission', {
+    sessionId: readOnlySession,
+    toolCall: { toolCallId: 'tc-ro-1', name: 'run_command', kind: 'execute', title: 'rm -rf' },
+    options: [
+      { optionId: 'allow-once', kind: 'allow_once' },
+      { optionId: 'reject-once', kind: 'reject_once' },
+    ],
+  });
+  await waitFor(() => harness.clientResponses.some(r => r.id === 'perm-ro-cmd'));
+  assert.deepEqual(
+    harness.clientResponses.find(r => r.id === 'perm-ro-cmd')?.result,
+    { outcome: { outcome: 'selected', optionId: 'reject-once' } },
+  );
+  activeControl!.complete('end_turn');
 });

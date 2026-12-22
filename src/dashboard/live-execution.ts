@@ -1,11 +1,12 @@
 import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { defaultExecutionCapabilities, isSupportedExecutionBackend } from '../execution.js';
-import { executionKey, type ExecutionEvent, type VisibleExecution } from '../execution-events.js';
+import { boundedExecutionText, executionKey, isSummaryExecutionEvent, summaryExecutionEventKinds, type ExecutionEvent, type VisibleExecution } from '../execution-events.js';
 import type { ExecutionHistoryPort } from '../ports.js';
 import type { ControlPlaneStore } from '../storage/index.js';
 
 export interface ExecutionReadOptions {
   backend?: string;
+  node?: string;
   store?: ControlPlaneStore;
   includeArchived?: boolean;
 }
@@ -16,6 +17,18 @@ export interface ExecutionObservation {
   entries: VisibleExecution[];
 }
 export type ExecutionChange = { cursor: string; event: VisibleExecution };
+export type ExecutionNotification = ExecutionChange | { cursor: string; event: null; taskId?: string };
+export interface ControlPlaneEvent {
+  kind: 'decision_updated' | 'trust_updated' | 'message_queued' | 'side_thread_updated' | 'policy_updated';
+  projectId: string;
+  businessTaskId?: string;
+  decisionId?: string;
+  taskId?: string;
+  sideThreadId?: string;
+  scopeKey?: string;
+  at: number;
+}
+export type ControlPlaneEventInput = Omit<ControlPlaneEvent, 'at'> & { at?: number };
 type GapCoverage = { kind: 'prefix'; length: number; hash: Hash } | { kind: 'unknown' } | { kind: 'history' };
 const prefixCoverage = (text: string): GapCoverage => ({ kind: 'prefix', length: text.length, hash: createHash('sha256').update(text, 'utf16le') });
 type LiveItem = { kind: 'snapshot'; event: VisibleExecution; streamText: string | null } | { kind: 'gap'; taskId: string; threadId: string; seq: number; after: number; coverage: GapCoverage; terminal: boolean };
@@ -28,14 +41,34 @@ export class LiveExecution {
   private epoch = randomUUID();
   private sequence = 0;
   private floor = 0;
+  private maxTaskFloor = 0;
+  private readonly taskFloors = new Map<string, number>();
   private evictedGap = false;
+  private readonly evictedGapTasks = new Set<string>();
   private readonly items = new Map<string, LiveItem>();
+  private readonly latestEvents = new Map<string, VisibleExecution>();
+  private readonly latestSummaries = new Map<string, VisibleExecution>();
   private readonly changes: ExecutionChange[] = [];
-  private readonly listeners = new Set<(change: ExecutionChange | { cursor: string; event: null }) => void>();
+  private readonly listeners = new Set<(change: ExecutionNotification) => void>();
+  private readonly controlListeners = new Set<(event: ControlPlaneEvent) => void>();
   constructor(private readonly history?: ExecutionHistoryPort, private readonly capacity = 4096, private store?: ControlPlaneStore) {}
   setStore(store?: ControlPlaneStore): void { this.store = store; }
   get cursor(): string { return `${this.epoch}:${this.sequence}`; }
-  private notify(change: ExecutionChange | { cursor: string; event: null }): void {
+  private floorFor(taskId?: string): number {
+    return Math.max(this.floor, taskId === undefined ? this.maxTaskFloor : (this.taskFloors.get(taskId) ?? 0));
+  }
+  private markTaskFloor(taskId: string, seq: number): void {
+    const next = Math.max(this.taskFloors.get(taskId) ?? 0, seq);
+    this.taskFloors.delete(taskId);
+    this.taskFloors.set(taskId, next);
+    this.maxTaskFloor = Math.max(this.maxTaskFloor, next);
+    while (this.taskFloors.size > this.capacity) {
+      const oldest = this.taskFloors.keys().next().value!;
+      this.floor = Math.max(this.floor, this.taskFloors.get(oldest)!);
+      this.taskFloors.delete(oldest);
+    }
+  }
+  private notify(change: ExecutionNotification): void {
     for (const listener of this.listeners) {
       try { listener(change); } catch { this.listeners.delete(listener); }
     }
@@ -44,12 +77,32 @@ export class LiveExecution {
     this.items.delete(key); this.items.set(key, item);
     while (this.items.size > this.capacity) {
       const oldest = this.items.keys().next().value!, evicted = this.items.get(oldest)!;
-      if (evicted.kind === 'gap' && !evicted.terminal && evicted.coverage.kind !== 'history') this.evictedGap = true;
+      if (evicted.kind === 'gap' && !evicted.terminal && evicted.coverage.kind !== 'history') {
+        if (this.evictedGapTasks.size >= this.capacity && !this.evictedGapTasks.has(evicted.taskId)) {
+          this.evictedGap = true;
+        } else {
+          this.evictedGapTasks.add(evicted.taskId);
+        }
+      }
       this.items.delete(oldest);
     }
   }
+  private rememberLatest(event: VisibleExecution): void {
+    const key = JSON.stringify([event.taskId, event.threadId]);
+    this.latestEvents.delete(key); this.latestEvents.set(key, event);
+    while (this.latestEvents.size > this.capacity) {
+      this.latestEvents.delete(this.latestEvents.keys().next().value!);
+    }
+  }
+  private rememberSummary(event: VisibleExecution): void {
+    const key = JSON.stringify([event.taskId, event.threadId]);
+    this.latestSummaries.delete(key); this.latestSummaries.set(key, event);
+    while (this.latestSummaries.size > this.capacity) {
+      this.latestSummaries.delete(this.latestSummaries.keys().next().value!);
+    }
+  }
   reset(): void {
-    this.epoch = randomUUID(); this.sequence = 0; this.floor = 0; this.evictedGap = false; this.items.clear(); this.changes.length = 0;
+    this.epoch = randomUUID(); this.sequence = 0; this.floor = 0; this.maxTaskFloor = 0; this.taskFloors.clear(); this.evictedGap = false; this.evictedGapTasks.clear(); this.items.clear(); this.latestEvents.clear(); this.latestSummaries.clear(); this.changes.length = 0;
     this.notify({ cursor: this.cursor, event: null });
   }
   publish(taskId: string, event: ExecutionEvent): void {
@@ -68,32 +121,58 @@ export class LiveExecution {
       this.remember(key, { kind: 'gap', taskId, threadId: event.threadId, seq: ++this.sequence,
         after: local?.kind === 'gap' ? local.after : this.sequence - 1,
         coverage, terminal: terminal(event.kind) });
-      this.floor = this.sequence;
-      this.notify({ cursor: this.cursor, event: null });
+      if (isSummaryExecutionEvent({ kind: event.kind, text: safeText })) {
+        this.rememberSummary({ ...event, key, taskId, seq: this.sequence, text: boundedExecutionText(safeText) });
+      }
+      this.markTaskFloor(taskId, this.sequence);
+      this.notify({ cursor: this.cursor, event: null, taskId });
       return;
     }
     const text = (event.kind === 'agent_delta' || event.kind === 'agent_start') && previous?.text.startsWith(streamText) ? previous.text : streamText;
     const item: VisibleExecution = { ...event, kind: event.kind === 'agent_start' ? 'agent_delta' : event.kind, key, taskId, seq: ++this.sequence, text };
     this.remember(key, { kind: 'snapshot', event: item, streamText });
+    this.rememberLatest(item);
+    if (isSummaryExecutionEvent(item)) this.rememberSummary(item);
     const change = { cursor: this.cursor, event: item };
     this.changes.push(change);
     while (this.changes.length > this.capacity) this.floor = Math.max(this.floor, this.changes.shift()!.event.seq);
     this.notify(change);
   }
-  subscribe(listener: (change: ExecutionChange | { cursor: string; event: null }) => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
-  since(cursor: string): ExecutionChange[] | null {
+  subscribe(listener: (change: ExecutionNotification) => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
+  publishControlEvent(event: ControlPlaneEventInput): void {
+    const payload: ControlPlaneEvent = { ...event, at: event.at ?? Date.now() };
+    for (const listener of this.controlListeners) {
+      try { listener(payload); } catch { this.controlListeners.delete(listener); }
+    }
+  }
+  subscribeControlEvents(listener: (event: ControlPlaneEvent) => void): () => void {
+    this.controlListeners.add(listener);
+    return () => this.controlListeners.delete(listener);
+  }
+  since(cursor: string, taskId?: string): ExecutionChange[] | null {
     const [epoch, number] = cursor.split(':');
     const sequence = Number(number);
-    if (epoch !== this.epoch || !Number.isSafeInteger(sequence) || sequence < this.floor || sequence > this.sequence) return null;
+    if (epoch !== this.epoch || !Number.isSafeInteger(sequence) || sequence < this.floorFor(taskId) || sequence > this.sequence) return null;
     return this.changes.filter(change => change.event.seq > sequence);
   }
   current(taskId: string, threadId?: string | null): VisibleExecution[] {
     return [...this.items.values()].flatMap(item => item.kind === 'snapshot' && item.event.taskId === taskId && (threadId === undefined || item.event.threadId === threadId) ? [item.event] : []);
   }
-  latestPublished(taskId: string, threadId: string | null, store?: ControlPlaneStore): VisibleExecution | null {
-    const live = this.changes.findLast(change => change.event.taskId === taskId && change.event.threadId === threadId)?.event;
+  latestSummaryPublished(taskId: string, threadId: string | null, store?: ControlPlaneStore | null): VisibleExecution | null {
+    if (threadId === null) return null;
+    const live = this.latestSummaries.get(JSON.stringify([taskId, threadId]));
     if (live) return live;
-    const persisted = (store ?? this.store)?.actors.latestExecutionEvent(taskId, threadId) ?? null;
+    const persisted = (store === undefined ? this.store : store)?.actors.latestExecutionEvent(taskId, threadId, {
+      kinds: summaryExecutionEventKinds,
+      nonEmptyText: true,
+    }) ?? null;
+    return persisted ? normalizeProjected(persisted) : null;
+  }
+  latestPublished(taskId: string, threadId: string | null, store?: ControlPlaneStore | null): VisibleExecution | null {
+    if (threadId === null) return null;
+    const live = this.latestEvents.get(JSON.stringify([taskId, threadId]));
+    if (live) return live;
+    const persisted = (store === undefined ? this.store : store)?.actors.latestExecutionEvent(taskId, threadId) ?? null;
     return persisted ? normalizeProjected(persisted) : null;
   }
   revision(taskId: string, threadId?: string | null): number {
@@ -114,14 +193,14 @@ export class LiveExecution {
         history = { kind: 'available' };
       } else {
         if (!this.history) throw new Error('Execution history is unavailable');
-        entries = (await this.history.readHistory(threadId, { taskId, backend: options?.backend }))
+        entries = (await this.history.readHistory(threadId, { taskId, backend: options?.backend, node: options?.node }))
           .map(event => ({ ...event, taskId, seq: startedAtSequence }));
         history = { kind: 'available' };
       }
     } catch { history = { kind: 'unavailable', reason: '执行历史暂不可用' }; }
     const canonicalTurnIds = [...new Set(entries.flatMap(event => event.turnId === null ? [] : [event.turnId]))];
     const merged = new Map(entries.map(event => [event.key, event]));
-    let gap = epoch !== this.epoch || startedAtSequence < this.floor, acknowledged = startedAtSequence;
+    let gap = epoch !== this.epoch || startedAtSequence < this.floorFor(taskId), acknowledged = startedAtSequence;
     const unresolved = new Set<string>();
     for (const [key, local] of this.items) {
       const live = local.kind === 'snapshot' ? local.event : local;
@@ -145,7 +224,7 @@ export class LiveExecution {
         gap = true;
         this.remember(key, { kind: 'gap', taskId, threadId, seq: ++this.sequence, after: startedAtSequence, coverage: local.streamText === null ? { kind: 'unknown' } : prefixCoverage(local.streamText), terminal: false });
         unresolved.add(key);
-        this.floor = this.sequence;
+        this.markTaskFloor(taskId, this.sequence);
         continue;
       }
       if (!persisted || event.seq > startedAtSequence || history.kind === 'unavailable') {
@@ -162,8 +241,8 @@ export class LiveExecution {
         } else this.remember(item.key, { kind: 'snapshot', event: item, streamText: local?.kind === 'snapshot' ? local.streamText : null });
       }
     }
-    if (this.evictedGap && (entries.some(item => item.kind === 'agent_delta') || entries.at(-1)?.kind !== 'turn_end' || entries.at(-1)?.text !== 'completed')) {
-      gap = true; acknowledged = Math.min(acknowledged, this.floor - 1);
+    if ((this.evictedGap || this.evictedGapTasks.has(taskId)) && (entries.some(item => item.kind === 'agent_delta') || entries.at(-1)?.kind !== 'turn_end' || entries.at(-1)?.text !== 'completed')) {
+      gap = true; acknowledged = Math.min(acknowledged, this.floorFor(taskId) - 1);
     }
     if (gap) history = { kind: 'unavailable', reason: '实时记录存在缺口，正在重新读取执行历史' };
     let archived: VisibleExecution[] = [];

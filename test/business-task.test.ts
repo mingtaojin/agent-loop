@@ -45,8 +45,17 @@ async function fixture(t: TestContext) {
     dispatched.parse(await action({ action: 'dispatch', requestId, source, role: 'worker', prompt: `Work ${requestId}`, execution: testExecution.worker, ...extra }));
   const dispatch = async (businessTaskId: BusinessTask['id'], requestId: string, extra: Partial<Extract<ProjectAction, { action: 'dispatch' }>> = {}) =>
     dispatched.parse(await action({ action: 'dispatch', requestId, businessTaskId, role: 'worker', prompt: `Work ${requestId}`, execution: testExecution.worker, ...extra }));
-  t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
-  return { root, config, codex, feishu, github, coordinator, action, rawAction, original, businessTask, dispatchSource, dispatch, get loop() { return loop; },
+  const cleanups: Array<() => Promise<void> | void> = [];
+  t.after(async () => {
+    for (const fn of [...cleanups].reverse()) {
+      await fn();
+    }
+    await loop.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  return { root, config, codex, feishu, github, coordinator, action, rawAction, original, businessTask, dispatchSource, dispatch,
+    onCleanup(fn: () => Promise<void> | void) { cleanups.push(fn); },
+    get loop() { return loop; },
     async restart() { await loop.close(); loop = new ControlPlaneRuntime(config, ports, new ControlPlaneStore(root)); await loop.projects.ensure(); } };
 }
 
@@ -124,7 +133,7 @@ test('rich-post attachment facts and whitespace survive registration and HTTP re
   assert.equal(textBusiness.title, 'Original mixed body');
   assert.deepEqual(textBusiness.source, { kind: 'manual', messageId: withText.id, chatId, senderId: 'owner', text: ' \tOriginal mixed body\n ',
     attachments: [{ kind: 'file', key: 'file-b', name: ' 原始文件.txt ' }], createdAt: 100 });
-  const dashboard = await startDashboard({ dataDir: f.root, port: 0, host: '127.0.0.1' }); t.after(() => dashboard.close());
+  const dashboard = await startDashboard({ dataDir: f.root, port: 0, host: '127.0.0.1' }); f.onCleanup(() => dashboard.close());
   const snapshot: DashboardOverview = await (await fetch(dashboard.url + '/api/snapshot')).json();
   const card = snapshot.businessTasks.find(card => card.id === business.id); assert.ok(card);
   assert.equal(card.title, business.title); assert.deepEqual(card.source, business.source);
@@ -314,7 +323,7 @@ test('Runtime registration and multiple dispatches produce one HTTP business car
   const feed = new ExecutionFixture();
   feed.publish(first.id, { threadId: first.threadId, turnId: first.turnId, itemId: 'visible', kind: 'agent_message', label: 'Progress', text: 'Current visible work '.repeat(30), createdAt: 200 });
   const dashboard = await startDashboard({ dataDir: f.root, port: 0, host: '127.0.0.1', execution: feed.execution });
-  t.after(() => dashboard.close());
+  f.onCleanup(() => dashboard.close());
   const read = async (): Promise<DashboardOverview> => (await fetch(dashboard.url + '/api/snapshot')).json();
   const snapshot = await read();
   assert.equal(snapshot.businessTasks.length, 1); const card = snapshot.businessTasks[0]; assert.ok(card);
@@ -356,7 +365,7 @@ test('business HTTP rows use live event, reason, and no-record facts without rea
     if (index === 0) feed.publish(task.id, { threadId: task.threadId, turnId: task.turnId, itemId: 'command', kind: 'tool_end', label: '命令 · completed', text: '$ npm test\nRAW_PRIVATE_OUTPUT', createdAt: 20 });
     if (index === 1) { task.reason = 'Waiting for an explicit input'; f.loop.store.actors.saveTask(task); }
   }
-  const dashboard = await startDashboard({ dataDir: f.root, port: 0, execution: feed.execution }); t.after(() => dashboard.close());
+  const dashboard = await startDashboard({ dataDir: f.root, port: 0, execution: feed.execution }); f.onCleanup(() => dashboard.close());
   const snapshot: DashboardOverview = await (await fetch(dashboard.url + '/api/snapshot')).json();
   const rows = snapshot.businessTasks[0]?.workers; assert.ok(rows);
   assert.deepEqual(rows.map(row => row.summary.kind), ['event', 'waiting', 'no-record']);

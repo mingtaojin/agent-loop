@@ -48,10 +48,21 @@ test('dashboard serves a read-only local page before the runtime database exists
   const dashboard = await startDashboard({ dataDir: join(root, 'not-created'), port: 0 });
   t.after(async () => { await dashboard.close(); await rm(root, { recursive: true, force: true }); });
   const page = await fetch(dashboard.url);
-  assert.equal(page.status, 200); assert.match(await page.text(), /实时输出/);
+  const pageHtml = await page.text();
+  assert.equal(page.status, 200); assert.match(pageHtml, /实时输出/);
+  assert.match(pageHtml, /<meta\s+name="agent-loop-local-token"\s+content="[0-9a-f]{64}">/);
   assert.match(page.headers.get('content-security-policy') ?? '', /frame-ancestors 'none'/);
   const data = await (await fetch(dashboard.url + '/api/snapshot')).json();
   assert.deepEqual(data.tasks, []); assert.equal(data.runtime, null);
+  assert.deepEqual(data.openDecisions, []);
+  const emptyInbox = await (await fetch(dashboard.url + '/api/v1/inbox')).json();
+  assert.deepEqual(emptyInbox, {
+    access: { writable: true, channel: 'local_web' },
+    openDecisions: [],
+    recentDecisions: [],
+    pendingNativeApprovals: [],
+    businessTasks: [],
+  });
   await assert.rejects(access(join(root, 'not-created')));
   assert.equal((await fetch(dashboard.url + '/api/snapshot', { method: 'POST' })).status, 405);
   assert.equal((await fetch(dashboard.url + '/api/snapshot', { headers: { origin: 'https://unrelated.example' } })).status, 403);
@@ -131,6 +142,7 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
     append(...children: DomElement[]) { this._children.push(...this.flatten(children)); }
     replaceChildren(...children: DomElement[]) { this._text = ''; this._children = this.flatten(children); }
     setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+    getAttribute(name: string) { return this.attributes.get(name) ?? null; }
     removeAttribute(name: string) { this.attributes.delete(name); if (name === 'href') this.href = ''; }
     addEventListener(name: string, listener: (event?: unknown) => void) {
       const list = this.listeners.get(name) ?? [];
@@ -224,6 +236,7 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
           cursor: 'ep:2',
           history: { kind: 'available' },
           timeline: [
+            { id: 'ev-p1', seq: 0, taskId: 'worker-b', threadId: 'thr-b', turnId: 'turn-b1', type: 'PHASE', label: '本轮开始', text: 'inProgress', createdAt: 200 },
             { id: 'ev-b1', seq: 1, taskId: 'worker-b', threadId: 'thr-b', turnId: 'turn-b1', type: 'TOOL_CALL', label: '命令 · completed', text: '$ npm test', createdAt: 201 },
             { id: 'ev-b2', seq: 2, taskId: 'worker-b', threadId: 'thr-b', turnId: 'turn-b1', type: 'TOOL_CALL', label: '命令 · completed', text: '$ npm run check', createdAt: 202 },
             { id: 'ev-b3', seq: 3, taskId: 'worker-b', threadId: 'thr-b', turnId: 'turn-b1', type: 'NARRATIVE', label: 'AI 叙述', text: 'Checks passed for B', createdAt: 203 },
@@ -246,7 +259,26 @@ test('Scheme B UI ships read-only production markup, guards stale switches, pres
 
   assert.equal(getEl('task-id').textContent, 'worker-b');
   assert.match(getEl('output').innerText, /Checks passed for B/);
+  assert.match(getEl('output').innerText, /第 1 轮执行/);
+  assert.match(getEl('output').innerText, /本轮执行中/);
+  assert.doesNotMatch(getEl('output').innerText, /inProgress/);
   assert.doesNotMatch(getEl('output').innerText, /Stale response from A/);
+
+  // Progressive disclosure debug panel defaults to hidden; turn debug ID hidden until toggled
+  assert.equal(getEl('drawer-debug-panel').hidden, true);
+  assert.equal(getEl('drawer-debug-toggle-btn').getAttribute('aria-expanded'), 'false');
+  const turnDebugSpans = getEl('output').descendants().filter(el => el.classList.contains('turn-debug-id'));
+  assert.ok(turnDebugSpans.length >= 1);
+  assert.equal(turnDebugSpans.every(el => el.hidden), true);
+
+  getEl('drawer-debug-toggle-btn').dispatch('click');
+  assert.equal(getEl('drawer-debug-panel').hidden, false);
+  assert.equal(getEl('drawer-debug-toggle-btn').getAttribute('aria-expanded'), 'true');
+  assert.equal(turnDebugSpans.every(el => el.hidden === false), true);
+  assert.match(getEl('debug-turn-chip').textContent, /turn-b1/);
+  assert.match(getEl('debug-state-chip').textContent, /inProgress/);
+  getEl('drawer-debug-toggle-btn').dispatch('click');
+  assert.equal(getEl('drawer-debug-panel').hidden, true);
 
   assert.match(dashboardCss, /\.tool-sum-label\s*\{[^}]*white-space:\s*nowrap;[^}]*flex-shrink:\s*0;/s);
   const toolGroupsBefore = getEl('output').descendants().filter(el => el.classList.contains('tool-group'));
@@ -436,6 +468,10 @@ test('wildcard dashboard binding accepts interface addresses and still rejects u
   const address = Object.values(networkInterfaces()).flatMap(addresses => addresses ?? []).find(item => item.family === 'IPv4' && !item.internal);
   if (address) {
     const networkUrl = 'http://' + address.address + ':' + port;
+    const lanHtml = await (await fetch(networkUrl + '/')).text();
+    assert.doesNotMatch(lanHtml, /agent-loop-local-token/);
+    const lanInbox = await (await fetch(networkUrl + '/api/v1/inbox')).json();
+    assert.deepEqual(lanInbox.access, { writable: false, channel: null });
     assert.equal((await fetch(networkUrl + '/api/snapshot', { headers: { origin: networkUrl } })).status, 200);
     assert.ok(dashboard.networkUrls.includes(networkUrl));
   }
@@ -445,4 +481,50 @@ test('wildcard dashboard binding accepts interface addresses and still rejects u
     call.on('error', reject); call.end();
   });
   assert.equal(status, 403);
+});
+
+test('SSE stream resets only the task that suffered a gap and leaves other open task streams connected', { timeout: 5000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-dashboard-sse-iso-'));
+  const config = configSchema.parse({ execution: testExecution, dataDir: root, projects: [testProject(root)], feishu: { userOpenId: 'owner' } });
+  const loop = new ControlPlaneRuntime(config, { codex: new SurfaceCodex(), feishu: new FeishuFake(), github: new GitHubFake() });
+  const dashboard = await startDashboard({ execution: loop.execution, dataDir: root, port: 0 });
+  t.after(async () => { await dashboard.close(); await loop.close(); await rm(root, { recursive: true, force: true }); });
+  await restoreSurface(loop, { id: 'm1', chatId: 'private', chatType: 'p2p', senderId: 'owner', text: 'Task one', attachments: [], createdAt: Date.now() });
+  await loop.tick();
+  const [taskA, taskB] = loop.tasks();
+  assert.ok(taskA?.threadId && taskB?.threadId);
+
+  const cursor = loop.execution.cursor;
+  let rawA = '';
+  let closedA = false;
+  const reqA = request(`${dashboard.url}/api/events?taskId=${encodeURIComponent(taskA.id)}&after=${encodeURIComponent(cursor)}&threadId=${encodeURIComponent(taskA.threadId)}`);
+  t.after(() => reqA.destroy());
+  const resA = await new Promise<import('node:http').IncomingMessage>((done, reject) => {
+    reqA.once('response', done); reqA.once('error', reject); reqA.end();
+  });
+  resA.setEncoding('utf8');
+  resA.on('data', chunk => { rawA += chunk; });
+  resA.on('end', () => { closedA = true; });
+  await new Promise<void>(done => {
+    const check = () => (rawA.includes('retry:') ? done() : setTimeout(check, 5));
+    check();
+  });
+
+  // A gap on taskB must NOT reset or close taskA's stream
+  loop.execution.publish(taskB.id, { threadId: taskB.threadId, turnId: 'turn-b', itemId: 'item-b', kind: 'agent_delta', label: 'Agent', text: 'orphan', createdAt: Date.now() });
+  loop.execution.publish(taskA.id, { threadId: taskA.threadId, turnId: 'turn-a', itemId: 'item-a', kind: 'agent_message', label: 'Agent', text: 'still alive', createdAt: Date.now() });
+  await new Promise<void>(done => {
+    const deadline = Date.now() + 1000;
+    const check = () => (rawA.includes('still alive') || closedA || Date.now() > deadline ? done() : setTimeout(check, 5));
+    check();
+  });
+  assert.equal(closedA, false, 'taskB gap must not close taskA SSE stream');
+  assert.doesNotMatch(rawA, /event: reset/);
+  assert.match(rawA, /still alive/);
+
+  // A gap on taskA itself MUST reset and close taskA's stream
+  const endedA = once(resA, 'end');
+  loop.execution.publish(taskA.id, { threadId: taskA.threadId, turnId: 'turn-a', itemId: 'item-a2', kind: 'agent_delta', label: 'Agent', text: 'orphan-a', createdAt: Date.now() });
+  await endedA;
+  assert.match(rawA, /event: reset/);
 });

@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { Config } from '../config.js';
-import type { IncomingMessage, Task } from '../domain.js';
-import type { FeishuPort, FeishuReconnectEvent } from '../ports.js';
+import type { IncomingMessage, Task, UserSenderRole } from '../domain.js';
+import type {
+  FeishuDecisionCallbackAction,
+  FeishuDecisionCallbackResponse,
+  FeishuPort,
+  FeishuReconnectEvent,
+} from '../ports.js';
 import type { ControlPlaneStore } from '../storage/index.js';
 import type { GroupManager } from '../control/group-manager.js';
 import type { InterruptManager } from '../control/interrupt-manager.js';
@@ -33,6 +38,7 @@ export class FeishuIngress {
     private readonly lifecycle: RuntimeLifecycle,
     private readonly wakeup: ActorWakeup,
     private readonly reportProblem: (scope: string, error: unknown) => void,
+    private readonly onDecisionAction?: (action: FeishuDecisionCallbackAction) => Promise<FeishuDecisionCallbackResponse>,
   ) {}
 
   async start(): Promise<void> {
@@ -41,22 +47,60 @@ export class FeishuIngress {
       error => this.reportProblem('feishu', error),
       action => this.interrupts.approve(action),
       event => this.requestBackfill(event),
+      this.onDecisionAction,
     );
   }
 
   async receive(message: IncomingMessage): Promise<void> {
     if (this.lifecycle.isStopping()) throw new Error('Agent Loop is closing');
-    if (message.senderId !== this.config.feishu.userOpenId) return;
     if (message.chatType === 'p2p') return;
     const task = this.store.actors.taskForChat(message.chatId);
-    if (!task || !this.receiveOwner(task, message)) return;
+    if (!task || !this.receiveMessage(task, message)) return;
     if (this.lifecycle.isRunning() || !this.lifecycle.isStarted()) {
       await this.wakeup.advance(task.id);
     }
   }
 
-  private receiveOwner(task: Task, message: IncomingMessage): boolean {
-    return this.store.mailbox.receive(task.id, message, 'user');
+  private resolveSenderRole(task: Task, message: IncomingMessage): UserSenderRole | null {
+    if (message.senderId === this.config.feishu.userOpenId) {
+      return 'owner';
+    }
+    if (message.chatType !== 'group' || task.chatId !== message.chatId) {
+      return null;
+    }
+    if (!this.config.feishu.collaborativeChatIds.includes(message.chatId)) {
+      return null;
+    }
+    if (this.store.actors.membership(task.id)?.role !== 'worker') {
+      return null;
+    }
+    if (this.store.actors.isCompleted(task.id) || task.status === 'paused') {
+      return null;
+    }
+    return 'collaborator';
+  }
+
+  private receiveMessage(task: Task, message: IncomingMessage): boolean {
+    const current = this.store.actors.findTask(task.id);
+    if (!current) return false;
+    const senderRole = this.resolveSenderRole(current, message);
+    if (!senderRole) return false;
+    if (current.chatId !== null && message.chatId !== current.chatId) return false;
+    const sanitizedMessage: IncomingMessage = senderRole === 'collaborator'
+      ? { ...message, attachments: message.attachments.filter(attachment => attachment.kind === 'image') }
+      : message;
+    if (
+      senderRole === 'collaborator'
+      && sanitizedMessage.text.trim().length === 0
+      && sanitizedMessage.attachments.length === 0
+    ) {
+      return false;
+    }
+    return this.store.mailbox.receive(current.id, sanitizedMessage, 'user', {
+      kind: 'user',
+      message: sanitizedMessage,
+      ...(senderRole === 'collaborator' ? { senderRole } : {}),
+    });
   }
 
   async backfill(): Promise<void> {
@@ -77,7 +121,7 @@ export class FeishuIngress {
       const cursor = Date.now();
       const since = Math.max(task.createdAt, state.cursorMs - this.config.pollIntervalMs * 2);
       for (const message of await this.feishu.history({ chatId: task.chatId, since })) {
-        if (message.senderId === this.config.feishu.userOpenId && this.receiveOwner(task, message)) recovered++;
+        if (this.receiveMessage(task, message)) recovered++;
       }
       this.store.transaction(() => {
         this.store.actors.recordBackfillSuccess(task.id, cursor);

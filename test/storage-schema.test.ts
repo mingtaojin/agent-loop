@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { SchemaVersionMismatchError, projectConfigSchema, type PendingRequest } from '../src/domain.js';
-import { ControlPlaneStore, REQUIRED_V4_TABLES, SCHEMA_VERSION } from '../src/storage/index.js';
+import { ControlPlaneStore, REQUIRED_V4_TABLES, REQUIRED_V5_TABLES, REQUIRED_V6_TABLES, REQUIRED_V7_TABLES, REQUIRED_V8_TABLES, REQUIRED_V9_TABLES, REQUIRED_V10_TABLES, SCHEMA_VERSION, V4_SCHEMA_DDL, V5_SCHEMA_DDL, V6_SCHEMA_DDL, V7_SCHEMA_DDL, V8_SCHEMA_DDL, V9_SCHEMA_DDL } from '../src/storage/index.js';
 import { testExecution } from './test-config.js';
 
 function pendingRequest(overrides: Partial<PendingRequest> = {}): PendingRequest {
@@ -23,33 +23,546 @@ function pendingRequest(overrides: Partial<PendingRequest> = {}): PendingRequest
   };
 }
 
-test('fresh v4 database creates exact 25 STRICT tables with user_version=4 and no legacy tables', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v4-schema-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-
+test('fresh v10 database creates exact 28 STRICT tables with user_version=10, node columns, and record slot columns', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v10-schema-'));
   const store = new ControlPlaneStore(dir);
-  t.after(() => store.close());
+  t.after(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
 
   const versionRow = store.db.prepare('PRAGMA user_version').get() as { user_version: number };
   assert.equal(versionRow.user_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 4);
+  assert.equal(SCHEMA_VERSION, 10);
+  assert.equal(store.db.dbSchemaVersion, 10);
 
   const tables = (store.db.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string; sql: string }>);
   assert.deepEqual(
     tables.map(row => row.name),
-    [...REQUIRED_V4_TABLES].sort(),
+    [...REQUIRED_V10_TABLES].sort(),
   );
-  assert.equal(tables.length, 25);
+  assert.equal(tables.length, 28);
   for (const row of tables) {
     assert.match(row.sql, /\)\s*STRICT\s*$/i, `table ${row.name} must be STRICT`);
   }
   assert.equal(tables.some(row => ['meta', 'tasks', 'diagnostics'].includes(row.name)), false);
+
+  const columns = (table: string) => (store.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(row => row.name);
+  const decisionColumns = columns('decision_interrupts');
+  assert.ok(decisionColumns.includes('escalation_reason'));
+  assert.ok(decisionColumns.includes('brief_json'));
+  const bizColumns = columns('business_tasks');
+  assert.ok(bizColumns.includes('delivery_state'));
+  assert.ok(bizColumns.includes('delivery_state_at'));
+  const completionColumns = columns('actor_completions');
+  assert.ok(completionColumns.includes('delivery_ready'));
+  assert.ok(columns('actors').includes('execution_node') && columns('actors').includes('thread_node'));
+  assert.ok(columns('actor_thread_history').includes('node'));
+  for (const col of ['from_node', 'to_node', 'previous_thread_node']) {
+    assert.ok(columns('execution_migrations').includes(col));
+  }
+  assert.ok(columns('execution_events').includes('thread_node'));
+  assert.ok(columns('project_records').includes('pinned') && columns('project_records').includes('archived'));
 });
 
-test('incompatible schema versions, stray meta table, or missing tables fail fast and release owner lock', async t => {
-  const cases: Array<{ name: string; setup: (db: DatabaseSync) => void; expectedFound: number }> = [
+test('v4 database upgrades cleanly and idempotently to v7 while preserving rows and supporting read-only v4', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v4-to-v6-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const raw = new DatabaseSync(join(dir, 'tasks.sqlite'));
+  raw.exec('PRAGMA foreign_keys = ON;');
+  raw.exec(V4_SCHEMA_DDL);
+  raw.exec('PRAGMA user_version = 4;');
+  raw.prepare("INSERT INTO projects (id, name, canonical_directory, created_at, updated_at) VALUES ('p-upgrade', 'UpgradeProj', ?, 100, 100)")
+    .run(join(dir, 'repo'));
+  raw.prepare(`
+    INSERT INTO actors (
+      id, project_id, source_id, role, context_directory, skill_path,
+      lifecycle_status, execution_status, coordinator_prompt, created_at, updated_at
+    ) VALUES ('coord-up', 'p-upgrade', 'project:p-upgrade', 'coordinator', ?, NULL, 'pending', 'unbound', 'Coordinate upgrade.', 100, 100)
+  `).run(join(dir, 'ctx'));
+  raw.prepare(`
+    INSERT INTO business_tasks (
+      id, project_id, coordinator_actor_id, title, source_kind, source_identity, source_json,
+      lifecycle_kind, lifecycle_outcome, lifecycle_summary, lifecycle_at, lifecycle_author_actor_id,
+      version, created_at, updated_at
+    ) VALUES (
+      'bt-v4', 'p-upgrade', 'coord-up', 'Legacy v4 task', 'coordinator-goal', '["coordinator-goal","coord-up","1"]',
+      '{"kind":"coordinator-goal","coordinatorTaskId":"coord-up","version":1,"key":"g1","text":"Legacy v4 task","createdAt":100}',
+      'active', NULL, 'Active', 100, 'coord-up', 1, 100, 100
+    )
+  `).run();
+  raw.prepare(`
+    INSERT INTO business_task_events (
+      business_task_id, version, event_kind, worker_actor_id, lifecycle_kind, lifecycle_outcome, lifecycle_summary, author_actor_id, at
+    ) VALUES ('bt-v4', 1, 'created', NULL, NULL, NULL, NULL, 'coord-up', 100)
+  `).run();
+  raw.close();
+
+  // Read-only open on v4 tolerates missing v5/v6 tables and missing trust columns cleanly.
+  const roStore = new ControlPlaneStore(dir, { readOnly: true });
+  assert.equal(roStore.isAvailable(), true);
+  assert.equal(roStore.db.dbSchemaVersion, 4);
+  assert.equal(roStore.projects.project('p-upgrade')?.name, 'UpgradeProj');
+  const roTasks = roStore.projects.listBusinessTasks('p-upgrade');
+  assert.equal(roTasks.length, 1);
+  assert.equal(roTasks[0]?.trustLevel, 'supervised');
+  assert.equal(roTasks[0]?.trustSource, 'project_default');
+  assert.equal(roTasks[0]?.trustUpdatedAt, null);
+  assert.equal(roStore.statusSurfaces.get('p-upgrade'), null);
+  assert.deepEqual(roStore.statusSurfaces.list(), []);
+  assert.deepEqual(roStore.decisions.listOpen('p-upgrade'), []);
+  assert.equal(roStore.decisions.hasOpenDecision('bt-v4'), false);
+  roStore.close();
+
+  // Writable open upgrades v4 -> v10 seamlessly and preserves existing data.
+  const upgraded = new ControlPlaneStore(dir);
+  const versionRow = upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number };
+  assert.equal(versionRow.user_version, 10);
+  assert.equal(upgraded.db.dbSchemaVersion, 10);
+  const tables = (upgraded.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string }>);
+  assert.deepEqual(tables.map(r => r.name), [...REQUIRED_V10_TABLES].sort());
+  assert.equal(upgraded.projects.project('p-upgrade')?.coordinatorTaskId, 'coord-up');
+  assert.equal(upgraded.projects.listBusinessTasks('p-upgrade')[0]?.trustLevel, 'supervised');
+  assert.equal(upgraded.projects.listBusinessTasks('p-upgrade')[0]?.deliveryState, 'none');
+  upgraded.close();
+
+  // Re-opening upgraded v10 store is idempotent.
+  const reopened = new ControlPlaneStore(dir);
+  assert.equal(reopened.projects.project('p-upgrade')?.name, 'UpgradeProj');
+  assert.equal(reopened.db.dbSchemaVersion, 10);
+  reopened.close();
+});
+
+test('v6 database upgrades cleanly to v7 while preserving legacy decisions and supporting read-only v6', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v6-to-v7-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const raw = new DatabaseSync(join(dir, 'tasks.sqlite'));
+  raw.exec('PRAGMA foreign_keys = ON;');
+  raw.exec(V6_SCHEMA_DDL);
+  raw.exec('PRAGMA user_version = 6;');
+  raw.prepare("INSERT INTO projects (id, name, canonical_directory, created_at, updated_at) VALUES ('p6', 'Proj6', ?, 100, 100)")
+    .run(join(dir, 'repo'));
+  raw.prepare(`
+    INSERT INTO actors (
+      id, project_id, source_id, role, context_directory, skill_path,
+      lifecycle_status, execution_status, coordinator_prompt, created_at, updated_at
+    ) VALUES ('coord-6', 'p6', 'project:p6', 'coordinator', ?, NULL, 'idle', 'idle', 'Coordinate p6.', 100, 100)
+  `).run(join(dir, 'ctx'));
+  raw.prepare(`
+    INSERT INTO business_tasks (
+      id, project_id, coordinator_actor_id, title, source_kind, source_identity, source_json,
+      lifecycle_kind, lifecycle_outcome, lifecycle_summary, lifecycle_at, lifecycle_author_actor_id,
+      version, created_at, updated_at
+    ) VALUES (
+      'bt-v6', 'p6', 'coord-6', 'Legacy v6 task', 'coordinator-goal', '["coordinator-goal","coord-6","1"]',
+      '{"kind":"coordinator-goal","coordinatorTaskId":"coord-6","version":1,"key":"g1","text":"Legacy v6 task","createdAt":100}',
+      'active', NULL, 'Active', 100, 'coord-6', 1, 100, 100
+    )
+  `).run();
+  raw.prepare(`
+    INSERT INTO decision_interrupts (
+      id, project_id, business_task_id, coordinator_id, kind, review_stage,
+      title, summary, recommendation, options_json, artifacts_json,
+      request_id, version, status, created_at, updated_at
+    ) VALUES (
+      'dec-v6-1', 'p6', 'bt-v6', 'coord-6', 'review', 'plan',
+      'Legacy v6 plan', 'Old summary text', 'Proceed', '[]', '[]',
+      'req-v6-1', 1, 'open', 200, 200
+    )
+  `).run();
+  raw.close();
+
+  // Read-only open on v6 tolerates missing v7 columns and returns escalationReason=null, brief=null.
+  const ro = new ControlPlaneStore(dir, { readOnly: true });
+  assert.equal(ro.db.dbSchemaVersion, 6);
+  const roDec = ro.decisions.getById('dec-v6-1');
+  assert.ok(roDec);
+  assert.equal(roDec.escalationReason, null);
+  assert.equal(roDec.brief, null);
+  assert.equal(ro.decisions.listOpen('p6').length, 1);
+  ro.close();
+
+  // Writable open upgrades v6 -> v10 and supports reading old rows + writing structured brief rows.
+  const upgraded = new ControlPlaneStore(dir);
+  assert.equal(upgraded.db.dbSchemaVersion, 10);
+  const versionRow = upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number };
+  assert.equal(versionRow.user_version, 10);
+  const migratedOld = upgraded.decisions.getById('dec-v6-1');
+  assert.ok(migratedOld);
+  assert.equal(migratedOld.escalationReason, null);
+  assert.equal(migratedOld.brief, null);
+
+  const structured = upgraded.decisions.createDecision({
+    projectId: 'p6',
+    businessTaskId: 'bt-v6' as never,
+    coordinatorId: 'coord-6',
+    kind: 'review',
+    reviewStage: 'merge',
+    title: 'Structured v7 merge',
+    brief: { headline: 'All checks passed cleanly.' },
+    recommendation: 'Merge now.',
+    escalationReason: 'API contract review',
+    requestId: 'req-v7-2',
+    replaceExisting: true,
+    now: 300,
+  });
+  assert.equal(structured.decision.summary, 'All checks passed cleanly.');
+  assert.equal(structured.decision.escalationReason, 'API contract review');
+  assert.equal(structured.decision.brief?.headline, 'All checks passed cleanly.');
+  upgraded.close();
+});
+
+test('v7 database upgrades via chained v7 -> v8 -> v9 migration preserving rows, defaulting delivery fields, and backfilling node columns to local', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v7-to-v9-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const raw = new DatabaseSync(join(dir, 'tasks.sqlite'));
+  raw.exec('PRAGMA foreign_keys = ON;');
+  raw.exec(V7_SCHEMA_DDL);
+  raw.exec('PRAGMA user_version = 7;');
+  raw.prepare("INSERT INTO projects (id, name, canonical_directory, created_at, updated_at) VALUES ('p7', 'Proj7', ?, 100, 100)")
+    .run(join(dir, 'repo'));
+  raw.prepare(`
+    INSERT INTO actors (
+      id, project_id, source_id, role, context_directory, skill_path,
+      lifecycle_status, execution_status, coordinator_prompt, thread_id, thread_backend, created_at, updated_at
+    ) VALUES ('coord-7', 'p7', 'project:p7', 'coordinator', ?, NULL, 'idle', 'idle', 'Coordinate p7.', 'thr-coord-7', 'agy', 100, 100)
+  `).run(join(dir, 'ctx'));
+  raw.prepare(`
+    INSERT INTO business_tasks (
+      id, project_id, coordinator_actor_id, title, source_kind, source_identity, source_json,
+      lifecycle_kind, lifecycle_outcome, lifecycle_summary, lifecycle_at, lifecycle_author_actor_id,
+      version, created_at, updated_at
+    ) VALUES (
+      'bt-v7', 'p7', 'coord-7', 'Legacy v7 task', 'coordinator-goal', '["coordinator-goal","coord-7","1"]',
+      '{"kind":"coordinator-goal","coordinatorTaskId":"coord-7","version":1,"key":"g1","text":"Legacy v7 task","createdAt":100}',
+      'active', NULL, 'Active', 100, 'coord-7', 1, 100, 100
+    )
+  `).run();
+  raw.prepare(`
+    INSERT INTO business_task_events (
+      business_task_id, version, event_kind, worker_actor_id, lifecycle_kind, lifecycle_outcome, lifecycle_summary, author_actor_id, at
+    ) VALUES ('bt-v7', 1, 'created', NULL, NULL, NULL, NULL, 'coord-7', 100)
+  `).run();
+  raw.prepare(`
+    INSERT INTO decision_interrupts (
+      id, project_id, business_task_id, coordinator_id, kind, review_stage,
+      title, summary, recommendation, options_json, artifacts_json,
+      escalation_reason, brief_json,
+      request_id, version, status, created_at, updated_at
+    ) VALUES (
+      'dec-v7-1', 'p7', 'bt-v7', 'coord-7', 'review', 'plan',
+      'V7 plan', 'Plan summary', 'Proceed', '[]', '[]',
+      'Check scope', '{"headline":"Plan summary"}',
+      'req-dec-v7', 1, 'open', 150, 150
+    )
+  `).run();
+  raw.prepare(`
+    INSERT INTO actors (
+      id, project_id, source_id, role, context_directory, skill_path,
+      lifecycle_status, execution_status, delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+      business_task_id, execution_backend, execution_model, execution_effort, thread_id, thread_backend, completion_state, created_at, updated_at
+    ) VALUES (
+      'w-v7', 'p7', 'dispatch:w7', 'worker', ?, NULL,
+      'idle', 'completed', 'Investigate', 100, 'req-w7', 'coord-7',
+      'bt-v7', 'agy', 'gemini-4-neon', 'high', 'thr-w7', 'agy', 'delivered', 100, 200
+    )
+  `).run(join(dir, 'ctx-w7'));
+  raw.prepare(`
+    INSERT INTO actors (
+      id, project_id, source_id, role, context_directory, skill_path,
+      lifecycle_status, execution_status, reason, delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+      business_task_id, execution_backend, execution_model, execution_effort, session_generation, created_at, updated_at
+    ) VALUES (
+      'w-v7-paused', 'p7', 'dispatch:w7-paused', 'worker', ?, NULL,
+      'paused', 'unbound', 'Migrated', 'Paused task', 110, 'req-w7-paused', 'coord-7',
+      'bt-v7', 'agy', 'claude-opus-5-5', 'high', 1, 110, 210
+    )
+  `).run(join(dir, 'ctx-w7-paused'));
+  raw.prepare(`
+    INSERT INTO actor_completions (
+      operation_id, actor_id, project_id, caller_actor_id, request_id,
+      outcome, summary, delivery_references_json, inbox_watermark_seq, retained_pending_input_ids_json, completed_at
+    ) VALUES ('op-v7', 'w-v7', 'p7', 'coord-7', 'req-c7', 'delivered', 'Investigation only', '[]', 0, '[]', 200)
+  `).run();
+  raw.prepare(`
+    INSERT INTO actor_thread_history (thread_id, actor_id, backend, session_generation, archive_reason, archived_at)
+    VALUES ('thr-old-v7', 'w-v7-paused', 'codex', 0, 'execution_migration', 190)
+  `).run();
+  raw.prepare(`
+    INSERT INTO execution_migrations (
+      id, actor_id, request_id, fingerprint, operator_actor, reason, force_offline_abandon,
+      from_backend, from_model, from_effort, to_backend, to_model, to_effort,
+      previous_thread_id, previous_thread_backend, new_generation, migrated_at
+    ) VALUES (
+      'migration:w-v7-paused:mig-7', 'w-v7-paused', 'mig-7', 'fp-7', 'operator:cli', NULL, 0,
+      'codex', 'gpt-6.1-sol', 'high', 'agy', 'claude-opus-5-5', 'high',
+      'thr-old-v7', 'codex', 1, 190
+    )
+  `).run();
+  raw.prepare(`
+    INSERT INTO execution_events (
+      actor_id, thread_id, thread_backend, turn_id, item_id, event_key, seq, kind, label, text, is_final_answer, created_at
+    ) VALUES ('w-v7', 'thr-w7', 'agy', 'turn-1', 'item-1', 'ev-v7', 1, 'agent_message', 'Agent', 'V7 finished', 1, 200)
+  `).run();
+  raw.close();
+
+  const ro = new ControlPlaneStore(dir, { readOnly: true });
+  assert.equal(ro.db.dbSchemaVersion, 7);
+  assert.equal(ro.projects.listBusinessTasks('p7')[0]?.deliveryState, 'none');
+  const roComp = ro.actors.readCompletion('w-v7');
+  assert.equal(roComp.lifecycle.kind, 'completed');
+  if (roComp.lifecycle.kind === 'completed') assert.equal(roComp.lifecycle.deliveryReady, false);
+  assert.equal(ro.actors.task('coord-7').threadNode, 'local');
+  assert.equal(ro.actors.task('w-v7').threadNode, 'local');
+  assert.equal(ro.actors.task('w-v7-paused').threadNode, null);
+  assert.deepEqual(ro.actors.resolveThreadRoute('thr-w7'), { backend: 'agy', node: 'local' });
+  assert.deepEqual(ro.actors.resolveThreadRoute('thr-old-v7'), { backend: 'codex', node: 'local' });
+  ro.close();
+
+  const upgraded = new ControlPlaneStore(dir);
+  assert.equal(upgraded.db.dbSchemaVersion, 10);
+  assert.equal((upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 10);
+  assert.equal(upgraded.projects.listBusinessTasks('p7')[0]?.deliveryState, 'none');
+  assert.equal(upgraded.decisions.getById('dec-v7-1')?.escalationReason, 'Check scope');
+  const upComp = upgraded.actors.readCompletion('w-v7');
+  assert.equal(upComp.lifecycle.kind, 'completed');
+  if (upComp.lifecycle.kind === 'completed') assert.equal(upComp.lifecycle.deliveryReady, false);
+  assert.deepEqual(
+    (upgraded.db.prepare('SELECT id, execution_node, thread_node FROM actors ORDER BY id').all() as Array<Record<string, unknown>>).map(r => ({ ...r })),
+    [
+      { id: 'coord-7', execution_node: null, thread_node: 'local' },
+      { id: 'w-v7', execution_node: 'local', thread_node: 'local' },
+      { id: 'w-v7-paused', execution_node: 'local', thread_node: null },
+    ],
+  );
+  assert.deepEqual(
+    { ...(upgraded.db.prepare('SELECT node FROM actor_thread_history WHERE thread_id = ?').get('thr-old-v7') as Record<string, unknown>) },
+    { node: 'local' },
+  );
+  assert.deepEqual(
+    { ...(upgraded.db.prepare('SELECT from_node, to_node, previous_thread_node FROM execution_migrations WHERE actor_id = ?').get('w-v7-paused') as Record<string, unknown>) },
+    { from_node: 'local', to_node: 'local', previous_thread_node: 'local' },
+  );
+  assert.deepEqual(
+    { ...(upgraded.db.prepare('SELECT thread_node FROM execution_events WHERE actor_id = ?').get('w-v7') as Record<string, unknown>) },
+    { thread_node: 'local' },
+  );
+  assert.deepEqual(upgraded.actors.readExecutionEvents('w-v7').map(e => e.text), ['V7 finished']);
+  assert.equal(upgraded.actors.findMigration('w-v7-paused', 'mig-7')?.previousThreadNode, 'local');
+  upgraded.close();
+});
+
+test('v8 database upgrades cleanly to v9 preserving v6/v7/v8 rows, backfilling node columns to local, supporting read-only v8, and enforcing v9 constraints', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v8-to-v9-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const raw = new DatabaseSync(join(dir, 'tasks.sqlite'));
+  raw.exec('PRAGMA foreign_keys = ON;');
+  raw.exec(V8_SCHEMA_DDL);
+  raw.exec('PRAGMA user_version = 8;');
+  raw.prepare("INSERT INTO projects (id, name, canonical_directory, created_at, updated_at) VALUES ('p8', 'Proj8', ?, 100, 100)")
+    .run(join(dir, 'repo'));
+  raw.prepare(`
+    INSERT INTO project_status_surfaces (
+      project_id, chat_id, group_generation, card_id, message_id, card_created_at, card_expires_at,
+      sequence, last_digest, last_urgency_tier, last_synced_at, state, updated_at
+    ) VALUES ('p8', 'chat-p8', 0, 'card-surf-1', 'msg-surf-1', 100, 999999, 1, 'fp-s1', 'active', 120, 'active', 120)
+  `).run();
+  raw.prepare(`
+    INSERT INTO actors (
+      id, project_id, source_id, role, context_directory, skill_path,
+      lifecycle_status, execution_status, coordinator_prompt, thread_id, thread_backend, created_at, updated_at
+    ) VALUES ('coord-8', 'p8', 'project:p8', 'coordinator', ?, NULL, 'running', 'running', 'Coordinate p8.', 'thr-coord-8', 'agy', 100, 100)
+  `).run(join(dir, 'ctx-coord'));
+  raw.prepare(`
+    INSERT INTO business_tasks (
+      id, project_id, coordinator_actor_id, title, source_kind, source_identity, source_json,
+      lifecycle_kind, lifecycle_outcome, lifecycle_summary, lifecycle_at, lifecycle_author_actor_id,
+      version, created_at, updated_at, trust_level, trust_source, trust_updated_at, delivery_state, delivery_state_at
+    ) VALUES (
+      'bt-v8', 'p8', 'coord-8', 'V8 queued task', 'coordinator-goal', '["coordinator-goal","coord-8","1"]',
+      '{"kind":"coordinator-goal","coordinatorTaskId":"coord-8","version":1,"key":"g1","text":"V8 queued task","createdAt":100}',
+      'active', NULL, 'Active', 100, 'coord-8', 1, 100, 100, 'auto', 'manual_override', 105, 'queued', 180
+    )
+  `).run();
+  raw.prepare(`
+    INSERT INTO decision_interrupts (
+      id, project_id, business_task_id, coordinator_id, kind, review_stage,
+      title, summary, recommendation, options_json, artifacts_json,
+      escalation_reason, brief_json,
+      request_id, version, status, created_at, updated_at
+    ) VALUES (
+      'dec-v8-1', 'p8', 'bt-v8', 'coord-8', 'review', 'merge',
+      'V8 merge', 'Ready to merge', 'Approve', '[]', '[]',
+      'Final gate', '{"headline":"Ready to merge"}',
+      'req-dec-v8', 1, 'open', 160, 160
+    )
+  `).run();
+  raw.prepare(`
+    INSERT INTO actors (
+      id, project_id, source_id, role, context_directory, skill_path,
+      lifecycle_status, execution_status, delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+      business_task_id, execution_backend, execution_model, execution_effort, thread_id, thread_backend, completion_state, created_at, updated_at
+    ) VALUES (
+      'w-v8', 'p8', 'dispatch:w8', 'worker', ?, NULL,
+      'idle', 'completed', 'Ship feature', 100, 'req-w8', 'coord-8',
+      'bt-v8', 'agy', 'gemini-4-neon', 'high', 'thr-w8', 'agy', 'delivered', 100, 200
+    )
+  `).run(join(dir, 'ctx-w8'));
+  raw.prepare(`
+    INSERT INTO actor_completions (
+      operation_id, actor_id, project_id, caller_actor_id, request_id,
+      outcome, delivery_ready, summary, delivery_references_json, inbox_watermark_seq, retained_pending_input_ids_json, completed_at
+    ) VALUES ('op-v8', 'w-v8', 'p8', 'coord-8', 'req-c8', 'delivered', 1, 'Ready for merge', '[]', 0, '[]', 200)
+  `).run();
+  raw.prepare(`
+    INSERT INTO actor_thread_history (thread_id, actor_id, backend, session_generation, archive_reason, archived_at)
+    VALUES ('thr-old-v8', 'w-v8', 'codex', 0, 'execution_migration', 150)
+  `).run();
+  raw.prepare(`
+    INSERT INTO execution_migrations (
+      id, actor_id, request_id, fingerprint, operator_actor, reason, force_offline_abandon,
+      from_backend, from_model, from_effort, to_backend, to_model, to_effort,
+      previous_thread_id, previous_thread_backend, new_generation, migrated_at
+    ) VALUES (
+      'migration:w-v8:mig-8', 'w-v8', 'mig-8', 'fp-8', 'operator:cli', 'Upgrade backend', 0,
+      'codex', 'gpt-6.1-sol', 'high', 'agy', 'gemini-4-neon', 'high',
+      'thr-old-v8', 'codex', 1, 150
+    )
+  `).run();
+  raw.prepare(`
+    INSERT INTO execution_events (
+      actor_id, thread_id, thread_backend, turn_id, item_id, event_key, seq, kind, label, text, is_final_answer, created_at
+    ) VALUES ('w-v8', 'thr-w8', 'agy', 't1', 'i1', 'ev-v8', 1, 'agent_message', 'Agent', 'V8 delivered', 1, 200)
+  `).run();
+  raw.close();
+
+  // Read-only open on v8 works without mutating user_version and falls back node fields to local.
+  const ro = new ControlPlaneStore(dir, { readOnly: true });
+  assert.equal(ro.db.dbSchemaVersion, 8);
+  assert.equal(ro.statusSurfaces.get('p8')?.messageId, 'msg-surf-1');
+  assert.equal(ro.decisions.getById('dec-v8-1')?.brief?.headline, 'Ready to merge');
+  const roBiz = ro.projects.listBusinessTasks('p8')[0];
+  assert.equal(roBiz?.trustLevel, 'auto');
+  assert.equal(roBiz?.deliveryState, 'queued');
+  const roComp = ro.actors.readCompletion('w-v8');
+  assert.equal(roComp.lifecycle.kind, 'completed');
+  if (roComp.lifecycle.kind === 'completed') assert.equal(roComp.lifecycle.deliveryReady, true);
+  assert.equal(ro.actors.task('w-v8').threadNode, 'local');
+  assert.deepEqual(ro.actors.resolveThreadRoute('thr-w8'), { backend: 'agy', node: 'local' });
+  ro.close();
+
+  // Writable open upgrades v8 -> v10, preserves all rows, and enforces v9/v10 CHECK constraints.
+  const upgraded = new ControlPlaneStore(dir);
+  assert.equal(upgraded.db.dbSchemaVersion, 10);
+  assert.equal((upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 10);
+  assert.equal(upgraded.statusSurfaces.get('p8')?.messageId, 'msg-surf-1');
+  assert.equal(upgraded.decisions.getById('dec-v8-1')?.brief?.headline, 'Ready to merge');
+  assert.equal(upgraded.projects.listBusinessTasks('p8')[0]?.deliveryState, 'queued');
+  const upComp = upgraded.actors.readCompletion('w-v8');
+  assert.equal(upComp.lifecycle.kind, 'completed');
+  if (upComp.lifecycle.kind === 'completed') assert.equal(upComp.lifecycle.deliveryReady, true);
+  assert.deepEqual(
+    (upgraded.db.prepare('SELECT id, execution_node, thread_node FROM actors ORDER BY id').all() as Array<Record<string, unknown>>).map(r => ({ ...r })),
+    [
+      { id: 'coord-8', execution_node: null, thread_node: 'local' },
+      { id: 'w-v8', execution_node: 'local', thread_node: 'local' },
+    ],
+  );
+  assert.deepEqual(upgraded.actors.resolveThreadRoute('thr-old-v8'), { backend: 'codex', node: 'local' });
+  assert.equal(upgraded.actors.findMigration('w-v8', 'mig-8')?.previousThreadNode, 'local');
+
+  // Verify v9 CHECK constraints on upgraded database.
+  assert.throws(() => upgraded.db.prepare("UPDATE actors SET execution_node = 'mac-ydk' WHERE id = 'coord-8'").run(), /CHECK constraint failed/);
+  assert.throws(() => upgraded.db.prepare("UPDATE actors SET execution_node = NULL WHERE id = 'w-v8'").run(), /CHECK constraint failed/);
+  assert.throws(() => upgraded.db.prepare("UPDATE actors SET thread_node = NULL WHERE id = 'w-v8'").run(), /CHECK constraint failed/);
+  assert.throws(() => upgraded.db.prepare("UPDATE actors SET thread_node = '   ' WHERE id = 'w-v8'").run(), /CHECK constraint failed/);
+
+  // Remote node worker can be persisted and resolved after upgrade.
+  const remoteWorker = upgraded.actors.createWorker({
+    id: 'w-mac', projectId: 'p8', sourceId: 'dispatch:w-mac', prompt: 'Run on mac-ydk',
+    dispatchedAt: 210, dispatchRequestId: 'req-w-mac', dispatchedByActorId: 'coord-8',
+    contextDirectory: join(dir, 'ctx-w-mac'), skillPath: null,
+    execution: { backend: 'agy', node: 'mac-ydk', model: 'gemini-4-neon', reasoningEffort: 'high' },
+  });
+  upgraded.actors.saveTask({ ...remoteWorker, threadId: 'thr-mac', threadBackend: 'agy', threadNode: 'mac-ydk', status: 'idle', executionStatus: 'idle', updatedAt: 220 });
+  assert.deepEqual(upgraded.actors.resolveThreadRoute('thr-mac'), { backend: 'agy', node: 'mac-ydk' });
+  upgraded.close();
+
+  const reopened = new ControlPlaneStore(dir);
+  assert.equal(reopened.db.dbSchemaVersion, 10);
+  assert.equal(reopened.actors.task('w-mac').threadNode, 'mac-ydk');
+  assert.deepEqual(reopened.actors.task('w-mac').workerExecution?.profile, { backend: 'agy', node: 'mac-ydk', model: 'gemini-4-neon', reasoningEffort: 'high' });
+  reopened.close();
+});
+
+test('v9 database upgrades cleanly to v10 preserving legacy records, supporting read-only v9, and persisting pinned/archived slots', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v9-to-v10-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const raw = new DatabaseSync(join(dir, 'tasks.sqlite'));
+  raw.exec('PRAGMA foreign_keys = ON;');
+  raw.exec(V9_SCHEMA_DDL);
+  raw.exec('PRAGMA user_version = 9;');
+  raw.prepare("INSERT INTO projects (id, name, canonical_directory, created_at, updated_at) VALUES ('p9', 'Proj9', ?, 100, 100)")
+    .run(join(dir, 'repo'));
+  raw.prepare(`
+    INSERT INTO actors (
+      id, project_id, source_id, role, context_directory, skill_path,
+      lifecycle_status, execution_status, coordinator_prompt, created_at, updated_at
+    ) VALUES ('coord-9', 'p9', 'project:p9', 'coordinator', ?, NULL, 'idle', 'idle', 'Coordinate p9.', 100, 100)
+  `).run(join(dir, 'ctx-coord'));
+  raw.prepare(`
+    INSERT INTO project_records (
+      project_id, version, request_id, author_actor_id, scope_kind, scope_actor_id, record_key, text, created_at
+    ) VALUES ('p9', 1, 'req-r1', 'coord-9', 'project', NULL, 'legacy-rule', 'Legacy unpinned rule.', 150)
+  `).run();
+  raw.close();
+
+  // Read-only open on v9 works without mutating user_version.
+  const ro = new ControlPlaneStore(dir, { readOnly: true });
+  assert.equal(ro.db.dbSchemaVersion, 9);
+  const roProject = ro.projects.project('p9');
+  assert.equal(roProject?.records.length, 1);
+  assert.equal(roProject?.records[0]?.key, 'legacy-rule');
+  assert.equal(roProject?.records[0]?.pinned, undefined);
+  assert.equal(roProject?.records[0]?.archived, undefined);
+  ro.close();
+
+  // Writable open upgrades v9 -> v10 and preserves existing records while enabling pinned/archived writes.
+  const upgraded = new ControlPlaneStore(dir);
+  assert.equal(upgraded.db.dbSchemaVersion, 10);
+  assert.equal((upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 10);
+  upgraded.projects.record('p9', {
+    requestId: 'req-r2',
+    authorTaskId: 'coord-9',
+    key: 'iron-rule',
+    text: 'Always use PR to main.',
+    expectedVersion: 1,
+    scope: { kind: 'project' },
+    pinned: true,
+  });
+  upgraded.projects.record('p9', {
+    requestId: 'req-r3',
+    authorTaskId: 'coord-9',
+    key: 'legacy-rule',
+    text: 'Superseded by iron-rule.',
+    expectedVersion: 2,
+    scope: { kind: 'project' },
+    archived: true,
+  });
+  const after = upgraded.projects.project('p9')!;
+  assert.equal(after.records.length, 3);
+  assert.equal(after.records[1]?.pinned, true);
+  assert.equal(after.records[2]?.archived, true);
+  upgraded.close();
+});
+
+test('incompatible schema versions, stray meta table, missing tables, or partial v6/v7/v8/v9/v10 fail fast and release owner lock', async t => {
+  const cases: Array<{ name: string; seedMode: 'empty' | 'v4' | 'v5' | 'v6' | 'v7' | 'v8' | 'v9' | 'v10'; setup: (db: DatabaseSync) => void; expectedFound: number }> = [
     {
       name: 'old user_version=3 database',
+      seedMode: 'empty',
       setup: db => {
         db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
         db.exec('PRAGMA user_version = 3');
@@ -58,6 +571,7 @@ test('incompatible schema versions, stray meta table, or missing tables fail fas
     },
     {
       name: 'v4 database with stray meta table',
+      seedMode: 'v4',
       setup: db => {
         db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
       },
@@ -65,20 +579,178 @@ test('incompatible schema versions, stray meta table, or missing tables fail fas
     },
     {
       name: 'v4 database missing required table',
+      seedMode: 'v4',
       setup: db => {
         db.exec('DROP TABLE execution_events');
       },
       expectedFound: 4,
     },
+    {
+      name: 'v5 database with stray meta table',
+      seedMode: 'v5',
+      setup: db => {
+        db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+      },
+      expectedFound: 5,
+    },
+    {
+      name: 'v5 database missing required table',
+      seedMode: 'v5',
+      setup: db => {
+        db.exec('DROP TABLE execution_events');
+      },
+      expectedFound: 5,
+    },
+    {
+      name: 'v6 database with stray meta table',
+      seedMode: 'v6',
+      setup: db => {
+        db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+      },
+      expectedFound: 6,
+    },
+    {
+      name: 'v6 database missing required table',
+      seedMode: 'v6',
+      setup: db => {
+        db.exec('DROP TABLE decision_deliveries');
+      },
+      expectedFound: 6,
+    },
+    {
+      name: 'v6 database with partially migrated business_tasks missing trust_level',
+      seedMode: 'v5',
+      setup: db => {
+        db.exec(`
+          CREATE TABLE decision_interrupts (id TEXT PRIMARY KEY) STRICT;
+          CREATE TABLE decision_deliveries (decision_id TEXT PRIMARY KEY) STRICT;
+          PRAGMA user_version = 6;
+        `);
+      },
+      expectedFound: 6,
+    },
+    {
+      name: 'v7 database with stray meta table',
+      seedMode: 'v7',
+      setup: db => {
+        db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+      },
+      expectedFound: 7,
+    },
+    {
+      name: 'v7 database missing required table',
+      seedMode: 'v7',
+      setup: db => {
+        db.exec('DROP TABLE decision_deliveries');
+      },
+      expectedFound: 7,
+    },
+    {
+      name: 'v7 database with partially migrated decision_interrupts missing brief_json',
+      seedMode: 'v6',
+      setup: db => {
+        db.exec(`
+          ALTER TABLE decision_interrupts ADD COLUMN escalation_reason TEXT;
+          PRAGMA user_version = 7;
+        `);
+      },
+      expectedFound: 7,
+    },
+    {
+      name: 'v7 database with v6 decision_interrupts missing escalation_reason and brief_json',
+      seedMode: 'v6',
+      setup: db => {
+        db.exec('PRAGMA user_version = 7;');
+      },
+      expectedFound: 7,
+    },
+    {
+      name: 'v8 database with stray meta table',
+      seedMode: 'v8',
+      setup: db => {
+        db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+      },
+      expectedFound: 8,
+    },
+    {
+      name: 'v8 database with partially migrated v7 schema missing delivery columns',
+      seedMode: 'v7',
+      setup: db => {
+        db.exec('PRAGMA user_version = 8;');
+      },
+      expectedFound: 8,
+    },
+    {
+      name: 'v9 database with stray meta table',
+      seedMode: 'v9',
+      setup: db => {
+        db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+      },
+      expectedFound: 9,
+    },
+    {
+      name: 'v9 database with partially migrated v8 schema missing node columns',
+      seedMode: 'v8',
+      setup: db => {
+        db.exec('PRAGMA user_version = 9;');
+      },
+      expectedFound: 9,
+    },
+    {
+      name: 'v10 database with stray meta table',
+      seedMode: 'v10',
+      setup: db => {
+        db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+      },
+      expectedFound: 10,
+    },
+    {
+      name: 'v10 database with partially migrated v9 schema missing record slot columns',
+      seedMode: 'v9',
+      setup: db => {
+        db.exec('PRAGMA user_version = 10;');
+      },
+      expectedFound: 10,
+    },
   ];
 
   for (const scenario of cases) {
-    const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v4-mismatch-'));
+    const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v10-mismatch-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
 
-    if (scenario.expectedFound === 4) {
+    if (scenario.seedMode === 'v10') {
       const seed = new ControlPlaneStore(dir);
       seed.close();
+    } else if (scenario.seedMode === 'v9') {
+      const init = new DatabaseSync(join(dir, 'tasks.sqlite'));
+      init.exec(V9_SCHEMA_DDL);
+      init.exec('PRAGMA user_version = 9');
+      init.close();
+    } else if (scenario.seedMode === 'v8') {
+      const init = new DatabaseSync(join(dir, 'tasks.sqlite'));
+      init.exec(V8_SCHEMA_DDL);
+      init.exec('PRAGMA user_version = 8');
+      init.close();
+    } else if (scenario.seedMode === 'v7') {
+      const init = new DatabaseSync(join(dir, 'tasks.sqlite'));
+      init.exec(V7_SCHEMA_DDL);
+      init.exec('PRAGMA user_version = 7');
+      init.close();
+    } else if (scenario.seedMode === 'v6') {
+      const init = new DatabaseSync(join(dir, 'tasks.sqlite'));
+      init.exec(V6_SCHEMA_DDL);
+      init.exec('PRAGMA user_version = 6');
+      init.close();
+    } else if (scenario.seedMode === 'v5') {
+      const init = new DatabaseSync(join(dir, 'tasks.sqlite'));
+      init.exec(V5_SCHEMA_DDL);
+      init.exec('PRAGMA user_version = 5');
+      init.close();
+    } else if (scenario.seedMode === 'v4') {
+      const init = new DatabaseSync(join(dir, 'tasks.sqlite'));
+      init.exec(V4_SCHEMA_DDL);
+      init.exec('PRAGMA user_version = 4');
+      init.close();
     }
     const raw = new DatabaseSync(join(dir, 'tasks.sqlite'));
     scenario.setup(raw);
@@ -100,25 +772,24 @@ test('incompatible schema versions, stray meta table, or missing tables fail fas
 
 test('read-only open tolerates missing database directory and returns empty results', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v4-ro-empty-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-
   const store = new ControlPlaneStore(dir, { readOnly: true });
-  t.after(() => store.close());
+  t.after(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
 
   assert.equal(store.isAvailable(), false);
+  assert.equal(store.db.dbSchemaVersion, 0);
   assert.equal(store.dataVersion(), 0);
   assert.equal(store.heartbeat(), null);
   assert.deepEqual(store.diagnostics(), []);
   assert.deepEqual(store.actors.tasks(), []);
   assert.equal(store.projects.project('missing'), null);
+  assert.deepEqual(store.decisions.listOpen(), []);
+  assert.equal(store.decisions.getById('dec-missing'), null);
 });
 
 test('v4 relational constraints enforce actor roles, pairing, outbox invariants, business task FKs, and interrupt card uniqueness', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v4-constraints-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-
   const store = new ControlPlaneStore(dir);
-  t.after(() => store.close());
+  t.after(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
 
   const projectDir = join(dir, 'repo');
   store.projects.ensureProjectRow(projectConfigSchema.parse({ id: 'p1', name: 'P1', directory: projectDir, repositories: [] }));
@@ -251,10 +922,8 @@ test('v4 relational constraints enforce actor roles, pairing, outbox invariants,
 
 test('transaction rollback reverts SQLite rows and in-memory threadId-to-actorId index together', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v4-tx-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-
   const store = new ControlPlaneStore(dir);
-  t.after(() => store.close());
+  t.after(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
 
   store.projects.ensureProjectRow(projectConfigSchema.parse({ id: 'p1', name: 'P1', directory: join(dir, 'repo'), repositories: [] }));
   const coordinator = store.actors.createCoordinator({

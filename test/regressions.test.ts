@@ -324,14 +324,17 @@ test('a history outage spanning a restart is announced once and its recovery is 
   await f.loop.collect();
   await f.close();
   const restarted = new ControlPlaneRuntime(f.config, { github: f.github, feishu: f.feishu, codex: f.codex });
-  t.after(() => restarted.close());
-  await restarted.recover();
-  assert.equal(sentForTask().length, before + 1, 'restart during the same outage does not repeat the notice');
-  f.feishu.historyError = null;
-  await restarted.start();
-  await restarted.collect();
-  assert.equal(sentForTask().at(-1)?.text, '飞书历史消息已恢复拉取，核对后没有漏收的消息。');
-  assert.equal(sentForTask().length, before + 2);
+  try {
+    await restarted.recover();
+    assert.equal(sentForTask().length, before + 1, 'restart during the same outage does not repeat the notice');
+    f.feishu.historyError = null;
+    await restarted.start();
+    await restarted.collect();
+    assert.equal(sentForTask().at(-1)?.text, '飞书历史消息已恢复拉取，核对后没有漏收的消息。');
+    assert.equal(sentForTask().length, before + 2);
+  } finally {
+    await restarted.close();
+  }
 });
 
 test('history episodes keep distinct notice identities when failures share a timestamp', async t => {

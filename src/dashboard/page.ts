@@ -6,20 +6,36 @@ export const dashboardHtml = String.raw`<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Agent Loop · 多代理运行态势观测台</title>
+<title>Agent Loop · 多代理工作台</title>
 <link rel="stylesheet" href="/app.css">
 <script src="/app.js" defer></script>
 </head>
 <body>
 <div class="app" id="app">
-  <header class="topbar">
+  <header class="workbench-topbar topbar" id="workbench-topbar">
     <div class="topbar-left">
-      <a class="brand" href="/"><span class="brand-mark">a</span><span>Agent Loop</span></a>
-      <span class="topbar-sep"></span>
-      <span class="topbar-subtitle">多代理运行态势观测台</span>
-      <span class="readonly-pill" title="看板不提供派单、审批或写操作按钮">只读观测</span>
+      <button type="button" class="icon-btn rail-toggle-btn" id="rail-toggle-btn" title="展开或收起侧边栏" aria-label="展开或收起侧边栏">☰</button>
+      <a class="brand" href="/"><span class="brand-mark">A</span><span>Agent Loop</span></a>
+      <select class="select-compact" id="project-filter" aria-label="按项目筛选">
+        <option value="">全部项目</option>
+      </select>
     </div>
+
+    <div class="topbar-center">
+      <div class="mode-switch" id="view-mode-switch" role="tablist" aria-label="视图模式">
+        <button type="button" class="mode-btn active" id="mode-panorama-btn" data-view-mode="panorama" role="tab" aria-selected="true">全景态势</button>
+        <button type="button" class="mode-btn" id="mode-focus-btn" data-view-mode="focus" role="tab" aria-selected="false">
+          <span>专注连批</span>
+          <span class="mode-badge tnum" id="attention-count-badge" hidden>0</span>
+        </button>
+      </div>
+    </div>
+
     <div class="topbar-right">
+      <button type="button" class="icon-btn icon-btn-text topbar-cmd-btn" id="cmd-palette-trigger" title="打开命令面板 (⌘K)" aria-label="打开命令面板">
+        <span class="mono">⌘K</span>
+      </button>
+      <button type="button" class="icon-btn icon-btn-text new-task-btn" id="new-coord-task-btn" title="给项目协调者发新任务" aria-label="给项目协调者发新任务">＋ 新任务</button>
       <button type="button" class="health-chip" id="runtime-chip" aria-haspopup="true" aria-expanded="false">
         <span class="dot" id="connection-dot"></span>
         <span id="connection-text" role="status">正在连接</span>
@@ -27,78 +43,214 @@ export const dashboardHtml = String.raw`<!doctype html>
         <span class="dot" id="runtime-dot"></span>
         <span id="runtime-status">读取心跳…</span>
       </button>
+      <span class="readonly-pill" id="readonly-pill" title="当前通过非本机地址访问：仅观测运行态势与决策状态，写操作已锁定">局域网只读 · 仅观测</span>
+      <button type="button" class="rules-trigger-btn" id="intake-rules-btn" hidden title="查看并自定义 GitHub 自动接单规则">
+        <span class="rules-trigger-icon" aria-hidden="true">⚙</span>
+        <span class="rules-trigger-label">规则</span>
+        <span class="rules-trigger-count tnum" id="intake-rules-badge" hidden></span>
+      </button>
+      <button type="button" class="icon-btn theme-btn" id="theme-toggle-btn" title="切换外观主题（跟随系统 / 暗夜 / 浅雾）" aria-label="切换外观主题">◐</button>
     </div>
   </header>
 
-  <div id="page-error" class="stale-banner" role="alert" hidden></div>
+  <div class="shell" id="shell">
+    <div class="shell-scrim" id="shell-scrim" hidden></div>
 
-  <section class="coordinator-strip" aria-label="项目协调者常驻状态条">
-    <div class="strip-label"><span>项目协调者</span></div>
-    <div class="coord-list" id="coordinator-strip-list"></div>
-  </section>
+    <aside class="rail" id="rail" aria-label="任务状态与待拍板队列">
+      <div id="page-error" class="stale-banner" role="alert" hidden></div>
 
-  <section class="control-bar" aria-label="态势总览与筛选">
-    <div class="kpi-filters" id="kpi-filters"></div>
-    <div class="filter-tools">
-      <label class="search-box" title="快捷键 / 快速搜索">
-        <span class="search-icon" aria-hidden="true">⌕</span>
-        <input id="search" type="search" aria-label="搜索任务" placeholder="搜索任务、Worker、项目、ID… (/)">
-      </label>
-      <select class="select-compact" id="project-filter" aria-label="按项目筛选">
-        <option value="">全部项目</option>
-      </select>
-      <button type="button" class="tool-btn" id="toggle-archived" aria-pressed="false">含历史归档</button>
+      <div class="rail-personality" id="rail-panorama-body">
+        <section class="control-bar" id="control-bar" aria-label="态势总览与筛选">
+          <div class="filter-tools">
+            <label class="search-box" title="快捷键 / 搜索，⌘K 打开命令面板">
+              <span class="search-icon" aria-hidden="true">⌕</span>
+              <input id="search" type="search" aria-label="搜索任务" placeholder="搜索单号、任务… (/)">
+            </label>
+            <button type="button" class="tool-btn archive-toggle-btn" id="toggle-archived" aria-pressed="false" title="显示或隐藏历史归档">归档</button>
+          </div>
+          <div class="kpi-filters" id="kpi-filters"></div>
+        </section>
+
+        <div class="rail-scroll" id="rail-scroll">
+          <section class="coordinator-strip" aria-label="项目协调者常驻状态条">
+            <div class="strip-label"><span>项目协调者</span></div>
+            <div class="coord-list" id="coordinator-strip-list"></div>
+          </section>
+          <section class="delivery-queue-strip" id="delivery-queue-strip" aria-label="待合批验收与 PR 队列" hidden></section>
+          <main class="primary-pane" id="primary-pane" aria-label="运行态势主视图"></main>
+        </div>
+      </div>
+
+      <div class="rail-personality" id="rail-focus-body" hidden></div>
+    </aside>
+
+    <div class="split-sash" id="rail-sash" role="separator" aria-orientation="vertical" aria-label="调整左侧栏宽度" aria-controls="rail" aria-valuemin="260" aria-valuemax="520" aria-valuenow="340" tabindex="0" title="拖拽调整宽度 · 拖过下限收起 · 双击复原默认">
+      <span class="split-sash-hud tnum" id="rail-sash-hud" aria-hidden="true">340px</span>
     </div>
-  </section>
 
-  <div class="workspace" id="workspace">
-    <main class="primary-pane" id="primary-pane" aria-label="运行态势主视图"></main>
-    <div class="drawer-backdrop" id="drawer-backdrop"></div>
-    <aside class="drawer closed" id="inspector-drawer" aria-label="任务详情与实时输出抽屉" hidden>
-      <div class="drawer-resizer" id="drawer-resizer" title="拖拽调整抽屉宽度"></div>
-      <header class="drawer-header" id="drawer-header">
-        <div class="drawer-breadcrumbs">
-          <div class="crumb-trail" id="drawer-crumbs"></div>
-          <div class="drawer-header-actions">
-            <button type="button" class="icon-btn" id="copy" title="复制可见记录">复制记录</button>
-            <button type="button" class="icon-btn icon-btn-close" id="drawer-close" title="关闭抽屉 (Esc)" aria-label="关闭抽屉">✕</button>
+    <div class="workspace" id="workspace">
+      <section class="focus-inbox-pane" id="focus-inbox-pane" aria-label="专注连批决策工作台" hidden></section>
+
+      <section class="workspace-empty" id="workspace-empty" aria-label="工作台欢迎引导">
+        <div class="workspace-empty-card">
+          <div class="workspace-empty-mark">A</div>
+          <h1 class="workspace-empty-title">选择一个任务线程开始交互</h1>
+          <p class="workspace-empty-sub">左侧按运行状态实时汇总全部协调者与业务任务。点选任意条目即可阅读实时输出、审批决策、直接发送指令或开启只读旁支追问。</p>
+          <div class="workspace-empty-actions">
+            <button type="button" class="empty-action-btn primary" id="empty-open-coord">与项目协调者对话</button>
+            <button type="button" class="empty-action-btn" id="empty-open-cmd">打开命令面板 (⌘K)</button>
           </div>
         </div>
-        <h2 class="drawer-title" id="task-title"></h2>
-        <div class="drawer-meta-strip">
-          <span id="task-badge" class="status-badge"></span>
-          <span id="task-identity" class="identity-chip" hidden></span>
-          <code id="task-id" class="meta-code"></code>
-          <span id="updated-at" class="tnum"></span>
-          <a id="source-link" class="source-ext-link" target="_blank" rel="noreferrer" hidden>查看来源 ↗</a>
+      </section>
+
+      <div class="drawer-backdrop" id="drawer-backdrop"></div>
+
+      <aside class="drawer closed" id="inspector-drawer" aria-label="任务对话与检视工作区" hidden>
+        <div class="drawer-main" id="drawer-main">
+          <header class="drawer-header" id="drawer-header">
+            <div class="drawer-title-row">
+              <h2 class="drawer-title" id="task-title"></h2>
+              <span id="task-badge" class="status-badge"></span>
+              <span id="task-node-badge" class="node-badge" hidden></span>
+            </div>
+            <div class="drawer-header-actions">
+              <button type="button" class="icon-btn icon-btn-text debug-toggle-btn" id="drawer-debug-toggle-btn" aria-expanded="false" aria-controls="drawer-debug-panel" title="展开或收起工程调试与日志过滤">⚙ 调试</button>
+              <button type="button" class="icon-btn icon-btn-text side-toggle-btn" id="side-toggle-btn" title="旁支会话（只读隔离，不干扰主线程）" aria-label="旁支会话">
+                <span>⑂</span>
+                <span>旁支</span>
+                <span class="side-count-badge tnum" id="side-head-count" hidden>0</span>
+              </button>
+              <button type="button" class="icon-btn" id="right-insp-toggle-btn" title="展开或收起右侧文件与属性栏" aria-label="文件与属性">◫</button>
+              <button type="button" class="icon-btn icon-btn-text" id="copy" title="复制可见记录">复制</button>
+              <button type="button" class="icon-btn icon-btn-close" id="drawer-close" title="关闭当前视图 (Esc)" aria-label="关闭抽屉">✕</button>
+            </div>
+          </header>
+
+          <div class="drawer-subbar">
+            <div class="drawer-tabs" id="drawer-tabs"></div>
+            <span id="live-quiet-status" class="live-quiet-status following" hidden>● 实时同步中</span>
+          </div>
+
+          <div id="drawer-debug-panel" class="drawer-debug-panel" hidden>
+            <div id="drawer-stream-toolbar" class="stream-toolbar" hidden>
+              <div class="stream-filters" id="stream-filters"></div>
+              <div class="stream-controls">
+                <span id="event-count" class="tnum">0 条事件</span>
+                <span id="follow-pill" class="follow-indicator following">● 粘底追踪中</span>
+              </div>
+            </div>
+            <div class="debug-telemetry-row" id="debug-telemetry-row">
+              <span class="debug-chip mono" id="debug-turn-chip">回合：无</span>
+              <span class="debug-chip mono" id="debug-state-chip">执行态：未知</span>
+              <span class="debug-chip mono" id="debug-route-chip">路由：默认</span>
+            </div>
+          </div>
+
+          <div id="drawer-guidance-slot"></div>
+
+          <div class="drawer-body-wrap">
+            <div id="decision-view" class="drawer-scroll decision-view" hidden></div>
+            <div id="business-overview" class="drawer-scroll" hidden></div>
+            <div id="output" class="drawer-scroll" aria-label="实时输出日志流" tabindex="0"></div>
+            <div id="history" class="drawer-scroll" hidden></div>
+            <div id="diagnostics" class="drawer-scroll" hidden></div>
+            <div id="meta-view" class="drawer-scroll" hidden></div>
+            <button type="button" class="jump-latest-btn" id="jump-latest-btn" hidden>
+              <span>↓ 回到最新</span>
+              <span class="jump-latest-count" id="jump-latest-count" hidden>0</span>
+            </button>
+          </div>
+
+          <div class="composer-wrap" id="composer-wrap">
+            <div class="composer-box" id="composer-box" hidden>
+              <textarea class="composer-input" id="composer-input" rows="1" aria-label="发送消息" placeholder="发送消息给当前代理…（输入 /btw 发起只读旁支追问）"></textarea>
+              <div class="composer-bar">
+                <div class="composer-left">
+                  <select class="select-compact composer-target" id="composer-target" aria-label="发送对象"></select>
+                  <div id="drawer-trust-slot" class="drawer-trust-slot" hidden></div>
+                  <span class="composer-identity mono" id="composer-identity"></span>
+                </div>
+                <button type="button" class="composer-send-btn" id="composer-send-btn" title="发送 (Enter)" aria-label="发送" disabled>↑</button>
+              </div>
+            </div>
+            <div class="composer-readonly-bar" id="composer-readonly-bar" hidden>
+              <span>🔒 局域网只读模式 · 仅观测运行态势与记录</span>
+              <span class="composer-ro-trust" id="composer-ro-trust"></span>
+            </div>
+          </div>
+
+          <footer class="drawer-footer">
+            <span id="stream-status">等待选择</span>
+            <span id="last-event">Enter 发送 · /btw 开启只读旁支</span>
+          </footer>
         </div>
-      </header>
-      <div id="drawer-guidance-slot"></div>
-      <div id="drawer-member-slot"></div>
-      <div class="drawer-tabs" id="drawer-tabs"></div>
-      <div id="drawer-stream-toolbar" class="stream-toolbar" hidden>
-        <div class="stream-filters" id="stream-filters"></div>
-        <div class="stream-controls">
-          <span id="event-count" class="tnum">0 条事件</span>
-          <span id="follow-pill" class="follow-indicator following">● 粘底追踪中</span>
+
+        <div class="split-sash" id="right-inspector-sash" role="separator" aria-orientation="vertical" aria-label="调整右侧检视栏宽度" aria-controls="right-inspector" aria-valuemin="300" aria-valuemax="600" aria-valuenow="368" tabindex="0" title="拖拽调整宽度 · 拖过下限收起 · 双击复原默认" hidden>
+          <span class="split-sash-hud tnum" id="right-inspector-sash-hud" aria-hidden="true">368px</span>
         </div>
-      </div>
-      <div class="drawer-body-wrap">
-        <div id="business-overview" class="drawer-scroll" hidden></div>
-        <div id="output" class="drawer-scroll" aria-label="实时输出日志流" tabindex="0"></div>
-        <div id="history" class="drawer-scroll" hidden></div>
-        <div id="diagnostics" class="drawer-scroll" hidden></div>
-        <div id="meta-view" class="drawer-scroll" hidden></div>
-        <button type="button" class="jump-latest-btn" id="jump-latest-btn" hidden>
-          <span>↓ 回到最新</span>
-          <span class="jump-latest-count" id="jump-latest-count" hidden>0</span>
-        </button>
-      </div>
-      <footer class="drawer-footer">
-        <span id="stream-status" class="mono">等待选择</span>
-        <span id="last-event">仅展示可见叙述与工具摘要 · 不含隐藏推理</span>
-      </footer>
-    </aside>
+
+        <aside class="right-inspector closed" id="right-inspector" aria-label="文件、旁支会话与属性">
+          <header class="right-insp-head">
+            <div class="right-insp-tabs" role="tablist" aria-label="右侧检视视图">
+              <button type="button" class="rinsp-tab active" id="rinsp-tab-file" data-rinsp-tab="file" role="tab" aria-selected="true">文件</button>
+              <button type="button" class="rinsp-tab" id="rinsp-tab-side" data-rinsp-tab="side" role="tab" aria-selected="false">
+                <span>旁支</span>
+                <span class="rinsp-count tnum" id="rinsp-side-count" hidden>0</span>
+              </button>
+              <button type="button" class="rinsp-tab" id="rinsp-tab-info" data-rinsp-tab="info" role="tab" aria-selected="false">属性</button>
+            </div>
+            <button type="button" class="icon-btn icon-btn-close" id="rinsp-close-btn" title="收起右侧栏" aria-label="收起右侧栏">✕</button>
+          </header>
+
+          <div class="right-insp-panel" id="rinsp-panel-file">
+            <div class="rinsp-empty" id="rinsp-file-empty">点击对话中的托管产物或补丁芯片，即可在此分屏只读预览。</div>
+            <div class="artifact-sheet" id="artifact-sheet" hidden role="dialog" aria-label="只读产物预览">
+              <header class="artifact-sheet-head">
+                <div class="artifact-sheet-title-wrap">
+                  <span class="artifact-sheet-kicker">只读产物预览</span>
+                  <strong class="artifact-sheet-title mono" id="artifact-title"></strong>
+                </div>
+                <div class="artifact-sheet-actions">
+                  <button type="button" class="icon-btn icon-btn-text" id="artifact-copy-path">复制路径</button>
+                  <button type="button" class="icon-btn icon-btn-text" id="artifact-close">关闭</button>
+                </div>
+              </header>
+              <div class="artifact-sheet-path mono" id="artifact-path"></div>
+              <div class="drawer-scroll artifact-sheet-body" id="artifact-body"></div>
+            </div>
+          </div>
+
+          <div class="right-insp-panel rinsp-panel-side" id="rinsp-panel-side" hidden>
+            <div class="side-anchor-bar" id="side-anchor-bar"></div>
+            <div class="side-messages" id="side-messages"></div>
+            <div class="side-composer-wrap" id="side-composer-wrap"></div>
+          </div>
+
+          <div class="right-insp-panel rinsp-panel-info" id="rinsp-panel-info" hidden>
+            <div class="info-section">
+              <div class="info-section-title">归属与标签</div>
+              <div class="drawer-breadcrumbs">
+                <div class="crumb-trail" id="drawer-crumbs"></div>
+              </div>
+            </div>
+            <div class="info-section">
+              <div class="info-section-title">元信息</div>
+              <div class="drawer-meta-strip">
+                <button type="button" id="task-id" class="copy-chip" title="点击复制完整标识"></button>
+                <span id="task-identity" class="identity-chip" hidden></span>
+                <a id="source-link" class="ext-chip" target="_blank" rel="noreferrer" hidden>查看来源 ↗</a>
+                <span id="updated-at" class="tnum meta-muted"></span>
+                <span id="worker-count-meta" class="meta-muted" hidden></span>
+              </div>
+            </div>
+            <div class="info-section">
+              <div class="info-section-title">关联执行者</div>
+              <div id="drawer-member-slot"></div>
+            </div>
+          </div>
+        </aside>
+      </aside>
+    </div>
   </div>
 </div>
 
@@ -110,6 +262,172 @@ export const dashboardHtml = String.raw`<!doctype html>
   <dl class="meta-dl" id="runtime-meta-dl"></dl>
   <p id="runtime-detail" class="popover-note"></p>
   <code id="data-dir" class="popover-path"></code>
+</div>
+
+<div class="modal-backdrop cmd-backdrop" id="cmd-palette-backdrop" hidden>
+  <section class="cmd-palette" id="cmd-palette" role="dialog" aria-modal="true" aria-label="命令面板">
+    <input class="cmd-palette-input" id="cmd-palette-input" type="search" placeholder="搜索任务、单号或输入快捷命令…">
+    <div class="cmd-palette-list" id="cmd-palette-list"></div>
+  </section>
+</div>
+
+<div class="modal-backdrop" id="intake-modal-backdrop" hidden>
+  <section class="intake-modal" id="intake-modal" role="dialog" aria-modal="true" aria-label="项目接单与交付规则">
+    <header class="intake-modal-head">
+      <div class="intake-modal-title-group">
+        <div class="intake-modal-title-row">
+          <h2 class="intake-modal-title">项目接单与交付规则</h2>
+          <span class="intake-access-pill" id="intake-access-pill">读取中</span>
+          <span class="intake-poll-pill tnum" id="intake-poll-pill" hidden></span>
+          <span class="intake-dirty-pill" id="intake-dirty-pill" hidden>有未保存变更</span>
+        </div>
+        <p class="intake-modal-sub">
+          <span class="intake-ratchet-tag">热生效</span>
+          <span>接单规则受单向棘轮保护；验收与 PR 策略保存后即时同步项目协调者，不中断运行中任务。</span>
+        </p>
+      </div>
+      <div class="intake-modal-head-actions">
+        <select class="select-compact" id="intake-project-select" aria-label="选择配置项目" hidden></select>
+        <button type="button" class="icon-btn icon-btn-close" id="intake-modal-close" title="关闭配置窗口 (Esc)" aria-label="关闭配置窗口">✕</button>
+      </div>
+    </header>
+    <div class="intake-modal-tabbar" id="intake-modal-tabbar" role="tablist" aria-label="项目规则配置分类">
+      <button type="button" class="intake-modal-tab active" id="intake-tab-intake" data-intake-tab="intake" role="tab" aria-selected="true">
+        <span>接单筛选规则</span>
+        <span class="intake-tab-dot" id="intake-tab-dot-intake" hidden></span>
+      </button>
+      <button type="button" class="intake-modal-tab" id="intake-tab-delivery" data-intake-tab="delivery" role="tab" aria-selected="false">
+        <span>验收与 PR 交付策略</span>
+        <span class="intake-tab-dot" id="intake-tab-dot-delivery" hidden></span>
+      </button>
+      <button type="button" class="intake-modal-tab" id="intake-tab-nodes" data-intake-tab="nodes" role="tab" aria-selected="false" hidden>
+        <span>远端节点与网络</span>
+        <span class="intake-tab-dot" id="intake-tab-dot-nodes" hidden></span>
+      </button>
+    </div>
+    <div id="intake-modal-banner" class="intake-banner" role="alert" hidden></div>
+    <div class="intake-modal-body">
+      <section class="intake-editor-pane" aria-label="规则配置编辑">
+        <div class="intake-tab-pane" id="intake-editor-intake">
+          <div class="intake-pane-bar">
+            <div class="intake-pane-heading">
+              <strong>监听仓库与匹配流水线</strong>
+              <span class="intake-pane-hint" id="intake-project-hint">工单按 ①→④ 顺序短路判定（自动跳过 PR），全部满足即进入项目协调者</span>
+            </div>
+            <button type="button" class="tool-btn intake-add-btn" id="intake-add-repo">+ 添加仓库</button>
+          </div>
+          <div class="intake-repo-list" id="intake-repo-list"></div>
+        </div>
+        <div class="intake-tab-pane" id="intake-editor-delivery" hidden>
+          <div class="intake-pane-bar">
+            <div class="intake-pane-heading">
+              <strong>真机验收与批量 PR 交付策略</strong>
+              <span class="intake-pane-hint" id="delivery-project-hint">控制 Worker 完工后的真机攒批触发条件、节点偏好与合单 PR 护栏</span>
+            </div>
+            <button type="button" class="tool-btn" id="delivery-restore-defaults-btn">恢复默认推荐</button>
+          </div>
+          <div class="intake-delivery-editor" id="intake-delivery-editor"></div>
+        </div>
+        <div class="intake-tab-pane" id="intake-editor-nodes" hidden>
+          <div class="intake-pane-bar">
+            <div class="intake-pane-heading">
+              <strong>本机回调 IP 与远端执行节点</strong>
+              <span class="intake-pane-hint">修改局域网 IP 或远端节点地址后立即热生效，无需重启服务或修改本机 SSH 配置</span>
+            </div>
+            <div class="remote-nodes-bar-actions">
+              <button type="button" class="tool-btn" id="remote-nodes-refresh-btn" title="重新检测本机局域网网卡 IP">↻ 检测本机 IP</button>
+              <button type="button" class="tool-btn intake-add-btn" id="remote-nodes-add-btn">+ 添加节点</button>
+            </div>
+          </div>
+          <div class="remote-nodes-editor" id="remote-nodes-editor"></div>
+        </div>
+      </section>
+      <aside class="intake-preview-pane" aria-label="策略预览与队列模拟">
+        <div class="intake-tab-pane" id="intake-preview-intake">
+          <div class="intake-pane-bar">
+            <div class="intake-pane-heading">
+              <div class="intake-pane-title-row">
+                <strong>推测性执行计划</strong>
+                <span class="intake-sync-pill tnum" id="intake-sync-pill" hidden></span>
+              </div>
+              <span class="intake-pane-hint">基于本地缓存即时干跑，不消耗远端 API 额度</span>
+            </div>
+            <button type="button" class="icon-btn icon-btn-text" id="intake-refresh-preview">↻ 重新测算</button>
+          </div>
+          <div class="intake-stale-bar" id="intake-stale-bar" hidden>
+            <span class="intake-stale-dot" aria-hidden="true"></span>
+            <span>规则刚变更，正在重算推测计划…（下方仍为上次结果，重算完成前已锁定保存）</span>
+          </div>
+          <div class="intake-preview-body" id="intake-preview-body"></div>
+        </div>
+        <div class="intake-tab-pane" id="intake-preview-delivery" hidden>
+          <div class="intake-pane-bar">
+            <div class="intake-pane-heading">
+              <div class="intake-pane-title-row">
+                <strong>交付策略预览与队列模拟</strong>
+                <span class="intake-sync-pill tnum" id="delivery-sim-badge" hidden></span>
+              </div>
+              <span class="intake-pane-hint">对照当前项目待合批队列实时模拟触发条件与差异</span>
+            </div>
+          </div>
+          <div class="intake-preview-body" id="intake-delivery-preview-body"></div>
+        </div>
+        <div class="intake-tab-pane" id="intake-preview-nodes" hidden>
+          <div class="intake-pane-bar">
+            <div class="intake-pane-heading">
+              <div class="intake-pane-title-row">
+                <strong>网络变更摘要与连通性体检</strong>
+                <span class="intake-sync-pill" id="remote-nodes-status-pill" hidden></span>
+              </div>
+              <span class="intake-pane-hint">支持保存前直测 SSH、远端 AGY 与局域网 MCP 反向回调</span>
+            </div>
+          </div>
+          <div class="intake-preview-body" id="remote-nodes-preview-body"></div>
+        </div>
+      </aside>
+    </div>
+    <footer class="intake-modal-foot">
+      <div class="intake-foot-status" id="intake-dirty-note">加载配置中…</div>
+      <div class="intake-foot-actions">
+        <button type="button" class="tool-btn" id="intake-reset-btn" disabled>还原已保存</button>
+        <button type="button" class="tool-btn" id="intake-cancel-btn">关闭</button>
+        <button type="button" class="intake-save-btn" id="intake-save-btn" disabled>保存并立即生效</button>
+      </div>
+    </footer>
+
+    <div class="intake-submodal-backdrop" id="intake-confirm-overlay" hidden>
+      <div class="intake-submodal" role="alertdialog" aria-modal="true" aria-labelledby="intake-confirm-title">
+        <div class="intake-submodal-head">
+          <div class="intake-submodal-icon err" aria-hidden="true">!</div>
+          <div>
+            <h3 class="intake-submodal-title" id="intake-confirm-title">确认保存高风险自动接单规则？</h3>
+            <p class="intake-submodal-desc">本次变更触发了高风险护栏，保存后将立即热生效并触发新一轮扫描。</p>
+          </div>
+        </div>
+        <div class="intake-submodal-body" id="intake-confirm-body"></div>
+        <div class="intake-submodal-foot">
+          <button type="button" class="tool-btn" id="intake-confirm-cancel">返回继续调整</button>
+          <button type="button" class="intake-save-btn danger" id="intake-confirm-proceed">确认热生效并立即扫描</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="intake-submodal-backdrop" id="intake-unsaved-overlay" hidden>
+      <div class="intake-submodal" role="alertdialog" aria-modal="true" aria-labelledby="intake-unsaved-title">
+        <div class="intake-submodal-head">
+          <div class="intake-submodal-icon warn" aria-hidden="true">!</div>
+          <div>
+            <h3 class="intake-submodal-title" id="intake-unsaved-title">当前有未保存的规则修改</h3>
+            <p class="intake-submodal-desc" id="intake-unsaved-desc">继续操作将丢弃本次草稿，不会影响正在运行的自动接单规则。</p>
+          </div>
+        </div>
+        <div class="intake-submodal-foot">
+          <button type="button" class="tool-btn" id="intake-unsaved-discard">放弃修改并继续</button>
+          <button type="button" class="intake-save-btn" id="intake-unsaved-stay">留在当前编辑</button>
+        </div>
+      </div>
+    </div>
+  </section>
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>

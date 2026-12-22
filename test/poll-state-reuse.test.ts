@@ -36,6 +36,7 @@ async function fixture(t: TestContext) {
     chatId: 'chat',
     threadId: 'thread',
     threadBackend: 'codex',
+    threadNode: 'local',
     turnId: null,
     updatedAt: 1,
   };
@@ -83,14 +84,17 @@ test('task reads observe external edits, rollback and deletion', async t => {
 test('repeated polling reuses SQL preparation without retaining parameter bindings', async t => {
   const { root, task, coordinator } = await fixture(t);
   const reader = new ControlPlaneStore(root, { readOnly: true });
-  t.after(() => reader.close());
-  const preparing = t.mock.method(DatabaseSync.prototype, 'prepare');
-  for (let i = 0; i < 10; i++) {
-    assert.equal(reader.actors.findTask(task.id)?.id, task.id);
-    assert.equal(reader.actors.findTask(coordinator.id)?.id, coordinator.id);
-    assert.equal(reader.actors.findTask('missing'), null);
+  try {
+    const preparing = t.mock.method(DatabaseSync.prototype, 'prepare');
+    for (let i = 0; i < 10; i++) {
+      assert.equal(reader.actors.findTask(task.id)?.id, task.id);
+      assert.equal(reader.actors.findTask(coordinator.id)?.id, coordinator.id);
+      assert.equal(reader.actors.findTask('missing'), null);
+    }
+    assert.equal(preparing.mock.calls.filter(call => call.arguments[0] === 'SELECT * FROM actors WHERE id = ?').length, 1);
+  } finally {
+    reader.close();
   }
-  assert.equal(preparing.mock.calls.filter(call => call.arguments[0] === 'SELECT * FROM actors WHERE id = ?').length, 1);
 });
 
 test('completion state observes writes, reopen, external edits and rollback', async t => {
