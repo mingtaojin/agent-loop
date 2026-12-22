@@ -84,6 +84,12 @@ const updateTrustBodySchema = z.strictObject({
 const sendActorMessageBodySchema = z.strictObject({
   text: z.string().trim().min(1).max(32_768),
   idempotencyKey: idSchema.optional(),
+  interruptCurrentTurn: z.boolean().optional(),
+});
+
+const controlActorBodySchema = z.strictObject({
+  action: z.enum(['pause', 'resume']),
+  reason: z.string().trim().max(500).optional(),
 });
 
 const updateReasoningEffortBodySchema = z.strictObject({
@@ -965,11 +971,58 @@ export async function startDashboard(options: DashboardServerOptions) {
           channel: auth.channel,
           actorIdentity: auth.actorIdentity,
           ...(parsedBody.data.idempotencyKey !== undefined ? { idempotencyKey: parsedBody.data.idempotencyKey } : {}),
+          ...(parsedBody.data.interruptCurrentTurn !== undefined ? { interruptCurrentTurn: parsedBody.data.interruptCurrentTurn } : {}),
         });
         readModelCache = null;
         json(response, 202, receipt);
       } catch (error) {
         if (error instanceof HttpRequestError) {
+          json(response, error.status, { error: error.message });
+        } else {
+          const msg = errorMessage(error);
+          if (/Unknown task/i.test(msg)) json(response, 404, { error: '任务不存在' });
+          else if (/closing/i.test(msg)) json(response, 503, { error: msg });
+          else json(response, 400, { error: msg });
+        }
+      }
+      return;
+    }
+
+    const actorControlMatch = /^\/api\/v1\/actors\/([^/]+)\/control$/.exec(url.pathname);
+    if (actorControlMatch?.[1]) {
+      if (method !== 'POST') {
+        response.setHeader('allow', 'POST');
+        json(response, 405, { error: '不支持的请求方法' });
+        return;
+      }
+      const auth = requireAuthorizedWrite();
+      if (!auth) return;
+      if (!options.commands?.controlActor) {
+        json(response, 503, { error: '当前看板以只读观测模式运行，未连接控制平面命令通道' });
+        return;
+      }
+      let rawTaskId: string;
+      try { rawTaskId = decodeURIComponent(actorControlMatch[1]); }
+      catch { json(response, 400, { error: '无效的任务标识' }); return; }
+      const parsedTaskId = idSchema.safeParse(rawTaskId);
+      if (!parsedTaskId.success) { json(response, 400, { error: '无效的任务标识' }); return; }
+      try {
+        const body = await readJsonBody(request);
+        const parsedBody = controlActorBodySchema.safeParse(body);
+        if (!parsedBody.success) { json(response, 400, { error: formatZodError(parsedBody.error) }); return; }
+        const receipt = await options.commands.controlActor({
+          taskId: parsedTaskId.data,
+          action: parsedBody.data.action,
+          ...(parsedBody.data.reason !== undefined ? { reason: parsedBody.data.reason } : {}),
+          channel: auth.channel,
+          actorIdentity: auth.actorIdentity,
+        });
+        readModelCache = null;
+        json(response, 200, receipt);
+      } catch (error) {
+        if (error instanceof ActorCommandError) {
+          json(response, error.statusCode, { error: error.message });
+        } else if (error instanceof HttpRequestError) {
           json(response, error.status, { error: error.message });
         } else {
           const msg = errorMessage(error);

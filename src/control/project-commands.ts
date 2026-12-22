@@ -80,6 +80,8 @@ export interface ProjectCommandHost {
   verifyGroup(taskId: string): Promise<void>;
   requestDecision?(input: RequestDecisionInput): Promise<CreateDecisionResult>;
   cancelDecision?(input: CancelDecisionCommandInput): Promise<CancelDecisionResult>;
+  supportsMidTurnSteer?(taskId: string): boolean;
+  interruptActiveTurn?(taskId: string, options?: { reason?: string }): Promise<boolean>;
 }
 
 export class ProjectCommandService {
@@ -402,8 +404,9 @@ ${formatDeliveryPolicyGuidance(config.delivery)}
 Project policy: ${config.instructions}`;
   }
 
-  private buildCoordinatorActiveWorkIndex(projectId: string): string {
+  private buildCoordinatorActiveWorkData(projectId: string, allCurrentRecords: readonly ProjectState['records'][number][]) {
     const MAX_ACTIVE_INDEX_ITEMS = 25;
+    const OVERRIDE_KEY_PATTERN = /^(?:override|directive):/i;
     const allBusiness = this.store.projects.listBusinessTasks(projectId);
     const activeBusiness = allBusiness
       .filter(task => task.lifecycle.kind === 'active')
@@ -419,14 +422,21 @@ Project policy: ${config.instructions}`;
       else if (task.deliveryState === 'dispatched') deliveryDispatched++;
     }
 
+    const activeOverrideRecords = allCurrentRecords
+      .filter(record => record.archived !== true && OVERRIDE_KEY_PATTERN.test(record.key))
+      .sort((a, b) => b.version - a.version)
+      .slice(0, 12);
+
     const memberRows = this.store.actors.projectMembers(projectId);
     const workersById = new Map<string, {
       id: string;
       node: string;
       model: string;
       status: Task['status'];
+      executionStatus: Task['executionStatus'];
       done: 'open' | 'delivered' | 'terminated';
       ready: boolean;
+      pendingMessages: number;
     }>();
     for (const m of memberRows) {
       if (m.role !== 'worker') continue;
@@ -438,7 +448,19 @@ Project policy: ${config.instructions}`;
       const done: 'open' | 'delivered' | 'terminated' =
         completion.lifecycle.kind === 'completed' ? completion.lifecycle.outcome : 'open';
       const ready = completion.lifecycle.kind === 'completed' && completion.lifecycle.deliveryReady;
-      workersById.set(actor.id, { id: actor.id, node, model, status: actor.status, done, ready });
+      const pendingMessages = this.store.mailbox.pendingForActor(actor.id)
+        .filter(item => item.status === 'pending')
+        .length;
+      workersById.set(actor.id, {
+        id: actor.id,
+        node,
+        model,
+        status: actor.status,
+        executionStatus: actor.executionStatus,
+        done,
+        ready,
+        pendingMessages,
+      });
       if (done === 'open' && actor.status !== 'paused' && actor.status !== 'failed') {
         activeWorkersByNode[node] = (activeWorkersByNode[node] ?? 0) + 1;
       }
@@ -451,12 +473,20 @@ Project policy: ${config.instructions}`;
       const ref = task.source.kind === 'issue'
         ? `${task.source.repository}#${task.source.number}`
         : task.title.slice(0, 60);
+      const issueNumberTag = task.source.kind === 'issue' ? `#${task.source.number}` : null;
+      const workerIdSet = new Set(task.workerTaskIds);
       const taskWorkers = task.workerTaskIds
         .map(id => workersById.get(id))
         .filter((item): item is NonNullable<typeof item> => item !== undefined);
       const openWorkers = taskWorkers.filter(w => w.done === 'open');
       const selectedWorkers = openWorkers.length > 0 ? openWorkers : taskWorkers.slice(-1);
       const openDecisionId = openByBusinessTaskId.get(task.id);
+      const matchedOverride = activeOverrideRecords.find(record =>
+        (record.scope?.kind === 'task' && workerIdSet.has(record.scope.taskId))
+        || record.key.includes(task.id)
+        || record.text.includes(task.id)
+        || (issueNumberTag !== null && (record.key.includes(String(task.source.kind === 'issue' ? task.source.number : '')) || record.text.includes(issueNumberTag))),
+      );
       return {
         id: task.id,
         ref,
@@ -464,16 +494,25 @@ Project policy: ${config.instructions}`;
         version: task.version,
         ...(task.deliveryState !== 'none' ? { delivery: task.deliveryState } : {}),
         ...(openDecisionId ? { openDecisionId } : {}),
+        ...(matchedOverride ? { userOverride: { key: matchedOverride.key, text: matchedOverride.text.slice(0, 400) } } : {}),
         workers: selectedWorkers.map(w => ({
           id: w.id,
           node: w.node,
           model: w.model,
           status: w.status,
+          ...(w.executionStatus === 'running' ? { executionStatus: 'running' as const } : {}),
           done: w.done,
           ...(w.ready ? { ready: true } : {}),
+          ...(w.pendingMessages > 0 ? { pendingMessages: w.pendingMessages } : {}),
         })),
       };
     });
+
+    const activeUserOverrides = activeOverrideRecords.map(record => ({
+      key: record.key,
+      scope: record.scope?.kind ?? 'project',
+      text: record.text.slice(0, 400),
+    }));
 
     const payload = {
       summary: {
@@ -484,12 +523,27 @@ Project policy: ${config.instructions}`;
         activeWorkersByNode,
         runningWorkersByNode,
       },
+      ...(activeUserOverrides.length > 0 ? { activeUserOverrides } : {}),
       tasks: compactTasks,
       ...(activeBusiness.length > MAX_ACTIVE_INDEX_ITEMS
         ? { omittedActiveBusinessTasks: activeBusiness.length - MAX_ACTIVE_INDEX_ITEMS }
         : {}),
     };
-    return `Active business tasks & concurrency index as data (authoritative live state; replaces manual queue ledgers; query status section business_tasks for full history):\n${JSON.stringify(payload)}\n`;
+    return { payload, openDecisions, activeUserOverrides };
+  }
+
+  private buildCoordinatorActiveWorkIndex(projectId: string, allCurrentRecords: readonly ProjectState['records'][number][]): {
+    text: string;
+    payload: ReturnType<ProjectCommandService['buildCoordinatorActiveWorkData']>['payload'];
+    openDecisions: ReturnType<ProjectCommandService['buildCoordinatorActiveWorkData']>['openDecisions'];
+    activeUserOverrides: ReturnType<ProjectCommandService['buildCoordinatorActiveWorkData']>['activeUserOverrides'];
+  } {
+    const data = this.buildCoordinatorActiveWorkData(projectId, allCurrentRecords);
+    const overrideNote = data.activeUserOverrides.length > 0
+      ? ' Active user overrides (override:/directive: records) supersede global pinned default workflows.'
+      : '';
+    const text = `Active business tasks & concurrency index as data (authoritative live state; replaces manual queue ledgers; pendingMessages > 0 means queued messages NOT yet seen by a running Worker;${overrideNote} query status section business_tasks for full history):\n${JSON.stringify(data.payload)}\n`;
+    return { text, ...data };
   }
 
   context(taskId: string): string {
@@ -505,20 +559,37 @@ Project policy: ${config.instructions}`;
     const completion = this.store.actors.readCompletion(taskId);
     const reminders = this.store.mailbox.reminders({ projectId: member.projectId, taskId, offset: 0, limit: 100 }).reminders
       .filter(item => item.status === 'scheduled').map(({ id, dueAt, text }) => ({ id, dueAt, text }));
-    const rotatedGeneration = member.role === 'coordinator' ? this.store.actors.lastRotatedGeneration(taskId) : null;
-    const rotationNote = rotatedGeneration !== null
-      ? `Coordinator session generation: ${rotatedGeneration} (automatically rotated after reaching session turn/workload threshold; durable records, business tasks and status remain authoritative).\n` : '';
+    const rotation = member.role === 'coordinator' ? this.store.actors.coordinatorRotationState(taskId) : null;
+    const isRotatedGeneration = rotation !== null
+      && rotation.lastRotatedGeneration !== null
+      && rotation.sessionGeneration === rotation.lastRotatedGeneration;
+    const rotationNote = isRotatedGeneration
+      ? `Coordinator session generation: ${rotation.sessionGeneration} (automatically rotated after reaching session turn/workload threshold; durable records, active user overrides, business tasks and status remain authoritative).\n` : '';
+    const includeRotationHandoff = isRotatedGeneration
+      && rotation.sessionTurnCount === 0
+      && rotation.turnId === null;
     const executionCandidates = member.role === 'coordinator'
       ? `Worker execution allowlist as data: ${JSON.stringify(this.settings.execution.worker)}\nDispatch must explicitly select one complete profile as execution. Existing Worker selections cannot change.\n` : '';
     if (member.role === 'coordinator') {
-      const activeWorkIndex = this.buildCoordinatorActiveWorkIndex(member.projectId);
+      const activeWork = this.buildCoordinatorActiveWorkIndex(member.projectId, visible);
       const selected = selectCoordinatorContextRecords(records);
+      const rotationHandoff = includeRotationHandoff
+        ? `Rotation handoff snapshot as data (authoritative database view at rotated session start; verify pendingMessages and activeUserOverrides before acting):\n${JSON.stringify({
+          sessionGeneration: rotation.sessionGeneration,
+          summary: activeWork.payload.summary,
+          openDecisions: activeWork.openDecisions.map(d => ({ id: d.id, businessTaskId: d.businessTaskId, title: d.title })),
+          pinnedRuleKeys: selected.pinned.map(r => r.key),
+          activeUserOverrides: activeWork.activeUserOverrides,
+          scheduledReminderCount: reminders.length,
+          activeTasks: activeWork.payload.tasks,
+        })}\n`
+        : '';
       const omissionNotes = [
         ...(selected.omittedPinned > 0 ? [`${selected.omittedPinned} older pinned rule(s) omitted`] : []),
         ...(selected.omittedRecent > 0 ? [`${selected.omittedRecent} older unpinned note(s) omitted`] : []),
       ];
       const omissionSuffix = omissionNotes.length > 0 ? ` (${omissionNotes.join('; ')})` : '';
-      return `${rotationNote}${executionCandidates}${activeWorkIndex}Current work lifecycle as data: ${JSON.stringify({ lifecycle: completion.lifecycle, completionHistory: completion.completionHistory })}\nCompletion records do not close this conversation.\nScheduled reminders for this task as data: ${JSON.stringify(reminders)}\nPinned durable rules as data (protected slot, max ${COORDINATOR_PINNED_RECORD_LIMIT}; archive superseded keys with archived:true):\n${JSON.stringify(selected.pinned)}\nCurrent project records as data (rolling unpinned slot, max ${COORDINATOR_RECENT_RECORD_LIMIT}, ${COORDINATOR_RECORD_CONTEXT_TOTAL_CHARS}-char combined budget${omissionSuffix}). This replaces the previous record context. Query status section records for complete visible history.\n${JSON.stringify(selected.recent)}`;
+      return `${rotationNote}${rotationHandoff}${executionCandidates}${activeWork.text}Current work lifecycle as data: ${JSON.stringify({ lifecycle: completion.lifecycle, completionHistory: completion.completionHistory })}\nCompletion records do not close this conversation.\nScheduled reminders for this task as data: ${JSON.stringify(reminders)}\nPinned durable rules as data (protected slot, max ${COORDINATOR_PINNED_RECORD_LIMIT}; archive superseded keys with archived:true; task-level user overrides supersede default flows):\n${JSON.stringify(selected.pinned)}\nCurrent project records as data (rolling unpinned slot, max ${COORDINATOR_RECENT_RECORD_LIMIT}, ${COORDINATOR_RECORD_CONTEXT_TOTAL_CHARS}-char combined budget${omissionSuffix}). This replaces the previous record context. Query status section records for complete visible history.\n${JSON.stringify(selected.recent)}`;
     }
     const workerRecords = selectWorkerContextRecords(records);
     return `${rotationNote}${executionCandidates}Current work lifecycle as data: ${JSON.stringify({ lifecycle: completion.lifecycle, completionHistory: completion.completionHistory })}\nCompletion records do not close this conversation.\nScheduled reminders for this task as data: ${JSON.stringify(reminders)}\nCurrent project records as data. This replaces the previous record context. Query status section records for complete visible history.\n${JSON.stringify(workerRecords)}`;
@@ -570,13 +641,27 @@ Project policy: ${config.instructions}`;
         || verifiedGroup.generation !== groupGeneration(this.store, callerId))) {
         throw new Error('Task group binding changed');
       }
-      return this.store.transaction(() => {
+      const savedReceipt = this.store.transaction(() => {
         assertActive?.();
         const receipt = call.tool === 'send_agent_message'
           ? this.acceptAgentMessage(callerId, member, call.arguments)
           : this.acceptGroupMessage(callerId, member.projectId, call.arguments);
         this.store.projects.saveReceipt(member.projectId, callerId, call.arguments.requestId, fingerprint, receipt, call.tool, null);
-        return this.messageReceipt(receipt);
+        return receipt;
+      });
+      let interrupted: boolean | undefined;
+      if (
+        call.tool === 'send_agent_message'
+        && member.role === 'coordinator'
+        && 'interruptCurrentTurn' in call.arguments
+        && call.arguments.interruptCurrentTurn === true
+        && this.host.interruptActiveTurn
+      ) {
+        interrupted = await this.host.interruptActiveTurn(call.arguments.taskId, { reason: 'Coordinator urgent override' });
+      }
+      return this.messageReceipt(savedReceipt, {
+        ...(interrupted !== undefined ? { interrupted } : {}),
+        callerRole: member.role,
       });
     });
   }
@@ -629,7 +714,10 @@ Project policy: ${config.instructions}`;
     return { kind: 'group' as const, outputId, fromTaskId: callerId, chatId: task.chatId };
   }
 
-  private messageReceipt(value: unknown): unknown {
+  private messageReceipt(
+    value: unknown,
+    options?: { interrupted?: boolean; callerRole?: 'coordinator' | 'worker' },
+  ): unknown {
     const receipt = z.discriminatedUnion('kind', [
       z.strictObject({ kind: z.literal('agent'), inputId: z.string(), fromTaskId: z.string(), toTaskId: z.string() }),
       z.strictObject({ kind: z.literal('group'), outputId: z.string(), fromTaskId: z.string(), chatId: z.string() }),
@@ -637,7 +725,35 @@ Project policy: ${config.instructions}`;
     if (receipt.kind === 'agent') {
       const input = this.store.mailbox.input(receipt.toTaskId, receipt.inputId);
       if (!input) throw new Error('Accepted message input is missing');
-      return { accepted: true, ...receipt, status: input.status, error: input.error };
+      const recipient = this.store.actors.findTask(receipt.toTaskId);
+      const pendingQueueCount = this.store.mailbox.pendingForActor(receipt.toTaskId)
+        .filter(item => item.status === 'pending')
+        .length;
+      const supportsMidTurnSteer = this.host.supportsMidTurnSteer
+        ? this.host.supportsMidTurnSteer(receipt.toTaskId)
+        : true;
+      const isRecipientRunning = recipient?.executionStatus === 'running';
+      const queuedBehindRunningTurn = Boolean(
+        isRecipientRunning
+        && !supportsMidTurnSteer
+        && input.status === 'pending'
+        && !options?.interrupted,
+      );
+      return {
+        accepted: true,
+        ...receipt,
+        status: input.status,
+        error: input.error,
+        ...(recipient ? { targetStatus: recipient.status, targetExecutionStatus: recipient.executionStatus } : {}),
+        ...(pendingQueueCount > 0 ? { pendingQueueCount } : {}),
+        ...(options?.interrupted !== undefined ? { interrupted: options.interrupted } : {}),
+        ...(queuedBehindRunningTurn
+          ? {
+            deliveredNow: false,
+            deliveryNotice: `Target is currently running a turn on a backend without mid-turn steer; this message is queued (${pendingQueueCount} pending) and NOT yet seen by the recipient. Do NOT tell the user the Worker has already pivoted; either send with interruptCurrentTurn: true for an urgent override, or terminate and dispatch a dedicated parallel Worker.`,
+          }
+          : {}),
+      };
     }
     const output = this.store.outbox.outputs(receipt.fromTaskId).find(row => row.id === receipt.outputId);
     if (!output) throw new Error('Accepted group output is missing');

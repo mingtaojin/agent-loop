@@ -212,6 +212,10 @@ export const agentMessageSchema = z.strictObject({
   attachmentInputIds: z.array(idSchema).max(20).optional().describe('Optional saved input IDs from your mailbox whose image attachments should be forwarded to the recipient.'),
 });
 
+export const coordinatorAgentMessageSchema = agentMessageSchema.extend({
+  interruptCurrentTurn: z.boolean().optional().describe('Set true ONLY for urgent user overrides, priority reversals, or stop-and-pivot instructions when the target Worker is running a long turn on a backend without mid-turn steer; cancels its active turn so it immediately starts a new turn with this message.'),
+});
+
 export const coordinatorGroupMessageMaxChars = 1_000;
 const coordinatorGroupMessageTextSchema = z.string()
   .max(
@@ -238,18 +242,18 @@ export const workerToolCallSchema = z.discriminatedUnion('tool', [
 
 export const coordinatorToolCallSchema = z.discriminatedUnion('tool', [
   z.strictObject({ tool: z.literal('project_action'), arguments: coordinatorActionSchema }),
-  z.strictObject({ tool: z.literal('send_agent_message'), arguments: agentMessageSchema }),
+  z.strictObject({ tool: z.literal('send_agent_message'), arguments: coordinatorAgentMessageSchema }),
   z.strictObject({ tool: z.literal('send_group_message'), arguments: coordinatorGroupMessageSchema }),
 ]);
 
 export const projectToolCallSchema = z.discriminatedUnion('tool', [
   z.strictObject({ tool: z.literal('project_action'), arguments: projectActionSchema }),
-  z.strictObject({ tool: z.literal('send_agent_message'), arguments: agentMessageSchema }),
+  z.strictObject({ tool: z.literal('send_agent_message'), arguments: coordinatorAgentMessageSchema }),
   z.strictObject({ tool: z.literal('send_group_message'), arguments: groupMessageSchema }),
 ]);
 
 export type ProjectToolCall = z.infer<typeof projectToolCallSchema>;
-export type AgentMessageArgs = z.infer<typeof agentMessageSchema>;
+export type AgentMessageArgs = z.infer<typeof coordinatorAgentMessageSchema>;
 export type GroupMessageArgs = z.infer<typeof groupMessageSchema>;
 
 export const hostToolNames = ['project_action', 'send_agent_message', 'send_group_message'] as const;
@@ -262,7 +266,7 @@ export const projectActionDescriptions: Record<ProjectRole, string> = {
 
 export const messageToolDescriptions: Record<ProjectRole, Record<Exclude<HostToolName, 'project_action'>, string>> = {
   coordinator: {
-    send_agent_message: `Send a concise structured summary (target 300-500 chars, hard limit ${agentMessageMaxChars} chars) and optional factual references to one of your Workers for explicit instructions, decisions, scope changes, or answers to blockers—never repeat long known checklists or send bare acknowledgements. Write lengthy materials to a file and reference its path. taskId is the recipient Worker. Delivery is durable and starts promptly, without waiting for your turn to end. Returns the original input ID and its current delivery state. Keep requestId stable for identical retries.`,
+    send_agent_message: `Send a concise structured summary (target 300-500 chars, hard limit ${agentMessageMaxChars} chars) and optional factual references to one of your Workers for explicit instructions, decisions, scope changes, or answers to blockers—never repeat long known checklists or send bare acknowledgements. Write lengthy materials to a file and reference its path. taskId is the recipient Worker. Check the returned receipt: if deliveredNow is false, the Worker is mid-turn on a backend without mid-turn steer and has NOT seen this message yet—never tell the user it already pivoted; either pass interruptCurrentTurn: true for an urgent override or terminate and dispatch a dedicated parallel Worker. Keep requestId stable for identical retries.`,
     send_group_message: `Send concise text (hard limit ${coordinatorGroupMessageMaxChars} chars) for people to your currently bound project group. For reviews, approvals, or questions with detailed context, save details to a managed artifact file and call project_action(request_decision) instead. This does not deliver an Agent input. Returns the original output ID and its current delivery state. Keep requestId stable for identical retries.`,
   },
   worker: {

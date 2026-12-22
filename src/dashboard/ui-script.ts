@@ -158,6 +158,7 @@ const splitEffective = {
 let composerDraft = '';
 let composerTargetId = '';
 let composerSending = false;
+let composerInterruptCurrentTurn = false;
 let composerRenderKey = null;
 let cmdPaletteOpen = false;
 
@@ -979,10 +980,13 @@ function applyNodeBadgeElement(el, nodeInfo) {
 }
 
 function collectRemoteWorkerNodes(workers, tasksById) {
+  const rows = (workers || []).map(row => (tasksById && row?.id ? tasksById.get(row.id) : null) || row);
+  const openRows = rows.filter(row => row && row.formalCompletion === 'open');
+  const pool = openRows.length > 0 ? openRows : rows.filter(row => row && row.formalCompletion !== 'terminated');
+  const source = pool.length > 0 ? pool : rows.slice(-1);
   const seen = new Set();
   const result = [];
-  for (const row of workers || []) {
-    const full = (tasksById && row?.id ? tasksById.get(row.id) : null) || row;
+  for (const full of source) {
     const info = resolveWorkerNodeInfo(full);
     if (info && info.isRemote && !seen.has(info.node)) {
       seen.add(info.node);
@@ -5021,6 +5025,21 @@ function buildWorkerArticleCard(worker, options) {
     stopProp(event);
     selectEntity('actor', worker.id);
   });
+  if (isLocalWritable && worker.formalCompletion === 'open') {
+    const isPaused = worker.status === 'paused';
+    const ctrlAction = isPaused ? 'resume' : 'pause';
+    const ctrlKey = 'ctrl:' + worker.id;
+    const ctrlBusy = inFlightCommands.has(ctrlKey);
+    const ctrlBtn = node('button', 'copy-chip', ctrlBusy ? (isPaused ? '恢复中…' : '暂停中…') : (isPaused ? '恢复' : '暂停'));
+    ctrlBtn.type = 'button';
+    ctrlBtn.disabled = ctrlBusy;
+    ctrlBtn.title = isPaused ? '恢复该 Worker 继续执行' : '立即中断并暂停该 Worker';
+    ctrlBtn.addEventListener('click', event => {
+      stopProp(event);
+      void controlActorCommand(worker, ctrlAction);
+    });
+    headActions.append(ctrlBtn);
+  }
   headActions.append(idBtn, liveBtn);
   head.append(headLeft, headActions);
   card.append(head);
@@ -11738,7 +11757,9 @@ function renderComposer(target) {
       : (targets[0]?.id || '');
   }
   const activeTarget = targets.find(item => item.id === composerTargetId) || targets[0] || null;
-  const nextKey = JSON.stringify([scope, targets.map(t => t.id + ':' + t.label), composerTargetId, formatExecutionIdentity(activeTarget?.actor), composerSending]);
+  const targetIsRunning = Boolean(activeTarget?.actor && (activeTarget.actor.executionStatus === 'running' || activeTarget.actor.status === 'running'));
+  if (!targetIsRunning && composerInterruptCurrentTurn) composerInterruptCurrentTurn = false;
+  const nextKey = JSON.stringify([scope, targets.map(t => t.id + ':' + t.label), composerTargetId, formatExecutionIdentity(activeTarget?.actor), composerSending, targetIsRunning, composerInterruptCurrentTurn]);
   if (nextKey !== composerRenderKey) {
     composerRenderKey = nextKey;
     const sel = $('composer-target');
@@ -11757,6 +11778,28 @@ function renderComposer(target) {
     const idSpan = $('composer-identity');
     if (idSpan) idSpan.textContent = formatExecutionIdentity(activeTarget?.actor);
     renderEffortPicker(activeTarget?.actor || null);
+    let interruptWrap = $('composer-interrupt-wrap');
+    if (!interruptWrap && idSpan && idSpan.parentElement) {
+      interruptWrap = node('label', 'composer-interrupt-toggle');
+      interruptWrap.id = 'composer-interrupt-wrap';
+      interruptWrap.style.cssText = 'display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--text-muted);cursor:pointer;margin-left:8px;user-select:none;';
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.id = 'composer-interrupt-chk';
+      chk.addEventListener('change', () => {
+        composerInterruptCurrentTurn = Boolean(chk.checked);
+      });
+      interruptWrap.append(chk, node('span', '', '中断当前轮并发送'));
+      idSpan.parentElement.append(interruptWrap);
+    }
+    if (interruptWrap) {
+      interruptWrap.hidden = !targetIsRunning;
+      const chk = $('composer-interrupt-chk');
+      if (chk) {
+        chk.checked = Boolean(composerInterruptCurrentTurn);
+        chk.disabled = composerSending;
+      }
+    }
     const input = $('composer-input');
     if (input) {
       input.placeholder = activeTarget
@@ -11874,6 +11917,34 @@ async function recoverActorCommand(actor, clearUncertainThread) {
   }
 }
 
+async function controlActorCommand(actor, action) {
+  if (!isLocalWritable || !actor?.id) return;
+  const key = 'ctrl:' + actor.id;
+  if (inFlightCommands.has(key)) return;
+  inFlightCommands.add(key);
+  businessOverviewKey = null;
+  drawerHeaderKey = null;
+  renderDrawer();
+  try {
+    const response = await commandFetch('/api/v1/actors/' + encodeURIComponent(actor.id) + '/control', {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload?.error || ('操作失败 · HTTP ' + response.status));
+    showToast(action === 'pause' ? '已中断并暂停该 Worker' : '已恢复该 Worker 执行');
+    if (selectedId === actor.id) needsDetail = true;
+    await refresh(true);
+  } catch (error) {
+    showToast(error?.message || String(error));
+  } finally {
+    inFlightCommands.delete(key);
+    businessOverviewKey = null;
+    drawerHeaderKey = null;
+    renderDrawer();
+  }
+}
+
 async function sendComposerMessage() {
   if (!isLocalWritable || composerSending) return;
   const input = $('composer-input');
@@ -11894,18 +11965,29 @@ async function sendComposerMessage() {
     showToast('当前没有可接收消息的代理');
     return;
   }
+  const wantInterrupt = Boolean(composerInterruptCurrentTurn);
   composerSending = true;
   renderComposer(resolveDrawerTarget());
   try {
     const response = await commandFetch('/api/v1/actors/' + encodeURIComponent(targetId) + '/messages', {
       method: 'POST',
-      body: JSON.stringify({ text: raw }),
+      body: JSON.stringify({
+        text: raw,
+        ...(wantInterrupt ? { interruptCurrentTurn: true } : {}),
+      }),
     });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload?.error || ('发送失败 · HTTP ' + response.status));
     composerDraft = '';
+    composerInterruptCurrentTurn = false;
     if (input) { input.value = ''; autoResizeTextarea(input, 140); }
-    showToast('已写入持久信箱并唤醒代理');
+    if (payload?.interrupted) {
+      showToast('已中断当前轮次并投递新消息');
+    } else if (payload?.queuedBehindRunningTurn) {
+      showToast('已入队（目标运行中，当前排队 ' + (payload.pendingQueueCount || 1) + ' 条，将在本轮结束后送达）');
+    } else {
+      showToast('已写入持久信箱并唤醒代理');
+    }
     if (selectedId === targetId) needsDetail = true;
     scheduleControlRefresh();
   } catch (error) {

@@ -220,6 +220,10 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
     if (event.kind !== 'turn_end' && !ACTIVITY_KINDS.has(event.kind)) return;
 
     const task = this.store.actors.findTask(taskId);
+    if (this.store.actors.isCompleted(taskId) || task?.status === 'paused') {
+      this.clearActor(taskId);
+      return;
+    }
     const turnId = event.turnId ?? task?.turnId ?? null;
     if (!turnId) return;
 

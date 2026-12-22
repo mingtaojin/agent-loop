@@ -16,6 +16,7 @@ import type {
   ResolveDecisionResult,
   Source,
   SourceComment,
+  Task,
   TrustLevel,
 } from './domain.js';
 import type { ExecutionEvent, ExecutionHistory } from './execution-events.js';
@@ -148,6 +149,7 @@ export interface SendActorMessageInput {
   channel: string;
   actorIdentity: string;
   idempotencyKey?: string;
+  interruptCurrentTurn?: boolean;
 }
 
 export interface SendActorMessageReceipt {
@@ -155,6 +157,25 @@ export interface SendActorMessageReceipt {
   taskId: string;
   accepted: boolean;
   queuedAt: number;
+  interrupted?: boolean;
+  queuedBehindRunningTurn?: boolean;
+  pendingQueueCount?: number;
+}
+
+export interface ControlActorInput {
+  taskId: string;
+  action: 'pause' | 'resume';
+  reason?: string;
+  channel: string;
+  actorIdentity: string;
+}
+
+export interface ControlActorReceipt {
+  ok: true;
+  taskId: string;
+  action: 'pause' | 'resume';
+  status: Task['status'];
+  executionStatus: Task['executionStatus'];
 }
 
 export interface SideThreadMessage {
@@ -272,6 +293,7 @@ export interface CommandPort {
   resolveNativeApproval(input: NativeApprovalCommandInput): Promise<void>;
   updateBusinessTaskTrust(input: UpdateTrustCommandInput): Promise<BusinessTask>;
   sendActorMessage?(input: SendActorMessageInput): Promise<SendActorMessageReceipt>;
+  controlActor?(input: ControlActorInput): Promise<ControlActorReceipt>;
   updateActorReasoningEffort?(input: UpdateActorReasoningEffortInput): Promise<UpdateActorReasoningEffortReceipt>;
   recoverActor?(input: RecoverActorInput): Promise<RecoverActorReceipt>;
   triggerDeliveryAction?(input: TriggerDeliveryActionInput): Promise<TriggerDeliveryActionReceipt>;

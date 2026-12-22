@@ -792,6 +792,29 @@ export class ActorRepository {
     return typeof row.last_rotated_generation === 'number' ? row.last_rotated_generation : null;
   }
 
+  coordinatorRotationState(actorId: string): {
+    sessionGeneration: number;
+    lastRotatedGeneration: number | null;
+    sessionTurnCount: number;
+    turnId: string | null;
+  } {
+    const row = this.db.prepare(
+      'SELECT session_generation, last_rotated_generation, session_turn_count, turn_id FROM actors WHERE id = ?',
+    ).get(actorId) as {
+      session_generation?: unknown;
+      last_rotated_generation?: unknown;
+      session_turn_count?: unknown;
+      turn_id?: unknown;
+    } | undefined;
+    if (!row || typeof row.session_generation !== 'number') throw new Error(`Unknown task ${actorId}`);
+    return {
+      sessionGeneration: row.session_generation,
+      lastRotatedGeneration: typeof row.last_rotated_generation === 'number' ? row.last_rotated_generation : null,
+      sessionTurnCount: typeof row.session_turn_count === 'number' ? row.session_turn_count : 0,
+      turnId: typeof row.turn_id === 'string' ? row.turn_id : null,
+    };
+  }
+
   deliveredInstructionsHash(actorId: string): string | null {
     const row = this.db.prepare('SELECT delivered_instructions_hash FROM actors WHERE id = ?').get(actorId) as { delivered_instructions_hash?: unknown } | undefined;
     if (!row) throw new Error(`Unknown task ${actorId}`);
@@ -1120,6 +1143,25 @@ export class ActorRepository {
     return row?.completion_state === 'delivered' || row?.completion_state === 'terminated';
   }
 
+  latestCompletionWatermark(actorId: string): { outcome: 'delivered' | 'terminated'; inboxSequence: number; at: number } | null {
+    if (!this.db.isAvailable()) return null;
+    const actor = this.db.prepare('SELECT completion_state FROM actors WHERE id = ?').get(actorId) as
+      | { completion_state?: unknown }
+      | undefined;
+    if (actor?.completion_state !== 'delivered' && actor?.completion_state !== 'terminated') return null;
+    const row = this.db.prepare(
+      'SELECT outcome, inbox_watermark_seq, completed_at FROM actor_completions WHERE actor_id = ? ORDER BY completed_at DESC, rowid DESC LIMIT 1',
+    ).get(actorId) as { outcome?: unknown; inbox_watermark_seq?: unknown; completed_at?: unknown } | undefined;
+    if (!row || (row.outcome !== 'delivered' && row.outcome !== 'terminated') || typeof row.inbox_watermark_seq !== 'number') {
+      return null;
+    }
+    return {
+      outcome: row.outcome,
+      inboxSequence: row.inbox_watermark_seq,
+      at: typeof row.completed_at === 'number' ? row.completed_at : 0,
+    };
+  }
+
   isBusinessTaskHistorical(actorId: string): boolean {
     if (!this.db.isAvailable()) return false;
     return this.db.prepare(
@@ -1246,6 +1288,17 @@ export class ActorRepository {
       );
       this.db.prepare('UPDATE actors SET completion_state = ?, updated_at = ? WHERE id = ?')
         .run(input.outcome, at, input.taskId);
+      if (input.outcome === 'terminated') {
+        this.db.prepare(`
+          UPDATE actor_mailbox
+          SET status = 'dropped',
+              error = COALESCE(error, 'Dropped on worker termination'),
+              updated_at = ?
+          WHERE actor_id = ?
+            AND seq <= ?
+            AND status = 'pending'
+        `).run(at, input.taskId, input.inboxSequence);
+      }
       if (actor.business_task_id) {
         const biz = this.db.prepare('SELECT lifecycle_kind, delivery_state FROM business_tasks WHERE id = ?').get(actor.business_task_id) as
           | { lifecycle_kind: string; delivery_state: string }

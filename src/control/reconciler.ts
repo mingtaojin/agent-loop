@@ -7,6 +7,7 @@ import {
   isCollaboratorProvenance,
   isContinuationProvenance,
   isRetryableCreationError,
+  TurnChangedError,
   type ExecutionSnapshot,
   type InputProvenance,
   type Task,
@@ -125,6 +126,7 @@ export class ActorReconciler {
   private readonly pendingThreadReleases = new Set<string>();
   private readonly pendingArchivedThreadReleases = new Map<string, { actorId: string; route: ExecutionRoute }>();
   private readonly releasingArchivedThreads = new Set<string>();
+  private readonly terminatedInterruptTurns = new Map<string, string>();
   private readonly slots: WorkerSlotScheduler;
   private urgentCursor = 0;
   private sweepCursor = 0;
@@ -274,8 +276,7 @@ export class ActorReconciler {
       const pending = this.mailbox.pendingInputs(task.id);
       const hasPendingInput = pending.some(input => input.status === 'pending');
       if (this.store.actors.isCompleted(task.id)) {
-        const hasContinuation = pending.some(input => input.status === 'pending' && isOwnerOrControlContinuation(input.provenance));
-        if (!hasContinuation) continue;
+        if (!this.hasPostCompletionContinuation(task.id, false)) continue;
       }
 
       const queuedEntry = this.slots.queuedEntry(task.id);
@@ -475,11 +476,20 @@ export class ActorReconciler {
     return chatId;
   }
 
+  private hasPostCompletionContinuation(taskId: string, includeHeld: boolean): boolean {
+    const watermark = this.store.actors.latestCompletionWatermark(taskId);
+    const minSeq = watermark?.inboxSequence ?? 0;
+    return this.mailbox.pendingInputs(taskId).some(
+      input => input.seq > minSeq
+        && (input.status === 'pending' || (includeHeld && input.status === 'held'))
+        && isOwnerOrControlContinuation(input.provenance),
+    );
+  }
+
   private reopenOnInput(taskId: string): boolean {
     if (!this.store.actors.isCompleted(taskId) || this.store.actors.task(taskId).status === 'paused') return false;
-    const fresh = this.mailbox.pendingInputs(taskId)
-      .some(input => (input.status === 'pending' || input.status === 'held') && isOwnerOrControlContinuation(input.provenance));
-    if (!fresh) return false;
+    if (!this.hasPostCompletionContinuation(taskId, true)) return false;
+    this.terminatedInterruptTurns.delete(taskId);
     this.store.actors.reopenCompletion(taskId);
     return true;
   }
@@ -495,11 +505,7 @@ export class ActorReconciler {
     }
     if (this.mailbox.hasUnknownInput(task)) return { kind: 'keep' };
     if (this.store.actors.isCompleted(task.id)) {
-      const hasContinuation = this.mailbox.pendingInputs(task.id).some(
-        input => (input.status === 'pending' || (task.status !== 'paused' && input.status === 'held'))
-          && isOwnerOrControlContinuation(input.provenance),
-      );
-      if (hasContinuation) return { kind: 'keep' };
+      if (this.hasPostCompletionContinuation(task.id, task.status !== 'paused')) return { kind: 'keep' };
       return { kind: 'release', reason: 'worker_completed', threadId: task.threadId };
     }
     if (this.store.actors.isBusinessTaskHistorical(task.id)) {
@@ -687,10 +693,35 @@ export class ActorReconciler {
         }
         task = this.store.actors.task(id);
         if (task.threadId) {
-          const snapshot = await this.observation(task, reconcile);
+          let snapshot = await this.observation(task, reconcile);
           await this.interrupts.processApprovals(task, snapshot);
-          const observationResult = await this.observe(task, snapshot, reconcile);
+          let observationResult = await this.observe(task, snapshot, reconcile);
           task = this.store.actors.task(id);
+          if (completed && task.threadId && task.executionStatus === 'running') {
+            const watermark = this.store.actors.latestCompletionWatermark(id);
+            const activeTurnId = ('kind' in snapshot ? snapshot.turnId : snapshot.turnId) ?? task.turnId;
+            if (
+              watermark?.outcome === 'terminated'
+              && activeTurnId
+              && !this.hasPostCompletionContinuation(id, task.status !== 'paused')
+              && this.terminatedInterruptTurns.get(id) !== activeTurnId
+            ) {
+              this.terminatedInterruptTurns.set(id, activeTurnId);
+              try {
+                await this.executionRouter.interrupt({ threadId: task.threadId, turnId: activeTurnId });
+              } catch (error) {
+                if (!(error instanceof TurnChangedError)) {
+                  this.terminatedInterruptTurns.delete(id);
+                  this.reportProblem(`terminate-interrupt:${id}`, error);
+                }
+              }
+              snapshot = await this.inspect(task.threadId);
+              observationResult = await this.observe(task, snapshot, false);
+              task = this.store.actors.task(id);
+            }
+          } else if (!completed || task.executionStatus !== 'running') {
+            this.terminatedInterruptTurns.delete(id);
+          }
           if (this.threadReleaseDecision(task).kind === 'release') {
             this.slots.clearQueued(id);
             this.clearStaleQueuedReason(task);
@@ -1164,7 +1195,19 @@ export class ActorReconciler {
           task.reason = null;
           task.recovery = recoveryState();
           this.persist(task);
-          for (const input of this.store.mailbox.inputs(task.id)) if (input.status === 'held') this.store.mailbox.markInput(input.id, 'pending');
+          let resumedHeldContinuation = false;
+          for (const input of this.store.mailbox.inputs(task.id)) {
+            if (input.status === 'held') {
+              this.store.mailbox.markInput(input.id, 'pending');
+              if (isOwnerOrControlContinuation(input.provenance)) {
+                resumedHeldContinuation = true;
+              }
+            }
+          }
+          if (resumedHeldContinuation && this.store.actors.isCompleted(task.id)) {
+            this.terminatedInterruptTurns.delete(task.id);
+            this.store.actors.reopenCompletion(task.id);
+          }
         }
         await this.advance(taskId);
       });
@@ -1176,6 +1219,44 @@ export class ActorReconciler {
         }
       }
     }
+  }
+
+  async interruptActiveTurn(taskId: string, options?: { reason?: string }): Promise<boolean> {
+    if (this.lifecycle.isStopping()) return false;
+    return this.lanes.run(taskId, async () => {
+      const task = this.store.actors.findTask(taskId);
+      if (
+        !task
+        || !task.threadId
+        || task.status === 'paused'
+        || (task.executionStatus !== 'running' && task.status !== 'running')
+      ) {
+        return false;
+      }
+      try {
+        const snapshot = await this.observation(task);
+        const obsStatus = 'kind' in snapshot ? snapshot.kind : snapshot.status;
+        if (obsStatus !== 'running' || !snapshot.turnId) {
+          return false;
+        }
+        try {
+          await this.executionRouter.interrupt({ threadId: task.threadId, turnId: snapshot.turnId });
+          if (options?.reason) {
+            this.outbox.publishWorkerSnapshot(task, await this.inspect(task.threadId).catch(() => snapshot));
+          }
+          return true;
+        } catch (error) {
+          if (error instanceof TurnChangedError) return false;
+          const after = await this.inspect(task.threadId).catch(() => null);
+          if (after && after.status !== 'running') return false;
+          this.reportProblem(`interrupt:${taskId}`, error);
+          return false;
+        }
+      } catch (error) {
+        this.reportProblem(`interrupt:${taskId}`, error);
+        return false;
+      }
+    });
   }
 
   async drainSweeps(): Promise<void> {

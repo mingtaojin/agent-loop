@@ -203,6 +203,16 @@ export class ControlPlaneRuntime {
       verifyGroup: taskId => this.groups.verify(taskId),
       requestDecision: input => this.decisions.requestDecision(input),
       cancelDecision: input => this.decisions.cancelDecision(input),
+      supportsMidTurnSteer: taskId => {
+        const target = this.store.actors.findTask(taskId);
+        if (target?.threadId) return this.executionRouter.capabilitiesForThread(target.threadId).supportsMidTurnSteer;
+        const profile = this.projects.executionProfile(taskId);
+        if (profile && isSupportedExecutionBackend(profile.backend) && this.executionRouter.hasBackend(profile.backend, profile.node)) {
+          return this.executionRouter.capabilitiesFor(profile.backend, profile.node).supportsMidTurnSteer;
+        }
+        return false;
+      },
+      interruptActiveTurn: (taskId, options) => this.reconciler.interruptActiveTurn(taskId, options),
     });
     this.decisions = new DecisionManager({
       store: this.store,
@@ -578,6 +588,25 @@ export class ControlPlaneRuntime {
           }
           return { taskId: task.id, accepted, mirrored };
         });
+        const targetBeforeInterrupt = this.store.actors.findTask(result.taskId);
+        let interrupted: boolean | undefined;
+        if (result.accepted && input.interruptCurrentTurn) {
+          interrupted = await this.reconciler.interruptActiveTurn(result.taskId, {
+            reason: `Operator message interrupt (${input.actorIdentity})`,
+          });
+        }
+        const pendingQueueCount = this.store.mailbox.pendingForActor(result.taskId)
+          .filter(item => item.status === 'pending')
+          .length;
+        const supportsSteer = targetBeforeInterrupt?.threadId
+          ? this.executionRouter.capabilitiesForThread(targetBeforeInterrupt.threadId).supportsMidTurnSteer
+          : false;
+        const queuedBehindRunningTurn = Boolean(
+          result.accepted
+          && targetBeforeInterrupt?.executionStatus === 'running'
+          && !supportsSteer
+          && !interrupted,
+        );
         if (result.accepted) {
           if (this.running || !this.started) {
             void this.lanes.run(result.taskId, async () => {
@@ -592,7 +621,45 @@ export class ControlPlaneRuntime {
           }
           this.scheduleStatusSurfaceForTask(result.taskId, true);
         }
-        return { inputId: messageId, taskId: result.taskId, accepted: result.accepted, queuedAt };
+        return {
+          inputId: messageId,
+          taskId: result.taskId,
+          accepted: result.accepted,
+          queuedAt,
+          ...(interrupted !== undefined ? { interrupted } : {}),
+          ...(queuedBehindRunningTurn ? { queuedBehindRunningTurn: true } : {}),
+          ...(pendingQueueCount > 0 ? { pendingQueueCount } : {}),
+        };
+      },
+      controlActor: async input => {
+        if (this.stopping || this.isDraining()) {
+          throw new ActorCommandError(503, '控制平面正在停止');
+        }
+        const existing = this.store.actors.findTask(input.taskId);
+        if (!existing) {
+          throw new ActorCommandError(404, `Unknown task: ${input.taskId}`);
+        }
+        await this.reconciler.control(input.taskId, input.action, {
+          ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
+        });
+        if (input.action === 'pause') {
+          this.watchdog.clearActor(input.taskId);
+        }
+        const updated = this.store.actors.task(input.taskId);
+        const member = this.store.actors.membership(input.taskId);
+        this.execution.publishControlEvent({
+          kind: 'message_queued',
+          projectId: member?.projectId ?? '',
+          taskId: input.taskId,
+        });
+        this.scheduleStatusSurfaceForTask(input.taskId, true);
+        return {
+          ok: true as const,
+          taskId: updated.id,
+          action: input.action,
+          status: updated.status,
+          executionStatus: updated.executionStatus,
+        };
       },
       updateActorReasoningEffort: async input => {
         if (this.stopping || this.isDraining()) {
@@ -888,6 +955,7 @@ export class ControlPlaneRuntime {
         .catch(error => this.problem(taskId, error));
     } else if (call.tool === 'project_action' && call.arguments.action === 'complete_task') {
       const targetId = call.arguments.taskId;
+      this.watchdog.clearActor(targetId);
       void this.lanes.run(targetId, () => this.reconciler.advance(targetId))
         .catch(error => this.problem(targetId, error));
     } else if (call.tool === 'project_action'

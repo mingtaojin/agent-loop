@@ -1068,8 +1068,26 @@ export function buildBusinessDisplayModel(input: {
   );
   const cleanup = extractCleanupStatus([nonPlaceholderSummary, ...workerTexts], isDelivered);
 
-  const leadGuidance = workers.find(w => w.operational.guidance)?.operational.guidance ?? null;
-  const leadReminder = workers.find(w => w.nextReminderText)?.nextReminderText ?? null;
+  const leadWorker = (() => {
+    const pickLatest = <T>(list: readonly T[]): T | undefined => list[list.length - 1];
+    const openActive = workers.filter(w =>
+      w.formalCompletion === 'open'
+      && (w.operational.status === 'running' || w.operational.status === 'attention'),
+    );
+    if (openActive.length > 0) return pickLatest(openActive);
+    const openAny = workers.filter(w => w.formalCompletion === 'open');
+    if (openAny.length > 0) return pickLatest(openAny);
+    const deliveredAny = workers.filter(w => w.formalCompletion === 'delivered');
+    if (deliveredAny.length > 0) return pickLatest(deliveredAny);
+    return pickLatest(workers);
+  })();
+
+  const leadGuidance = workers.find(w => w.formalCompletion === 'open' && w.operational.guidance)?.operational.guidance
+    ?? workers.find(w => w.operational.guidance)?.operational.guidance
+    ?? null;
+  const leadReminder = workers.find(w => w.formalCompletion === 'open' && w.nextReminderText)?.nextReminderText
+    ?? workers.find(w => w.nextReminderText)?.nextReminderText
+    ?? null;
 
   const nextStep = deriveNextStep({
     rollup,
@@ -1090,7 +1108,7 @@ export function buildBusinessDisplayModel(input: {
         : '尚无代码推送记录';
 
   const goalOneLiner = truncateClean(
-    (nonPlaceholderSummary || workers[0]?.display.oneLineSummary || effectiveShortTitle)
+    (nonPlaceholderSummary || leadWorker?.display.oneLineSummary || effectiveShortTitle)
       .replace(/^GitHub\s*Issue\s*[\w.-]+\/[\w.-]+#\d+\s*/i, ''),
     108,
   );
@@ -1120,7 +1138,7 @@ export function buildBusinessDisplayModel(input: {
   const listSubtitle = truncateClean(
     nonPlaceholderSummary
       || leadGuidance?.prompt
-      || workers[0]?.display.oneLineSummary
+      || leadWorker?.display.oneLineSummary
       || nextStep,
     110,
   );
