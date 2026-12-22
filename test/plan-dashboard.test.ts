@@ -793,13 +793,13 @@ test('real HTTP server (compiled dist/ when present) + VM /app.js end-to-end: To
   const priorToggle = drBody.descendants().find(el => el.dataset.priorToggle === 'true');
   assert.ok(priorToggle);
   priorToggle.click();
-  const priorHead = drBody.descendants().find(el => el.dataset.workerRole === 'prior')?.querySelectorAll('.round-summary-head')[0];
-  assert.ok(priorHead);
-  priorHead.click();
-  const allProgsAfterExpand = drBody.querySelectorAll('progress');
-  assert.equal(allProgsAfterExpand.length, 2, 'shows live plans for both workers after expanding prior worker');
-  assert.equal(allProgsAfterExpand[1]!.getAttribute('max'), '2');
-  assert.equal(allProgsAfterExpand[1]!.getAttribute('value'), '2');
+  const priorRow = drBody.descendants().find(el => el.dataset.workerRole === 'prior');
+  assert.ok(priorRow, 'expanding prior toggle shows compact prior worker row');
+  assert.match(priorRow.textContent, /整理发布文档/);
+  const priorAskBtn = priorRow.descendants().find(el => el.classList.contains('round-ask-btn'));
+  assert.ok(priorAskBtn);
+  priorAskBtn.click();
+  assert.ok(drBody.descendants().some(el => el.classList.contains('history-chip')), 'clicking prior worker pins history target chip in unified stream');
 
   // 3. Trigger Watchdog warn & hard_warn -> refreshSnapshot + reloadDrawerDetail highlights stalled step classes.
   watchdog.set({

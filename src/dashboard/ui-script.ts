@@ -7,8 +7,6 @@ const THEME_STORAGE_KEY = 'agent-loop-workbench-theme';
 const DRAWER_WIDTH_STORAGE_KEY = 'agent-loop-drawer-width';
 const DEFAULT_DRAWER_WIDTH = 760;
 const MIN_DRAWER_WIDTH = 420;
-const DEFAULT_ASK_HEIGHT = 360;
-const MILESTONE_PREVIEW_LIMIT = 180;
 const THEME_ORDER = ['dark', 'graphite', 'light'];
 const THEME_LABELS = {
   dark: '暖炭阅读',
@@ -113,7 +111,8 @@ let drawerTarget = null;
 let drawerTab = 'overview';
 let drawerWidth = DEFAULT_DRAWER_WIDTH;
 let drawerWide = false;
-let drawerMilestoneFilter = 'all';
+let unifiedStreamFilter = 'all';
+let focusChatMode = false;
 let drawerRequestToken = 0;
 let drawerAbortController = null;
 let historyAbortController = null;
@@ -133,9 +132,6 @@ let l3FollowBottom = false;
 let stream = null;
 let streamState = 'idle';
 
-let composerOpen = false;
-let composerFull = false;
-let composerHeight = DEFAULT_ASK_HEIGHT;
 let composerSelectedTargetKey = '';
 let composerPinnedHistoryWorkerId = null;
 let effortPopoverState = null;
@@ -157,9 +153,7 @@ const questionDrafts = new Map();
 const incidentDrafts = new Map();
 const composerStates = new Map();
 const optimisticDirectMessages = new Map();
-const workerExpandOverrides = new Map();
 const expandedPriorDrawers = new Set();
-const expandedMilestoneIds = new Set();
 const livePlans = new Map();
 const detailCache = new Map();
 const openToolGroups = new Set();
@@ -167,8 +161,8 @@ const closedToolGroups = new Set();
 const openDetailKeys = new Set();
 const scrollFollowStates = new Map();
 
-let forceAskScrollBottom = false;
-let lastRenderedAskScope = '';
+let forceUnifiedScrollBottom = false;
+let lastRenderedStreamScope = '';
 let lastDrawerHeadSig = '';
 let lastDrawerBodySig = '';
 let lastDrawerFootSig = '';
@@ -433,22 +427,6 @@ function renderSafeMarkdown(rawText) {
   return frag;
 }
 
-function stripMarkdownForPreview(rawText, maxLen) {
-  const limit = maxLen || 60;
-  const cleaned = String(rawText || '')
-    .replace(/\x60\x60\x60[\s\S]*?\x60\x60\x60/g, ' [代码] ')
-    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '$1')
-    .replace(/^\s*#{1,6}\s+/gm, '')
-    .replace(/^\s*>\s?/gm, '')
-    .replace(/^\s*(?:[-*]|\d+\.)\s+/gm, '')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/\x60([^\x60]+)\x60/g, '$1')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (cleaned.length <= limit) return cleaned;
-  return cleaned.slice(0, Math.max(1, limit - 1)) + '…';
-}
-
 function setCssVar(el, name, value) {
   if (!el || !el.style) return;
   if (typeof el.style.setProperty === 'function') {
@@ -615,23 +593,10 @@ function renderSemanticArtifactChip(refItem) {
   return chip;
 }
 
-function renderCompactRefTag(rawRef) {
-  const parsed = classifyDeliveryRef(rawRef);
-  if (!parsed) return null;
-  const text = parsed.kindLabel + ' ' + parsed.label + (parsed.sub && parsed.kind === 'branch' ? ' @' + parsed.sub : '') + (parsed.url ? ' ↗' : '');
-  if (parsed.url) {
-    const a = node('a', 'tl-ref-tag', text);
-    a.href = parsed.url;
-    a.target = '_blank';
-    a.rel = 'noreferrer';
-    a.title = parsed.tooltip;
-    return a;
-  }
-  const b = node('button', 'tl-ref-tag', text);
-  b.type = 'button';
-  b.title = '点击复制：' + parsed.tooltip;
-  b.addEventListener('click', () => copyTextToClipboard(parsed.copyValue || parsed.label, parsed.label));
-  return b;
+function formatProjectCoordinatorLabel(projLabel) {
+  const clean = String(projLabel || '').trim();
+  if (!clean) return '';
+  return /协调者$/.test(clean) ? clean : clean + ' 项目协调者';
 }
 
 function setClass(el, name, enabled) {
@@ -2209,42 +2174,70 @@ function buildInlineActionPanel(item, inDrawer) {
     left.append(badges);
     left.append(node('h4', 'ip-title', action.title));
 
+    const buildAcceptanceWorkerBox = (ws, compact) => {
+      const box = node('div', 'kv-box');
+      const headRow = node('div', 'acc-ws-head');
+      const titleEl = node('span', 'acc-ws-title', ws.title || ws.actorId || '子执行者');
+      titleEl.title = ws.title || ws.actorId || '';
+      const metaRight = node('div', 'acc-ws-meta');
+      metaRight.append(
+        node('span', 'pill ' + (ws.outcome === 'delivered' ? 'ok' : 'calm'), ws.outcome === 'delivered' ? '完工交付' : '终止结束'),
+        node('span', 'muted-note tnum', formatClockHM(ws.completedAt)),
+      );
+      headRow.append(titleEl, metaRight);
+      box.append(headRow);
+
+      const rawSummary = String(ws.summary || '已完成执行').trim();
+      const summaryText = compact && rawSummary.length > 200 ? rawSummary.slice(0, 199) + '…' : rawSummary;
+      box.append(node('div', 'ip-body', summaryText));
+
+      if (ws.references && ws.references.length > 0) {
+        const seenRef = new Set();
+        const grid = node('div', 'artifact-grid');
+        for (const ref of ws.references) {
+          const parsed = classifyDeliveryRef(ref);
+          if (!parsed) continue;
+          const dk = parsed.dedupKey || parsed.url || parsed.copyValue || parsed.label;
+          if (seenRef.has(dk)) continue;
+          seenRef.add(dk);
+          grid.append(renderSemanticArtifactChip(parsed));
+        }
+        if (grid.childNodes.length > 0) box.append(grid);
+      }
+      return box;
+    };
+
     const summaries = action.workerSummaries || [];
     if (summaries.length > 0) {
-      for (const ws of summaries) {
-        const box = node('div', 'kv-box');
-        box.append(node('div', 'muted-note', ws.title + ' · ' + (ws.outcome === 'delivered' ? '完工交付' : '终止结束') + ' · ' + formatClockHM(ws.completedAt)));
-        box.append(node('div', 'ip-body', ws.summary || '已完成执行'));
-        if (ws.references && ws.references.length > 0) {
-          const refs = node('div', 'ref-chips');
-          for (const ref of ws.references) {
-            const safe = safeHttpUrl(ref);
-            if (safe) {
-              const a = node('a', 'ref-chip', ref);
-              a.href = safe;
-              a.target = '_blank';
-              a.rel = 'noreferrer';
-              refs.append(a);
-            } else {
-              refs.append(node('span', 'ref-chip', ref));
-            }
-          }
-          box.append(refs);
+      if (inDrawer && summaries.length > 1) {
+        left.append(buildAcceptanceWorkerBox(summaries[0], true));
+        const olderDet = node('details', 'disclosure compact');
+        bindPersistentDetails(olderDet, 'acc-older:' + action.businessTaskId);
+        olderDet.append(node('summary', '', '查看此前 ' + (summaries.length - 1) + ' 位执行者完工摘要'));
+        const olderList = node('div', 'acc-older-list');
+        for (const ws of summaries.slice(1)) {
+          olderList.append(buildAcceptanceWorkerBox(ws, true));
         }
-        left.append(box);
+        olderDet.append(olderList);
+        left.append(olderDet);
+      } else {
+        for (const ws of summaries) {
+          left.append(buildAcceptanceWorkerBox(ws, Boolean(inDrawer)));
+        }
       }
     } else {
       left.append(node('div', 'ip-body', '所有关联执行者已正式完工，请确认交付归档或终止。'));
     }
 
     const right = node('div', 'ip-col');
+    const summaryLabel = node('label', 'fc-field-label', '结单归档说明（将记入归档账本，可修改）');
     const summaryInput = node('textarea', 'fc-input');
-    summaryInput.rows = 3;
+    summaryInput.rows = inDrawer ? 2 : 3;
     summaryInput.placeholder = '输入结单验收说明（将记入业务任务账本）…';
     summaryInput.value = draft.summary || '';
     summaryInput.disabled = !canWrite || busy;
     summaryInput.addEventListener('input', () => { draft.summary = summaryInput.value; });
-    right.append(summaryInput);
+    right.append(summaryLabel, summaryInput);
 
     if (action.feishuBound) {
       const chkLabel = node('label', 'inline-check');
@@ -2688,13 +2681,13 @@ function openDrawerTarget(target, initialTab) {
   drawerTab = initialTab === 'diagnostics' ? 'diagnostics' : 'overview';
   if (!sameTarget) {
     l3Scope = 'all';
-    drawerMilestoneFilter = 'all';
-    composerOpen = false;
-    composerFull = false;
+    unifiedStreamFilter = 'all';
+    focusChatMode = false;
     composerSelectedTargetKey = '';
     composerPinnedHistoryWorkerId = null;
     drawerError = '';
-    lastRenderedAskScope = '';
+    forceUnifiedScrollBottom = false;
+    lastRenderedStreamScope = '';
     clearDrawerRenderSigs();
     const drBody = $('dr-body');
     if (drBody) drBody.scrollTop = 0;
@@ -2735,10 +2728,11 @@ function closeDrawer() {
   drawerTarget = null;
   drawerDetail = null;
   drawerTab = 'overview';
-  composerFull = false;
-  composerOpen = false;
+  unifiedStreamFilter = 'all';
+  focusChatMode = false;
   composerPinnedHistoryWorkerId = null;
-  lastRenderedAskScope = '';
+  forceUnifiedScrollBottom = false;
+  lastRenderedStreamScope = '';
   clearDrawerRenderSigs();
   const mask = $('drawer-mask');
   const drawer = $('detail-drawer');
@@ -3365,51 +3359,6 @@ function deriveHeroNextStep(item, sup, primaryWorker, primaryPlan, workers) {
   return null;
 }
 
-function deriveHeroKpis(sup, primaryWorker, primaryPlan, workers, priorWorkers, deliverables) {
-  const stageVal = sup?.subLabel || '推进中';
-  let progressVal = '待启动';
-  if (primaryPlan && primaryPlan.totalCount > 0) {
-    if (primaryPlan.isAllCompleted) {
-      progressVal = priorWorkers.length > 0
-        ? '全部已完成（含 ' + priorWorkers.length + ' 次此前记录）'
-        : '计划 ' + primaryPlan.completedCount + '/' + primaryPlan.totalCount + ' 全部完成';
-    } else {
-      progressVal = '步骤 ' + primaryPlan.completedCount + '/' + primaryPlan.totalCount;
-    }
-  } else if (workers.length > 0) {
-    const allDone = workers.every(w => w.completion?.kind === 'completed');
-    if (allDone) {
-      progressVal = priorWorkers.length > 0
-        ? '全部已完成（含 ' + priorWorkers.length + ' 次此前记录）'
-        : '当前执行者已完成';
-    } else if (primaryWorker && (primaryWorker.status === 'running' || primaryWorker.executionStatus === 'running')) {
-      progressVal = priorWorkers.length > 0
-        ? '当前执行中（含 ' + priorWorkers.length + ' 次此前记录）'
-        : '当前执行者推进中';
-    } else {
-      progressVal = workers.length + ' 位执行者协同';
-    }
-  }
-
-  let thirdK = '已产交付物';
-  let thirdV = deliverables.length > 0 ? deliverables.length + ' 份交付物' : '暂无';
-  const stall = primaryWorker?.operational?.stall || primaryWorker?.watchdog || null;
-  if (stall && (stall.level === 'warn' || stall.level === 'hard_warn')) {
-    thirdK = '静默时长';
-    thirdV = formatDurationShort(stall.idleMs || 0) + (stall.level === 'hard_warn' ? '（严重）' : '（预警）');
-  } else if (deliverables.length === 0 && primaryWorker && (primaryWorker.status === 'running' || primaryWorker.executionStatus === 'running')) {
-    const rawNode = primaryWorker.execution?.node || primaryWorker.threadNode || 'local';
-    thirdK = '运行节点';
-    thirdV = rawNode === 'local' ? '本机' : rawNode;
-  }
-
-  return [
-    { k: '当前阶段', v: stageVal },
-    { k: '执行进度', v: progressVal },
-    { k: thirdK, v: thirdV },
-  ];
-}
-
 function workerCleanTitle(w) {
   return (w && (w.displayTitle || w.title || w.id)) || '';
 }
@@ -3429,39 +3378,196 @@ function workerShortBrief(w, plan) {
   }
   const clean = String(raw || '').replace(/\s+/g, ' ').trim();
   if (!clean) return '暂无进展摘要';
-  return clean.length > 140 ? clean.slice(0, 139) + '…' : clean;
+  return clean.length > 120 ? clean.slice(0, 119) + '…' : clean;
 }
 
-function matchesMilestoneFilter(ms, filter) {
-  if (filter === 'all') return true;
-  if (filter === 'lifecycle') {
-    return ms.kind === 'lifecycle' || ms.kind === 'completion' || ms.kind === 'decision' || ms.kind === 'record' || ms.kind === 'delivery';
-  }
-  if (filter === 'report') return ms.kind === 'report';
-  if (filter === 'user_input') return ms.kind === 'user_input';
-  return true;
-}
-
-function openAskForTarget(targetKey, historyWorkerId) {
-  if (historyWorkerId) {
+function selectUnifiedTarget(targetKey, historyWorkerId, shouldFocusInput) {
+  if (historyWorkerId !== undefined) {
     composerPinnedHistoryWorkerId = historyWorkerId;
   }
-  composerSelectedTargetKey = targetKey;
-  composerOpen = true;
-  renderDrawerFooter();
-  const inp = $('drawer-composer-input');
-  if (inp && typeof inp.focus === 'function') inp.focus();
+  composerSelectedTargetKey = targetKey || '';
+  if (drawerTab !== 'overview') {
+    drawerTab = 'overview';
+    closeStream();
+  }
+  renderDrawer();
+  if (shouldFocusInput) {
+    const inp = $('drawer-composer-input');
+    if (inp && typeof inp.focus === 'function') inp.focus();
+  }
 }
 
 function openAskForPrimaryWorker() {
   const targets = drawerComposerTargets();
   const workerTarget = targets.find(t => t.kind === 'worker' && !t.isHistory) || targets[0];
   if (!workerTarget) return;
-  openAskForTarget(workerTarget.key, null);
+  selectUnifiedTarget(workerTarget.key, null, true);
+}
+
+function normalizeStreamCompareText(text) {
+  return String(text || '').replace(/\s+/g, ' ').trim();
+}
+
+function isSameStreamContent(a, b) {
+  const na = normalizeStreamCompareText(a);
+  const nb = normalizeStreamCompareText(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const probeA = na.slice(0, 80);
+  const probeB = nb.slice(0, 80);
+  if (probeA.length >= 24 && nb.includes(probeA)) return true;
+  if (probeB.length >= 24 && na.includes(probeB)) return true;
+  return false;
+}
+
+function formatSystemDividerText(ms) {
+  const badge = String(ms.badge || '').trim();
+  const actor = String(ms.actorTitle || '').trim();
+  const cleanText = String(ms.text || '').replace(/\s+/g, ' ').trim();
+  let summary = badge || '进展记录';
+  if (ms.kind === 'decision') {
+    const prefix = actor ? actor + badge : badge;
+    summary = cleanText ? prefix + '：' + cleanText : prefix;
+  } else if (ms.kind === 'delivery' || ms.kind === 'completion') {
+    summary = actor ? badge + ' · ' + actor : (cleanText ? badge + '：' + cleanText : badge);
+  } else if (cleanText && cleanText !== badge) {
+    summary = badge ? badge + '：' + cleanText : cleanText;
+  }
+  return summary.length > 76 ? summary.slice(0, 75) + '…' : summary;
+}
+
+function buildUnifiedStreamItems(currentTarget, workers, milestones, streamFilter) {
+  const entries = [];
+  let order = 0;
+
+  const rawMsgs = currentTarget ? resolveDirectChatMessages(currentTarget) : [];
+  const dedupedMsgs = [];
+  for (const m of rawMsgs) {
+    if (!m) continue;
+    const role = m.role === 'user' ? 'user' : 'assistant';
+    const text = String(m.text || '');
+    const norm = normalizeStreamCompareText(text);
+    const createdAt = m.createdAt ?? null;
+    const isDup = dedupedMsgs.some(prev => {
+      if (prev.role !== role) return false;
+      if (normalizeStreamCompareText(prev.text) !== norm) return false;
+      if (prev.createdAt == null || createdAt == null) return true;
+      return Math.abs(prev.createdAt - createdAt) <= 10_000;
+    });
+    if (isDup) continue;
+    dedupedMsgs.push({
+      kind: 'message',
+      id: 'msg:' + (m.id || order),
+      role,
+      senderLabel: role === 'user' ? '我' : (currentTarget?.shortLabel || '执行者'),
+      badge: '',
+      text,
+      createdAt,
+      channel: m.channel || '',
+      references: [],
+      status: m.status || '',
+      _order: order++,
+    });
+  }
+
+  if (currentTarget && currentTarget.kind === 'worker') {
+    const targetWorker = (workers || []).find(w => w.id === currentTarget.actorId) || null;
+    if (targetWorker && targetWorker.completion?.kind === 'completed') {
+      const compSummary = String(targetWorker.completion.summary || '').trim();
+      if (compSummary) {
+        const alreadyCovered = dedupedMsgs.some(m => m.role === 'assistant' && isSameStreamContent(m.text, compSummary));
+        if (!alreadyCovered) {
+          dedupedMsgs.push({
+            kind: 'message',
+            id: 'completion:' + targetWorker.id,
+            role: 'assistant',
+            senderLabel: currentTarget.shortLabel,
+            badge: '完工汇报',
+            text: compSummary,
+            createdAt: targetWorker.completion.at || targetWorker.updatedAt || null,
+            channel: 'completion',
+            references: targetWorker.completion.deliveryReferences || [],
+            status: '',
+            _order: order++,
+          });
+        }
+      }
+    }
+  }
+
+  if (streamFilter !== 'chat_only') {
+    const coreKinds = new Set(['lifecycle', 'decision', 'record', 'delivery', 'completion']);
+    const supplementalKinds = new Set(['report', 'user_input']);
+    for (const ms of milestones || []) {
+      if (!ms) continue;
+      if (!coreKinds.has(ms.kind) && !supplementalKinds.has(ms.kind)) continue;
+      if (supplementalKinds.has(ms.kind) && dedupedMsgs.some(m => isSameStreamContent(m.text, ms.text))) {
+        continue;
+      }
+      entries.push({
+        kind: 'system_event',
+        id: 'sys:' + (ms.id || order),
+        badge: ms.badge || '状态更新',
+        tone: ms.tone || 'calm',
+        summary: formatSystemDividerText(ms),
+        fullText: String(ms.text || ''),
+        createdAt: ms.createdAt ?? null,
+        references: ms.references || [],
+        _order: order++,
+      });
+    }
+  }
+
+  entries.push(...dedupedMsgs);
+  entries.sort((a, b) => {
+    const ta = a.createdAt ?? Infinity;
+    const tb = b.createdAt ?? Infinity;
+    if (ta !== tb) return ta - tb;
+    if (a.kind !== b.kind) return a.kind === 'system_event' ? -1 : 1;
+    return a._order - b._order;
+  });
+  return entries;
+}
+
+function findPendingActionBannerForDrawer() {
+  const item = resolveDrawerSupervisoryItem();
+  const act = item?.inlineAction || null;
+  if (act?.kind === 'decision') {
+    return { tone: 'warn', prefix: '待你拍板', title: act.title, btnLabel: '回到上方拍板 ↑' };
+  }
+  if (act?.kind === 'acceptance') {
+    return { tone: 'info', prefix: '待验收归档', title: act.title, btnLabel: '回到上方验收 ↑' };
+  }
+  if (act?.kind === 'native_approval') {
+    return { tone: 'warn', prefix: '待执行审批', title: act.actorTitle || item.title, btnLabel: '回到上方审批 ↑' };
+  }
+  if (act?.kind === 'native_question') {
+    return { tone: 'warn', prefix: '等待回答', title: act.actorTitle || item.title, btnLabel: '回到上方答复 ↑' };
+  }
+  const openDec = (drawerDetail?.decisions || []).find(d => d.status === 'open');
+  if (openDec) {
+    return { tone: 'warn', prefix: '待你拍板', title: openDec.title, btnLabel: '回到上方拍板 ↑' };
+  }
+  return null;
 }
 
 function renderL2OverviewInto(body) {
   if (!body) return;
+  const targets = drawerComposerTargets();
+  const currentTarget = targets.find(t => t.key === composerSelectedTargetKey) || targets[0] || null;
+  if (currentTarget) composerSelectedTargetKey = currentTarget.key;
+
+  const scopeKey = 'stream:' + drawerTargetKey() + ':' + (currentTarget?.key || 'none') + ':' + unifiedStreamFilter;
+  const followState = getScrollFollowState(scopeKey, true);
+  const existingStream = findByIdInside(body, 'drawer-unified-stream');
+  if (existingStream && existingStream.dataset.followKey === scopeKey) {
+    if ((Number(existingStream.scrollHeight) || 0) > 0 && (Number(existingStream.clientHeight) || 0) > 0) {
+      followState.savedScrollTop = Number(existingStream.scrollTop) || 0;
+      followState.stickyBottom = isNearBottom(existingStream);
+      if (followState.stickyBottom) followState.hasUnseenNew = false;
+    }
+  }
+
   const frag = document.createDocumentFragment();
   if (drawerError) {
     frag.append(node('div', 'form-feedback', drawerError));
@@ -3473,11 +3579,6 @@ function renderL2OverviewInto(body) {
   }
 
   const item = resolveDrawerSupervisoryItem();
-  if (item && item.inlineAction) {
-    const actionPanel = buildInlineActionPanel(item, true);
-    if (actionPanel) frag.append(actionPanel);
-  }
-
   const workers = drawerTarget?.kind === 'business'
     ? (drawerDetail?.workers || [])
     : (drawerDetail?.task ? [drawerDetail.task] : []);
@@ -3496,325 +3597,413 @@ function renderL2OverviewInto(body) {
     ? (drawerDetail?.businessTask?.updatedAt || item?.updatedAt || null)
     : (drawerDetail?.task?.updatedAt || item?.updatedAt || null);
 
-  const heroTone = (sup?.status === 'archived' && sup?.subStatus === 'delivered')
-    ? 'ok'
-    : (sup?.tone === 'warn' || sup?.tone === 'err' || sup?.tone === 'info')
-      ? sup.tone
-      : 'info';
-  const heroCard = node('section', 'hero-card tone-' + heroTone);
-  const heroTop = node('div', 'hero-top');
-  const eyebrow = node('div', 'hero-eyebrow');
-  eyebrow.append(node('span', 'dot ' + heroTone), node('span', '', '当前态势 · ' + (sup?.subLabel || '推进中')));
-  heroTop.append(eyebrow);
-  if (updatedAt) {
-    heroTop.append(node('span', 'hero-updated tnum', '更新于 ' + formatRelativeTime(updatedAt)));
-  }
-  heroCard.append(heroTop);
+  if (!focusChatMode) {
+    const topWrap = node('div', 'overview-top');
 
-  heroCard.append(node('div', 'hero-headline', summary?.text || sup?.detail || '正在自主推进，等待实质进展'));
-
-  const nextStep = deriveHeroNextStep(item, sup, primaryWorker, primaryPlan, workers);
-  if (nextStep) {
-    const nextBox = node('div', 'hero-next');
-    nextBox.append(node('span', 'hero-next-label', nextStep.label), node('span', '', nextStep.text));
-    heroCard.append(nextBox);
-  }
-
-  const kpis = deriveHeroKpis(sup, primaryWorker, primaryPlan, workers, priorWorkers, deliverables);
-  const kpiStrip = node('div', 'hero-kpi-strip');
-  for (const kpi of kpis) {
-    const cell = node('div', 'kpi-cell');
-    cell.append(node('span', 'kpi-k', kpi.k), node('span', 'kpi-v', kpi.v));
-    kpiStrip.append(cell);
-  }
-  heroCard.append(kpiStrip);
-
-  const rawSource = drawerTarget?.kind === 'business'
-    ? (drawerDetail?.businessTask?.source?.kind === 'issue'
-      ? (drawerDetail.businessTask.source.title || drawerDetail.businessTask.title || '')
-      : (drawerDetail?.businessTask?.source?.text || drawerDetail?.businessTask?.title || ''))
-    : (drawerDetail?.task?.rawPrompt || drawerDetail?.task?.title || '');
-  if (rawSource) {
-    const det = node('details', 'disclosure');
-    bindPersistentDetails(det, 'goal-raw:' + drawerTargetKey());
-    det.append(node('summary', '', '查看原始需求与来源正文'), node('div', 'disclosure-box', rawSource));
-    heroCard.append(det);
-  }
-  frag.append(heroCard);
-
-  if (deliverables.length > 0) {
-    const artSec = node('section', 'sec-card');
-    artSec.dataset.section = 'deliverables';
-    const ah = node('div', 'sec-head');
-    const at = node('div', 'sec-title');
-    at.append(node('span', '', '关键交付物'), node('span', 'sec-count tnum', String(deliverables.length)));
-    ah.append(at, node('span', 'sec-hint', '外链可直接打开 · 分支与路径点击即复制'));
-    artSec.append(ah);
-
-    const grid = node('div', 'artifact-grid');
-    for (const refItem of deliverables) {
-      grid.append(renderSemanticArtifactChip(refItem));
+    if (item && item.inlineAction) {
+      const actionPanel = buildInlineActionPanel(item, true);
+      if (actionPanel) topWrap.append(actionPanel);
     }
-    artSec.append(grid);
-    frag.append(artSec);
-  }
 
-  if (workers.length > 0) {
-    const drawerKey = drawerTarget.kind === 'business' ? 'biz:' + drawerTarget.businessTaskId : 'actor:' + drawerTarget.taskId;
-    const hasMultiple = priorWorkers.length > 0;
+    const heroTone = (sup?.status === 'archived' && sup?.subStatus === 'delivered')
+      ? 'ok'
+      : (sup?.tone === 'warn' || sup?.tone === 'err' || sup?.tone === 'info')
+        ? sup.tone
+        : 'info';
+    const overviewCard = node('section', 'hero-card overview-compact tone-' + heroTone);
 
-    const buildWorkerCard = (w, isPrimary) => {
-      const wSup = w.supervisory || fallbackActorSupervisory(w);
-      const wPlan = effectiveActorPlan(w);
-      const isRunning = w.status === 'running' || w.executionStatus === 'running';
-      const isStalled = Boolean(wPlan?.stalled || w.operational?.stall || wSup.subStatus === 'watchdog_warn_stall' || wSup.subStatus === 'watchdog_hard_stall');
-      const defaultExpanded = isPrimary && isWorkerActiveOrWaiting(w);
-      const expanded = workerExpandOverrides.has(w.id) ? Boolean(workerExpandOverrides.get(w.id)) : defaultExpanded;
+    const heroTop = node('div', 'hero-top');
+    const eyebrow = node('div', 'hero-eyebrow');
+    eyebrow.append(node('span', 'dot ' + heroTone), node('span', '', '当前态势 · ' + (sup?.subLabel || '推进中')));
+    heroTop.append(eyebrow);
+    if (updatedAt) {
+      heroTop.append(node('span', 'hero-updated tnum', '更新于 ' + formatRelativeTime(updatedAt)));
+    }
+    overviewCard.append(heroTop);
 
-      const cardCls = 'round-card'
-        + (expanded ? ' expanded' : '')
-        + (wSup.tone === 'err' ? ' err-round' : isStalled ? ' stalled-round' : isRunning ? ' active-round' : '');
-      const card = node('div', cardCls);
-      card.dataset.workerId = w.id;
-      card.dataset.workerRole = isPrimary ? 'primary' : 'prior';
+    overviewCard.append(node('div', 'hero-headline', summary?.text || sup?.detail || '正在自主推进，等待实质进展'));
 
-      const headWrap = node('div', 'round-summary-head');
-      headWrap.addEventListener('click', () => {
-        workerExpandOverrides.set(w.id, !expanded);
-        renderDrawer();
-      });
+    const nextStep = deriveHeroNextStep(item, sup, primaryWorker, primaryPlan, workers);
+    if (nextStep) {
+      const nextBox = node('div', 'hero-next');
+      nextBox.append(node('span', 'hero-next-label', nextStep.label), node('span', '', nextStep.text));
+      overviewCard.append(nextBox);
+    }
 
-      const top = node('div', 'round-top');
-      const tw = node('div', 'round-title-wrap');
-      if (isPrimary && hasMultiple) {
-        tw.append(node('span', 'current-owner-tag', '当前负责'));
-      } else if (!isPrimary) {
-        tw.append(node('span', 'round-index', '此前交接'));
+    const rawSource = drawerTarget?.kind === 'business'
+      ? (drawerDetail?.businessTask?.source?.kind === 'issue'
+        ? (drawerDetail.businessTask.source.title || drawerDetail.businessTask.title || '')
+        : (drawerDetail?.businessTask?.source?.text || drawerDetail?.businessTask?.title || ''))
+      : (drawerDetail?.task?.rawPrompt || drawerDetail?.task?.title || '');
+    if (rawSource) {
+      const det = node('details', 'disclosure compact');
+      bindPersistentDetails(det, 'goal-raw:' + drawerTargetKey());
+      det.append(node('summary', '', '查看原始需求与来源正文'), node('div', 'disclosure-box', rawSource));
+      overviewCard.append(det);
+    }
+
+    if (deliverables.length > 0) {
+      const delivStrip = node('div', 'overview-substrip');
+      delivStrip.dataset.section = 'deliverables';
+      const dh = node('div', 'overview-subhead');
+      const dt = node('div', 'sec-title');
+      dt.append(node('span', '', '关键交付物'), node('span', 'sec-count tnum', String(deliverables.length)));
+      dh.append(dt, node('span', 'sec-hint', '外链可打开 · 分支与路径点击复制'));
+      delivStrip.append(dh);
+
+      const grid = node('div', 'artifact-grid');
+      for (const refItem of deliverables) {
+        grid.append(renderSemanticArtifactChip(refItem));
       }
-      const cleanName = workerCleanTitle(w);
-      const titleSpan = node('span', 'round-title', cleanName);
-      titleSpan.title = cleanName;
-      tw.append(titleSpan);
+      delivStrip.append(grid);
+      overviewCard.append(delivStrip);
+    }
 
-      const right = node('div', 'round-right');
-      const askBtn = node('button', 'round-ask-btn', isPrimary ? '追问' : '追问此历史执行者');
-      askBtn.type = 'button';
-      askBtn.title = isPrimary ? '直接追问当前执行者（不建飞书群）' : '切到该历史执行者会话核对细节';
-      askBtn.addEventListener('click', ev => {
-        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
-        openAskForTarget('worker:' + w.id, isPrimary ? null : w.id);
-      });
+    if (workers.length > 0 && primaryWorker) {
+      const drawerKey = drawerTargetKey();
+      const hasMultiple = priorWorkers.length > 0;
+      const wSup = primaryWorker.supervisory || fallbackActorSupervisory(primaryWorker);
+      const isRunning = primaryWorker.status === 'running' || primaryWorker.executionStatus === 'running';
+      const isActivePrimary = isWorkerActiveOrWaiting(primaryWorker);
+      const hasLivePlan = Boolean(primaryPlan && primaryPlan.steps && primaryPlan.steps.length > 0);
+      const showExpandedPlan = isActivePrimary && hasLivePlan;
+
+      const execStrip = node('div', 'overview-substrip');
+      execStrip.dataset.section = 'execution';
+
+      const cleanName = workerCleanTitle(primaryWorker);
+      const bar = node('div', 'compact-exec-bar');
+      bar.dataset.workerId = primaryWorker.id;
+      bar.dataset.workerRole = 'primary';
+
+      const barLeft = node('div', 'compact-exec-left');
+      if (hasMultiple) {
+        barLeft.append(node('span', 'current-owner-tag', '当前负责'));
+      }
+      const titleSpan = node('span', 'compact-exec-title', cleanName);
+      titleSpan.title = cleanName;
+      barLeft.append(titleSpan);
+
       const pillTone = wSup.status === 'archived' && wSup.subStatus === 'delivered' ? 'ok' : (wSup.tone || 'calm');
       const stPill = node('span', 'pill ' + pillTone);
       stPill.append(node('span', 'dot ' + (pillTone === 'calm' ? '' : pillTone)), node('span', '', wSup.subLabel));
-      right.append(askBtn, stPill, node('span', 'chevron', '▸'));
-      top.append(tw, right);
-      headWrap.append(top);
+      barLeft.append(stPill);
 
-      headWrap.append(node('div', 'round-brief', workerShortBrief(w, wPlan)));
-
-      const metaRow = node('div', 'round-meta-row');
-      const mLeft = node('div', 'round-meta-left');
-      if (wPlan && wPlan.totalCount > 0) {
-        const pct = Math.max(0, Math.min(100, Math.round((wPlan.completedCount / wPlan.totalCount) * 100)));
+      const barRight = node('div', 'compact-exec-meta');
+      if (primaryPlan && primaryPlan.totalCount > 0 && !showExpandedPlan) {
+        const pct = Math.max(0, Math.min(100, Math.round((primaryPlan.completedCount / primaryPlan.totalCount) * 100)));
         const mp = node('span', 'mini-prog tnum');
-        const bar = node('span', 'mini-bar');
-        const fill = node('span', 'mini-bar-fill ' + (wPlan.stalled ? 'warn' : pct === 100 ? 'done' : ''));
+        const mBar = node('span', 'mini-bar');
+        const fill = node('span', 'mini-bar-fill ' + (primaryPlan.stalled ? 'warn' : pct === 100 ? 'done' : ''));
         fill.style.width = pct + '%';
-        bar.append(fill);
-        mp.append(bar, node('span', '', '计划 ' + wPlan.completedCount + '/' + wPlan.totalCount + (pct === 100 ? ' ✓' : '')));
-        mLeft.append(mp);
+        mBar.append(fill);
+        mp.append(mBar, node('span', '', primaryPlan.completedCount + '/' + primaryPlan.totalCount + (pct === 100 ? ' ✓' : '')));
+        barRight.append(mp);
       }
-      mLeft.append(renderNodeBadge(w.execution?.node || w.threadNode, w.execution?.backend || w.threadBackend));
-      const chip = renderModelEffortChip(
-        w.id,
-        w.execution,
-        isPrimary ? '当前执行者' : ('此前执行者 · ' + cleanName.slice(0, 14)),
-        isPrimary,
-        isRunning,
-      );
-      if (chip) mLeft.append(chip);
-      metaRow.append(mLeft, node('span', 'tnum', expanded ? '点击收起细节' : (w.updatedAt ? formatClockHM(w.updatedAt) + ' · 点击展开' : '点击展开')));
-      headWrap.append(metaRow);
-      card.append(headWrap);
+      barRight.append(renderNodeBadge(primaryWorker.execution?.node || primaryWorker.threadNode, primaryWorker.execution?.backend || primaryWorker.threadBackend));
+      const chip = renderModelEffortChip(primaryWorker.id, primaryWorker.execution, '当前执行者', true, isRunning);
+      if (chip) barRight.append(chip);
 
-      if (expanded) {
-        const rBody = node('div', 'round-body');
-        if (wPlan && wPlan.steps && wPlan.steps.length > 0) {
-          rBody.append(buildPlanStepsSection(wPlan, w.operational?.stall || null));
-        }
+      bar.append(barLeft, barRight);
+      execStrip.append(bar);
 
-        if (w.completion?.kind === 'completed') {
-          const cBox = node('div', 'conclusion-box');
-          const cHead = node('div', 'conclusion-head');
-          cHead.append(
-            node('span', '', '正式完工结论 · ' + (w.completion.outcome === 'delivered' ? '已交付' : '已终止')),
-            node('span', 'tnum', w.completion.at ? formatClockHM(w.completion.at) : ''),
-          );
-          cBox.append(cHead, node('div', 'ip-body', w.completion.summary || '已完成'));
-          const wRefs = (w.completion.deliveryReferences || []).map(classifyDeliveryRef).filter(Boolean);
-          if (wRefs.length > 0) {
-            const aGrid = node('div', 'artifact-grid');
-            for (const r of wRefs) aGrid.append(renderSemanticArtifactChip(r));
-            cBox.append(aGrid);
-          }
-          rBody.append(cBox);
-        }
-
-        if (w.rawPrompt) {
+      if (showExpandedPlan) {
+        const planWrap = node('div', 'compact-exec-plan');
+        planWrap.append(buildPlanStepsSection(primaryPlan, primaryWorker.operational?.stall || null));
+        execStrip.append(planWrap);
+        if (primaryWorker.rawPrompt) {
           const rawDet = node('details', 'disclosure compact');
-          bindPersistentDetails(rawDet, 'worker-prompt:' + w.id);
-          rawDet.append(node('summary', '', '查看原始派发指令（机器提示词）'), node('div', 'disclosure-box mono', w.rawPrompt));
-          rBody.append(rawDet);
+          bindPersistentDetails(rawDet, 'worker-prompt:' + primaryWorker.id);
+          rawDet.append(node('summary', '', '查看原始派发指令（机器提示词）'), node('div', 'disclosure-box mono', primaryWorker.rawPrompt));
+          execStrip.append(rawDet);
         }
-
-        card.append(rBody);
+      } else if (hasLivePlan || primaryWorker.rawPrompt) {
+        const detailDet = node('details', 'disclosure compact');
+        bindPersistentDetails(detailDet, 'worker-prompt:' + primaryWorker.id);
+        detailDet.append(node('summary', '', '查看计划步骤与原始派发指令'));
+        const detBody = node('div', 'compact-exec-details');
+        if (hasLivePlan) {
+          detBody.append(buildPlanStepsSection(primaryPlan, primaryWorker.operational?.stall || null));
+        }
+        if (primaryWorker.rawPrompt) {
+          detBody.append(node('div', 'disclosure-box mono', primaryWorker.rawPrompt));
+        }
+        detailDet.append(detBody);
+        execStrip.append(detailDet);
       }
 
-      return card;
-    };
+      if (priorWorkers.length > 0) {
+        const histOpen = expandedPriorDrawers.has(drawerKey);
+        const hBtn = node('button', 'history-toggle-btn');
+        hBtn.type = 'button';
+        hBtn.dataset.priorToggle = 'true';
+        hBtn.addEventListener('click', () => {
+          if (expandedPriorDrawers.has(drawerKey)) expandedPriorDrawers.delete(drawerKey);
+          else expandedPriorDrawers.add(drawerKey);
+          renderDrawer();
+        });
+        const hLeft = node('div', 'history-toggle-left');
+        const previewText = priorWorkers.map(w => workerCleanTitle(w)).join('、');
+        hLeft.append(
+          node('span', '', (histOpen ? '▾' : '▸') + ' 此前执行记录 (' + priorWorkers.length + ')'),
+          node('span', 'history-preview', previewText),
+        );
+        hBtn.append(hLeft, node('span', '', histOpen ? '收起历史' : '展开查看'));
+        execStrip.append(hBtn);
 
-    const roundSec = node('section', 'sec-card');
-    roundSec.dataset.section = 'execution';
-    const rh = node('div', 'sec-head');
-    const rt = node('div', 'sec-title');
-    rt.append(node('span', '', '执行进度与结论'));
-    if (hasMultiple) {
-      rt.append(node('span', 'sec-count', '当前 1 位 · 此前 ' + priorWorkers.length + ' 次交接'));
-    }
-    rh.append(rt);
-    roundSec.append(rh);
+        if (histOpen) {
+          const hList = node('div', 'history-list');
+          for (const pw of priorWorkers) {
+            const pSup = pw.supervisory || fallbackActorSupervisory(pw);
+            const pPlan = effectiveActorPlan(pw);
+            const pName = workerCleanTitle(pw);
+            const pRow = node('div', 'prior-row');
+            pRow.dataset.workerId = pw.id;
+            pRow.dataset.workerRole = 'prior';
 
-    const rList = node('div', 'round-list');
-    if (primaryWorker) {
-      rList.append(buildWorkerCard(primaryWorker, true));
-    }
+            const pTop = node('div', 'prior-row-top');
+            const pTitleWrap = node('div', 'round-title-wrap');
+            pTitleWrap.append(node('span', 'round-index', '此前交接'));
+            const pTitle = node('span', 'round-title', pName);
+            pTitle.title = pName;
+            pTitleWrap.append(pTitle);
 
-    if (priorWorkers.length > 0) {
-      const histOpen = expandedPriorDrawers.has(drawerKey);
-      const hBtn = node('button', 'history-toggle-btn');
-      hBtn.type = 'button';
-      hBtn.dataset.priorToggle = 'true';
-      hBtn.addEventListener('click', () => {
-        if (expandedPriorDrawers.has(drawerKey)) expandedPriorDrawers.delete(drawerKey);
-        else expandedPriorDrawers.add(drawerKey);
-        renderDrawer();
-      });
-      const hLeft = node('div', 'history-toggle-left');
-      const previewText = priorWorkers.map(w => workerCleanTitle(w)).join('、');
-      hLeft.append(
-        node('span', '', (histOpen ? '▾' : '▸') + ' 此前执行记录 (' + priorWorkers.length + ')'),
-        node('span', 'history-preview', previewText),
-      );
-      hBtn.append(hLeft, node('span', '', histOpen ? '收起历史' : '展开查看'));
-      rList.append(hBtn);
+            const pRight = node('div', 'round-right');
+            const pTone = pSup.status === 'archived' && pSup.subStatus === 'delivered' ? 'ok' : (pSup.tone || 'calm');
+            const pPill = node('span', 'pill ' + pTone);
+            pPill.append(node('span', 'dot ' + (pTone === 'calm' ? '' : pTone)), node('span', '', pSup.subLabel));
+            const askPriorBtn = node('button', 'round-ask-btn', '查看对话 / 追问');
+            askPriorBtn.type = 'button';
+            askPriorBtn.title = '切到该历史执行者会话核对细节或追问';
+            askPriorBtn.addEventListener('click', () => selectUnifiedTarget('worker:' + pw.id, pw.id, true));
+            pRight.append(pPill, askPriorBtn);
+            pTop.append(pTitleWrap, pRight);
 
-      if (histOpen) {
-        const hList = node('div', 'history-list');
-        for (const pw of priorWorkers) {
-          hList.append(buildWorkerCard(pw, false));
+            pRow.append(pTop, node('div', 'prior-row-brief', workerShortBrief(pw, pPlan)));
+            hList.append(pRow);
+          }
+          execStrip.append(hList);
         }
-        rList.append(hList);
       }
+
+      overviewCard.append(execStrip);
     }
 
-    roundSec.append(rList);
-    frag.append(roundSec);
+    topWrap.append(overviewCard);
+    frag.append(topWrap);
   }
 
-  const msSec = node('section', 'sec-card');
-  msSec.dataset.section = 'milestones';
-  const filteredMs = milestones.filter(ms => matchesMilestoneFilter(ms, drawerMilestoneFilter));
-  const msHead = node('div', 'sec-head');
-  const msTitle = node('div', 'sec-title');
-  msTitle.append(node('span', '', '关键进展时间线'), node('span', 'sec-count tnum', String(filteredMs.length)));
-  msHead.append(msTitle);
+  const streamItems = buildUnifiedStreamItems(currentTarget, workers, milestones, unifiedStreamFilter);
+  const isFirstOrSwitched = !followState.initialized || (lastRenderedStreamScope !== '' && lastRenderedStreamScope !== scopeKey);
+  if (!isFirstOrSwitched && streamItems.length > followState.lastCount && !followState.stickyBottom && !forceUnifiedScrollBottom) {
+    followState.hasUnseenNew = true;
+  }
 
+  const chatCard = node('section', 'sec-card unified-chat-card' + (focusChatMode ? ' is-focused' : ''));
+  chatCard.dataset.section = 'unified-stream';
+
+  if (focusChatMode) {
+    const pendingBanner = findPendingActionBannerForDrawer();
+    if (pendingBanner) {
+      const strip = node('div', 'focus-action-banner tone-' + pendingBanner.tone);
+      strip.id = 'drawer-focus-action-banner';
+      strip.append(node('span', 'focus-action-text', pendingBanner.prefix + '：' + pendingBanner.title));
+      const backBtn = node('button', 'btn-ghost', pendingBanner.btnLabel);
+      backBtn.type = 'button';
+      backBtn.addEventListener('click', () => {
+        focusChatMode = false;
+        renderDrawer();
+        if (typeof body.scrollTo === 'function') body.scrollTo({ top: 0 });
+        else body.scrollTop = 0;
+      });
+      strip.append(backBtn);
+      chatCard.append(strip);
+    }
+  }
+
+  const chatHead = node('div', 'unified-chat-head');
+  const headLeft = node('div', 'unified-chat-title-row');
+  headLeft.append(node('span', 'sec-title', '进展与对话'));
+  if (targets.length > 0) {
+    const tRow = node('div', 'ask-target-row');
+    for (const t of targets) {
+      const isActive = currentTarget && t.key === currentTarget.key;
+      const chip = node('button', 'ask-target-chip' + (isActive ? ' active' : '') + (t.isHistory ? ' history-chip' : ''));
+      chip.type = 'button';
+      chip.dataset.targetKey = t.key;
+      chip.title = t.fullLabel;
+      chip.append(node('span', '', t.shortLabel));
+      if (t.isHistory) {
+        const dismiss = node('span', 'ask-chip-dismiss', '×');
+        dismiss.dataset.dismissHistory = t.actorId || '';
+        dismiss.title = '移除临时历史对象';
+        dismiss.addEventListener('click', ev => {
+          if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+          composerPinnedHistoryWorkerId = null;
+          if (composerSelectedTargetKey === t.key) {
+            const fallback = targets.find(x => !x.isHistory);
+            composerSelectedTargetKey = fallback ? fallback.key : '';
+          }
+          renderDrawer();
+        });
+        chip.append(dismiss);
+      }
+      chip.addEventListener('click', () => {
+        if (composerSelectedTargetKey === t.key) return;
+        composerSelectedTargetKey = t.key;
+        renderDrawer();
+      });
+      tRow.append(chip);
+    }
+    headLeft.append(tRow);
+  }
+
+  const headRight = node('div', 'unified-chat-tools');
   const filterWrap = node('div', 'filter-pills');
-  const filterDefs = [
-    { key: 'all', label: '全部' },
-    { key: 'lifecycle', label: '状态转折' },
-    { key: 'report', label: '对外汇报' },
-    { key: 'user_input', label: '人工指令' },
-  ];
-  for (const fd of filterDefs) {
-    const fb = node('button', 'f-pill' + (drawerMilestoneFilter === fd.key ? ' active' : ''), fd.label);
+  for (const fd of [{ key: 'all', label: '全部' }, { key: 'chat_only', label: '仅对话' }]) {
+    const fb = node('button', 'f-pill' + (unifiedStreamFilter === fd.key ? ' active' : ''), fd.label);
     fb.type = 'button';
-    fb.dataset.msFilter = fd.key;
+    fb.dataset.streamFilter = fd.key;
     fb.addEventListener('click', () => {
-      drawerMilestoneFilter = fd.key;
+      if (unifiedStreamFilter === fd.key) return;
+      unifiedStreamFilter = fd.key;
       renderDrawer();
     });
     filterWrap.append(fb);
   }
-  msHead.append(filterWrap);
-  msSec.append(msHead);
-
-  if (filteredMs.length === 0) {
-    msSec.append(node('div', 'muted-note', milestones.length === 0 ? '暂无关键进展记录。' : '当前筛选分类下暂无记录。'));
-  } else {
-    const tl = node('div', 'timeline');
-    for (const ms of filteredMs) {
-      const row = node('div', 'tl-item');
-      row.dataset.milestoneId = ms.id;
-      row.append(node('div', 'tl-time tnum', formatClockHM(ms.createdAt)));
-
-      const rail = node('div', 'tl-rail');
-      const dotTone = ms.tone === 'calm' ? '' : (ms.tone || '');
-      rail.append(node('span', 'tl-dot ' + dotTone), node('span', 'tl-line'));
-      row.append(rail);
-
-      const main = node('div', 'tl-content');
-      const mHead = node('div', 'tl-head');
-      mHead.append(node('span', 'pill ' + (ms.tone || 'calm'), ms.badge));
-      if (ms.actorTitle) mHead.append(node('span', 'tl-actor', ms.actorTitle));
-      main.append(mHead);
-
-      const fullText = String(ms.text || '');
-      const isLong = fullText.length > MILESTONE_PREVIEW_LIMIT;
-      const isExpanded = expandedMilestoneIds.has(ms.id);
-      const displayText = isLong && !isExpanded ? fullText.slice(0, MILESTONE_PREVIEW_LIMIT) + '…' : fullText;
-      main.append(node('div', 'tl-text', displayText));
-
-      if (isLong) {
-        const expBtn = node('button', 'tl-expand-btn', isExpanded ? '收起完整结论' : '展开完整结论');
-        expBtn.type = 'button';
-        expBtn.addEventListener('click', () => {
-          if (expandedMilestoneIds.has(ms.id)) expandedMilestoneIds.delete(ms.id);
-          else expandedMilestoneIds.add(ms.id);
-          renderDrawer();
-        });
-        main.append(expBtn);
-      }
-
-      if (ms.references && ms.references.length > 0) {
-        const rWrap = node('div', 'tl-mini-refs');
-        for (const ref of ms.references) {
-          const tag = renderCompactRefTag(ref);
-          if (tag) rWrap.append(tag);
-        }
-        if (rWrap.childNodes.length > 0) main.append(rWrap);
-      }
-
-      row.append(main);
-      tl.append(row);
-    }
-    msSec.append(tl);
-  }
-
-  const l3HintRow = node('div', 'l3-hint-row');
-  const toL3Btn = node('button', 'btn-ghost', '需要查看原始命令、日志或提示词？切到「过程与排障」 →');
-  toL3Btn.type = 'button';
-  toL3Btn.addEventListener('click', () => {
+  const focusBtn = node('button', 'btn-ghost compact-tool-btn', focusChatMode ? '⤡ 退出专注' : '⤢ 专注对话');
+  focusBtn.id = 'drawer-focus-chat-toggle';
+  focusBtn.type = 'button';
+  focusBtn.title = focusChatMode ? '退出专注，恢复顶部概览与任务操作卡' : '隐藏顶部概览，全高沉浸阅读进展与对话';
+  focusBtn.addEventListener('click', () => {
+    focusChatMode = !focusChatMode;
+    renderDrawer();
+  });
+  const l3Link = node('button', 'link-subtle-btn', '排障日志 →');
+  l3Link.id = 'drawer-to-l3-link';
+  l3Link.type = 'button';
+  l3Link.addEventListener('click', () => {
+    focusChatMode = false;
     drawerTab = 'diagnostics';
     renderDrawer();
     connectL3Stream();
   });
-  l3HintRow.append(toL3Btn);
-  msSec.append(l3HintRow);
-  frag.append(msSec);
+  headRight.append(filterWrap, focusBtn, l3Link);
+  chatHead.append(headLeft, headRight);
+  chatCard.append(chatHead);
+
+  const streamWrap = node('div', 'unified-stream-wrap');
+  const streamEl = node('div', 'unified-stream');
+  streamEl.id = 'drawer-unified-stream';
+  streamEl.dataset.followKey = scopeKey;
+
+  if (streamItems.length === 0) {
+    const emptyMsg = unifiedStreamFilter === 'chat_only'
+      ? '暂无与「' + (currentTarget?.shortLabel || '当前对象') + '」的对话记录，直接在下方输入即可提问或下达指令。'
+      : '暂无进展或对话记录，直接在下方输入即可追问执行者或给项目协调者发指令。';
+    streamEl.append(node('div', 'qa-empty', emptyMsg));
+  } else {
+    for (const entry of streamItems) {
+      if (entry.kind === 'system_event') {
+        const divRow = node('div', 'stream-divider tone-' + (entry.tone || 'calm'));
+        divRow.dataset.streamKind = 'system_event';
+        const pill = node('span', 'stream-divider-pill');
+        pill.title = entry.fullText || entry.summary;
+        const clock = formatClockHM(entry.createdAt);
+        pill.append(
+          node('span', 'stream-divider-dot ' + (entry.tone || 'calm')),
+          node('span', 'tnum stream-divider-time', clock),
+          node('span', 'stream-divider-text', entry.summary),
+        );
+        divRow.append(pill);
+        streamEl.append(divRow);
+      } else {
+        const isMe = entry.role === 'user';
+        const msgEl = node('div', 'qa-msg ' + (isMe ? 'me' : 'bot'));
+        msgEl.dataset.streamKind = 'message';
+        const mh = node('div', 'qa-msg-head');
+        const whoWrap = node('div', 'qa-who-wrap');
+        whoWrap.append(node('span', 'qa-who', entry.senderLabel));
+        if (entry.badge) {
+          whoWrap.append(node('span', 'pill ok qa-msg-badge', entry.badge));
+        }
+        mh.append(whoWrap, node('span', 'tnum', formatClockHM(entry.createdAt)));
+        if (isMe) {
+          msgEl.append(mh, node('div', 'qa-msg-body', entry.text || ''));
+        } else {
+          const mdBody = node('div', 'qa-msg-body md-body');
+          mdBody.append(renderSafeMarkdown(entry.text || ''));
+          if (entry.references && entry.references.length > 0) {
+            const seenR = new Set();
+            const rGrid = node('div', 'artifact-grid qa-msg-refs');
+            for (const rawRef of entry.references) {
+              const parsed = classifyDeliveryRef(rawRef);
+              if (!parsed) continue;
+              const dk = parsed.dedupKey || parsed.url || parsed.copyValue || parsed.label;
+              if (seenR.has(dk)) continue;
+              seenR.add(dk);
+              rGrid.append(renderSemanticArtifactChip(parsed));
+            }
+            if (rGrid.childNodes.length > 0) mdBody.append(rGrid);
+          }
+          msgEl.append(mh, mdBody);
+        }
+        streamEl.append(msgEl);
+      }
+    }
+  }
+
+  const newReplyBtn = node('button', 'ask-new-reply-pill', '↓ 查看新回复');
+  newReplyBtn.id = 'drawer-unified-new-reply-btn';
+  newReplyBtn.type = 'button';
+  newReplyBtn.hidden = !(followState.hasUnseenNew && !followState.stickyBottom && !isFirstOrSwitched && !forceUnifiedScrollBottom);
+  newReplyBtn.addEventListener('click', () => {
+    const bottom = Number(streamEl.scrollHeight) || 0;
+    if (typeof streamEl.scrollTo === 'function') {
+      streamEl.scrollTo({ top: bottom, behavior: 'smooth' });
+    } else {
+      streamEl.scrollTop = bottom;
+    }
+    followState.stickyBottom = true;
+    followState.hasUnseenNew = false;
+    followState.savedScrollTop = bottom;
+    newReplyBtn.hidden = true;
+  });
+
+  streamEl.addEventListener('scroll', () => {
+    followState.savedScrollTop = Number(streamEl.scrollTop) || 0;
+    followState.stickyBottom = isNearBottom(streamEl);
+    if (followState.stickyBottom) {
+      followState.hasUnseenNew = false;
+      newReplyBtn.hidden = true;
+    }
+  });
+
+  streamWrap.append(streamEl, newReplyBtn);
+  chatCard.append(streamWrap);
+  frag.append(chatCard);
 
   body.replaceChildren(frag);
+
+  const shouldScrollBottom = isFirstOrSwitched || forceUnifiedScrollBottom || followState.stickyBottom;
+  if (shouldScrollBottom) {
+    const bottom = Number(streamEl.scrollHeight) || 0;
+    if (typeof streamEl.scrollTo === 'function') {
+      streamEl.scrollTo({ top: bottom });
+    } else {
+      streamEl.scrollTop = bottom;
+    }
+    followState.stickyBottom = true;
+    followState.hasUnseenNew = false;
+    followState.savedScrollTop = Number(streamEl.scrollTop) || bottom;
+    newReplyBtn.hidden = true;
+  } else {
+    streamEl.scrollTop = followState.savedScrollTop;
+  }
+  followState.lastCount = streamItems.length;
+  followState.initialized = true;
+  forceUnifiedScrollBottom = false;
+  lastRenderedStreamScope = scopeKey;
 }
 
 function renderL3BodyInto(body) {
@@ -4077,7 +4266,7 @@ function drawerComposerTargets() {
         isRunning: Boolean(coordCard && (coordCard.status === 'running' || coordCard.executionStatus === 'running')),
         execution: coordCard?.execution || null,
         shortLabel: '项目协调者',
-        fullLabel: biz.owner?.title || (biz.project?.name ? biz.project.name + ' 项目协调者' : '项目协调者'),
+        fullLabel: biz.owner?.title || formatProjectCoordinatorLabel(biz.project?.name) || '项目协调者',
         defaultMirror: true,
       });
       if (composerPinnedHistoryWorkerId) {
@@ -4189,34 +4378,6 @@ function resolveDirectChatMessages(target) {
   return [...serverMsgs, ...pending];
 }
 
-function bindAskDragResize(handle, foot) {
-  handle.addEventListener('mousedown', ev => {
-    if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
-    const startY = ev?.clientY || 0;
-    const startH = typeof foot.getBoundingClientRect === 'function' ? foot.getBoundingClientRect().height : composerHeight;
-    setClass(handle, 'dragging', true);
-    if (foot.style) foot.style.transition = 'none';
-    const onMove = moveEv => {
-      const delta = startY - (moveEv?.clientY || 0);
-      const maxH = Math.max(300, getViewportHeight() - 140);
-      composerHeight = Math.round(Math.min(maxH, Math.max(240, startH + delta)));
-      setCssVar(foot, '--ask-height', composerHeight + 'px');
-    };
-    const onUp = () => {
-      setClass(handle, 'dragging', false);
-      if (foot.style) foot.style.transition = '';
-      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', onUp);
-      }
-    };
-    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
-    }
-  });
-}
-
 async function submitDrawerComposer(target) {
   const st = getComposerState(target);
   const text = (st.text || '').trim();
@@ -4226,8 +4387,8 @@ async function submitDrawerComposer(target) {
   const optimisticMsg = { id: 'opt:' + Date.now(), role: 'user', text, createdAt: Date.now(), channel: 'dashboard', status: 'sending' };
   const existingOpt = optimisticDirectMessages.get(target.key) || [];
   optimisticDirectMessages.set(target.key, [...existingOpt, optimisticMsg]);
-  forceAskScrollBottom = true;
-  renderDrawerFooter();
+  forceUnifiedScrollBottom = true;
+  renderDrawer();
   const idem = makeIdempotencyKey('qcmd');
   const receiptId = 'local-qcmd-' + idem;
   const isCoord = target.kind === 'coordinator';
@@ -4283,43 +4444,23 @@ async function submitDrawerComposer(target) {
     updateLocalReceipt(receiptId, { stageLabel: '网络异常', tone: 'error', error: st.feedback });
   } finally {
     st.sending = false;
-    renderDrawerFooter();
+    renderDrawer();
   }
 }
 
-function findPendingDecisionForDrawer() {
-  const item = resolveDrawerSupervisoryItem();
-  if (item?.inlineAction?.kind === 'decision') {
-    return { title: item.inlineAction.title };
-  }
-  const openDec = (drawerDetail?.decisions || []).find(d => d.status === 'open');
-  if (openDec) return { title: openDec.title };
-  return null;
-}
-
-function computeDrawerFootSig(targets, current, msgs, st, pendingDec) {
-  const latest = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+function computeDrawerFootSig(current, st) {
   return JSON.stringify({
     tk: drawerTargetKey(),
     ia: isInteractive(),
-    open: composerOpen,
-    full: composerFull,
     sel: composerSelectedTargetKey,
     hist: composerPinnedHistoryWorkerId,
-    targets: targets.map(t => [t.key, t.shortLabel, t.isHistory, t.isRunning, t.execution?.model, t.execution?.reasoningEffort]),
-    curKey: current?.key || '',
-    msgCount: msgs.length,
-    msgs: composerOpen
-      ? msgs.map(m => [m.id, m.role, m.text, m.createdAt, m.status])
-      : (latest ? [latest.id, latest.role, latest.text, latest.createdAt] : []),
+    cur: current ? [current.key, current.kind, current.shortLabel, current.isHistory, current.isRunning, current.execution?.model, current.execution?.reasoningEffort] : null,
     st: st ? [st.sending, st.feedback, st.feedbackTone, st.mirrorToFeishu, st.interruptCurrentTurn] : null,
-    dec: pendingDec ? pendingDec.title : null,
   });
 }
 
 function renderDrawerFooter(fromPoll) {
   const foot = $('dr-foot');
-  const body = $('dr-body');
   if (!foot) return;
   if (fromPoll && (isTypingInsideContainer(foot) || hasActiveSelectionInside(foot))) {
     return;
@@ -4328,235 +4469,60 @@ function renderDrawerFooter(fromPoll) {
   if (!drawerTarget || targets.length === 0) {
     if (fromPoll && lastDrawerFootSig === 'hidden') return;
     foot.hidden = true;
-    setClass(foot, 'is-open', false);
-    setClass(foot, 'is-full', false);
-    if (body) setClass(body, 'is-hidden', false);
+    setClass(foot, 'composer-bar', false);
     foot.replaceChildren();
     lastDrawerFootSig = 'hidden';
     return;
   }
   foot.hidden = false;
+  setClass(foot, 'composer-bar', true);
   const canWrite = isInteractive();
   const current = targets.find(t => t.key === composerSelectedTargetKey) || targets[0];
   composerSelectedTargetKey = current.key;
 
-  const isFull = composerOpen && composerFull;
-  const msgs = resolveDirectChatMessages(current);
-  const st = composerOpen ? getComposerState(current) : null;
-  const pendingDec = isFull ? findPendingDecisionForDrawer() : null;
-  const footSig = computeDrawerFootSig(targets, current, msgs, st, pendingDec);
+  const st = getComposerState(current);
+  const footSig = computeDrawerFootSig(current, st);
   if (fromPoll && footSig === lastDrawerFootSig) {
     return;
   }
 
-  setClass(foot, 'is-open', composerOpen && !isFull);
-  setClass(foot, 'is-full', isFull);
-  setCssVar(foot, '--ask-height', composerHeight + 'px');
-  if (body) setClass(body, 'is-hidden', isFull);
-
-  if (!composerOpen) {
-    const row = node('div', 'ask-collapsed');
-    const trig = node('button', 'ask-trigger');
-    trig.id = 'drawer-qcmd-expand';
-    trig.type = 'button';
-    if (msgs.length > 0) {
-      const latest = msgs[msgs.length - 1];
-      const preview = stripMarkdownForPreview(latest.text || '', 60);
-      const previewMain = node('span', 'ask-preview-main');
-      if (latest.role === 'assistant') {
-        previewMain.append(
-          node('span', 'dot ok'),
-          node('span', 'ask-preview-status ok', current.shortLabel + '已回复（共 ' + msgs.length + ' 条）'),
-        );
-      } else {
-        previewMain.append(
-          node('span', 'dot info'),
-          node('span', 'ask-preview-status info', '已追问（共 ' + msgs.length + ' 条）· 等待回复'),
-        );
-      }
-      if (preview) previewMain.append(node('span', 'ask-preview-snippet', preview));
-      trig.append(previewMain, node('span', 'muted-note', '展开对话'));
-    } else {
-      trig.append(
-        node('span', '', canWrite ? '拍板前有疑问？直接追问执行者或给协调者发消息…' : '只读模式：展开查看直连问答记录'),
-        node('span', 'muted-note', '展开对话'),
-      );
-    }
-    trig.addEventListener('click', () => {
-      composerOpen = true;
-      renderDrawerFooter();
-    });
-
-    const quick = node('div', 'ask-quick-pills');
-    for (const t of targets.filter(x => !x.isHistory)) {
-      const qb = node('button', 'ask-quick-btn', '问 ' + t.shortLabel);
-      qb.type = 'button';
-      qb.dataset.quickTarget = t.key;
-      qb.title = t.fullLabel;
-      qb.addEventListener('click', () => openAskForTarget(t.key, null));
-      quick.append(qb);
-    }
-    row.append(trig, quick);
-    foot.replaceChildren(row);
-    lastDrawerFootSig = footSig;
-    return;
-  }
-
-  const scopeKey = 'ask:' + drawerTargetKey() + ':' + current.key;
-  const followState = getScrollFollowState(scopeKey, true);
-  const existingThread = findByIdInside(foot, 'drawer-ask-thread');
-  if (existingThread && existingThread.dataset.followKey === scopeKey) {
-    if ((Number(existingThread.scrollHeight) || 0) > 0 && (Number(existingThread.clientHeight) || 0) > 0) {
-      followState.savedScrollTop = Number(existingThread.scrollTop) || 0;
-      followState.stickyBottom = isNearBottom(existingThread);
-      if (followState.stickyBottom) followState.hasUnseenNew = false;
-    }
-  }
-  const isFirstOrSwitched = !followState.initialized || (lastRenderedAskScope !== '' && lastRenderedAskScope !== scopeKey);
-  if (!isFirstOrSwitched && msgs.length > followState.lastCount && !followState.stickyBottom && !forceAskScrollBottom) {
-    followState.hasUnseenNew = true;
-  }
-
   const frag = document.createDocumentFragment();
 
-  if (!isFull) {
-    const drag = node('div', 'ask-drag-bar');
-    drag.id = 'drawer-ask-drag-bar';
-    drag.title = '按住上下拖动，自由调整对话区高度';
-    bindAskDragResize(drag, foot);
-    frag.append(drag);
-  }
+  const microBar = node('div', 'composer-micro-bar');
+  const microLeft = node('div', 'composer-micro-left');
+  const targetTag = node('span', 'composer-target-tag' + (current.isHistory ? ' is-history' : ''), '发给：' + current.shortLabel);
+  targetTag.id = 'drawer-composer-target-label';
+  targetTag.title = current.fullLabel;
+  microLeft.append(targetTag);
 
-  const wrap = node('div', 'ask-open');
-
-  if (pendingDec) {
-    const dStrip = node('div', 'ask-decision-strip');
-    dStrip.id = 'drawer-ask-decision-strip';
-    dStrip.append(node('span', 'ask-decision-strip-text', '待你拍板：' + pendingDec.title));
-    const backBtn = node('button', 'btn-ghost', '回到上方决策卡拍板 ↑');
-    backBtn.type = 'button';
-    backBtn.addEventListener('click', () => {
-      composerFull = false;
-      renderDrawerFooter();
-      if (body) {
-        if (typeof body.scrollTo === 'function') body.scrollTo({ top: 0 });
-        else body.scrollTop = 0;
-      }
-    });
-    dStrip.append(backBtn);
-    wrap.append(dStrip);
-  }
-
-  const head = node('div', 'ask-header');
-  const tRow = node('div', 'ask-target-row');
-  tRow.append(node('span', 'ask-target-label', '追问对象：'));
-  for (const t of targets) {
-    const chip = node('button', 'ask-target-chip' + (t.key === current.key ? ' active' : '') + (t.isHistory ? ' history-chip' : ''));
-    chip.type = 'button';
-    chip.dataset.targetKey = t.key;
-    chip.title = t.fullLabel;
-    chip.append(node('span', '', t.shortLabel));
-    if (t.isHistory) {
-      const dismiss = node('span', 'ask-chip-dismiss', '×');
-      dismiss.dataset.dismissHistory = t.actorId || '';
-      dismiss.title = '移除临时历史对象';
-      dismiss.addEventListener('click', ev => {
-        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
-        composerPinnedHistoryWorkerId = null;
-        if (composerSelectedTargetKey === t.key) {
-          const fallback = targets.find(x => !x.isHistory);
-          composerSelectedTargetKey = fallback ? fallback.key : '';
-        }
-        renderDrawerFooter();
-      });
-      chip.append(dismiss);
-    }
-    chip.addEventListener('click', () => {
-      composerSelectedTargetKey = t.key;
-      renderDrawerFooter();
-    });
-    tRow.append(chip);
-  }
-
-  const actions = node('div', 'ask-header-actions');
   const effortChip = renderModelEffortChip(current.actorId, current.execution, current.shortLabel, true, current.isRunning);
-  if (effortChip) actions.append(effortChip);
+  if (effortChip) microLeft.append(effortChip);
 
-  const fullBtn = node('button', 'btn-ghost', isFull ? '⤡ 还原分屏' : '⤢ 放大对话');
-  fullBtn.id = 'drawer-composer-full-toggle';
-  fullBtn.type = 'button';
-  fullBtn.title = isFull ? '恢复上下分屏，同时看概览与对话' : '占满抽屉阅读长回复，随时一键切回';
-  fullBtn.addEventListener('click', () => {
-    composerFull = !composerFull;
-    renderDrawerFooter();
-  });
-
-  const collapseBtn = node('button', 'btn-ghost', '收起');
-  collapseBtn.id = 'drawer-composer-collapse';
-  collapseBtn.type = 'button';
-  collapseBtn.addEventListener('click', () => {
-    composerFull = false;
-    composerOpen = false;
-    renderDrawerFooter();
-  });
-  actions.append(fullBtn, collapseBtn);
-  head.append(tRow, actions);
-  wrap.append(head);
-
-  const threadWrap = node('div', 'ask-thread-wrap');
-  const thread = node('div', 'ask-thread');
-  thread.id = 'drawer-ask-thread';
-  thread.dataset.followKey = scopeKey;
-  if (msgs.length === 0) {
-    thread.append(node('div', 'qa-empty', '向「' + current.fullLabel + '」发出的追问和直接回复会实时显示在这里，无需去日志翻找，也不会打断上方的待决策状态。'));
-  } else {
-    for (const m of msgs) {
-      const isMe = m.role === 'user';
-      const itemEl = node('div', 'qa-msg ' + (isMe ? 'me' : 'bot'));
-      const mh = node('div', 'qa-msg-head');
-      mh.append(
-        node('span', 'qa-who', isMe ? '我（追问）' : current.shortLabel),
-        node('span', 'tnum', formatClockHM(m.createdAt)),
-      );
-      if (isMe) {
-        itemEl.append(mh, node('div', 'qa-msg-body', m.text || ''));
-      } else {
-        const mdBody = node('div', 'qa-msg-body md-body');
-        mdBody.append(renderSafeMarkdown(m.text || ''));
-        itemEl.append(mh, mdBody);
-      }
-      thread.append(itemEl);
-    }
+  const microRight = node('div', 'composer-micro-right');
+  if (current.kind === 'coordinator') {
+    const mChkWrap = node('label', 'inline-check');
+    const mChk = node('input', '');
+    mChk.type = 'checkbox';
+    mChk.checked = Boolean(st.mirrorToFeishu);
+    mChk.disabled = !canWrite || st.sending;
+    mChk.addEventListener('change', () => { st.mirrorToFeishu = Boolean(mChk.checked); });
+    mChkWrap.append(mChk, node('span', '', '同步飞书项目群'));
+    microRight.append(mChkWrap);
+  }
+  const intWrap = node('label', 'inline-check');
+  const intChk = node('input', '');
+  intChk.type = 'checkbox';
+  intChk.checked = Boolean(st.interruptCurrentTurn);
+  intChk.disabled = !canWrite || st.sending;
+  intChk.addEventListener('change', () => { st.interruptCurrentTurn = Boolean(intChk.checked); });
+  intWrap.append(intChk, node('span', '', '忙碌时打断当前回合'));
+  microRight.append(intWrap);
+  if (!canWrite) {
+    microRight.append(node('span', 'muted-note', '只读模式'));
   }
 
-  const newReplyBtn = node('button', 'ask-new-reply-pill', '↓ 查看新回复');
-  newReplyBtn.id = 'drawer-ask-new-reply-btn';
-  newReplyBtn.type = 'button';
-  newReplyBtn.hidden = !(followState.hasUnseenNew && !followState.stickyBottom && !isFirstOrSwitched && !forceAskScrollBottom);
-  newReplyBtn.addEventListener('click', () => {
-    const bottom = Number(thread.scrollHeight) || 0;
-    if (typeof thread.scrollTo === 'function') {
-      thread.scrollTo({ top: bottom, behavior: 'smooth' });
-    } else {
-      thread.scrollTop = bottom;
-    }
-    followState.stickyBottom = true;
-    followState.hasUnseenNew = false;
-    followState.savedScrollTop = bottom;
-    newReplyBtn.hidden = true;
-  });
-
-  thread.addEventListener('scroll', () => {
-    followState.savedScrollTop = Number(thread.scrollTop) || 0;
-    followState.stickyBottom = isNearBottom(thread);
-    if (followState.stickyBottom) {
-      followState.hasUnseenNew = false;
-      newReplyBtn.hidden = true;
-    }
-  });
-
-  threadWrap.append(thread, newReplyBtn);
-  wrap.append(threadWrap);
+  microBar.append(microLeft, microRight);
+  frag.append(microBar);
 
   const inRow = node('div', 'ask-input-row');
   const ta = node('textarea', 'ask-textarea');
@@ -4580,63 +4546,14 @@ function renderDrawerFooter(fromPoll) {
   sendBtn.disabled = !canWrite || st.sending;
   sendBtn.addEventListener('click', () => void submitDrawerComposer(current));
   inRow.append(ta, sendBtn);
-  wrap.append(inRow);
-
-  const meta = node('div', 'ask-meta');
-  const opts = node('div', 'ask-meta-opts');
-  if (current.kind === 'coordinator') {
-    const mChkWrap = node('label', 'inline-check');
-    const mChk = node('input', '');
-    mChk.type = 'checkbox';
-    mChk.checked = Boolean(st.mirrorToFeishu);
-    mChk.disabled = !canWrite || st.sending;
-    mChk.addEventListener('change', () => { st.mirrorToFeishu = Boolean(mChk.checked); });
-    mChkWrap.append(mChk, node('span', '', '同步飞书项目群'));
-    opts.append(mChkWrap);
-  } else {
-    opts.append(node('span', 'muted-note', '直连执行者会话 · 不建飞书群 · 回复原地可见'));
-  }
-  const intWrap = node('label', 'inline-check');
-  const intChk = node('input', '');
-  intChk.type = 'checkbox';
-  intChk.checked = Boolean(st.interruptCurrentTurn);
-  intChk.disabled = !canWrite || st.sending;
-  intChk.addEventListener('change', () => { st.interruptCurrentTurn = Boolean(intChk.checked); });
-  intWrap.append(intChk, node('span', '', '忙碌时打断当前回合'));
-  opts.append(intWrap);
-  meta.append(opts);
-  if (!canWrite) {
-    meta.append(node('span', 'muted-note', '只读模式：不可发送新消息'));
-  }
-  wrap.append(meta);
+  frag.append(inRow);
 
   if (st.feedback) {
-    wrap.append(node('div', 'form-feedback ' + (st.feedbackTone || ''), st.feedback));
+    frag.append(node('div', 'form-feedback ' + (st.feedbackTone || ''), st.feedback));
   }
 
-  frag.append(wrap);
   foot.replaceChildren(frag);
   lastDrawerFootSig = footSig;
-
-  const shouldScrollBottom = isFirstOrSwitched || forceAskScrollBottom || followState.stickyBottom;
-  if (shouldScrollBottom) {
-    const bottom = Number(thread.scrollHeight) || 0;
-    if (typeof thread.scrollTo === 'function') {
-      thread.scrollTo({ top: bottom });
-    } else {
-      thread.scrollTop = bottom;
-    }
-    followState.stickyBottom = true;
-    followState.hasUnseenNew = false;
-    followState.savedScrollTop = Number(thread.scrollTop) || bottom;
-    newReplyBtn.hidden = true;
-  } else {
-    thread.scrollTop = followState.savedScrollTop;
-  }
-  followState.lastCount = msgs.length;
-  followState.initialized = true;
-  forceAskScrollBottom = false;
-  lastRenderedAskScope = scopeKey;
 }
 
 function computeDrawerHeadSig(title, sup, item, headerActor, srcUrl) {
@@ -4696,16 +4613,22 @@ function computeDrawerBodySig(item) {
     const d = incidentDrafts.get(act.actorId);
     actDraft = [d?.feedback, [...inFlightActions].filter(k => k.includes(act.actorId))];
   }
+  const targets = drawerComposerTargets();
+  const currentTarget = targets.find(t => t.key === composerSelectedTargetKey) || targets[0] || null;
+  const directMsgs = currentTarget ? resolveDirectChatMessages(currentTarget) : [];
   return JSON.stringify({
     tk,
     tab: drawerTab,
     ld: drawerLoading,
     err: drawerError,
     ia: isInteractive(),
-    mf: drawerMilestoneFilter,
+    sf: unifiedStreamFilter,
+    fc: focusChatMode,
+    sel: currentTarget?.key || '',
+    hist: composerPinnedHistoryWorkerId,
     pr: expandedPriorDrawers.has(tk),
-    em: [...expandedMilestoneIds],
-    we: [...workerExpandOverrides.entries()],
+    targets: targets.map(t => [t.key, t.shortLabel, t.isHistory]),
+    msgs: directMsgs.map(m => [m.id, m.role, m.text, m.createdAt, m.status]),
     act,
     actDraft,
     bt: drawerDetail?.businessTask ? [
@@ -4788,7 +4711,7 @@ function renderDrawer(fromPoll) {
       }
       const projLabel = item?.projectName || drawerDetail?.businessTask?.project?.name || '';
       const coordOrProj = drawerTarget.kind === 'business'
-        ? (projLabel ? projLabel + ' 项目协调者' : '')
+        ? formatProjectCoordinatorLabel(projLabel)
         : projLabel;
       if (coordOrProj) sub.append(node('span', '', coordOrProj));
 
@@ -4858,14 +4781,15 @@ function renderDrawer(fromPoll) {
   if (body && !(fromPoll && (isTypingInsideContainer(body) || hasActiveSelectionInside(body)))) {
     const bodySig = computeDrawerBodySig(item);
     if (!fromPoll || bodySig !== lastDrawerBodySig) {
+      setClass(body, 'focus-chat', drawerTab === 'overview' && focusChatMode);
       if (drawerTab === 'diagnostics') {
         renderL3BodyInto(body);
       } else {
         const prevBodyTop = Number(body.scrollTop) || 0;
         renderL2OverviewInto(body);
-        if (prevBodyTop > 0) body.scrollTop = prevBodyTop;
+        if (!focusChatMode && prevBodyTop > 0) body.scrollTop = prevBodyTop;
       }
-      lastDrawerBodySig = bodySig;
+      lastDrawerBodySig = computeDrawerBodySig(item);
     }
   }
   renderDrawerFooter(fromPoll);

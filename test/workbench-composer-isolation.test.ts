@@ -144,17 +144,14 @@ test('drawer quick-command composer isolates drafts, options, and sends cleanly 
   runInContext(dashboardScript, context);
   await flush();
 
-  // Open biz-1 drawer, expand quick command bar
   const biz1Row = getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-1')!.descendants().find(el => el.classList.contains('m-row'))!;
   biz1Row.click();
   await flush();
 
-  const expandBtn = getEl('dr-foot').descendants().find(el => el.id === 'drawer-qcmd-expand')!;
-  assert.ok(expandBtn, 'composer starts collapsed as trigger bar');
-  expandBtn.click();
+  assert.ok(getEl('dr-foot').descendants().find(el => el.id === 'drawer-composer-input'), 'composer input is immediately ready without expand click');
 
-  const coordChip = getEl('dr-foot').descendants().find(el => el.dataset.targetKey === 'coord:proj-1:biz-1')!;
-  assert.ok(coordChip, 'coordinator target chip is available');
+  const coordChip = getEl('dr-body').descendants().find(el => el.dataset.targetKey === 'coord:proj-1:biz-1')!;
+  assert.ok(coordChip, 'coordinator target chip is available in unified stream header');
   coordChip.click();
 
   // Type coordinator draft for biz-1
@@ -162,7 +159,7 @@ test('drawer quick-command composer isolates drafts, options, and sends cleanly 
   coordTa.value = '给 Alpha 协调者的草稿';
   coordTa.dispatch('input');
 
-  const workerChip = getEl('dr-foot').descendants().find(el => el.dataset.targetKey === 'worker:w-1')!;
+  const workerChip = getEl('dr-body').descendants().find(el => el.dataset.targetKey === 'worker:w-1')!;
   assert.ok(workerChip, 'current worker target chip is available');
   workerChip.click();
   const workerTa = getEl('dr-foot').descendants().find(el => el.id === 'drawer-composer-input')!;
@@ -186,7 +183,7 @@ test('drawer quick-command composer isolates drafts, options, and sends cleanly 
   assert.equal(posts[0]!.body.text, '直连 W1 追问进度');
   assert.equal(posts[0]!.body.mirrorToFeishu, false);
 
-  const coordChip2 = getEl('dr-foot').descendants().find(el => el.dataset.targetKey === 'coord:proj-1:biz-1')!;
+  const coordChip2 = getEl('dr-body').descendants().find(el => el.dataset.targetKey === 'coord:proj-1:biz-1')!;
   coordChip2.click();
   const restoredCoordTa = getEl('dr-foot').descendants().find(el => el.id === 'drawer-composer-input')!;
   assert.equal(restoredCoordTa.value, '给 Alpha 协调者的草稿');
@@ -195,7 +192,6 @@ test('drawer quick-command composer isolates drafts, options, and sends cleanly 
   const biz2Row = getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-2')!.descendants().find(el => el.classList.contains('m-row'))!;
   biz2Row.click();
   await flush();
-  getEl('dr-foot').descendants().find(el => el.id === 'drawer-qcmd-expand')!.click();
   const biz2Ta = getEl('dr-foot').descendants().find(el => el.id === 'drawer-composer-input')!;
   assert.equal(biz2Ta.value, '');
 });

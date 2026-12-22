@@ -1877,7 +1877,7 @@ export class ProjectDashboardReader {
             if (comp.at > latestCompletedAt) latestCompletedAt = comp.at;
             workerSummaries.push({
               actorId: w.id,
-              title: w.title,
+              title: w.displayTitle,
               outcome: comp.outcome,
               summary: boundedDashboardText(comp.summary),
               references: comp.deliveryReferences,
