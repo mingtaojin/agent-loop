@@ -362,6 +362,29 @@ const agyFourTierModels = new Set([
 ]);
 const agyEffortSuffixPattern = /^(.+)-(low|medium|high|xhigh)$/;
 
+const CODEX_ALLOWED_EFFORTS: readonly ReasoningEffort[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
+const AGY_EFFORTLESS_ALLOWED: readonly ReasoningEffort[] = ['default'];
+const AGY_THREE_TIER_ALLOWED: readonly ReasoningEffort[] = ['low', 'medium', 'high'];
+const AGY_FOUR_TIER_ALLOWED: readonly ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
+
+export function allowedReasoningEfforts(backend: ExecutionBackend | string, model: string): readonly ReasoningEffort[] {
+  if (backend === 'codex') {
+    return CODEX_ALLOWED_EFFORTS;
+  }
+  if (backend === 'agy') {
+    const trimmed = model.trim();
+    if (!trimmed) return [];
+    const suffixMatch = agyEffortSuffixPattern.exec(trimmed);
+    const family = suffixMatch ? suffixMatch[1]! : trimmed;
+    if (!family) return [];
+    if (agyEffortlessModels.has(family)) return AGY_EFFORTLESS_ALLOWED;
+    if (agyThreeTierModels.has(family)) return AGY_THREE_TIER_ALLOWED;
+    if (agyFourTierModels.has(family)) return AGY_FOUR_TIER_ALLOWED;
+    return AGY_FOUR_TIER_ALLOWED;
+  }
+  return [];
+}
+
 export function resolveAgyModelProfile(model: string, reasoningEffort: ReasoningEffort): ResolvedAgyModelProfile {
   const trimmed = model.trim();
   if (!trimmed) throw new InvalidExecutionProfileError('agy model must not be empty');
@@ -420,9 +443,9 @@ export function validateExecutionProfileForBackend(role: string, profile: Execut
     throw new Error(`Unsupported execution backend for ${role}: ${profile.backend}`);
   }
   if (profile.backend === 'codex') {
-    if (profile.reasoningEffort === 'default') {
+    if (!allowedReasoningEfforts('codex', profile.model).includes(profile.reasoningEffort)) {
       throw new InvalidExecutionProfileError(
-        `Invalid reasoningEffort "default" for ${role}: codex requires one of none, minimal, low, medium, high, or xhigh`,
+        `Invalid reasoningEffort "${profile.reasoningEffort}" for ${role}: codex requires one of none, minimal, low, medium, high, or xhigh`,
       );
     }
     return;

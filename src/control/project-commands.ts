@@ -32,6 +32,7 @@ import {
   normalizeExecutionNode,
   remoteProjectDirectory,
   sameExecutionProfile,
+  validateExecutionProfileForBackend,
   type ExecutionProfile,
 } from '../execution.js';
 import type { TurnIdentity } from '../ports.js';
@@ -283,7 +284,20 @@ export class ProjectCommandService {
   executionProfile(taskId: string): ExecutionProfile | null {
     const member = this.store.actors.membership(taskId);
     if (!member) return null;
-    if (member.role === 'coordinator') return this.settings.execution.coordinator;
+    if (member.role === 'coordinator') {
+      const base = this.settings.execution.coordinator;
+      const override = this.store.actors.coordinatorReasoningEffort(taskId);
+      if (override && override !== base.reasoningEffort) {
+        const candidate: ExecutionProfile = { ...base, reasoningEffort: override };
+        try {
+          validateExecutionProfileForBackend('coordinator', candidate);
+          return candidate;
+        } catch {
+          return base;
+        }
+      }
+      return base;
+    }
     return this.store.actors.task(taskId).workerExecution?.profile ?? null;
   }
 
@@ -817,6 +831,7 @@ export class ProjectCommandService {
         projectId,
         sourceId,
         prompt: action.prompt,
+        displayTitle: action.title ?? null,
         dispatchedAt: now,
         dispatchRequestId: action.requestId,
         dispatchedByActorId: callerId,
@@ -973,7 +988,7 @@ export class ProjectCommandService {
     const existing = this.store.actors.taskForSource(sourceId);
     if (existing) {
       const saved = state.members.find(item => item.taskId === existing.id);
-      if (existing.source.kind !== 'dispatch' || existing.source.prompt !== action.prompt || saved?.role !== action.role || saved.issueId !== action.issueId
+      if (existing.source.kind !== 'dispatch' || existing.source.prompt !== action.prompt || (existing.source.title ?? undefined) !== action.title || saved?.role !== action.role || saved.issueId !== action.issueId
         || !existing.workerExecution || !sameExecutionProfile(existing.workerExecution.profile, action.execution)) {
         throw new Error('Dispatch conflicts with an accepted task');
       }
@@ -998,6 +1013,7 @@ export class ProjectCommandService {
         projectId,
         sourceId: prepared.sourceId,
         prompt: action.prompt,
+        displayTitle: action.title ?? null,
         dispatchedAt: now,
         dispatchRequestId: action.requestId,
         dispatchedByActorId: callerId,

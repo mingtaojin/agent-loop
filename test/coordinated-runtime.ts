@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { projectConfigSchema } from '../src/domain.js';
 import type { CodexFake, FeishuFake } from './fakes.js';
+import type { ExecutionProfile } from '../src/execution.js';
 import type { Task } from '../src/domain.js';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -14,7 +15,7 @@ export function testProject(directory: string) {
 export async function dispatchWorker(
   loop: ControlPlaneRuntime,
   prompt: string,
-  options: { requestId?: string; issueId?: string } = {},
+  options: { requestId?: string; issueId?: string; title?: string; execution?: ExecutionProfile } = {},
 ): Promise<Task> {
   await loop.projects.ensure();
   await loop.tick();
@@ -25,10 +26,11 @@ export async function dispatchWorker(
   const requestId = options.requestId ?? `dispatch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const receipt = z.object({ taskId: z.string() }).parse(await loop.projectAction(state.coordinatorTaskId, {
     action: 'dispatch',
-    execution: testExecution.worker,
+    execution: options.execution ?? testExecution.worker,
     requestId,
     role: 'worker',
     prompt,
+    ...(options.title ? { title: options.title } : {}),
     ...(options.issueId ? { issueId: options.issueId } : {}),
   }));
   await tickWithCoordinator(loop);

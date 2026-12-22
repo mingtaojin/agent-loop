@@ -12,10 +12,12 @@ import {
   executionProfileSchema,
   isSupportedExecutionBackend,
   normalizeExecutionNode,
+  reasoningEffortSchema,
   workerExecutionIdentitySchema,
   type ExecutionBackend,
   type ExecutionProfile,
   type ExecutionRoute,
+  type ReasoningEffort,
   type WorkerExecutionIdentity,
   type WorkerExecutionMigration,
 } from '../execution.js';
@@ -47,6 +49,7 @@ const actorRowSchema = z.object({
   execution_status: z.enum(['unbound', 'idle', 'running', 'completed', 'interrupted', 'failed', 'unknown']),
   reason: z.string().nullable(),
   coordinator_prompt: z.string().nullable(),
+  display_title: z.string().nullable(),
   delegation_prompt: z.string().nullable(),
   dispatched_at: z.number().nullable(),
   dispatch_request_id: z.string().nullable(),
@@ -272,6 +275,7 @@ export interface CreateWorkerInput {
   projectId: string;
   sourceId: string;
   prompt: string;
+  displayTitle?: string | null;
   dispatchedAt: number;
   dispatchRequestId: string;
   dispatchedByActorId: string;
@@ -423,7 +427,13 @@ export class ActorRepository {
     const requests = pendingByActor ? (pendingByActor.get(row.id) ?? []) : this.loadPendingRequests(row.id);
     const source = row.role === 'coordinator'
       ? { kind: 'coordinator' as const, projectId: row.project_id, prompt: row.coordinator_prompt! }
-      : { kind: 'dispatch' as const, projectId: row.project_id, prompt: row.delegation_prompt!, dispatchedAt: row.dispatched_at! };
+      : {
+        kind: 'dispatch' as const,
+        projectId: row.project_id,
+        prompt: row.delegation_prompt!,
+        dispatchedAt: row.dispatched_at!,
+        ...(row.display_title ? { title: row.display_title } : {}),
+      };
     let workerExecution: WorkerExecutionIdentity | undefined;
     if (row.role === 'worker') {
       const migrations = migrationsByActor ? (migrationsByActor.get(row.id) ?? []) : this.loadWorkerMigrations(row.id);
@@ -481,24 +491,67 @@ export class ActorRepository {
 
   createWorker(input: CreateWorkerInput): Task {
     const now = input.createdAt ?? Date.now();
+    const trimmedTitle = input.displayTitle?.trim() || null;
     this.db.prepare(`
       INSERT INTO actors (
         id, project_id, source_id, role, context_directory, skill_path,
         lifecycle_status, execution_status, reason,
-        delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+        display_title, delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
         issue_id, business_task_id, predecessor_actor_id,
         execution_backend, execution_model, execution_effort, execution_node,
         created_at, updated_at
-      ) VALUES (?, ?, ?, 'worker', ?, ?, 'pending', 'unbound', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, 'worker', ?, ?, 'pending', 'unbound', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       input.id, input.projectId, input.sourceId, input.contextDirectory, input.skillPath,
-      input.prompt, input.dispatchedAt, input.dispatchRequestId, input.dispatchedByActorId,
+      trimmedTitle, input.prompt, input.dispatchedAt, input.dispatchRequestId, input.dispatchedByActorId,
       input.issueId ?? null, input.businessTaskId ?? null, input.predecessorActorId ?? null,
       input.execution.backend, input.execution.model, input.execution.reasoningEffort, normalizeExecutionNode(input.execution.node),
       now, now,
     );
     this.updateThreadIndex(input.id, null);
     return this.task(input.id);
+  }
+
+  coordinatorReasoningEffort(actorId: string): ReasoningEffort | null {
+    if (!this.db.isAvailable()) return null;
+    const row = this.db.prepare("SELECT execution_effort FROM actors WHERE id = ? AND role = 'coordinator'").get(actorId) as
+      | { execution_effort?: unknown }
+      | undefined;
+    if (!row || typeof row.execution_effort !== 'string') return null;
+    return reasoningEffortSchema.parse(row.execution_effort);
+  }
+
+  allCoordinatorReasoningEfforts(): Map<string, ReasoningEffort> {
+    const map = new Map<string, ReasoningEffort>();
+    if (!this.db.isAvailable()) return map;
+    const rows = this.db.prepare(
+      "SELECT id, execution_effort FROM actors WHERE role = 'coordinator' AND execution_effort IS NOT NULL",
+    ).all() as Array<{ id: string; execution_effort: string }>;
+    for (const row of rows) {
+      map.set(row.id, reasoningEffortSchema.parse(row.execution_effort));
+    }
+    return map;
+  }
+
+  updateReasoningEffort(
+    actorId: string,
+    effort: ReasoningEffort,
+    updatedAt: number,
+  ): { role: 'coordinator' | 'worker'; previousEffort: ReasoningEffort | null; nextEffort: ReasoningEffort } {
+    return this.db.transaction(() => {
+      const row = this.db.prepare('SELECT role, execution_effort FROM actors WHERE id = ?').get(actorId) as
+        | { role?: unknown; execution_effort?: unknown }
+        | undefined;
+      if (!row || (row.role !== 'coordinator' && row.role !== 'worker')) {
+        throw new Error(`Unknown task ${actorId}`);
+      }
+      const previousEffort = typeof row.execution_effort === 'string'
+        ? reasoningEffortSchema.parse(row.execution_effort)
+        : null;
+      this.db.prepare('UPDATE actors SET execution_effort = ?, updated_at = ? WHERE id = ?')
+        .run(effort, updatedAt, actorId);
+      return { role: row.role, previousEffort, nextEffort: effort };
+    });
   }
 
   saveTask(task: Task): void {
@@ -667,19 +720,19 @@ export class ActorRepository {
     return map;
   }
 
-  actorPromptSources(actorIds?: readonly string[]): Map<string, { role: 'coordinator' | 'worker'; projectId: string; prompt: string; dispatchedAt: number | null }> {
-    const map = new Map<string, { role: 'coordinator' | 'worker'; projectId: string; prompt: string; dispatchedAt: number | null }>();
+  actorPromptSources(actorIds?: readonly string[]): Map<string, { role: 'coordinator' | 'worker'; projectId: string; prompt: string; dispatchedAt: number | null; displayTitle: string | null }> {
+    const map = new Map<string, { role: 'coordinator' | 'worker'; projectId: string; prompt: string; dispatchedAt: number | null; displayTitle: string | null }>();
     if (!this.db.isAvailable()) return map;
-    let rows: Array<{ id: string; project_id: string; role: 'coordinator' | 'worker'; coordinator_prompt: string | null; delegation_prompt: string | null; dispatched_at: number | null }>;
+    let rows: Array<{ id: string; project_id: string; role: 'coordinator' | 'worker'; coordinator_prompt: string | null; delegation_prompt: string | null; dispatched_at: number | null; display_title: string | null }>;
     if (actorIds !== undefined) {
       if (!actorIds.length) return map;
       const unique = [...new Set(actorIds)];
       const placeholders = unique.map(() => '?').join(',');
       rows = this.db.prepare(
-        `SELECT id, project_id, role, coordinator_prompt, delegation_prompt, dispatched_at FROM actors WHERE id IN (${placeholders})`,
+        `SELECT id, project_id, role, coordinator_prompt, delegation_prompt, dispatched_at, display_title FROM actors WHERE id IN (${placeholders})`,
       ).all(...unique) as typeof rows;
     } else {
-      rows = this.db.prepare('SELECT id, project_id, role, coordinator_prompt, delegation_prompt, dispatched_at FROM actors').all() as typeof rows;
+      rows = this.db.prepare('SELECT id, project_id, role, coordinator_prompt, delegation_prompt, dispatched_at, display_title FROM actors').all() as typeof rows;
     }
     for (const row of rows) {
       map.set(row.id, {
@@ -687,6 +740,7 @@ export class ActorRepository {
         projectId: row.project_id,
         prompt: row.role === 'coordinator' ? (row.coordinator_prompt ?? '') : (row.delegation_prompt ?? ''),
         dispatchedAt: row.dispatched_at,
+        displayTitle: row.display_title,
       });
     }
     return map;

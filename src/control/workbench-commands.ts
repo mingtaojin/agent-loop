@@ -10,6 +10,12 @@ import {
   type ProjectDecision,
   type Task,
 } from '../domain.js';
+import {
+  allowedReasoningEfforts,
+  InvalidExecutionProfileError,
+  normalizeExecutionNode,
+  validateExecutionProfileForBackend,
+} from '../execution.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
 import type { ApprovalActionRow, ControlPlaneStore } from '../storage/index.js';
 import type { ProjectToolCall } from '../tools.js';
@@ -29,6 +35,8 @@ import {
   type WorkbenchSendMessageResult,
   type WorkbenchSendWorkerMessageInput,
   type WorkbenchSendWorkerMessageResult,
+  type WorkbenchUpdateReasoningEffortInput,
+  type WorkbenchUpdateReasoningEffortResult,
 } from '../dashboard/commands.js';
 import type { InterruptManager } from './interrupt-manager.js';
 import type { ActorWakeup, KeyedLaneQueue, RuntimeLifecycle } from './lanes.js';
@@ -671,6 +679,66 @@ export class WorkbenchCommandService implements WorkbenchCommands {
     }
 
     return result;
+  }
+
+  async updateReasoningEffort(input: WorkbenchUpdateReasoningEffortInput): Promise<WorkbenchUpdateReasoningEffortResult> {
+    if (this.lifecycle.isStopping()) {
+      throw new WorkbenchCommandError(503, '控制平面正在停止');
+    }
+    return this.lanes.run(input.taskId, async (): Promise<WorkbenchUpdateReasoningEffortResult> => {
+      if (this.lifecycle.isStopping()) {
+        throw new WorkbenchCommandError(503, '控制平面正在停止');
+      }
+      const task = this.store.actors.findTask(input.taskId);
+      const membership = task ? this.store.actors.membership(input.taskId) : null;
+      if (!task || !membership) {
+        throw new WorkbenchCommandError(404, '任务不存在或未关联到任何项目');
+      }
+
+      const baseProfile = membership.role === 'worker'
+        ? task.workerExecution?.profile ?? null
+        : this.config.execution.coordinator;
+      if (!baseProfile) {
+        throw new WorkbenchCommandError(404, '任务缺少有效的执行配置');
+      }
+
+      const allowed = allowedReasoningEfforts(baseProfile.backend, baseProfile.model);
+      if (!allowed.includes(input.reasoningEffort)) {
+        const supported = allowed.length > 0 ? allowed.join(', ') : '无可用选项';
+        throw new WorkbenchCommandError(
+          400,
+          `模型 ${baseProfile.model}（${baseProfile.backend}）不支持思考强度「${input.reasoningEffort}」，可选值：${supported}`,
+        );
+      }
+
+      const nextProfile = { ...baseProfile, reasoningEffort: input.reasoningEffort };
+      try {
+        validateExecutionProfileForBackend(membership.role, nextProfile);
+      } catch (error) {
+        if (error instanceof InvalidExecutionProfileError) {
+          throw new WorkbenchCommandError(
+            400,
+            `模型 ${baseProfile.model}（${baseProfile.backend}）不支持思考强度「${input.reasoningEffort}」：${error.message}`,
+          );
+        }
+        throw new WorkbenchCommandError(400, errorMessage(error));
+      }
+
+      this.store.actors.updateReasoningEffort(task.id, input.reasoningEffort, Date.now());
+      return {
+        ok: true,
+        taskId: task.id,
+        role: membership.role,
+        execution: {
+          backend: baseProfile.backend,
+          node: normalizeExecutionNode(baseProfile.node),
+          model: baseProfile.model,
+          reasoningEffort: input.reasoningEffort,
+          allowedEfforts: [...allowed],
+        },
+        appliesOn: task.executionStatus === 'running' ? 'next_turn' : 'next_interaction',
+      };
+    });
   }
 
   private async interruptActiveTurn(taskId: string, task: Task): Promise<boolean> {

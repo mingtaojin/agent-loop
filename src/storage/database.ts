@@ -5,7 +5,7 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { z } from 'zod';
 import { SchemaVersionMismatchError } from '../domain.js';
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 const V5_REQUIRED_TABLES = [
   'runtime_state',
@@ -69,6 +69,11 @@ const V6_REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   ],
 };
 
+const V8_REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
+  ...V6_REQUIRED_COLUMNS,
+  actors: [...V6_REQUIRED_COLUMNS.actors!, 'display_title'],
+};
+
 function actorsTableDdl(tableName: string): string {
   return `CREATE TABLE ${tableName} (
   id                              TEXT    PRIMARY KEY,
@@ -83,6 +88,7 @@ function actorsTableDdl(tableName: string): string {
 
   coordinator_prompt              TEXT,
 
+  display_title                   TEXT    CHECK (display_title IS NULL OR length(trim(display_title)) > 0),
   delegation_prompt               TEXT,
   dispatched_at                   INTEGER,
   dispatch_request_id             TEXT,
@@ -130,6 +136,7 @@ function actorsTableDdl(tableName: string): string {
     (
       role = 'coordinator'
       AND coordinator_prompt IS NOT NULL AND length(trim(coordinator_prompt)) > 0
+      AND display_title IS NULL
       AND delegation_prompt IS NULL
       AND dispatched_at IS NULL
       AND dispatch_request_id IS NULL
@@ -139,7 +146,7 @@ function actorsTableDdl(tableName: string): string {
       AND predecessor_actor_id IS NULL
       AND execution_backend IS NULL
       AND execution_model IS NULL
-      AND execution_effort IS NULL
+      AND (execution_effort IS NULL OR execution_effort IN ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'))
       AND execution_node IS NULL
       AND completion_state = 'open'
     )
@@ -734,7 +741,7 @@ CREATE INDEX idx_project_decisions_business
   WHERE business_task_id IS NOT NULL;
 `;
 
-const V7_SCHEMA_DDL = `${V5_SCHEMA_DDL}
+const V8_SCHEMA_DDL = `${V5_SCHEMA_DDL}
 ${PROJECT_DECISIONS_DDL}`;
 
 function migrateV4ToV5(db: DatabaseSync): void {
@@ -891,6 +898,56 @@ function migrateV6ToV7(db: DatabaseSync): void {
   }
 }
 
+function migrateV7ToV8(db: DatabaseSync): void {
+  db.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec('DROP TABLE IF EXISTS actors__v8;');
+      db.exec(actorsTableDdl('actors__v8'));
+      db.exec(`
+        INSERT INTO actors__v8 (
+          id, project_id, source_id, role, context_directory, skill_path, lifecycle_status, execution_status, reason,
+          coordinator_prompt, display_title, delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+          issue_id, business_task_id, predecessor_actor_id,
+          execution_backend, execution_model, execution_effort, execution_node,
+          chat_id, group_generation, thread_id, thread_backend, thread_node, turn_id, last_handled_turn_id,
+          session_generation, last_rotated_generation, session_turn_count, last_counted_turn_id,
+          delivered_instructions_hash, last_final_summary, completion_state,
+          recovery_attempts, recovery_next_attempt_at, recovery_last_error, recovery_interrupted_turn_id,
+          recovery_last_continuation_seq, created_at, updated_at
+        )
+        SELECT
+          id, project_id, source_id, role, context_directory, skill_path, lifecycle_status, execution_status, reason,
+          coordinator_prompt, NULL, delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+          issue_id, business_task_id, predecessor_actor_id,
+          execution_backend, execution_model, execution_effort, execution_node,
+          chat_id, group_generation, thread_id, thread_backend, thread_node, turn_id, last_handled_turn_id,
+          session_generation, last_rotated_generation, session_turn_count, last_counted_turn_id,
+          delivered_instructions_hash, last_final_summary, completion_state,
+          recovery_attempts, recovery_next_attempt_at, recovery_last_error, recovery_interrupted_turn_id,
+          recovery_last_continuation_seq, created_at, updated_at
+        FROM actors;
+        DROP TABLE actors;
+        ALTER TABLE actors__v8 RENAME TO actors;
+      `);
+      db.exec(ACTORS_INDEXES_DDL);
+
+      const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
+      if (fkViolations.length > 0) {
+        throw new Error(`v7 to v8 migration violated foreign key integrity (${fkViolations.length} issues)`);
+      }
+      db.exec('PRAGMA user_version = 8');
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
+  } finally {
+    try { db.exec('PRAGMA foreign_keys = ON;'); } catch {}
+  }
+}
+
 export class ControlPlaneDatabase {
   private readonly db: DatabaseSync | null;
   private readonly lock: DatabaseSync | null;
@@ -959,7 +1016,7 @@ export class ControlPlaneDatabase {
       }
       db.exec('BEGIN IMMEDIATE');
       try {
-        db.exec(V7_SCHEMA_DDL);
+        db.exec(V8_SCHEMA_DDL);
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
         db.exec('COMMIT');
       } catch (error) {
@@ -971,6 +1028,35 @@ export class ControlPlaneDatabase {
 
     if (version === SCHEMA_VERSION) {
       this.assertRequiredTables(tables, version, REQUIRED_TABLES, REQUIRED_TABLE_SET);
+      this.assertRequiredColumns(db, version, V8_REQUIRED_COLUMNS);
+      const eventsTable = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='execution_events'").get() as { sql?: unknown } | undefined;
+      if (typeof eventsTable?.sql !== 'string' || !eventsTable.sql.includes("'plan_update'")) {
+        throw new SchemaVersionMismatchError(
+          `Corrupted or incompatible v${version} database schema in ${this.dataDir} (execution_events CHECK constraint missing 'plan_update'). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+          version,
+          SCHEMA_VERSION,
+        );
+      }
+      const actorsTable = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='actors'").get() as { sql?: unknown } | undefined;
+      if (typeof actorsTable?.sql !== 'string' || /AND\s+execution_effort\s+IS\s+NULL\b/i.test(actorsTable.sql)) {
+        throw new SchemaVersionMismatchError(
+          `Corrupted or incompatible v${version} database schema in ${this.dataDir} (actors CHECK constraint forbids coordinator execution_effort). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+          version,
+          SCHEMA_VERSION,
+        );
+      }
+      return;
+    }
+
+    if (version === 7) {
+      if (this.readOnly) {
+        throw new SchemaVersionMismatchError(
+          `Database at ${this.dataDir} uses schema v7; start Agent Loop read-write once to upgrade it to v${SCHEMA_VERSION}.`,
+          version,
+          SCHEMA_VERSION,
+        );
+      }
+      this.assertRequiredTables(tables, version, REQUIRED_TABLES, REQUIRED_TABLE_SET);
       this.assertRequiredColumns(db, version, V6_REQUIRED_COLUMNS);
       const eventsTable = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='execution_events'").get() as { sql?: unknown } | undefined;
       if (typeof eventsTable?.sql !== 'string' || !eventsTable.sql.includes("'plan_update'")) {
@@ -980,6 +1066,7 @@ export class ControlPlaneDatabase {
           SCHEMA_VERSION,
         );
       }
+      migrateV7ToV8(db);
       return;
     }
 
@@ -994,6 +1081,7 @@ export class ControlPlaneDatabase {
       this.assertRequiredTables(tables, version, REQUIRED_TABLES, REQUIRED_TABLE_SET);
       this.assertRequiredColumns(db, version, V6_REQUIRED_COLUMNS);
       migrateV6ToV7(db);
+      migrateV7ToV8(db);
       return;
     }
 
@@ -1009,6 +1097,7 @@ export class ControlPlaneDatabase {
       this.assertRequiredColumns(db, version, V5_REQUIRED_COLUMNS);
       migrateV5ToV6(db);
       migrateV6ToV7(db);
+      migrateV7ToV8(db);
       return;
     }
 
@@ -1024,11 +1113,12 @@ export class ControlPlaneDatabase {
       migrateV4ToV5(db);
       migrateV5ToV6(db);
       migrateV6ToV7(db);
+      migrateV7ToV8(db);
       return;
     }
 
     throw new SchemaVersionMismatchError(
-      `Unsupported database schema in ${this.dataDir} (found user_version=${version}, expected ${SCHEMA_VERSION}). Only v4, v5, and v6 databases upgrade automatically. Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+      `Unsupported database schema in ${this.dataDir} (found user_version=${version}, expected ${SCHEMA_VERSION}). Only v4, v5, v6, and v7 databases upgrade automatically. Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
       version,
       SCHEMA_VERSION,
     );

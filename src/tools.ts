@@ -61,6 +61,7 @@ export const workerActionSchema = z.discriminatedUnion('action', [
 const dispatchActionSchema = z.strictObject({
   action: z.literal('dispatch'),
   requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
+  title: z.string().trim().min(1).max(120).optional().describe('Concise human-readable goal title for this Worker assignment (recommended under 40 chars), shown directly in the workbench instead of truncating the raw prompt.'),
   prompt: textSchema.describe('Self-contained delegation brief: goal, necessary background, scope and prohibitions, existing decisions, verifiable acceptance criteria, and delivery expectations.'),
   source: businessSourceSelectorSchema.describe('Original source selector (input, issue, or coordinator-authored project-record) to atomically register or reuse a business task.').optional(),
   businessTaskId: businessTaskIdSchema.describe('Existing active business task ID to attach a follow-up Worker to.').optional(),

@@ -1244,6 +1244,57 @@ export interface DecisionSummary {
 
 const DEFAULT_SUMMARY_MAX_LEN = 180;
 
+const CLEAN_TITLE_SECTION_HEADING = /(?:\r?\n|\s+)#{1,6}\s+[\s\S]*$/;
+const CLEAN_TITLE_LEADING_BRACKET = /^(?:\[[^\]]{1,40}\]|【[^】]{1,40}】)\s*/;
+const CLEAN_TITLE_WORKER_PREFIX = /^你是[^，,。：:\n]{0,48}?Worker[，,：:\s]*(?:负责[：:\s]*)?/i;
+const CLEAN_TITLE_SKILL_PREFIX = /^(?:请)?(?:使用|按|按照|遵循)\s*[`'""「《]?[^，,。：:\n`'"」》]{1,48}[`'""」》]?\s*(?:技能|流程|模式|规范)?\s*端到端(?:完成|推进|处理|执行|排查|修复)?[：:，,\s]*/i;
+const CLEAN_TITLE_E2E_PREFIX = /^(?:请)?端到端(?:完成|推进|处理|执行|排查|修复)[：:，,\s]*/i;
+const CLEAN_TITLE_FEISHU_ID = /\b(?:om_x[a-z0-9]+|(?:om|oc|ou)_[a-zA-Z0-9_-]{8,})\b/gi;
+
+function boundSingleLineText(text: string, maxLen: number): string {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (normalized.length <= maxLen) return normalized;
+  return maxLen > 1 ? `${normalized.slice(0, maxLen - 1)}…` : normalized.slice(0, maxLen);
+}
+
+export function deriveCleanActorTitle(rawTitle: string, explicitTitle?: string | null, maxLen = 64): string {
+  const explicit = explicitTitle?.trim();
+  if (explicit) {
+    return boundSingleLineText(explicit, maxLen);
+  }
+
+  let text = rawTitle.replace(/```[\s\S]*?```/g, ' ').trim();
+  text = text.replace(CLEAN_TITLE_SECTION_HEADING, '');
+  text = text.replace(/^\s*#{1,6}\s+/, '');
+  text = text.replace(/^\s*[-*•]\s+/, '');
+  text = text.replace(/\*\*([^*]+)\*\*/g, '$1');
+  text = text.replace(/`([^`]+)`/g, '$1');
+  text = text.replace(CLEAN_TITLE_FEISHU_ID, '');
+  text = text.replace(/[（(]\s*[)）]/g, '');
+
+  for (let i = 0; i < 6; i++) {
+    const before = text;
+    text = text.trim();
+    text = text.replace(CLEAN_TITLE_LEADING_BRACKET, '');
+    text = text.replace(CLEAN_TITLE_WORKER_PREFIX, '');
+    text = text.replace(CLEAN_TITLE_SKILL_PREFIX, '');
+    text = text.replace(CLEAN_TITLE_E2E_PREFIX, '');
+    text = text.replace(/^[：:，,、·\-—\s]+/, '');
+    if (text === before) break;
+  }
+
+  const firstClause = text
+    .split(/[\r\n。；;]+/)
+    .map(part => part.replace(/\s+/g, ' ').trim())
+    .find(part => part.length > 0 && !/^[-=_]{3,}$/.test(part)) ?? '';
+
+  const candidate = firstClause.replace(/[：:，,、·\s]+$/, '').trim();
+  if (candidate) {
+    return boundSingleLineText(candidate, maxLen);
+  }
+  return boundSingleLineText(rawTitle, maxLen);
+}
+
 export function cleanSummarySentence(raw: string, maxLen = DEFAULT_SUMMARY_MAX_LEN): string {
   const lines = raw
     .replace(/```[\s\S]*?```/g, ' ')

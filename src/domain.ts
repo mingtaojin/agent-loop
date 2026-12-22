@@ -444,12 +444,19 @@ export type AgentInput =
 
 export const taskSourceSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('coordinator'), projectId: z.string().min(1), prompt: z.string().min(1) }),
-  z.strictObject({ kind: z.literal('dispatch'), projectId: z.string().min(1), prompt: z.string().min(1), dispatchedAt: z.number() }),
+  z.strictObject({
+    kind: z.literal('dispatch'),
+    projectId: z.string().min(1),
+    prompt: z.string().min(1),
+    dispatchedAt: z.number(),
+    title: z.string().trim().min(1).max(120).optional(),
+  }),
 ]);
 export type TaskSource = z.infer<typeof taskSourceSchema>;
 
 export function presentTaskSource(source: TaskSource, maxLength: number): { title: string; label: string; url: string | null } {
-  const normalized = source.prompt.replace(/\s+/g, ' ').trim().slice(0, maxLength);
+  const raw = source.kind === 'dispatch' && source.title ? source.title : source.prompt;
+  const normalized = raw.replace(/\s+/g, ' ').trim().slice(0, maxLength);
   switch (source.kind) {
     case 'coordinator': return { title: normalized, label: '协调者', url: null };
     case 'dispatch': return { title: normalized, label: '派单', url: null };
