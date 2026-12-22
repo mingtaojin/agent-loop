@@ -800,6 +800,17 @@ function receiptOutboxMirror(status: Outbox['status']): { label: string; tone: W
   return { label: '飞书镜像已跳过', tone: 'confirmed' };
 }
 
+function isInternalDecisionPacket(text: string): boolean {
+  const trimmed = text.trimStart();
+  return trimmed.startsWith('[工作台拍板]') || trimmed.startsWith('[工作台拍板 · ');
+}
+
+function formatDecisionActorLabel(actor: string | undefined): string {
+  if (!actor) return '负责人';
+  if (actor === 'dashboard:operator' || actor.startsWith('dashboard:operator:')) return '工作台负责人';
+  return actor;
+}
+
 function receiptApprovalStage(status: 'pending' | 'processing' | 'confirmed' | 'rejected' | 'uncertain'): { label: string; tone: WorkbenchReceiptItem['tone'] } {
   if (status === 'confirmed') return { label: '审批已生效', tone: 'confirmed' };
   if (status === 'pending') return { label: '等待内核处理', tone: 'pending' };
@@ -2584,7 +2595,7 @@ export class ProjectDashboardReader {
           badge: statusText,
           tone: d.status === 'dismissed' ? 'calm' : 'ok',
           actorId: d.coordinatorTaskId,
-          actorTitle: res?.actor || '负责人',
+          actorTitle: formatDecisionActorLabel(res?.actor),
           text: detailParts.filter(Boolean).join(' · '),
           createdAt: res?.at ?? d.updatedAt,
         });
@@ -2659,6 +2670,7 @@ export class ProjectDashboardReader {
     }
     for (const msg of messages) {
       if (msg.kind === 'user_input' && msg.direction === 'in') {
+        if (isInternalDecisionPacket(msg.text)) continue;
         items.push({
           id: `ms:in:${msg.id}`,
           kind: 'user_input',
@@ -2759,10 +2771,12 @@ export class ProjectDashboardReader {
     }
 
     const seenInputIds = new Set<string>();
-    for (const input of [...coordinatorInputs, ...allWorkerInputs]) {
-      if (input.provenance.kind !== 'user' || seenInputIds.has(input.id)) continue;
+    const appendUserInputMilestone = (input: Inbox, isWorkerTarget: boolean) => {
+      if (input.provenance.kind !== 'user' || seenInputIds.has(input.id)) return;
       seenInputIds.add(input.id);
+      if (isInternalDecisionPacket(input.message.text)) return;
       const isDash = input.id.startsWith('dashboard:');
+      if (isWorkerTarget && isDash) return;
       items.push({
         id: `ms:in:${input.id}`,
         kind: 'user_input',
@@ -2773,7 +2787,9 @@ export class ProjectDashboardReader {
         text: boundedDashboardText(input.message.text),
         createdAt: input.message.createdAt,
       });
-    }
+    };
+    for (const input of coordinatorInputs) appendUserInputMilestone(input, false);
+    for (const input of allWorkerInputs) appendUserInputMilestone(input, true);
 
     for (const out of allWorkerOutputs) {
       if (out.kind !== 'explicit_group') continue;

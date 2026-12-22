@@ -2051,8 +2051,8 @@ body.is-col-resizing {
 .ask-trigger {
   flex: 1;
   min-width: 200px;
-  height: 34px;
-  padding: 0 12px;
+  min-height: 34px;
+  padding: 5px 12px;
   border-radius: 8px;
   background: var(--bg-panel);
   border: 1px solid var(--border-subtle);
@@ -2061,8 +2061,10 @@ body.is-col-resizing {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   transition: all 0.12s ease;
+  text-align: left;
+  overflow: hidden;
 }
 .ask-trigger:hover:not(:disabled) {
   border-color: var(--border-strong);
@@ -2070,6 +2072,30 @@ body.is-col-resizing {
   background: var(--bg-surface-2);
 }
 .ask-trigger:disabled { opacity: 0.55; cursor: not-allowed; }
+.ask-preview-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+.ask-preview-status {
+  font-weight: 600;
+  font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.ask-preview-status.ok { color: var(--sig-ok-fg); }
+.ask-preview-status.info { color: var(--sig-info-fg); }
+.ask-preview-snippet {
+  color: var(--fg-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1;
+}
 .ask-quick-pills {
   display: flex;
   align-items: center;
@@ -2162,6 +2188,13 @@ body.is-col-resizing {
 }
 .ask-chip-dismiss:hover { background: rgba(0, 0, 0, 0.18); }
 
+.ask-thread-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 110px;
+  display: flex;
+  flex-direction: column;
+}
 .ask-thread {
   flex: 1;
   min-height: 110px;
@@ -2174,6 +2207,27 @@ body.is-col-resizing {
   flex-direction: column;
   gap: 11px;
 }
+.ask-new-reply-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  transform: translateX(-50%);
+  height: 28px;
+  padding: 0 13px;
+  border-radius: 99px;
+  background: var(--sig-info-bg);
+  border: 1px solid var(--sig-info-border);
+  color: var(--sig-info-fg);
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  z-index: 4;
+  transition: filter 0.12s ease;
+}
+.ask-new-reply-pill:hover { filter: brightness(1.12); }
 .qa-msg {
   display: flex;
   flex-direction: column;
@@ -2203,6 +2257,87 @@ body.is-col-resizing {
   background: var(--sig-info-bg);
   border-color: var(--sig-info-border);
 }
+.qa-msg-body.md-body {
+  white-space: normal;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.md-p {
+  margin: 0;
+  line-height: 1.64;
+  word-break: break-word;
+}
+.md-h {
+  font-weight: 600;
+  color: var(--fg-primary);
+  line-height: 1.4;
+  margin-top: 3px;
+}
+.md-h1 { font-size: 15px; }
+.md-h2 { font-size: 14px; }
+.md-h3 { font-size: 13.5px; }
+.md-h4 { font-size: 13px; color: var(--fg-secondary); }
+.md-hr {
+  border: 0;
+  border-top: 1px solid var(--border-hairline);
+  margin: 2px 0;
+}
+.md-quote {
+  margin: 0;
+  padding: 5px 10px;
+  border-left: 3px solid var(--border-strong);
+  background: var(--bg-hover);
+  border-radius: 0 6px 6px 0;
+  color: var(--fg-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.md-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.md-list li {
+  line-height: 1.58;
+  word-break: break-word;
+}
+.md-pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-code);
+  border: 1px solid var(--border-hairline);
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre;
+}
+.md-pre code {
+  padding: 0;
+  background: transparent;
+  border-radius: 0;
+  font-size: inherit;
+}
+.md-code {
+  font-family: var(--mono);
+  font-size: 0.9em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-code);
+  border: 1px solid var(--border-hairline);
+  color: var(--fg-primary);
+}
+.md-link {
+  color: var(--sig-info-fg);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md-link:hover { filter: brightness(1.12); }
 .qa-empty {
   font-size: 12.5px;
   color: var(--fg-muted);

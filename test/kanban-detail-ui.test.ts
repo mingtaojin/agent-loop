@@ -24,7 +24,9 @@ class DomEl {
   placeholder = '';
   rows = 2;
   scrollTop = 0;
+  scrollLeft = 0;
   scrollHeight = 400;
+  clientHeight = 0;
   widthRect = 760;
   heightRect = 360;
   styleVars = new Map<string, string>();
@@ -112,7 +114,10 @@ class DomEl {
   }
 
   focus() {}
-  scrollTo(opts: { top: number }) { this.scrollTop = opts.top; }
+  scrollTo(opts: { top?: number; left?: number }) {
+    if (typeof opts.top === 'number') this.scrollTop = opts.top;
+    if (typeof opts.left === 'number') this.scrollLeft = opts.left;
+  }
   click() { for (const fn of this.listeners.get('click') ?? []) fn({ stopPropagation() {} }); }
   dispatch(name: string, ev: unknown = {}) { for (const fn of this.listeners.get(name) ?? []) fn(ev); }
   contains(target: DomEl): boolean { return target === this || this._children.some(c => c.contains(target)); }
@@ -134,12 +139,15 @@ function createDetailHarness(options: {
   const getEl = (id: string) => {
     const inBody = bodyEl.findById(id);
     if (inBody) return inBody;
-    let el = elements.get(id);
-    if (!el) {
-      el = new DomEl('div');
-      el.id = id;
-      elements.set(id, el);
+    const direct = elements.get(id);
+    if (direct) return direct;
+    for (const root of elements.values()) {
+      const nested = root.findById(id);
+      if (nested) return nested;
     }
+    const el = new DomEl('div');
+    el.id = id;
+    elements.set(id, el);
     return el;
   };
 
@@ -148,11 +156,24 @@ function createDetailHarness(options: {
 
   const winListeners = new Map<string, ((ev: unknown) => void)[]>();
   const docListeners = new Map<string, ((ev: unknown) => void)[]>();
+  const intervals: Array<() => void> = [];
+  const sseListeners = new Map<string, ((ev: { data: string }) => void)[]>();
   const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
   const copied: string[] = [];
 
   let currentEffort = 'high';
   let singleEffort = 'medium';
+  let snapNow = 10_000;
+  let multiUpdatedAt = 5000;
+  let activeSelection: { isCollapsed: boolean; toString: () => string; anchorNode: DomEl | null; focusNode: DomEl | null } | null = null;
+  let currentWorkerChats: Array<{ id: string; role: 'user' | 'assistant'; text: string; createdAt: number; channel?: string }> = [
+    { id: 'dc-1', role: 'user', text: '旧工程导入会受影响吗？', createdAt: 4900, channel: 'dashboard' },
+    { id: 'dc-2', role: 'assistant', text: '无影响，历史合法通道完全走原校验路径。', createdAt: 4950, channel: 'dashboard' },
+  ];
+  let multiTimeline: Array<{ id: string; actorId: string; actorTitle: string; kind: string; type: string; label: string; text: string; createdAt: number; seq: number }> = [
+    { id: 'l3-1', actorId: 'w-current', actorTitle: '#1482 轮 B 轴契约二次修复', kind: 'execution', type: 'NARRATIVE', label: '分析', text: '检查首轮修复基线', createdAt: 3100, seq: 1 },
+    { id: 'l3-2', actorId: 'w-current', actorTitle: '#1482 轮 B 轴契约二次修复', kind: 'execution', type: 'NARRATIVE', label: '验证', text: '定向单测全部通过', createdAt: 3200, seq: 2 },
+  ];
 
   const multiDetail = () => ({
     businessTask: {
@@ -171,8 +192,8 @@ function createDetailHarness(options: {
       owner: { taskId: 'coord-1', title: 'OpenTest 项目协调者' },
       project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
       supervisory: { status: 'needs_decision', subStatus: 'decision', subLabel: '待你拍板', rank: 6, tone: 'warn', requiresTriage: true, agingSinceAt: 2000, detail: '是否创建 #1482 打包 PR？' },
-      decisionSummary: { text: '两轮纯后端修复均已先红后绿验证通过并推分支，等待拍板建 PR。', sourceKind: 'decision', sourceLabel: '未决待拍板', updatedAt: 5000 },
-      updatedAt: 5000,
+      decisionSummary: { text: '两轮纯后端修复均已先红后绿验证通过并推分支，等待拍板建 PR。', sourceKind: 'decision', sourceLabel: '未决待拍板', updatedAt: multiUpdatedAt },
+      updatedAt: multiUpdatedAt,
     },
     coordinator: {
       id: 'coord-1',
@@ -302,10 +323,7 @@ function createDetailHarness(options: {
     ],
     taskRecords: [],
     directChats: {
-      'w-current': [
-        { id: 'dc-1', role: 'user', text: '旧工程导入会受影响吗？', createdAt: 4900, channel: 'dashboard' },
-        { id: 'dc-2', role: 'assistant', text: '无影响，历史合法通道完全走原校验路径。', createdAt: 4950, channel: 'dashboard' },
-      ],
+      'w-current': currentWorkerChats.map(m => ({ ...m })),
       'coord-1': [
         { id: 'dc-c1', role: 'user', text: '打包进度如何？', createdAt: 4600, channel: 'dashboard' },
         { id: 'dc-c2', role: 'assistant', text: '只等你的确认即可建 PR。', createdAt: 4650, channel: 'dashboard' },
@@ -316,7 +334,7 @@ function createDetailHarness(options: {
     },
     deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
     cursor: 'ep:10',
-    timeline: [],
+    timeline: multiTimeline.map(ev => ({ ...ev })),
   });
 
   const singleDetail = () => ({
@@ -391,7 +409,7 @@ function createDetailHarness(options: {
   });
 
   const buildSnapshot = () => ({
-    now: 10_000,
+    now: snapNow,
     interactive: options.interactive ?? true,
     dataDir: '/data',
     runtime: { pid: 10, status: 'running', lastSeenAt: 9_800, intervalMs: 2000 },
@@ -424,7 +442,7 @@ function createDetailHarness(options: {
           workersCount: 2,
           activeWorkerCount: 1,
           openDecisionCount: 1,
-          updatedAt: 5000,
+          updatedAt: multiUpdatedAt,
           inlineAction: {
             kind: 'decision',
             decisionId: 'dec-1',
@@ -484,6 +502,11 @@ function createDetailHarness(options: {
       body: bodyEl,
       getElementById: getEl,
       createElement: (tag: string) => new DomEl(tag),
+      createTextNode: (text: string) => {
+        const tn = new DomEl('#text');
+        tn.textContent = text;
+        return tn;
+      },
       createDocumentFragment: () => new DomEl('fragment'),
       addEventListener: (name: string, fn: (ev: unknown) => void) => {
         const list = docListeners.get(name) ?? [];
@@ -504,11 +527,19 @@ function createDetailHarness(options: {
         const list = winListeners.get(name) ?? [];
         winListeners.set(name, list.filter(item => item !== fn));
       },
-      setInterval() {},
+      getSelection: () => activeSelection,
+      setInterval(fn: () => void) { intervals.push(fn); },
       setTimeout() {},
       clearTimeout() {},
     },
-    EventSource: class { close() {} addEventListener() {} },
+    EventSource: class {
+      close() {}
+      addEventListener(name: string, fn: (ev: { data: string }) => void) {
+        const list = sseListeners.get(name) ?? [];
+        list.push(fn);
+        sseListeners.set(name, list);
+      }
+    },
     fetch: async (url: string, init?: { method?: string; body?: string }) => {
       if (init?.method === 'POST') {
         const body = JSON.parse(init.body ?? '{}') as Record<string, unknown>;
@@ -550,7 +581,37 @@ function createDetailHarness(options: {
   });
 
   runInContext(dashboardScript, context);
-  return { getEl, bodyEl, storage, posts, copied, winListeners, docListeners };
+  return {
+    getEl,
+    bodyEl,
+    storage,
+    posts,
+    copied,
+    winListeners,
+    docListeners,
+    setSnapNow(v: number) { snapNow = v; },
+    setMultiUpdatedAt(v: number) { multiUpdatedAt = v; },
+    setWorkerChats(chats: typeof currentWorkerChats) { currentWorkerChats = chats; },
+    pushWorkerChat(msg: (typeof currentWorkerChats)[number]) { currentWorkerChats.push(msg); },
+    setSelection(sel: typeof activeSelection) { activeSelection = sel; },
+    emitSse(name: string, payload: unknown) {
+      for (const fn of sseListeners.get(name) ?? []) {
+        fn({ data: JSON.stringify(payload) });
+      }
+    },
+    async triggerPoll() {
+      snapNow += 2000;
+      for (const fn of intervals) fn();
+      await flush();
+    },
+    async reloadDrawer() {
+      runInContext('void reloadDrawerDetail()', context);
+      await flush();
+    },
+    renderDrawerFromPoll() {
+      runInContext('renderDrawer(true)', context);
+    },
+  };
 }
 
 test('redesigned detail drawer: plan done checkmarks, semantic deliverables dedup, primary vs prior workers, milestone filters & truncation', async () => {
@@ -781,4 +842,217 @@ test('bottom 3-tier Q&A panel, directChats rendering, history target pin/dismiss
   const roHeadChip = ro.getEl('dr-head').descendants().find(el => el.classList.contains('model-chip'))!;
   assert.equal(roHeadChip.tagName, 'span');
   assert.equal(roHeadChip.classList.contains('editable'), false);
+});
+
+test('scroll jump regression: unchanged poll skips rebuild, scrolled-up chat keeps scrollTop and shows new-reply pill, near-bottom and send follow bottom', async () => {
+  const h = createDetailHarness({ interactive: true });
+  await flush();
+
+  const multiRowWrap = h.getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-multi')!;
+  multiRowWrap.descendants().find(el => el.tagName === 'button' && el.textContent === '详情')!.click();
+  await flush();
+
+  const foot = h.getEl('dr-foot');
+  foot.findById('drawer-qcmd-expand')!.click();
+
+  const initialThread = foot.findById('drawer-ask-thread')!;
+  assert.ok(initialThread);
+  assert.equal(initialThread.scrollTop, initialThread.scrollHeight, 'initial open scrolls to bottom');
+
+  initialThread.scrollHeight = 900;
+  initialThread.clientHeight = 260;
+  initialThread.scrollTop = 40;
+  initialThread.dispatch('scroll');
+
+  await h.triggerPoll();
+  const threadAfterNoopPoll = foot.findById('drawer-ask-thread')!;
+  assert.strictEqual(threadAfterNoopPoll, initialThread, 'unchanged poll must NOT rebuild #dr-foot DOM');
+  assert.equal(threadAfterNoopPoll.scrollTop, 40, 'scrollTop stays at 40 across unchanged poll');
+
+  h.pushWorkerChat({ id: 'dc-3', role: 'assistant', text: '新增一条后台回复内容', createdAt: 5100, channel: 'dashboard' });
+  await h.reloadDrawer();
+
+  const threadAfterNewMsg = foot.findById('drawer-ask-thread')!;
+  assert.equal(threadAfterNewMsg.scrollTop, 40, 'new assistant reply while scrolled up must NOT yank scrollTop to bottom');
+  const newReplyBtn = foot.findById('drawer-ask-new-reply-btn')!;
+  assert.ok(newReplyBtn);
+  assert.equal(newReplyBtn.hidden, false, 'floating new-reply pill must appear when user is reading history');
+  assert.match(newReplyBtn.textContent, /查看新回复/);
+
+  threadAfterNewMsg.scrollHeight = 1100;
+  threadAfterNewMsg.clientHeight = 260;
+  newReplyBtn.click();
+  assert.equal(threadAfterNewMsg.scrollTop, 1100, 'clicking new-reply pill scrolls to bottom');
+  assert.equal(newReplyBtn.hidden, true, 'clicking new-reply pill hides the pill');
+
+  h.pushWorkerChat({ id: 'dc-4', role: 'assistant', text: '用户在底部时应自动跟到底部', createdAt: 5200, channel: 'dashboard' });
+  await h.reloadDrawer();
+  const threadFollowing = foot.findById('drawer-ask-thread')!;
+  assert.equal(threadFollowing.scrollTop, threadFollowing.scrollHeight, 'near-bottom state auto-follows new replies');
+  assert.equal(foot.findById('drawer-ask-new-reply-btn')!.hidden, true);
+
+  threadFollowing.scrollHeight = 1200;
+  threadFollowing.clientHeight = 260;
+  threadFollowing.scrollTop = 20;
+  threadFollowing.dispatch('scroll');
+  const input = foot.findById('drawer-composer-input')!;
+  input.value = '再确认一下超时策略';
+  input.dispatch('input');
+  foot.findById('drawer-composer-send')!.click();
+  await flush();
+  const threadAfterSend = foot.findById('drawer-ask-thread')!;
+  assert.equal(threadAfterSend.scrollTop, threadAfterSend.scrollHeight, 'submitting a new user message forces scroll to bottom');
+});
+
+test('L3 stream scrollTop, open <details> state, 5-column horizontal board scroll, and active text selection survive poll re-renders', async () => {
+  const h = createDetailHarness({ interactive: true });
+  await flush();
+
+  h.getEl('view-board-btn').click();
+  const mainScroll = h.getEl('main-scroll');
+  mainScroll.scrollTop = 140;
+  const gridBefore = h.getEl('board-host').descendants().find(el => el.classList.contains('board-grid'))!;
+  gridBefore.scrollLeft = 210;
+
+  h.setMultiUpdatedAt(5500);
+  await h.triggerPoll();
+  const gridAfter = h.getEl('board-host').descendants().find(el => el.classList.contains('board-grid'))!;
+  assert.equal(gridAfter.scrollLeft, 210, '5-column board horizontal scrollLeft is preserved across poll rebuild');
+  assert.equal(mainScroll.scrollTop, 140, 'main-scroll scrollTop is preserved across poll rebuild');
+
+  h.getEl('view-list-btn').click();
+  const multiRowWrap = h.getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-multi')!;
+  multiRowWrap.descendants().find(el => el.tagName === 'button' && el.textContent === '详情')!.click();
+  await flush();
+
+  const drBody = h.getEl('dr-body');
+  drBody.scrollTop = 180;
+  const goalDet = drBody.descendants().find(el => el.dataset.detailKey === 'goal-raw:biz:biz-multi')!;
+  const workerDet = drBody.descendants().find(el => el.dataset.detailKey === 'worker-prompt:w-current')!;
+  assert.ok(goalDet);
+  assert.ok(workerDet);
+  goalDet.open = true;
+  goalDet.dispatch('toggle');
+  workerDet.open = true;
+  workerDet.dispatch('toggle');
+
+  h.setMultiUpdatedAt(6000);
+  await h.reloadDrawer();
+  assert.equal(drBody.scrollTop, 180, 'drawer body scrollTop survives rebuild');
+  assert.equal(drBody.descendants().find(el => el.dataset.detailKey === 'goal-raw:biz:biz-multi')!.open, true, 'goal <details> stays open');
+  assert.equal(drBody.descendants().find(el => el.dataset.detailKey === 'worker-prompt:w-current')!.open, true, 'worker prompt <details> stays open');
+
+  const nodeInsideBody = drBody.descendants()[0]!;
+  h.setSelection({ isCollapsed: false, toString: () => '选中的文本', anchorNode: nodeInsideBody, focusNode: nodeInsideBody });
+  h.setMultiUpdatedAt(6200);
+  await h.triggerPoll();
+  assert.strictEqual(drBody.descendants()[0], nodeInsideBody, 'poll must skip destructive rebuild while user has active text selection inside container');
+  h.setSelection(null);
+
+  h.getEl('dr-head').findById('drawer-tab-diagnostics')!.click();
+  const l3Box = drBody.findById('l3-stream-box')!;
+  assert.ok(l3Box);
+  l3Box.scrollHeight = 800;
+  l3Box.clientHeight = 240;
+  l3Box.scrollTop = 120;
+  l3Box.dispatch('scroll');
+
+  h.emitSse('execution', {
+    taskId: 'w-current',
+    threadId: 'thr-curr',
+    key: 'sse-3',
+    kind: 'agent_delta',
+    type: 'NARRATIVE',
+    label: '实时日志',
+    text: '补充事件 3',
+    createdAt: 6300,
+    seq: 3,
+  });
+  const l3BoxAfterSse = drBody.findById('l3-stream-box')!;
+  assert.equal(l3BoxAfterSse.scrollTop, 120, 'L3 stream keeps scrollTop across SSE re-render when not following bottom');
+  assert.match(l3BoxAfterSse.textContent, /补充事件 3/);
+});
+
+test('safe Markdown renderer in assistant chat bubbles and collapsed footer latest-reply preview', async () => {
+  const h = createDetailHarness({ interactive: true });
+  h.setWorkerChats([
+    { id: 'm-1', role: 'user', text: '请给出 **串口依赖** 排查结论', createdAt: 4900, channel: 'dashboard' },
+    {
+      id: 'm-2',
+      role: 'assistant',
+      text: [
+        '### 排查结论',
+        '',
+        '请安装 **`com0com`** 驱动并参考 [PR #109](https://github.com/mingtaojin/agent-loop/pull/109)。',
+        '本地配置见 [secret](file:///etc/passwd) 与 [xss](javascript:alert(1)) 以及 <script>alert("xss")</script>。',
+        '',
+        '> 仅需在 QA 节点执行一次安装',
+        '',
+        '- 检查驱动签名',
+        '- 验证 COM3 环回',
+        '',
+        '1. 第一步重启服务',
+        '2. 第二步运行冒烟测试',
+        '',
+        '---',
+        '',
+        '```ts',
+        'const port = "COM3";',
+        '```',
+      ].join('\n'),
+      createdAt: 4950,
+      channel: 'dashboard',
+    },
+  ]);
+  await flush();
+
+  const multiRowWrap = h.getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-multi')!;
+  multiRowWrap.descendants().find(el => el.tagName === 'button' && el.textContent === '详情')!.click();
+  await flush();
+
+  const foot = h.getEl('dr-foot');
+  const collapsedTrigger = foot.findById('drawer-qcmd-expand')!;
+  assert.match(collapsedTrigger.textContent, /当前执行者已回复（共 2 条）/);
+  assert.match(collapsedTrigger.textContent, /排查结论/);
+  assert.doesNotMatch(collapsedTrigger.textContent, /###|\*\*/);
+
+  collapsedTrigger.click();
+  const thread = foot.findById('drawer-ask-thread')!;
+  const botBody = thread.descendants().find(el => el.classList.contains('md-body'))!;
+  assert.ok(botBody);
+
+  const h3 = botBody.descendants().find(el => el.classList.contains('md-h3'))!;
+  assert.ok(h3);
+  assert.equal(h3.textContent, '排查结论');
+
+  assert.ok(botBody.descendants().some(el => el.tagName === 'strong' && el.textContent.includes('com0com')));
+  assert.ok(botBody.descendants().some(el => el.classList.contains('md-code') && el.textContent === 'com0com'));
+  assert.ok(botBody.descendants().some(el => el.tagName === 'blockquote' && el.classList.contains('md-quote') && el.textContent.includes('仅需在 QA 节点执行一次安装')));
+  assert.equal(botBody.descendants().filter(el => el.tagName === 'ul' && el.classList.contains('md-list')).length, 1);
+  assert.equal(botBody.descendants().filter(el => el.tagName === 'ol' && el.classList.contains('md-list')).length, 1);
+  assert.ok(botBody.descendants().some(el => el.tagName === 'hr' && el.classList.contains('md-hr')));
+  const pre = botBody.descendants().find(el => el.tagName === 'pre' && el.classList.contains('md-pre'))!;
+  assert.ok(pre);
+  assert.match(pre.textContent, /const port = "COM3";/);
+
+  const links = botBody.descendants().filter(el => el.tagName === 'a');
+  assert.equal(links.length, 1, 'only https:// link may render as clickable <a>');
+  assert.equal(links[0]!.href, 'https://github.com/mingtaojin/agent-loop/pull/109');
+  assert.equal(links[0]!.target, '_blank');
+  assert.equal(links[0]!.rel, 'noreferrer');
+  assert.ok(botBody.descendants().some(el => el.tagName === 'code' && el.textContent === 'secret'), 'file:// link degrades to safe <code>');
+  assert.ok(botBody.descendants().some(el => el.tagName === 'code' && el.textContent === 'xss'), 'javascript: link degrades to safe <code>');
+  assert.equal(botBody.descendants().some(el => el.tagName === 'script'), false, 'raw <script> must never become a script element');
+  assert.match(botBody.textContent, /<script>alert\("xss"\)<\/script>/);
+
+  h.pushWorkerChat({ id: 'm-3', role: 'user', text: '好的，请继续推进下一步', createdAt: 5000, channel: 'dashboard' });
+  await h.reloadDrawer();
+  foot.findById('drawer-composer-collapse')!.click();
+  assert.match(foot.findById('drawer-qcmd-expand')!.textContent, /已追问（共 3 条）· 等待回复/);
+  assert.match(foot.findById('drawer-qcmd-expand')!.textContent, /好的，请继续推进下一步/);
+
+  const singleRow = h.getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-single')!.descendants().find(el => el.classList.contains('m-row'))!;
+  singleRow.click();
+  await flush();
+  assert.match(h.getEl('dr-foot').findById('drawer-qcmd-expand')!.textContent, /拍板前有疑问？直接追问执行者或给协调者发消息…/);
 });

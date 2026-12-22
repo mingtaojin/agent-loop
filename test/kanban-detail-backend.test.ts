@@ -158,6 +158,20 @@ test('deriveCleanActorTitle strips noisy prompt prefixes, markdown headings, and
     'Windows 回归验证',
   );
 
+  assert.equal(
+    deriveCleanActorTitle(
+      '你是负责对 crysound/OpenTest-AutoTest#470（https://github.com/crysound/OpenTest-AutoTest/issues/470）做纯只读可行性评估，输出结论。',
+    ),
+    'crysound/OpenTest-AutoTest#470 做纯只读可行性评估，输出结论',
+  );
+
+  assert.equal(
+    deriveCleanActorTitle(
+      '请负责排查 crysound/OpenTest-AutoTest#470（https://github.com/crysound/OpenTest-AutoTest/issues/470',
+    ),
+    'crysound/OpenTest-AutoTest#470',
+  );
+
   const bounded = deriveCleanActorTitle('一'.repeat(100), null, 20);
   assert.equal(bounded.length, 20);
   assert.ok(bounded.endsWith('…'));
@@ -492,4 +506,162 @@ test('directChats and directChat project chronological user follow-ups and assis
   const taskPaged = await reader.taskDetailPage(worker.id, { limit: 10 });
   assert.deepEqual(taskFull?.directChat, workerChat);
   assert.deepEqual(taskPaged?.directChat, workerChat);
+});
+
+test('milestones filter internal decision packets and worker direct workbench follow-ups, and map dashboard:operator to 工作台负责人', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'kanban-milestones-noise-'));
+  const store = new ControlPlaneStore(root);
+  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+
+  store.projects.ensureProjectRow({ id: 'p1', name: 'P1', directory: root, repositories: [], instructions: '' });
+  const coord = store.actors.createCoordinator({
+    id: 'coord-1',
+    projectId: 'p1',
+    sourceId: 'project:p1:coordinator',
+    prompt: 'Coordinate P1',
+    contextDirectory: root,
+    skillPath: null,
+    createdAt: 100,
+  });
+  const worker = store.actors.createWorker({
+    id: 'worker-1',
+    projectId: 'p1',
+    sourceId: 'project:p1:dispatch:coord-1:req-1',
+    prompt: '你是负责对 crysound/OpenTest-AutoTest#470（https://github.com/crysound/OpenTest-AutoTest/issues/470）做纯只读可行性评估。',
+    dispatchedAt: 200,
+    dispatchRequestId: 'req-1',
+    dispatchedByActorId: coord.id,
+    contextDirectory: root,
+    skillPath: null,
+    execution: testExecution.worker,
+    createdAt: 200,
+  });
+  const biz = store.projects.createBusinessTask('p1', coord.id, {
+    kind: 'coordinator-goal',
+    coordinatorTaskId: coord.id,
+    version: 1,
+    key: 'noise-clean',
+    text: '时间线去噪测试任务',
+    createdAt: 150,
+  });
+  store.projects.assignBusinessTask('p1', biz.id, worker.id, coord.id);
+
+  const dec1 = store.projects.createDecision({
+    projectId: 'p1',
+    coordinatorTaskId: coord.id,
+    businessTaskId: biz.id,
+    requestId: 'dec-req-1',
+    title: '是否合并主干',
+    summary: '测试全部通过',
+    options: [{ id: 'yes', label: '同意合并', recommended: true }],
+  });
+  store.projects.resolveDecision({
+    projectId: 'p1',
+    decisionId: dec1.id,
+    resolution: {
+      kind: 'resolved',
+      channel: 'dashboard',
+      selectedOptionId: 'yes',
+      selectedOptionLabel: '同意合并',
+      note: '立即合入',
+      actor: 'dashboard:operator',
+      at: 600,
+    },
+  });
+
+  const dec2 = store.projects.createDecision({
+    projectId: 'p1',
+    coordinatorTaskId: coord.id,
+    businessTaskId: biz.id,
+    requestId: 'dec-req-2',
+    title: '是否开启灰度',
+    summary: '可选灰度发布',
+    options: [{ id: 'gray', label: '开启灰度' }],
+  });
+  store.projects.resolveDecision({
+    projectId: 'p1',
+    decisionId: dec2.id,
+    resolution: {
+      kind: 'dismissed',
+      channel: 'dashboard',
+      reason: '暂不需要',
+      actor: 'dashboard:operator:alice',
+      at: 700,
+    },
+  });
+
+  store.mailbox.receive(coord.id, {
+    id: 'dashboard:decision:dec-pkt-1',
+    chatId: '',
+    senderId: 'dashboard:operator',
+    chatType: 'group',
+    text: `[工作台拍板] 是否合并主干 (${biz.id})\n结论：同意合并`,
+    attachments: [],
+    createdAt: 600,
+  }, 'user');
+
+  store.mailbox.receive(coord.id, {
+    id: 'dashboard:decision:dec-pkt-2',
+    chatId: '',
+    senderId: 'dashboard:operator',
+    chatType: 'group',
+    text: `[工作台拍板 · 已忽略] 是否开启灰度 (${biz.id})`,
+    attachments: [],
+    createdAt: 700,
+  }, 'user');
+
+  store.mailbox.receive(coord.id, {
+    id: 'dashboard:coord-cmd-1',
+    chatId: '',
+    senderId: 'dashboard:operator',
+    chatType: 'group',
+    text: `协调者请优先打包发布说明 (${biz.id})`,
+    attachments: [],
+    createdAt: 800,
+  }, 'user');
+
+  store.mailbox.receive(worker.id, {
+    id: 'dashboard:worker-qa-1',
+    chatId: '',
+    senderId: 'dashboard:operator',
+    chatType: 'group',
+    text: '这条发给执行者的直连追问不应出现在时间线里',
+    attachments: [],
+    createdAt: 900,
+  }, 'user');
+
+  store.mailbox.receive(worker.id, {
+    id: 'om_feishu_worker_1',
+    chatId: 'oc_task_1',
+    senderId: 'owner',
+    chatType: 'group',
+    text: '飞书群里给执行者的补充约束应保留在时间线',
+    attachments: [],
+    createdAt: 950,
+  }, 'user');
+
+  const reader = new ProjectDashboardReader(store, undefined, undefined, undefined, testExecution.coordinator);
+  const bizDetail = await reader.businessTaskDetail(biz.id);
+  assert.ok(bizDetail);
+
+  const decisionMilestones = bizDetail.milestones.filter(m => m.kind === 'decision');
+  assert.equal(decisionMilestones.length, 2);
+  for (const dm of decisionMilestones) {
+    assert.equal(dm.actorTitle, '工作台负责人');
+  }
+
+  const userInputMilestones = bizDetail.milestones.filter(m => m.kind === 'user_input');
+  assert.deepEqual(
+    userInputMilestones.map(m => m.text),
+    [
+      '飞书群里给执行者的补充约束应保留在时间线',
+      `协调者请优先打包发布说明 (${biz.id})`,
+    ],
+  );
+
+  const coordDetail = await reader.taskDetail(coord.id);
+  assert.ok(coordDetail);
+  const coordUserInputs = coordDetail.milestones.filter(m => m.kind === 'user_input');
+  assert.equal(coordUserInputs.some(m => m.text.includes('[工作台拍板')), false, 'actor milestones must also exclude internal decision packets');
+  assert.equal(coordUserInputs.some(m => m.text.includes('协调者请优先打包发布说明')), true);
 });
