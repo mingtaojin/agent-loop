@@ -150,18 +150,21 @@ test('drawer quick-command composer isolates drafts, options, and sends cleanly 
   await flush();
 
   const expandBtn = getEl('dr-foot').descendants().find(el => el.id === 'drawer-qcmd-expand')!;
-  assert.ok(expandBtn, 'composer starts collapsed as single-line button');
+  assert.ok(expandBtn, 'composer starts collapsed as trigger bar');
   expandBtn.click();
+
+  const coordChip = getEl('dr-foot').descendants().find(el => el.dataset.targetKey === 'coord:proj-1:biz-1')!;
+  assert.ok(coordChip, 'coordinator target chip is available');
+  coordChip.click();
 
   // Type coordinator draft for biz-1
   const coordTa = getEl('dr-foot').descendants().find(el => el.id === 'drawer-composer-input')!;
   coordTa.value = '给 Alpha 协调者的草稿';
   coordTa.dispatch('input');
 
-  // Switch composer target to direct worker w-1 -> draft is cleanly empty (isolated)
-  const targetSel = getEl('dr-foot').descendants().find(el => el.id === 'drawer-composer-target')!;
-  targetSel.value = 'worker:w-1';
-  targetSel.dispatch('change');
+  const workerChip = getEl('dr-foot').descendants().find(el => el.dataset.targetKey === 'worker:w-1')!;
+  assert.ok(workerChip, 'current worker target chip is available');
+  workerChip.click();
   const workerTa = getEl('dr-foot').descendants().find(el => el.id === 'drawer-composer-input')!;
   assert.equal(workerTa.value, '', 'worker target must not inherit coordinator draft');
   workerTa.value = '直连 W1 追问进度';
@@ -183,10 +186,8 @@ test('drawer quick-command composer isolates drafts, options, and sends cleanly 
   assert.equal(posts[0]!.body.text, '直连 W1 追问进度');
   assert.equal(posts[0]!.body.mirrorToFeishu, false);
 
-  // Switch back to coordinator target -> coordinator draft is STILL preserved intact!
-  const targetSel2 = getEl('dr-foot').descendants().find(el => el.id === 'drawer-composer-target')!;
-  targetSel2.value = 'coord:proj-1:biz-1';
-  targetSel2.dispatch('change');
+  const coordChip2 = getEl('dr-foot').descendants().find(el => el.dataset.targetKey === 'coord:proj-1:biz-1')!;
+  coordChip2.click();
   const restoredCoordTa = getEl('dr-foot').descendants().find(el => el.id === 'drawer-composer-input')!;
   assert.equal(restoredCoordTa.value, '给 Alpha 协调者的草稿');
 

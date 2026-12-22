@@ -104,7 +104,6 @@ test('allowedReasoningEfforts covers codex and all agy tiers consistently with p
   );
   assert.deepEqual(allowedReasoningEfforts('unknown-backend', 'any-model'), []);
 
-  // Every allowed effort for canonical (non-suffixed) models passes validateExecutionProfileForBackend
   const canonicalModels: Array<['codex' | 'agy', string]> = [
     ['codex', 'gpt-6.1-sol'],
     ['agy', 'gemini-pro-orchestrator'],
@@ -173,7 +172,6 @@ test('POST /api/tasks/:taskId/reasoning-effort updates worker & coordinator effo
     ],
   });
 
-  // Dispatch a worker with an explicit short title
   const worker = await dispatchWorker(fx.loop, '你是测试 Worker，负责端到端完成长提示词任务。\n## 细节\n很多背景', {
     requestId: 'req-effort-worker',
     title: '短标题 Worker 任务',
@@ -181,7 +179,6 @@ test('POST /api/tasks/:taskId/reasoning-effort updates worker & coordinator effo
   });
   assert.equal(worker.source.kind === 'dispatch' ? worker.source.title : null, '短标题 Worker 任务');
 
-  // 1. Valid worker update (currently running after dispatch -> appliesOn: next_turn)
   const runningState = fx.loop.store.actors.task(worker.id);
   const expectedAppliesOn = runningState.executionStatus === 'running' ? 'next_turn' : 'next_interaction';
   const wRes = await postJson(
@@ -201,7 +198,6 @@ test('POST /api/tasks/:taskId/reasoning-effort updates worker & coordinator effo
   });
   assert.equal(fx.loop.store.actors.task(worker.id).workerExecution?.profile.reasoningEffort, 'medium');
 
-  // Idempotent repeat succeeds cleanly with same state
   const wRepeat = await postJson(
     `${fx.dashboard.url}/api/tasks/${encodeURIComponent(worker.id)}/reasoning-effort`,
     { reasoningEffort: 'medium', idempotencyKey: 'eff-w-1' },
@@ -209,7 +205,6 @@ test('POST /api/tasks/:taskId/reasoning-effort updates worker & coordinator effo
   assert.equal(wRepeat.status, 200);
   assert.equal((wRepeat.body.execution as Record<string, unknown>).reasoningEffort, 'medium');
 
-  // 2. Valid coordinator update -> persists and updates executionProfile + dashboard read model
   const cRes = await postJson(
     `${fx.dashboard.url}/api/tasks/${encodeURIComponent(fx.coordinatorTaskId)}/reasoning-effort`,
     { reasoningEffort: 'low', idempotencyKey: 'eff-c-1' },
@@ -226,7 +221,6 @@ test('POST /api/tasks/:taskId/reasoning-effort updates worker & coordinator effo
   });
   assert.equal(fx.loop.projects.executionProfile(fx.coordinatorTaskId)?.reasoningEffort, 'low');
 
-  // Verify dashboard API reflects updated coordinator & worker execution + displayTitle + rawPrompt
   const snapRes = await fetch(`${fx.dashboard.url}/api/snapshot`);
   assert.equal(snapRes.status, 200);
   const snap = await snapRes.json() as {
@@ -245,7 +239,6 @@ test('POST /api/tasks/:taskId/reasoning-effort updates worker & coordinator effo
   assert.equal(workerCard?.displayTitle, '短标题 Worker 任务');
   assert.match(workerCard?.rawPrompt ?? '', /长提示词任务/);
 
-  // 3. Invalid effort for codex ('default') -> 400
   const invalidCodex = await postJson(
     `${fx.dashboard.url}/api/tasks/${encodeURIComponent(worker.id)}/reasoning-effort`,
     { reasoningEffort: 'default', idempotencyKey: 'eff-bad-1' },
@@ -253,7 +246,6 @@ test('POST /api/tasks/:taskId/reasoning-effort updates worker & coordinator effo
   assert.equal(invalidCodex.status, 400);
   assert.equal(fx.loop.store.actors.task(worker.id).workerExecution?.profile.reasoningEffort, 'medium');
 
-  // 4. Invalid effort for 3-tier agy worker ('xhigh' on claude-opus-5-5) -> 400
   const agyWorker = fx.loop.store.actors.createWorker({
     id: 'worker-agy-3tier',
     projectId: fx.projectId,
@@ -273,7 +265,6 @@ test('POST /api/tasks/:taskId/reasoning-effort updates worker & coordinator effo
   assert.equal(invalidAgy.status, 400);
   assert.equal(fx.loop.store.actors.task(agyWorker.id).workerExecution?.profile.reasoningEffort, 'high');
 
-  // 5. Unknown task -> 404
   const notFound = await postJson(
     `${fx.dashboard.url}/api/tasks/non-existent-task/reasoning-effort`,
     { reasoningEffort: 'high', idempotencyKey: 'eff-404' },
@@ -319,7 +310,6 @@ test('appendCompletionMilestones deduplicates latest completion across completio
   });
   store.projects.assignBusinessTask('p1', biz.id, worker.id, coord.id);
 
-  // Record first completion, reopen, then record second completion.
   store.actors.recordCompletion({
     taskId: worker.id,
     callerId: coord.id,
@@ -359,7 +349,6 @@ test('appendCompletionMilestones deduplicates latest completion across completio
     ],
   );
 
-  // Also verify single-actor detail deduplication
   const actorDetail = await reader.taskDetail(worker.id);
   assert.ok(actorDetail);
   const actorDelivery = actorDetail.milestones.filter(m => m.kind === 'delivery');
@@ -410,7 +399,6 @@ test('directChats and directChat project chronological user follow-ups and assis
   });
   store.projects.assignBusinessTask('p1', biz.id, worker.id, coord.id);
 
-  // Worker inputs: internal delegation (excluded) + two user follow-ups (included)
   store.mailbox.receive(worker.id, {
     id: 'internal-delegation',
     chatId: '',
@@ -441,7 +429,6 @@ test('directChats and directChat project chronological user follow-ups and assis
     createdAt: 3_000,
   }, 'user');
 
-  // Worker execution events: tool calls, turn status, plan_update (all excluded) + agent_message replies (included)
   const route = { backend: 'codex' as const, node: 'local' };
   store.actors.recordExecutionEvent(worker.id, route, {
     threadId: 'thr-w', turnId: 't1', itemId: 'tool-1', kind: 'tool_start', label: '命令', text: 'npm test', createdAt: 1_200,
@@ -459,7 +446,6 @@ test('directChats and directChat project chronological user follow-ups and assis
     threadId: 'thr-w', turnId: 't2', itemId: 'msg-2', kind: 'agent_message', label: '最终回答', text: '已补充 v7 到 v8 无损迁移测试。', isFinalAnswer: true, createdAt: 4_000,
   });
 
-  // Coordinator user input + explicit group reply
   store.mailbox.receive(coord.id, {
     id: 'om_feishu_1',
     chatId: 'oc_group_1',
@@ -502,7 +488,6 @@ test('directChats and directChat project chronological user follow-ups and assis
   assert.equal(coordChat[1]?.channel, 'feishu');
   assert.equal(coordChat[1]?.text, '目前 1 个 Worker 正在收尾，稍后提交验收。');
 
-  // Verify single-actor detail (both full and paged) includes identical directChat
   const taskFull = await reader.taskDetail(worker.id);
   const taskPaged = await reader.taskDetailPage(worker.id, { limit: 10 });
   assert.deepEqual(taskFull?.directChat, workerChat);

@@ -1405,7 +1405,9 @@ export class ProjectDashboardReader {
       : waitingReason ? { kind: 'waiting', text: waitingReason, createdAt: null } : { kind: 'no-record' };
     const source = presentTaskSource(task.source, 200);
     const explicitTitle = task.source.kind === 'dispatch' ? task.source.title : undefined;
-    const displayTitle = deriveCleanActorTitle(task.source.prompt, explicitTitle);
+    const displayTitle = task.source.kind === 'coordinator'
+      ? '项目协调者'
+      : deriveCleanActorTitle(task.source.prompt, explicitTitle);
     const rawPrompt = boundedDashboardText(task.source.prompt);
     const profile = task.workerExecution?.profile ?? null;
     let execution: DashboardExecutionIdentity | null = null;

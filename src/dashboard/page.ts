@@ -79,6 +79,7 @@ export const dashboardHtml = String.raw`<!doctype html>
 
 <div class="drawer-mask" id="drawer-mask" hidden></div>
 <aside class="drawer" id="detail-drawer" aria-label="任务详情与排障抽屉" hidden>
+  <div class="drawer-resize-handle" id="drawer-resize-handle" title="按住左右拖动调整详情宽度 · 双击还原默认宽度"></div>
   <header class="dr-head" id="dr-head"></header>
   <div class="dr-body" id="dr-body"></div>
   <footer class="dr-foot" id="dr-foot" hidden></footer>

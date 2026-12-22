@@ -1,0 +1,784 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { createContext, runInContext } from 'node:vm';
+import { dashboardCss, dashboardHtml, dashboardScript } from '../src/dashboard/page.js';
+import { MockNodeList } from './helpers/dom-node-list.js';
+
+class DomEl {
+  private _children: DomEl[] = [];
+  private _text = '';
+  parentNode: DomEl | null = null;
+  id = '';
+  className = '';
+  value: string | number = '';
+  max: string | number = '';
+  hidden = false;
+  disabled = false;
+  checked = true;
+  open = false;
+  type = '';
+  title = '';
+  href = '';
+  target = '';
+  rel = '';
+  placeholder = '';
+  rows = 2;
+  scrollTop = 0;
+  scrollHeight = 400;
+  widthRect = 760;
+  heightRect = 360;
+  styleVars = new Map<string, string>();
+  style: Record<string, unknown> = {};
+  dataset: Record<string, string> = {};
+  attributes = new Map<string, string>();
+  listeners = new Map<string, ((ev?: unknown) => void)[]>();
+  classList = {
+    add: (n: string) => { const s = new Set(this.className.split(/\s+/).filter(Boolean)); s.add(n); this.className = [...s].join(' '); },
+    remove: (n: string) => { const s = new Set(this.className.split(/\s+/).filter(Boolean)); s.delete(n); this.className = [...s].join(' '); },
+    toggle: (n: string, f?: boolean) => {
+      const s = new Set(this.className.split(/\s+/).filter(Boolean));
+      const next = f !== undefined ? f : !s.has(n);
+      if (next) s.add(n); else s.delete(n);
+      this.className = [...s].join(' ');
+    },
+    contains: (n: string) => this.className.split(/\s+/).filter(Boolean).includes(n),
+  };
+
+  constructor(readonly tagName = '') {
+    this.style = {
+      setProperty: (k: string, v: string) => { this.styleVars.set(k, v); },
+      getPropertyValue: (k: string) => this.styleVars.get(k) ?? '',
+    };
+  }
+
+  private flatten(children: DomEl[]): DomEl[] {
+    const out: DomEl[] = [];
+    for (const c of children) {
+      if (c.tagName === 'fragment') {
+        out.push(...c._children);
+        c._children = [];
+      } else {
+        out.push(c);
+      }
+    }
+    return out;
+  }
+
+  get childNodes(): MockNodeList<DomEl> { return new MockNodeList(this._children); }
+  get textContent(): string { return this._children.length ? this._children.map(c => c.textContent).join('') : this._text; }
+  set textContent(v: string) { this._text = String(v ?? ''); this._children = []; }
+
+  append(...children: DomEl[]) {
+    for (const c of this.flatten(children)) {
+      c.parentNode = this;
+      this._children.push(c);
+    }
+  }
+
+  replaceChildren(...children: DomEl[]) {
+    this._text = '';
+    for (const old of this._children) old.parentNode = null;
+    this._children = [];
+    for (const c of this.flatten(children)) {
+      c.parentNode = this;
+      this._children.push(c);
+    }
+  }
+
+  removeChild(child: DomEl) {
+    const idx = this._children.indexOf(child);
+    if (idx >= 0) {
+      this._children.splice(idx, 1);
+      child.parentNode = null;
+    }
+  }
+
+  remove() {
+    if (this.parentNode) this.parentNode.removeChild(this);
+  }
+
+  setAttribute(k: string, v: string) { this.attributes.set(k, v); }
+  getAttribute(k: string) { return this.attributes.get(k) ?? null; }
+  removeAttribute(k: string) { this.attributes.delete(k); }
+
+  addEventListener(name: string, fn: (ev?: unknown) => void) {
+    const list = this.listeners.get(name) ?? [];
+    list.push(fn);
+    this.listeners.set(name, list);
+  }
+
+  getBoundingClientRect() {
+    return { top: 60, bottom: 84, left: 680, right: 860, width: this.widthRect, height: this.heightRect };
+  }
+
+  focus() {}
+  scrollTo(opts: { top: number }) { this.scrollTop = opts.top; }
+  click() { for (const fn of this.listeners.get('click') ?? []) fn({ stopPropagation() {} }); }
+  dispatch(name: string, ev: unknown = {}) { for (const fn of this.listeners.get(name) ?? []) fn(ev); }
+  contains(target: DomEl): boolean { return target === this || this._children.some(c => c.contains(target)); }
+  descendants(): DomEl[] { return this._children.flatMap(c => [c, ...c.descendants()]); }
+  findById(id: string): DomEl | null { return this.descendants().find(el => el.id === id) ?? null; }
+}
+
+async function flush() {
+  for (let i = 0; i < 6; i++) await new Promise<void>(r => setImmediate(r));
+}
+
+function createDetailHarness(options: {
+  interactive?: boolean;
+  savedWidth?: string;
+} = {}) {
+  const elements = new Map<string, DomEl>();
+  const bodyEl = new DomEl('body');
+  const docRoot = new DomEl('html');
+  const getEl = (id: string) => {
+    const inBody = bodyEl.findById(id);
+    if (inBody) return inBody;
+    let el = elements.get(id);
+    if (!el) {
+      el = new DomEl('div');
+      el.id = id;
+      elements.set(id, el);
+    }
+    return el;
+  };
+
+  const storage = new Map<string, string>();
+  if (options.savedWidth) storage.set('agent-loop-drawer-width', options.savedWidth);
+
+  const winListeners = new Map<string, ((ev: unknown) => void)[]>();
+  const docListeners = new Map<string, ((ev: unknown) => void)[]>();
+  const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const copied: string[] = [];
+
+  let currentEffort = 'high';
+  let singleEffort = 'medium';
+
+  const multiDetail = () => ({
+    businessTask: {
+      id: 'biz-multi',
+      projectId: 'proj-1',
+      title: '[Bug][序列后处理] 后处理图表配置保存触发后端 1482 校验降级',
+      version: 3,
+      source: {
+        kind: 'issue',
+        repository: 'crysound/OpenTest',
+        number: 1482,
+        url: 'https://github.com/crysound/OpenTest/issues/1482',
+        title: '原始需求：后处理图表配置保存触发 1482 校验异常',
+      },
+      lifecycle: { kind: 'active', summary: '修复 1482', at: 1000, authorTaskId: 'coord-1' },
+      owner: { taskId: 'coord-1', title: 'OpenTest 项目协调者' },
+      project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
+      supervisory: { status: 'needs_decision', subStatus: 'decision', subLabel: '待你拍板', rank: 6, tone: 'warn', requiresTriage: true, agingSinceAt: 2000, detail: '是否创建 #1482 打包 PR？' },
+      decisionSummary: { text: '两轮纯后端修复均已先红后绿验证通过并推分支，等待拍板建 PR。', sourceKind: 'decision', sourceLabel: '未决待拍板', updatedAt: 5000 },
+      updatedAt: 5000,
+    },
+    coordinator: {
+      id: 'coord-1',
+      role: 'coordinator',
+      title: 'OpenTest 项目协调者',
+      displayTitle: 'OpenTest 项目协调者',
+      status: 'idle',
+      executionStatus: 'idle',
+      execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'medium', allowedEfforts: ['low', 'medium', 'high', 'xhigh'] },
+    },
+    workers: [
+      {
+        id: 'w-prior-1',
+        role: 'worker',
+        title: '你是 OpenTest Worker 负责初查 raw prompt dump',
+        displayTitle: '#1482 根因初查与复现定位',
+        rawPrompt: '你是 OpenTest Worker，原始机器提示词初查...',
+        status: 'idle',
+        executionStatus: 'completed',
+        updatedAt: 2000,
+        execution: { backend: 'agy', node: 'local', model: 'gemini-4-carbon', reasoningEffort: 'medium', allowedEfforts: ['low', 'medium', 'high'] },
+        supervisory: { status: 'archived', subStatus: 'delivered', subLabel: '已交付', rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: 2000, detail: null },
+        completion: {
+          kind: 'completed',
+          outcome: 'delivered',
+          summary: '已定位上游通道元数据水合缺失',
+          deliveryReferences: [
+            'OpenTest:origin/fix/main-1482-round-1@d2499651734f385169b8f1c4788503421473db1a',
+            '/Users/developer/IdeaProjects/opentest/.scratch/report.md',
+          ],
+          at: 2000,
+        },
+        currentPlan: null,
+      },
+      {
+        id: 'w-current',
+        role: 'worker',
+        title: '你是 OpenTest 缺陷修复 Worker 负责二次修复 raw prompt dump',
+        displayTitle: '#1482 轮 B 轴契约二次修复',
+        rawPrompt: '你是 OpenTest 缺陷修复 Worker，完整二次修复机器提示词...',
+        status: 'running',
+        executionStatus: 'running',
+        updatedAt: 5000,
+        execution: { backend: 'codex', node: 'win-qa-02', model: 'gpt-5.4', reasoningEffort: currentEffort, allowedEfforts: ['low', 'medium', 'high', 'xhigh'] },
+        supervisory: { status: 'in_progress', subStatus: 'running', subLabel: '推进中', rank: 3, tone: 'info', requiresTriage: false, agingSinceAt: null, detail: null },
+        completion: {
+          kind: 'completed',
+          outcome: 'delivered',
+          summary: '纯后端 4 文件修复，229 项定向单测与 L0 门禁全绿',
+          deliveryReferences: [
+            'https://github.com/mingtaojin/agent-loop/pull/109',
+            'https://github.com/mingtaojin/agent-loop/actions/runs/50733832948',
+            'https://github.com/mingtaojin/agent-loop/releases/tag/agent-loop-pr-109-43b07fa0a72c09b9621701974c356797966cab73',
+            'https://docs.example.com/guide/verify',
+            'origin/fix/main-1482-round-b@2538643df1234567890abcdef1234567890abcde',
+            '~/Library/Application Support/Agent Loop/dist/cli.js',
+            '43b07fa0a72c09b9621701974c356797966cab73',
+            'https://github.com/mingtaojin/agent-loop/pull/109',
+            'custom-artifact-tag',
+          ],
+          at: 5000,
+        },
+        currentPlan: {
+          threadId: 'thr-curr',
+          turnId: 'turn-curr',
+          explanation: null,
+          steps: [
+            { title: '拉取独立工作树', status: 'done', startedAt: 1000, updatedAt: 1500 },
+            { title: '定位轮 B 轴混标根因', status: 'done', startedAt: 1500, updatedAt: 2000 },
+            { title: '运行全量回归验证', status: 'in_progress', startedAt: 2500, updatedAt: 3000 },
+            { title: '推送分支并归档报告', status: 'pending', startedAt: null, updatedAt: null },
+          ],
+          totalCount: 4,
+          completedCount: 2,
+          inProgressCount: 1,
+          pendingCount: 1,
+          skippedCount: 0,
+          failedCount: 0,
+          currentStepIndex: 2,
+          currentStepTitle: '运行全量回归验证',
+          currentStepStartedAt: 2500,
+          updatedAt: 3000,
+          isAllCompleted: false,
+          hasActiveStep: true,
+          stalled: false,
+          stallLevel: null,
+          stallLabel: null,
+          stallDetail: null,
+        },
+      },
+    ],
+    decisions: [
+      { id: 'dec-1', status: 'open', title: '是否授权创建 #1482 打包 PR 并合入主干？', summary: '两轮修复均已绿灯', options: [{ id: 'merge', label: '立即建 PR 并合入', recommended: true }], createdAt: 4000 },
+    ],
+    milestones: [
+      {
+        id: 'ms-life',
+        kind: 'lifecycle',
+        badge: '执行者完工',
+        tone: 'ok',
+        actorId: 'w-current',
+        actorTitle: '#1482 轮 B 轴契约二次修复',
+        text: '超长完工结论验证文本：' + '已完成纯后端根因修复与全量回归单测验证，零 UI 改动，所有边界用例先红后绿通过。'.repeat(6),
+        references: ['https://github.com/mingtaojin/agent-loop/pull/109', 'OpenTest:origin/fix/main-1482-round-b@2538643df'],
+        createdAt: 4800,
+      },
+      {
+        id: 'ms-report',
+        kind: 'report',
+        badge: '对外汇报',
+        tone: 'info',
+        actorId: 'coord-1',
+        actorTitle: 'OpenTest 项目协调者',
+        text: '已在飞书群同步：二次修复已就绪，等待建 PR。',
+        createdAt: 4200,
+      },
+      {
+        id: 'ms-user',
+        kind: 'user_input',
+        badge: '人工指令',
+        tone: 'calm',
+        actorId: 'coord-1',
+        actorTitle: '负责人',
+        text: '纯后端修复由协调者直接推进，合入前统一请示。',
+        createdAt: 3000,
+      },
+    ],
+    taskRecords: [],
+    directChats: {
+      'w-current': [
+        { id: 'dc-1', role: 'user', text: '旧工程导入会受影响吗？', createdAt: 4900, channel: 'dashboard' },
+        { id: 'dc-2', role: 'assistant', text: '无影响，历史合法通道完全走原校验路径。', createdAt: 4950, channel: 'dashboard' },
+      ],
+      'coord-1': [
+        { id: 'dc-c1', role: 'user', text: '打包进度如何？', createdAt: 4600, channel: 'dashboard' },
+        { id: 'dc-c2', role: 'assistant', text: '只等你的确认即可建 PR。', createdAt: 4650, channel: 'dashboard' },
+      ],
+      'w-prior-1': [
+        { id: 'dc-p1', role: 'assistant', text: '首轮初查确认属于纯后端契约问题。', createdAt: 2100, channel: 'dashboard' },
+      ],
+    },
+    deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+    cursor: 'ep:10',
+    timeline: [],
+  });
+
+  const singleDetail = () => ({
+    businessTask: {
+      id: 'biz-single',
+      projectId: 'proj-1',
+      title: '单执行者独立功能交付',
+      version: 1,
+      source: { kind: 'manual', messageId: 'm1', chatId: 'oc_1', senderId: 'owner', text: '单执行者目标', createdAt: 1000 },
+      lifecycle: { kind: 'active', summary: '单执行者任务', at: 1000, authorTaskId: 'coord-1' },
+      owner: { taskId: 'coord-1', title: 'OpenTest 项目协调者' },
+      project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
+      supervisory: { status: 'pending_acceptance', subStatus: 'awaiting_acceptance', subLabel: '待验收归档', rank: 4, tone: 'info', requiresTriage: true, agingSinceAt: 4000, detail: '子执行者已完工' },
+      decisionSummary: { text: '单执行者已完成全部验收步骤。', sourceKind: 'acceptance', sourceLabel: '交付结论', updatedAt: 4000 },
+      updatedAt: 4000,
+    },
+    coordinator: {
+      id: 'coord-1',
+      role: 'coordinator',
+      title: 'OpenTest 项目协调者',
+      displayTitle: 'OpenTest 项目协调者',
+      status: 'idle',
+      executionStatus: 'idle',
+      execution: { backend: 'agy', node: 'local', model: 'fixed-model', reasoningEffort: 'default', allowedEfforts: ['default'] },
+    },
+    workers: [
+      {
+        id: 'w-only',
+        role: 'worker',
+        title: '单执行者实现与测试',
+        displayTitle: '单执行者实现与测试',
+        status: 'idle',
+        executionStatus: 'completed',
+        updatedAt: 4000,
+        execution: { backend: 'agy', node: 'local', model: 'single-opt-model', reasoningEffort: singleEffort, allowedEfforts: [singleEffort] },
+        supervisory: { status: 'archived', subStatus: 'delivered', subLabel: '已交付', rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: 4000, detail: null },
+        completion: { kind: 'completed', outcome: 'delivered', summary: '全部完成', deliveryReferences: [], at: 4000 },
+        currentPlan: {
+          threadId: 'thr-only',
+          turnId: 'turn-only',
+          explanation: null,
+          steps: [
+            { title: '完成模块实现', status: 'done', startedAt: 1000, updatedAt: 2000 },
+            { title: '通过回归测试', status: 'done', startedAt: 2000, updatedAt: 3000 },
+          ],
+          totalCount: 2,
+          completedCount: 2,
+          inProgressCount: 0,
+          pendingCount: 0,
+          skippedCount: 0,
+          failedCount: 0,
+          currentStepIndex: null,
+          currentStepTitle: null,
+          currentStepStartedAt: null,
+          updatedAt: 3000,
+          isAllCompleted: true,
+          hasActiveStep: false,
+          stalled: false,
+          stallLevel: null,
+          stallLabel: null,
+          stallDetail: null,
+        },
+      },
+    ],
+    decisions: [],
+    milestones: [],
+    taskRecords: [],
+    directChats: {},
+    deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+    cursor: 'ep:20',
+    timeline: [],
+  });
+
+  const buildSnapshot = () => ({
+    now: 10_000,
+    interactive: options.interactive ?? true,
+    dataDir: '/data',
+    runtime: { pid: 10, status: 'running', lastSeenAt: 9_800, intervalMs: 2000 },
+    projects: [{ id: 'proj-1', name: 'OpenTest', directory: '/opentest', coordinatorTaskId: 'coord-1', members: [], tasks: [] }],
+    tasks: [],
+    businessTasks: [],
+    unassociatedWorkers: [],
+    decisions: [],
+    supervisory: {
+      counts: { needs_decision: 1, blocked: 0, pending_acceptance: 1, in_progress: 0, queued_waiting: 0, archived: 0 },
+      items: [
+        {
+          id: 'biz:biz-multi',
+          kind: 'business_task',
+          projectId: 'proj-1',
+          projectName: 'OpenTest',
+          businessTaskId: 'biz-multi',
+          actorId: 'w-current',
+          coordinatorTaskId: 'coord-1',
+          title: '[Bug][序列后处理] 后处理图表配置保存触发后端 1482 校验降级',
+          sourceLabel: 'GitHub #1482',
+          sourceUrl: 'https://github.com/crysound/OpenTest/issues/1482',
+          version: 3,
+          supervisory: { status: 'needs_decision', subStatus: 'decision', subLabel: '待你拍板', rank: 6, tone: 'warn', requiresTriage: true, agingSinceAt: 2000, detail: '是否创建 #1482 打包 PR？' },
+          decisionSummary: { text: '两轮纯后端修复均已先红后绿验证通过并推分支，等待拍板建 PR。', sourceKind: 'decision', sourceLabel: '未决待拍板', updatedAt: 5000 },
+          node: 'win-qa-02',
+          backend: 'codex',
+          model: 'gpt-5.4',
+          planProgress: { completed: 2, total: 4, currentStepTitle: '运行全量回归验证', stalled: false },
+          workersCount: 2,
+          activeWorkerCount: 1,
+          openDecisionCount: 1,
+          updatedAt: 5000,
+          inlineAction: {
+            kind: 'decision',
+            decisionId: 'dec-1',
+            projectId: 'proj-1',
+            businessTaskId: 'biz-multi',
+            coordinatorTaskId: 'coord-1',
+            title: '是否授权创建 #1482 打包 PR 并合入主干？',
+            summary: '两轮修复均已绿灯。',
+            options: [{ id: 'merge', label: '立即建 PR 并合入', recommended: true }],
+            createdAt: 4000,
+            feishuBound: true,
+          },
+        },
+        {
+          id: 'biz:biz-single',
+          kind: 'business_task',
+          projectId: 'proj-1',
+          projectName: 'OpenTest',
+          businessTaskId: 'biz-single',
+          actorId: 'w-only',
+          coordinatorTaskId: 'coord-1',
+          title: '单执行者独立功能交付',
+          sourceLabel: '业务任务',
+          sourceUrl: null,
+          version: 1,
+          supervisory: { status: 'pending_acceptance', subStatus: 'awaiting_acceptance', subLabel: '待验收归档', rank: 4, tone: 'info', requiresTriage: true, agingSinceAt: 4000, detail: '子执行者已完工' },
+          decisionSummary: { text: '单执行者已完成全部验收步骤。', sourceKind: 'acceptance', sourceLabel: '交付结论', updatedAt: 4000 },
+          node: 'local',
+          backend: 'agy',
+          model: 'single-opt-model',
+          planProgress: { completed: 2, total: 2, currentStepTitle: null, stalled: false },
+          workersCount: 1,
+          activeWorkerCount: 0,
+          openDecisionCount: 0,
+          updatedAt: 4000,
+          inlineAction: null,
+        },
+      ],
+      coordinators: [],
+      workerSlots: [],
+      recentReceipts: [],
+    },
+  });
+
+  const context = createContext({
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => { storage.set(k, v); },
+    },
+    navigator: {
+      clipboard: {
+        writeText: async (txt: string) => { copied.push(txt); },
+      },
+    },
+    document: {
+      documentElement: docRoot,
+      body: bodyEl,
+      getElementById: getEl,
+      createElement: (tag: string) => new DomEl(tag),
+      createDocumentFragment: () => new DomEl('fragment'),
+      addEventListener: (name: string, fn: (ev: unknown) => void) => {
+        const list = docListeners.get(name) ?? [];
+        list.push(fn);
+        docListeners.set(name, list);
+      },
+      activeElement: null,
+    },
+    window: {
+      innerWidth: 1440,
+      innerHeight: 900,
+      addEventListener: (name: string, fn: (ev: unknown) => void) => {
+        const list = winListeners.get(name) ?? [];
+        list.push(fn);
+        winListeners.set(name, list);
+      },
+      removeEventListener: (name: string, fn: (ev: unknown) => void) => {
+        const list = winListeners.get(name) ?? [];
+        winListeners.set(name, list.filter(item => item !== fn));
+      },
+      setInterval() {},
+      setTimeout() {},
+      clearTimeout() {},
+    },
+    EventSource: class { close() {} addEventListener() {} },
+    fetch: async (url: string, init?: { method?: string; body?: string }) => {
+      if (init?.method === 'POST') {
+        const body = JSON.parse(init.body ?? '{}') as Record<string, unknown>;
+        posts.push({ url, body });
+        if (url.includes('/tasks/w-current/reasoning-effort')) {
+          currentEffort = String(body.reasoningEffort || currentEffort);
+          return {
+            ok: true,
+            status: 200,
+            headers: new Map(),
+            json: async () => ({
+              ok: true,
+              taskId: 'w-current',
+              role: 'worker',
+              execution: { backend: 'codex', node: 'win-qa-02', model: 'gpt-5.4', reasoningEffort: currentEffort, allowedEfforts: ['low', 'medium', 'high', 'xhigh'] },
+              appliesOn: 'next_turn',
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({ accepted: true, status: 'delivered', mirrored: Boolean(body.mirrorToFeishu) }),
+        };
+      }
+      if (url.startsWith('/api/snapshot')) {
+        return { ok: true, status: 200, headers: new Map(), json: async () => buildSnapshot() };
+      }
+      if (url.startsWith('/api/business-tasks/biz-multi')) {
+        return { ok: true, status: 200, headers: new Map(), json: async () => multiDetail() };
+      }
+      if (url.startsWith('/api/business-tasks/biz-single')) {
+        return { ok: true, status: 200, headers: new Map(), json: async () => singleDetail() };
+      }
+      return { ok: true, status: 200, headers: new Map(), json: async () => ({}) };
+    },
+    URLSearchParams, Date, Math, JSON, Set, Map, Array, Object, String, Number, Boolean, RegExp, Promise,
+  });
+
+  runInContext(dashboardScript, context);
+  return { getEl, bodyEl, storage, posts, copied, winListeners, docListeners };
+}
+
+test('redesigned detail drawer: plan done checkmarks, semantic deliverables dedup, primary vs prior workers, milestone filters & truncation', async () => {
+  assert.match(dashboardHtml, /id="drawer-resize-handle"/);
+  assert.doesNotMatch(dashboardScript, /innerHTML|outerHTML|insertAdjacentHTML/);
+  assert.doesNotMatch(dashboardHtml, /\bstyle\s*=/);
+  assert.match(dashboardCss, /--drawer-width/);
+  assert.match(dashboardCss, /\.drawer-resize-handle/);
+
+  const h = createDetailHarness({ interactive: true });
+  await flush();
+
+  const multiRowWrap = h.getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-multi')!;
+  const detailBtn = multiRowWrap.descendants().find(el => el.tagName === 'button' && el.textContent === '详情')!;
+  detailBtn.click();
+  await flush();
+
+  const drHead = h.getEl('dr-head');
+  const drBody = h.getEl('dr-body');
+
+  assert.match(drHead.textContent, /业务/);
+  assert.match(drHead.textContent, /待你拍板/);
+  assert.match(drHead.textContent, /gpt-5\.4/);
+  assert.match(drHead.textContent, /推理 高/);
+  assert.match(drHead.textContent, /GitHub #1482 ↗/);
+  assert.match(drHead.textContent, /概览与交付/);
+  assert.match(drHead.textContent, /过程与排障/);
+
+  const hero = drBody.descendants().find(el => el.classList.contains('hero-card'))!;
+  assert.ok(hero);
+  assert.match(hero.textContent, /两轮纯后端修复均已先红后绿验证通过/);
+  assert.equal(hero.descendants().filter(el => el.classList.contains('kpi-cell')).length, 3);
+
+  const delivSec = drBody.descendants().find(el => el.dataset.section === 'deliverables')!;
+  assert.ok(delivSec);
+  const chips = delivSec.descendants().filter(el => el.classList.contains('artifact-chip'));
+  assert.equal(chips.length, 10, 'duplicate PR URL must be deduplicated across deliverables');
+
+  const prChip = chips.find(c => c.dataset.refKind === 'pr')!;
+  assert.equal(prChip.tagName, 'a');
+  assert.equal(prChip.target, '_blank');
+  assert.match(prChip.textContent, /PR#109/);
+
+  const ciChip = chips.find(c => c.dataset.refKind === 'ci')!;
+  assert.equal(ciChip.tagName, 'a');
+  assert.match(ciChip.textContent, /CI构建 #50733832948/);
+
+  const relChip = chips.find(c => c.dataset.refKind === 'release')!;
+  assert.equal(relChip.tagName, 'a');
+  assert.match(relChip.textContent, /Releaseagent-loop-pr-109/);
+
+  const linkChip = chips.find(c => c.dataset.refKind === 'link')!;
+  assert.equal(linkChip.tagName, 'a');
+  assert.match(linkChip.textContent, /docs\.example\.com/);
+
+  const branchChips = chips.filter(c => c.dataset.refKind === 'branch');
+  assert.equal(branchChips.length, 2);
+  assert.equal(branchChips[0]!.tagName, 'button');
+  assert.match(branchChips[0]!.textContent, /d249965/);
+  branchChips[0]!.click();
+  assert.ok(h.copied.some(v => v.includes('fix/main-1482-round-1@d249965')));
+  assert.match(h.getEl('toast').textContent, /已复制/);
+
+  const commitChip = chips.find(c => c.dataset.refKind === 'commit')!;
+  assert.match(commitChip.textContent, /提交43b07fa/);
+
+  const fileChips = chips.filter(c => c.dataset.refKind === 'doc' && c.textContent.includes('文件'));
+  assert.equal(fileChips.length, 2);
+  assert.ok(fileChips.some(c => c.textContent.includes('report.md')));
+  assert.ok(fileChips.some(c => c.textContent.includes('cli.js')));
+
+  const execSec = drBody.descendants().find(el => el.dataset.section === 'execution')!;
+  assert.doesNotMatch(execSec.textContent, /轮次\s*\d/);
+  assert.match(execSec.textContent, /当前负责/);
+  assert.match(execSec.textContent, /#1482 轮 B 轴契约二次修复/);
+  assert.doesNotMatch(execSec.textContent, /raw prompt dump/);
+  assert.match(execSec.textContent, /此前执行记录 \(1\)/);
+  assert.equal(execSec.descendants().filter(el => el.dataset.workerRole === 'prior').length, 0, 'prior workers start collapsed');
+
+  const doneSteps = execSec.descendants().filter(el => el.classList.contains('todo-step') && el.classList.contains('done'));
+  assert.equal(doneSteps.length, 2, 'plan steps with status=done must render .done class');
+  assert.match(doneSteps[0]!.textContent, /✓/);
+  assert.match(doneSteps[1]!.textContent, /✓/);
+  const activeSteps = execSec.descendants().filter(el => el.classList.contains('todo-step') && el.classList.contains('active'));
+  assert.equal(activeSteps.length, 1);
+  assert.match(activeSteps[0]!.textContent, /▸/);
+
+  const msSec = drBody.descendants().find(el => el.dataset.section === 'milestones')!;
+  assert.equal(msSec.descendants().filter(el => el.classList.contains('tl-item')).length, 3);
+  const expandLongBtn = msSec.descendants().find(el => el.classList.contains('tl-expand-btn'))!;
+  assert.equal(expandLongBtn.textContent, '展开完整结论');
+  expandLongBtn.click();
+  const msSecAfterExp = h.getEl('dr-body').descendants().find(el => el.dataset.section === 'milestones')!;
+  assert.equal(msSecAfterExp.descendants().find(el => el.classList.contains('tl-expand-btn'))!.textContent, '收起完整结论');
+
+  msSecAfterExp.descendants().find(el => el.dataset.msFilter === 'report')!.click();
+  const msReportOnly = h.getEl('dr-body').descendants().find(el => el.dataset.section === 'milestones')!;
+  const reportItems = msReportOnly.descendants().filter(el => el.classList.contains('tl-item'));
+  assert.equal(reportItems.length, 1);
+  assert.match(reportItems[0]!.textContent, /已在飞书群同步/);
+
+  msReportOnly.descendants().find(el => el.dataset.msFilter === 'user_input')!.click();
+  const msUserOnly = h.getEl('dr-body').descendants().find(el => el.dataset.section === 'milestones')!;
+  assert.equal(msUserOnly.descendants().filter(el => el.classList.contains('tl-item')).length, 1);
+  assert.match(msUserOnly.textContent, /纯后端修复由协调者直接推进/);
+
+  msUserOnly.descendants().find(el => el.dataset.msFilter === 'lifecycle')!.click();
+  const msLifeOnly = h.getEl('dr-body').descendants().find(el => el.dataset.section === 'milestones')!;
+  assert.equal(msLifeOnly.descendants().filter(el => el.classList.contains('tl-item')).length, 1);
+  assert.match(msLifeOnly.textContent, /执行者完工/);
+
+  const singleRow = h.getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-single')!.descendants().find(el => el.classList.contains('m-row'))!;
+  singleRow.click();
+  await flush();
+  const singleExec = h.getEl('dr-body').descendants().find(el => el.dataset.section === 'execution')!;
+  assert.doesNotMatch(singleExec.textContent, /此前执行记录/);
+  assert.doesNotMatch(singleExec.textContent, /当前负责/);
+  assert.doesNotMatch(singleExec.textContent, /轮次/);
+  const singleChip = singleExec.descendants().find(el => el.classList.contains('model-chip'))!;
+  assert.equal(singleChip.tagName, 'span');
+  assert.equal(singleChip.classList.contains('editable'), false);
+});
+
+test('bottom 3-tier Q&A panel, directChats rendering, history target pin/dismiss, full-height decision strip, effort picker, and drawer drag resize', async () => {
+  const h = createDetailHarness({ interactive: true });
+  await flush();
+
+  const multiRowWrap = h.getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-multi')!;
+  multiRowWrap.descendants().find(el => el.tagName === 'button' && el.textContent === '详情')!.click();
+  await flush();
+
+  const foot = h.getEl('dr-foot');
+  const quickBtns = foot.descendants().filter(el => el.classList.contains('ask-quick-btn'));
+  assert.deepEqual(quickBtns.map(b => b.textContent), ['问 当前执行者', '问 项目协调者']);
+
+  const askBeforeBtn = h.getEl('dr-body').descendants().find(el => el.id === 'drawer-ask-before-decide')!;
+  assert.ok(askBeforeBtn);
+  askBeforeBtn.click();
+
+  const targetChips = foot.descendants().filter(el => el.classList.contains('ask-target-chip'));
+  assert.equal(targetChips.length, 2, 'open composer defaults to only 当前执行者 and 项目协调者');
+  assert.equal(targetChips[0]!.dataset.targetKey, 'worker:w-current');
+  assert.equal(targetChips[0]!.classList.contains('active'), true);
+
+  const threadText = foot.findById('drawer-ask-thread')!.textContent;
+  assert.match(threadText, /我（追问）/);
+  assert.match(threadText, /旧工程导入会受影响吗/);
+  assert.match(threadText, /无影响，历史合法通道完全走原校验路径/);
+
+  h.getEl('dr-body').descendants().find(el => el.dataset.priorToggle === 'true')!.click();
+  const askPriorBtn = h.getEl('dr-body').descendants().find(el => el.dataset.workerRole === 'prior')!.descendants().find(el => el.classList.contains('round-ask-btn'))!;
+  assert.equal(askPriorBtn.textContent, '追问此历史执行者');
+  askPriorBtn.click();
+
+  const chipsWithHist = foot.descendants().filter(el => el.classList.contains('ask-target-chip'));
+  assert.equal(chipsWithHist.length, 3);
+  const histChip = chipsWithHist.find(c => c.classList.contains('history-chip'))!;
+  assert.ok(histChip);
+  assert.match(foot.findById('drawer-ask-thread')!.textContent, /首轮初查确认属于纯后端契约问题/);
+
+  histChip.descendants().find(el => el.classList.contains('ask-chip-dismiss'))!.click();
+  assert.equal(foot.descendants().filter(el => el.classList.contains('ask-target-chip')).length, 2);
+
+  foot.findById('drawer-composer-full-toggle')!.click();
+  assert.equal(h.getEl('dr-body').classList.contains('is-hidden'), true);
+  assert.equal(foot.classList.contains('is-full'), true);
+  const decStrip = foot.findById('drawer-ask-decision-strip')!;
+  assert.ok(decStrip);
+  assert.match(decStrip.textContent, /待你拍板：是否授权创建 #1482 打包 PR/);
+  decStrip.descendants().find(el => el.tagName === 'button')!.click();
+  assert.equal(h.getEl('dr-body').classList.contains('is-hidden'), false);
+  assert.equal(foot.classList.contains('is-full'), false);
+
+  const input = foot.findById('drawer-composer-input')!;
+  input.value = '确认边界测试覆盖率';
+  input.dispatch('input');
+  foot.findById('drawer-composer-send')!.click();
+  await flush();
+  assert.equal(h.posts.at(-1)?.url, '/api/tasks/w-current/messages');
+  assert.equal(h.posts.at(-1)?.body.mirrorToFeishu, false);
+
+  foot.descendants().find(el => el.dataset.targetKey === 'coord:proj-1:biz-multi')!.click();
+  assert.match(foot.findById('drawer-ask-thread')!.textContent, /只等你的确认即可建 PR/);
+  const coordInp = foot.findById('drawer-composer-input')!;
+  coordInp.value = '准备打包 1482 和 1487';
+  coordInp.dispatch('input');
+  foot.findById('drawer-composer-send')!.click();
+  await flush();
+  assert.equal(h.posts.at(-1)?.url, '/api/projects/proj-1/messages');
+  assert.equal(h.posts.at(-1)?.body.businessTaskId, 'biz-multi');
+
+  const headChip = h.getEl('dr-head').descendants().find(el => el.classList.contains('model-chip') && el.classList.contains('editable'))!;
+  assert.ok(headChip);
+  headChip.click();
+  const pop = h.bodyEl.findById('effort-popover')!;
+  assert.ok(pop, 'effort popover opens on clicking editable model chip');
+  const effOpts = pop.descendants().filter(el => el.classList.contains('effort-opt'));
+  assert.deepEqual(effOpts.map(o => o.dataset.effort), ['low', 'medium', 'high', 'xhigh']);
+
+  effOpts.find(o => o.dataset.effort === 'xhigh')!.click();
+  await flush();
+  const effPost = h.posts.find(p => p.url === '/api/tasks/w-current/reasoning-effort');
+  assert.ok(effPost);
+  assert.equal(effPost.body.reasoningEffort, 'xhigh');
+  assert.match(h.getEl('toast').textContent, /下一回合生效/);
+  assert.match(h.getEl('dr-head').textContent, /推理 极高/);
+  assert.match(h.getEl('dr-body').textContent, /推理 极高/);
+
+  const drawer = h.getEl('detail-drawer');
+  drawer.widthRect = 760;
+  const handle = h.getEl('drawer-resize-handle');
+  handle.dispatch('mousedown', { clientX: 680, preventDefault() {} });
+  for (const fn of h.winListeners.get('mousemove') ?? []) fn({ clientX: 460 });
+  for (const fn of h.winListeners.get('mouseup') ?? []) fn({});
+  assert.equal(h.storage.get('agent-loop-drawer-width'), '980');
+  assert.equal(drawer.styleVars.get('--drawer-width'), '980px');
+  assert.equal(h.getEl('dr-head').findById('drawer-wide-btn')!.textContent, '还原宽度');
+
+  handle.dispatch('dblclick');
+  assert.equal(h.storage.get('agent-loop-drawer-width'), '760');
+  assert.equal(drawer.styleVars.get('--drawer-width'), '760px');
+  assert.equal(h.getEl('dr-head').findById('drawer-wide-btn')!.textContent, '加宽');
+
+  const ro = createDetailHarness({ interactive: false });
+  await flush();
+  ro.getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-multi')!.descendants().find(el => el.tagName === 'button' && el.textContent === '详情')!.click();
+  await flush();
+  const roHeadChip = ro.getEl('dr-head').descendants().find(el => el.classList.contains('model-chip'))!;
+  assert.equal(roHeadChip.tagName, 'span');
+  assert.equal(roHeadChip.classList.contains('editable'), false);
+});

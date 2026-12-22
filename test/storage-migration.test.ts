@@ -594,7 +594,6 @@ test('read-write open upgrades a real v6 database to v7 losslessly, preserves al
   const upgradedIndexes = indexesByName(store.db);
   store.close();
 
-  // Reopen is idempotent and matches fresh v8 schema columns + indexes.
   const reopened = new ControlPlaneStore(dir);
   t.after(() => reopened.close());
   assert.equal((reopened.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION);
@@ -679,7 +678,6 @@ test('read-write open upgrades a real v7 database to v8 losslessly, preserves ac
     `);
   });
 
-  // Verify pre-upgrade v7 rejects coordinator execution_effort and lacks display_title.
   {
     const pre = new DatabaseSync(join(dir, 'tasks.sqlite'));
     try {
@@ -695,7 +693,6 @@ test('read-write open upgrades a real v7 database to v8 losslessly, preserves ac
     }
   }
 
-  // Read-only open refuses unmigrated v7 without mutating it.
   assert.throws(
     () => new ControlPlaneStore(dir, { readOnly: true }),
     error => error instanceof SchemaVersionMismatchError && error.foundVersion === 7 && error.expectedVersion === SCHEMA_VERSION,
@@ -705,7 +702,6 @@ test('read-write open upgrades a real v7 database to v8 losslessly, preserves ac
   const store = new ControlPlaneStore(dir);
   assert.equal((store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 8);
 
-  // Existing rows preserved losslessly with display_title = NULL.
   const migratedWorker = store.actors.task('worker-1');
   assert.equal(migratedWorker.source.kind, 'dispatch');
   if (migratedWorker.source.kind === 'dispatch') {
@@ -714,7 +710,6 @@ test('read-write open upgrades a real v7 database to v8 losslessly, preserves ac
   }
   assert.equal(store.actors.coordinatorReasoningEffort('coord'), null);
 
-  // Coordinator execution_effort override and worker display_title persist cleanly.
   const coordUpdate = store.actors.updateReasoningEffort('coord', 'medium', 100);
   assert.deepEqual(coordUpdate, { role: 'coordinator', previousEffort: null, nextEffort: 'medium' });
   assert.equal(store.actors.coordinatorReasoningEffort('coord'), 'medium');
