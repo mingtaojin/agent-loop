@@ -164,12 +164,289 @@ const livePlans = new Map();
 const detailCache = new Map();
 const openToolGroups = new Set();
 const closedToolGroups = new Set();
+const openDetailKeys = new Set();
+const scrollFollowStates = new Map();
+
+let forceAskScrollBottom = false;
+let lastRenderedAskScope = '';
+let lastDrawerHeadSig = '';
+let lastDrawerBodySig = '';
+let lastDrawerFootSig = '';
+let lastBoardHostSig = '';
+let lastCoordModalSig = '';
+
+function drawerTargetKey() {
+  if (!drawerTarget) return '';
+  return drawerTarget.kind === 'business'
+    ? 'biz:' + drawerTarget.businessTaskId
+    : 'actor:' + drawerTarget.taskId;
+}
+
+function clearDrawerRenderSigs() {
+  lastDrawerHeadSig = '';
+  lastDrawerBodySig = '';
+  lastDrawerFootSig = '';
+}
+
+function getScrollFollowState(key, defaultSticky) {
+  let state = scrollFollowStates.get(key);
+  if (!state) {
+    state = {
+      stickyBottom: Boolean(defaultSticky),
+      savedScrollTop: 0,
+      lastCount: 0,
+      hasUnseenNew: false,
+      initialized: false,
+    };
+    scrollFollowStates.set(key, state);
+  }
+  return state;
+}
+
+function isNearBottom(el, threshold) {
+  if (!el) return true;
+  const tol = threshold === undefined ? 36 : threshold;
+  const sh = Number(el.scrollHeight) || 0;
+  const ch = Number(el.clientHeight) || 0;
+  if (sh <= 0 || ch <= 0) return true;
+  const st = Number(el.scrollTop) || 0;
+  return (sh - ch - st) <= tol;
+}
+
+function hasActiveSelectionInside(container) {
+  if (!container || typeof window === 'undefined' || typeof window.getSelection !== 'function') return false;
+  try {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed) return false;
+    const text = typeof sel.toString === 'function' ? String(sel.toString() || '') : '';
+    if (!text.trim()) return false;
+    const inside = n => {
+      if (!n || typeof container.contains !== 'function') return false;
+      if (container.contains(n)) return true;
+      return Boolean(n.parentNode && container.contains(n.parentNode));
+    };
+    return inside(sel.anchorNode) || inside(sel.focusNode);
+  } catch {
+    return false;
+  }
+}
+
+function findFirstByClass(root, className) {
+  if (!root) return null;
+  if (typeof root.querySelector === 'function') {
+    return root.querySelector('.' + className);
+  }
+  const stack = [...(root.childNodes || [])];
+  while (stack.length > 0) {
+    const cur = stack.shift();
+    if (!cur) continue;
+    const cls = cur.className ? String(cur.className).split(/\s+/) : [];
+    if (cls.includes(className)) return cur;
+    if (cur.childNodes && cur.childNodes.length) {
+      stack.push(...cur.childNodes);
+    }
+  }
+  return null;
+}
+
+function findByIdInside(root, id) {
+  if (root) {
+    if (typeof root.querySelector === 'function') {
+      const found = root.querySelector('#' + id);
+      if (found) return found;
+    } else {
+      const stack = [...(root.childNodes || [])];
+      while (stack.length > 0) {
+        const cur = stack.shift();
+        if (!cur) continue;
+        if (cur.id === id) return cur;
+        if (cur.childNodes && cur.childNodes.length) {
+          stack.push(...cur.childNodes);
+        }
+      }
+    }
+  }
+  return $(id);
+}
+
+function bindPersistentDetails(det, key) {
+  if (!det || !key) return;
+  det.dataset.detailKey = key;
+  det.open = openDetailKeys.has(key);
+  det.addEventListener('toggle', () => {
+    if (det.open) openDetailKeys.add(key);
+    else openDetailKeys.delete(key);
+  });
+}
 
 function node(tag, className, text) {
   const el = document.createElement(tag);
   if (className) el.className = className;
   if (text !== undefined && text !== null) el.textContent = String(text);
   return el;
+}
+
+function textNode(text) {
+  if (typeof document.createTextNode === 'function') {
+    return document.createTextNode(String(text));
+  }
+  return node('span', '', text);
+}
+
+function appendInlineMarkdown(parent, rawText) {
+  const text = String(rawText || '');
+  const tokenRe = /\x60([^\x60]+)\x60|\[([^\]]+)\]\(([^)\s]+)\)|\*\*([^*]+)\*\*/g;
+  let lastIdx = 0;
+  let match;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      parent.append(textNode(text.slice(lastIdx, match.index)));
+    }
+    if (match[1] !== undefined) {
+      parent.append(node('code', 'md-code', match[1]));
+    } else if (match[2] !== undefined && match[3] !== undefined) {
+      const label = match[2];
+      const safe = safeHttpUrl(match[3]);
+      if (safe) {
+        const a = node('a', 'md-link', label);
+        a.href = safe;
+        a.target = '_blank';
+        a.rel = 'noreferrer';
+        parent.append(a);
+      } else {
+        parent.append(node('code', 'md-code', label));
+      }
+    } else if (match[4] !== undefined) {
+      const strong = node('strong', '');
+      appendInlineMarkdown(strong, match[4]);
+      parent.append(strong);
+    }
+    lastIdx = tokenRe.lastIndex;
+  }
+  if (lastIdx < text.length) {
+    parent.append(textNode(text.slice(lastIdx)));
+  }
+}
+
+function renderSafeMarkdown(rawText) {
+  const frag = document.createDocumentFragment();
+  const lines = String(rawText || '').replace(/\r\n/g, '\n').split('\n');
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    if (/^\s*\x60\x60\x60/.test(line)) {
+      i++;
+      const codeLines = [];
+      while (i < lines.length && !/^\s*\x60\x60\x60\s*$/.test(lines[i])) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length && /^\s*\x60\x60\x60\s*$/.test(lines[i])) i++;
+      const pre = node('pre', 'md-pre');
+      pre.append(node('code', '', codeLines.join('\n')));
+      frag.append(pre);
+      continue;
+    }
+
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+
+    if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+      frag.append(node('hr', 'md-hr'));
+      i++;
+      continue;
+    }
+
+    const headingMatch = /^\s*(#{1,4})\s+(.+?)\s*$/.exec(line);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      const h = node('div', 'md-h md-h' + level);
+      appendInlineMarkdown(h, headingMatch[2]);
+      frag.append(h);
+      i++;
+      continue;
+    }
+
+    if (/^\s*>\s?/.test(line)) {
+      const bq = node('blockquote', 'md-quote');
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        const qLine = lines[i].replace(/^\s*>\s?/, '');
+        const p = node('p', 'md-p');
+        appendInlineMarkdown(p, qLine);
+        bq.append(p);
+        i++;
+      }
+      frag.append(bq);
+      continue;
+    }
+
+    if (/^\s*[-*]\s+/.test(line)) {
+      const ul = node('ul', 'md-list');
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        const li = node('li', '');
+        appendInlineMarkdown(li, lines[i].replace(/^\s*[-*]\s+/, ''));
+        ul.append(li);
+        i++;
+      }
+      frag.append(ul);
+      continue;
+    }
+
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const ol = node('ol', 'md-list');
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const li = node('li', '');
+        appendInlineMarkdown(li, lines[i].replace(/^\s*\d+\.\s+/, ''));
+        ol.append(li);
+        i++;
+      }
+      frag.append(ol);
+      continue;
+    }
+
+    const paraLines = [];
+    while (
+      i < lines.length
+      && lines[i].trim()
+      && !/^\s*\x60\x60\x60/.test(lines[i])
+      && !/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(lines[i])
+      && !/^\s*(#{1,4})\s+/.test(lines[i])
+      && !/^\s*>\s?/.test(lines[i])
+      && !/^\s*[-*]\s+/.test(lines[i])
+      && !/^\s*\d+\.\s+/.test(lines[i])
+    ) {
+      paraLines.push(lines[i]);
+      i++;
+    }
+    const p = node('p', 'md-p');
+    paraLines.forEach((pLine, idx) => {
+      if (idx > 0) p.append(node('br', ''));
+      appendInlineMarkdown(p, pLine);
+    });
+    frag.append(p);
+  }
+
+  return frag;
+}
+
+function stripMarkdownForPreview(rawText, maxLen) {
+  const limit = maxLen || 60;
+  const cleaned = String(rawText || '')
+    .replace(/\x60\x60\x60[\s\S]*?\x60\x60\x60/g, ' [代码] ')
+    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '$1')
+    .replace(/^\s*#{1,6}\s+/gm, '')
+    .replace(/^\s*>\s?/gm, '')
+    .replace(/^\s*(?:[-*]|\d+\.)\s+/gm, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\x60([^\x60]+)\x60/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length <= limit) return cleaned;
+  return cleaned.slice(0, Math.max(1, limit - 1)) + '…';
 }
 
 function setCssVar(el, name, value) {
@@ -2278,6 +2555,69 @@ function isTypingInsideContainer(container) {
   return false;
 }
 
+function computeBoardHostSig(items) {
+  const draftState = expandedItemId ? (() => {
+    const expanded = items.find(it => it.id === expandedItemId);
+    const act = expanded?.inlineAction;
+    if (!act) return null;
+    if (act.kind === 'decision') {
+      const d = decisionDrafts.get(act.decisionId);
+      const ext = externalClosedDecisions.get(act.decisionId);
+      return { k: 'd', id: act.decisionId, sel: d?.selectedOptionId, custom: d?.customMode, fb: d?.feedback, ext: Boolean(ext), busy: inFlightActions.has('decision:' + act.decisionId) };
+    }
+    if (act.kind === 'native_approval') return { k: 'a', busy: inFlightActions.has('approval:' + act.actorId + ':' + act.requestId) };
+    if (act.kind === 'native_question') {
+      const d = questionDrafts.get(act.actorId + ':' + act.requestId);
+      return { k: 'q', fb: d?.feedback, busy: inFlightActions.has('question:' + act.actorId + ':' + act.requestId) };
+    }
+    if (act.kind === 'incident') {
+      const d = incidentDrafts.get(act.actorId);
+      return { k: 'i', fb: d?.feedback, busy: [...inFlightActions].filter(k => k.includes(act.actorId)) };
+    }
+    if (act.kind === 'acceptance') {
+      const d = acceptanceDrafts.get(act.businessTaskId);
+      return { k: 'ac', fb: d?.feedback, busy: inFlightActions.has('lifecycle:' + act.businessTaskId) };
+    }
+    return null;
+  })() : null;
+
+  return JSON.stringify({
+    v: viewMode,
+    e: expandedItemId,
+    sf: statusFilter,
+    kf: kindFilter,
+    op: onlyPending,
+    sq: searchQuery,
+    ao: archivedOpen,
+    al: archivedRenderLimit,
+    ia: isInteractive(),
+    dr: draftState,
+    items: items.map(it => [
+      it.id,
+      it.kind,
+      it.title,
+      it.projectName,
+      it.sourceLabel,
+      it.supervisory?.status,
+      it.supervisory?.subStatus,
+      it.supervisory?.subLabel,
+      it.supervisory?.tone,
+      it.supervisory?.agingSinceAt,
+      it.decisionSummary?.text,
+      it.decisionSummary?.sourceLabel,
+      it.node,
+      it.backend,
+      it.planProgress?.completed,
+      it.planProgress?.total,
+      it.planProgress?.stalled,
+      it.workersCount,
+      it.updatedAt,
+      it.inlineAction?.kind,
+      it.inlineAction?.kind === 'decision' ? it.inlineAction.decisionId : it.inlineAction?.kind === 'acceptance' ? it.inlineAction.version : it.inlineAction?.requestId || it.inlineAction?.subKind || '',
+    ]),
+  });
+}
+
 function renderBoardHost(fromPoll) {
   const host = $('board-host');
   if (!host) return;
@@ -2286,11 +2626,32 @@ function renderBoardHost(fromPoll) {
     const extStillShowing = items.some(item => item.id === expandedItemId && item.inlineAction?.kind === 'decision' && externalClosedDecisions.has(item.inlineAction.decisionId));
     if (!extStillShowing) expandedItemId = null;
   }
-  if (fromPoll && isTypingInsideContainer(host)) {
+  if (fromPoll && (isTypingInsideContainer(host) || hasActiveSelectionInside(host))) {
     return;
   }
+  const sig = computeBoardHostSig(items);
+  if (fromPoll && sig === lastBoardHostSig) {
+    return;
+  }
+
+  const mainScroll = $('main-scroll');
+  const prevMainTop = mainScroll ? (Number(mainScroll.scrollTop) || 0) : 0;
+  const prevGrid = findFirstByClass(host, 'board-grid');
+  const prevGridLeft = prevGrid ? (Number(prevGrid.scrollLeft) || 0) : 0;
+  const prevGridTop = prevGrid ? (Number(prevGrid.scrollTop) || 0) : 0;
+
   if (viewMode === 'board') renderBoardView(host, items);
   else renderListView(host, items);
+  lastBoardHostSig = sig;
+
+  if (mainScroll && prevMainTop > 0) {
+    mainScroll.scrollTop = prevMainTop;
+  }
+  const nextGrid = findFirstByClass(host, 'board-grid');
+  if (nextGrid) {
+    if (prevGridLeft > 0) nextGrid.scrollLeft = prevGridLeft;
+    if (prevGridTop > 0) nextGrid.scrollTop = prevGridTop;
+  }
 }
 
 /* =========================================================
@@ -2333,6 +2694,10 @@ function openDrawerTarget(target, initialTab) {
     composerSelectedTargetKey = '';
     composerPinnedHistoryWorkerId = null;
     drawerError = '';
+    lastRenderedAskScope = '';
+    clearDrawerRenderSigs();
+    const drBody = $('dr-body');
+    if (drBody) drBody.scrollTop = 0;
   }
 
   const mask = $('drawer-mask');
@@ -2373,6 +2738,8 @@ function closeDrawer() {
   composerFull = false;
   composerOpen = false;
   composerPinnedHistoryWorkerId = null;
+  lastRenderedAskScope = '';
+  clearDrawerRenderSigs();
   const mask = $('drawer-mask');
   const drawer = $('detail-drawer');
   if (mask) mask.hidden = true;
@@ -2635,12 +3002,6 @@ function connectL3Stream() {
     }
     if (drawerTab === 'diagnostics') {
       renderL3BodyInto($('dr-body'));
-      if (l3FollowBottom) {
-        const scroller = $('l3-stream-box');
-        if (scroller && typeof scroller.scrollTo === 'function') {
-          scroller.scrollTo({ top: scroller.scrollHeight || 0 });
-        }
-      }
     }
   });
   es.addEventListener('reset', () => {
@@ -3175,6 +3536,7 @@ function renderL2OverviewInto(body) {
     : (drawerDetail?.task?.rawPrompt || drawerDetail?.task?.title || '');
   if (rawSource) {
     const det = node('details', 'disclosure');
+    bindPersistentDetails(det, 'goal-raw:' + drawerTargetKey());
     det.append(node('summary', '', '查看原始需求与来源正文'), node('div', 'disclosure-box', rawSource));
     heroCard.append(det);
   }
@@ -3301,6 +3663,7 @@ function renderL2OverviewInto(body) {
 
         if (w.rawPrompt) {
           const rawDet = node('details', 'disclosure compact');
+          bindPersistentDetails(rawDet, 'worker-prompt:' + w.id);
           rawDet.append(node('summary', '', '查看原始派发指令（机器提示词）'), node('div', 'disclosure-box mono', w.rawPrompt));
           rBody.append(rawDet);
         }
@@ -3456,6 +3819,17 @@ function renderL2OverviewInto(body) {
 
 function renderL3BodyInto(body) {
   if (!body) return;
+  const prevBodyTop = Number(body.scrollTop) || 0;
+  const l3Key = 'l3:' + drawerTargetKey() + ':' + l3Scope;
+  const l3State = getScrollFollowState(l3Key, l3FollowBottom);
+  const existingStream = findByIdInside(body, 'l3-stream-box');
+  if (existingStream && existingStream.dataset.followKey === l3Key) {
+    l3State.savedScrollTop = Number(existingStream.scrollTop) || 0;
+    if ((Number(existingStream.scrollHeight) || 0) > 0 && (Number(existingStream.clientHeight) || 0) > 0) {
+      l3State.stickyBottom = isNearBottom(existingStream);
+    }
+  }
+
   const frag = document.createDocumentFragment();
   if (drawerError) frag.append(node('div', 'form-feedback', drawerError));
 
@@ -3493,6 +3867,7 @@ function renderL3BodyInto(body) {
   followBtn.type = 'button';
   followBtn.addEventListener('click', () => {
     l3FollowBottom = !l3FollowBottom;
+    if (l3FollowBottom) l3State.stickyBottom = true;
     renderL3BodyInto(body);
   });
   right.append(toolsBtn, followBtn);
@@ -3518,6 +3893,12 @@ function renderL3BodyInto(body) {
 
   const streamBox = node('div', 'l3-stream');
   streamBox.id = 'l3-stream-box';
+  streamBox.dataset.followKey = l3Key;
+  streamBox.addEventListener('scroll', () => {
+    l3State.savedScrollTop = Number(streamBox.scrollTop) || 0;
+    l3State.stickyBottom = isNearBottom(streamBox);
+    if (l3State.stickyBottom) l3State.hasUnseenNew = false;
+  });
   if (scopedEvents.length === 0) {
     streamBox.append(node('div', 'muted-note', '暂无执行过程事件。'));
   } else {
@@ -3648,6 +4029,18 @@ function renderL3BodyInto(body) {
   split.append(streamSec, diagCol);
   frag.append(split);
   body.replaceChildren(frag);
+  if (prevBodyTop > 0) body.scrollTop = prevBodyTop;
+  if (l3FollowBottom && l3State.stickyBottom) {
+    const bottom = Number(streamBox.scrollHeight) || 0;
+    if (typeof streamBox.scrollTo === 'function') streamBox.scrollTo({ top: bottom });
+    else streamBox.scrollTop = bottom;
+    l3State.savedScrollTop = Number(streamBox.scrollTop) || bottom;
+  } else if (l3State.savedScrollTop > 0) {
+    streamBox.scrollTop = l3State.savedScrollTop;
+  }
+  l3State.lastCount = scopedEvents.length;
+  l3State.initialized = true;
+  lastDrawerBodySig = computeDrawerBodySig(resolveDrawerSupervisoryItem());
 }
 
 function drawerComposerTargets() {
@@ -3833,6 +4226,7 @@ async function submitDrawerComposer(target) {
   const optimisticMsg = { id: 'opt:' + Date.now(), role: 'user', text, createdAt: Date.now(), channel: 'dashboard', status: 'sending' };
   const existingOpt = optimisticDirectMessages.get(target.key) || [];
   optimisticDirectMessages.set(target.key, [...existingOpt, optimisticMsg]);
+  forceAskScrollBottom = true;
   renderDrawerFooter();
   const idem = makeIdempotencyKey('qcmd');
   const receiptId = 'local-qcmd-' + idem;
@@ -3903,17 +4297,42 @@ function findPendingDecisionForDrawer() {
   return null;
 }
 
-function renderDrawerFooter() {
+function computeDrawerFootSig(targets, current, msgs, st, pendingDec) {
+  const latest = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+  return JSON.stringify({
+    tk: drawerTargetKey(),
+    ia: isInteractive(),
+    open: composerOpen,
+    full: composerFull,
+    sel: composerSelectedTargetKey,
+    hist: composerPinnedHistoryWorkerId,
+    targets: targets.map(t => [t.key, t.shortLabel, t.isHistory, t.isRunning, t.execution?.model, t.execution?.reasoningEffort]),
+    curKey: current?.key || '',
+    msgCount: msgs.length,
+    msgs: composerOpen
+      ? msgs.map(m => [m.id, m.role, m.text, m.createdAt, m.status])
+      : (latest ? [latest.id, latest.role, latest.text, latest.createdAt] : []),
+    st: st ? [st.sending, st.feedback, st.feedbackTone, st.mirrorToFeishu, st.interruptCurrentTurn] : null,
+    dec: pendingDec ? pendingDec.title : null,
+  });
+}
+
+function renderDrawerFooter(fromPoll) {
   const foot = $('dr-foot');
   const body = $('dr-body');
   if (!foot) return;
+  if (fromPoll && (isTypingInsideContainer(foot) || hasActiveSelectionInside(foot))) {
+    return;
+  }
   const targets = drawerComposerTargets();
   if (!drawerTarget || targets.length === 0) {
+    if (fromPoll && lastDrawerFootSig === 'hidden') return;
     foot.hidden = true;
     setClass(foot, 'is-open', false);
     setClass(foot, 'is-full', false);
     if (body) setClass(body, 'is-hidden', false);
     foot.replaceChildren();
+    lastDrawerFootSig = 'hidden';
     return;
   }
   foot.hidden = false;
@@ -3922,6 +4341,14 @@ function renderDrawerFooter() {
   composerSelectedTargetKey = current.key;
 
   const isFull = composerOpen && composerFull;
+  const msgs = resolveDirectChatMessages(current);
+  const st = composerOpen ? getComposerState(current) : null;
+  const pendingDec = isFull ? findPendingDecisionForDrawer() : null;
+  const footSig = computeDrawerFootSig(targets, current, msgs, st, pendingDec);
+  if (fromPoll && footSig === lastDrawerFootSig) {
+    return;
+  }
+
   setClass(foot, 'is-open', composerOpen && !isFull);
   setClass(foot, 'is-full', isFull);
   setCssVar(foot, '--ask-height', composerHeight + 'px');
@@ -3932,10 +4359,29 @@ function renderDrawerFooter() {
     const trig = node('button', 'ask-trigger');
     trig.id = 'drawer-qcmd-expand';
     trig.type = 'button';
-    trig.append(
-      node('span', '', canWrite ? '拍板前有疑问？直接追问执行者或给协调者发消息…' : '只读模式：展开查看直连问答记录'),
-      node('span', 'muted-note', '展开对话'),
-    );
+    if (msgs.length > 0) {
+      const latest = msgs[msgs.length - 1];
+      const preview = stripMarkdownForPreview(latest.text || '', 60);
+      const previewMain = node('span', 'ask-preview-main');
+      if (latest.role === 'assistant') {
+        previewMain.append(
+          node('span', 'dot ok'),
+          node('span', 'ask-preview-status ok', current.shortLabel + '已回复（共 ' + msgs.length + ' 条）'),
+        );
+      } else {
+        previewMain.append(
+          node('span', 'dot info'),
+          node('span', 'ask-preview-status info', '已追问（共 ' + msgs.length + ' 条）· 等待回复'),
+        );
+      }
+      if (preview) previewMain.append(node('span', 'ask-preview-snippet', preview));
+      trig.append(previewMain, node('span', 'muted-note', '展开对话'));
+    } else {
+      trig.append(
+        node('span', '', canWrite ? '拍板前有疑问？直接追问执行者或给协调者发消息…' : '只读模式：展开查看直连问答记录'),
+        node('span', 'muted-note', '展开对话'),
+      );
+    }
     trig.addEventListener('click', () => {
       composerOpen = true;
       renderDrawerFooter();
@@ -3952,10 +4398,25 @@ function renderDrawerFooter() {
     }
     row.append(trig, quick);
     foot.replaceChildren(row);
+    lastDrawerFootSig = footSig;
     return;
   }
 
-  const st = getComposerState(current);
+  const scopeKey = 'ask:' + drawerTargetKey() + ':' + current.key;
+  const followState = getScrollFollowState(scopeKey, true);
+  const existingThread = findByIdInside(foot, 'drawer-ask-thread');
+  if (existingThread && existingThread.dataset.followKey === scopeKey) {
+    if ((Number(existingThread.scrollHeight) || 0) > 0 && (Number(existingThread.clientHeight) || 0) > 0) {
+      followState.savedScrollTop = Number(existingThread.scrollTop) || 0;
+      followState.stickyBottom = isNearBottom(existingThread);
+      if (followState.stickyBottom) followState.hasUnseenNew = false;
+    }
+  }
+  const isFirstOrSwitched = !followState.initialized || (lastRenderedAskScope !== '' && lastRenderedAskScope !== scopeKey);
+  if (!isFirstOrSwitched && msgs.length > followState.lastCount && !followState.stickyBottom && !forceAskScrollBottom) {
+    followState.hasUnseenNew = true;
+  }
+
   const frag = document.createDocumentFragment();
 
   if (!isFull) {
@@ -3968,7 +4429,6 @@ function renderDrawerFooter() {
 
   const wrap = node('div', 'ask-open');
 
-  const pendingDec = isFull ? findPendingDecisionForDrawer() : null;
   if (pendingDec) {
     const dStrip = node('div', 'ask-decision-strip');
     dStrip.id = 'drawer-ask-decision-strip';
@@ -4043,9 +4503,10 @@ function renderDrawerFooter() {
   head.append(tRow, actions);
   wrap.append(head);
 
-  const msgs = resolveDirectChatMessages(current);
+  const threadWrap = node('div', 'ask-thread-wrap');
   const thread = node('div', 'ask-thread');
   thread.id = 'drawer-ask-thread';
+  thread.dataset.followKey = scopeKey;
   if (msgs.length === 0) {
     thread.append(node('div', 'qa-empty', '向「' + current.fullLabel + '」发出的追问和直接回复会实时显示在这里，无需去日志翻找，也不会打断上方的待决策状态。'));
   } else {
@@ -4057,11 +4518,45 @@ function renderDrawerFooter() {
         node('span', 'qa-who', isMe ? '我（追问）' : current.shortLabel),
         node('span', 'tnum', formatClockHM(m.createdAt)),
       );
-      itemEl.append(mh, node('div', 'qa-msg-body', m.text || ''));
+      if (isMe) {
+        itemEl.append(mh, node('div', 'qa-msg-body', m.text || ''));
+      } else {
+        const mdBody = node('div', 'qa-msg-body md-body');
+        mdBody.append(renderSafeMarkdown(m.text || ''));
+        itemEl.append(mh, mdBody);
+      }
       thread.append(itemEl);
     }
   }
-  wrap.append(thread);
+
+  const newReplyBtn = node('button', 'ask-new-reply-pill', '↓ 查看新回复');
+  newReplyBtn.id = 'drawer-ask-new-reply-btn';
+  newReplyBtn.type = 'button';
+  newReplyBtn.hidden = !(followState.hasUnseenNew && !followState.stickyBottom && !isFirstOrSwitched && !forceAskScrollBottom);
+  newReplyBtn.addEventListener('click', () => {
+    const bottom = Number(thread.scrollHeight) || 0;
+    if (typeof thread.scrollTo === 'function') {
+      thread.scrollTo({ top: bottom, behavior: 'smooth' });
+    } else {
+      thread.scrollTop = bottom;
+    }
+    followState.stickyBottom = true;
+    followState.hasUnseenNew = false;
+    followState.savedScrollTop = bottom;
+    newReplyBtn.hidden = true;
+  });
+
+  thread.addEventListener('scroll', () => {
+    followState.savedScrollTop = Number(thread.scrollTop) || 0;
+    followState.stickyBottom = isNearBottom(thread);
+    if (followState.stickyBottom) {
+      followState.hasUnseenNew = false;
+      newReplyBtn.hidden = true;
+    }
+  });
+
+  threadWrap.append(thread, newReplyBtn);
+  wrap.append(threadWrap);
 
   const inRow = node('div', 'ask-input-row');
   const ta = node('textarea', 'ask-textarea');
@@ -4121,11 +4616,131 @@ function renderDrawerFooter() {
 
   frag.append(wrap);
   foot.replaceChildren(frag);
-  if (typeof thread.scrollTo === 'function') {
-    thread.scrollTo({ top: thread.scrollHeight || 0 });
+  lastDrawerFootSig = footSig;
+
+  const shouldScrollBottom = isFirstOrSwitched || forceAskScrollBottom || followState.stickyBottom;
+  if (shouldScrollBottom) {
+    const bottom = Number(thread.scrollHeight) || 0;
+    if (typeof thread.scrollTo === 'function') {
+      thread.scrollTo({ top: bottom });
+    } else {
+      thread.scrollTop = bottom;
+    }
+    followState.stickyBottom = true;
+    followState.hasUnseenNew = false;
+    followState.savedScrollTop = Number(thread.scrollTop) || bottom;
+    newReplyBtn.hidden = true;
   } else {
-    thread.scrollTop = thread.scrollHeight || 0;
+    thread.scrollTop = followState.savedScrollTop;
   }
+  followState.lastCount = msgs.length;
+  followState.initialized = true;
+  forceAskScrollBottom = false;
+  lastRenderedAskScope = scopeKey;
+}
+
+function computeDrawerHeadSig(title, sup, item, headerActor, srcUrl) {
+  return JSON.stringify({
+    tk: drawerTargetKey(),
+    tab: drawerTab,
+    wide: drawerWide,
+    ia: isInteractive(),
+    title,
+    sup: sup ? [sup.status, sup.subStatus, sup.subLabel, sup.tone] : null,
+    ik: item?.kind || '',
+    pn: item?.projectName || drawerDetail?.businessTask?.project?.name || '',
+    sl: item?.sourceLabel || '',
+    su: srcUrl || '',
+    ha: headerActor ? [headerActor.id, headerActor.role, headerActor.status, headerActor.executionStatus, headerActor.execution?.model, headerActor.execution?.reasoningEffort] : null,
+  });
+}
+
+function computeDrawerBodySig(item) {
+  const tk = drawerTargetKey();
+  if (drawerTab === 'diagnostics') {
+    const actors = drawerTarget?.kind === 'business'
+      ? (drawerDetail?.workers || [])
+      : (drawerDetail?.task ? [drawerDetail.task] : []);
+    return JSON.stringify({
+      tk,
+      tab: drawerTab,
+      err: drawerError,
+      ia: isInteractive(),
+      sc: l3Scope,
+      et: l3ExpandTools,
+      fb: l3FollowBottom,
+      hm: l3HasMore,
+      lo: l3LoadingOlder,
+      he: l3HistoryError,
+      ss: streamState,
+      ev: l3Events.map(e => [e.id, e.type, e.label, e.text, e.createdAt]),
+      au: drawerDetail?.deliveryAudit || null,
+      ac: actors.map(a => [a.id, a.status, a.executionStatus, a.threadId, a.turnId, a.uncertainBarrierCount, a.watchdog?.level, a.watchdog?.message]),
+    });
+  }
+  const workers = drawerTarget?.kind === 'business'
+    ? (drawerDetail?.workers || [])
+    : (drawerDetail?.task ? [drawerDetail.task] : []);
+  const act = item?.inlineAction || null;
+  let actDraft = null;
+  if (act?.kind === 'decision') {
+    const d = decisionDrafts.get(act.decisionId);
+    actDraft = [d?.selectedOptionId, d?.customMode, d?.feedback, externalClosedDecisions.has(act.decisionId), inFlightActions.has('decision:' + act.decisionId)];
+  } else if (act?.kind === 'acceptance') {
+    const d = acceptanceDrafts.get(act.businessTaskId);
+    actDraft = [d?.feedback, inFlightActions.has('lifecycle:' + act.businessTaskId)];
+  } else if (act?.kind === 'native_question') {
+    const d = questionDrafts.get(act.actorId + ':' + act.requestId);
+    actDraft = [d?.feedback, inFlightActions.has('question:' + act.actorId + ':' + act.requestId)];
+  } else if (act?.kind === 'incident') {
+    const d = incidentDrafts.get(act.actorId);
+    actDraft = [d?.feedback, [...inFlightActions].filter(k => k.includes(act.actorId))];
+  }
+  return JSON.stringify({
+    tk,
+    tab: drawerTab,
+    ld: drawerLoading,
+    err: drawerError,
+    ia: isInteractive(),
+    mf: drawerMilestoneFilter,
+    pr: expandedPriorDrawers.has(tk),
+    em: [...expandedMilestoneIds],
+    we: [...workerExpandOverrides.entries()],
+    act,
+    actDraft,
+    bt: drawerDetail?.businessTask ? [
+      drawerDetail.businessTask.updatedAt,
+      drawerDetail.businessTask.version,
+      drawerDetail.businessTask.supervisory,
+      drawerDetail.businessTask.decisionSummary,
+      drawerDetail.businessTask.lifecycle,
+    ] : null,
+    tkCard: drawerDetail?.task ? [
+      drawerDetail.task.updatedAt,
+      drawerDetail.task.status,
+      drawerDetail.task.executionStatus,
+      drawerDetail.task.supervisory,
+      drawerDetail.task.decisionSummary,
+      drawerDetail.task.execution,
+      drawerDetail.task.completion,
+    ] : null,
+    ws: workers.map(w => {
+      const p = effectiveActorPlan(w);
+      return [
+        w.id,
+        w.displayTitle || w.title,
+        w.status,
+        w.executionStatus,
+        w.updatedAt,
+        w.supervisory,
+        w.decisionSummary?.text,
+        w.execution,
+        w.completion,
+        p ? [p.completedCount, p.totalCount, p.currentStepIndex, p.currentStepTitle, p.stalled, p.stallLabel, p.updatedAt] : null,
+      ];
+    }),
+    ms: (drawerDetail?.milestones || []).map(m => [m.id, m.badge, m.text, m.createdAt, m.references]),
+  });
 }
 
 function renderDrawer(fromPoll) {
@@ -4146,102 +4761,114 @@ function renderDrawer(fromPoll) {
   const { primary: primaryActor } = partitionDrawerWorkers(workers);
   const headerActor = primaryActor || drawerDetail?.coordinator || drawerDetail?.task || null;
 
-  if (head) {
-    const left = node('div', 'dr-head-left');
-    const tRow = node('div', 'dr-title-row');
-    if (item) {
-      const tag = unitTagInfo(item.kind);
-      tRow.append(node('span', tag.cls, tag.label));
-    }
-    const h3 = node('h3', 'dr-title', title);
-    h3.title = title;
-    tRow.append(h3);
-    left.append(tRow);
+  const srcUrl = drawerTarget.kind === 'business'
+    ? (drawerDetail?.businessTask?.source?.kind === 'issue' ? safeHttpUrl(drawerDetail.businessTask.source.url) : safeHttpUrl(item?.sourceUrl))
+    : safeHttpUrl(drawerDetail?.task?.sourceUrl || item?.sourceUrl);
 
-    const sub = node('div', 'dr-sub');
-    if (sup) {
-      const stTone = sup.status === 'archived' && sup.subStatus === 'delivered' ? 'ok' : (sup.tone || 'calm');
-      const stPill = node('span', 'pill ' + stTone);
-      stPill.append(node('span', 'dot ' + (stTone === 'calm' ? '' : stTone)), node('span', '', sup.subLabel));
-      sub.append(stPill);
-    }
-    const projLabel = item?.projectName || drawerDetail?.businessTask?.project?.name || '';
-    const coordOrProj = drawerTarget.kind === 'business'
-      ? (projLabel ? projLabel + ' 项目协调者' : '')
-      : projLabel;
-    if (coordOrProj) sub.append(node('span', '', coordOrProj));
-
-    if (headerActor?.execution) {
-      const ownerLabel = headerActor.role === 'coordinator' ? '项目协调者' : '当前执行者';
-      const isRunning = headerActor.status === 'running' || headerActor.executionStatus === 'running';
-      const chip = renderModelEffortChip(headerActor.id, headerActor.execution, ownerLabel, true, isRunning);
-      if (chip) {
-        sub.append(node('span', 'dr-sub-sep', '·'), chip);
+  if (head && !(fromPoll && hasActiveSelectionInside(head))) {
+    const headSig = computeDrawerHeadSig(title, sup, item, headerActor, srcUrl);
+    if (!fromPoll || headSig !== lastDrawerHeadSig) {
+      const left = node('div', 'dr-head-left');
+      const tRow = node('div', 'dr-title-row');
+      if (item) {
+        const tag = unitTagInfo(item.kind);
+        tRow.append(node('span', tag.cls, tag.label));
       }
+      const h3 = node('h3', 'dr-title', title);
+      h3.title = title;
+      tRow.append(h3);
+      left.append(tRow);
+
+      const sub = node('div', 'dr-sub');
+      if (sup) {
+        const stTone = sup.status === 'archived' && sup.subStatus === 'delivered' ? 'ok' : (sup.tone || 'calm');
+        const stPill = node('span', 'pill ' + stTone);
+        stPill.append(node('span', 'dot ' + (stTone === 'calm' ? '' : stTone)), node('span', '', sup.subLabel));
+        sub.append(stPill);
+      }
+      const projLabel = item?.projectName || drawerDetail?.businessTask?.project?.name || '';
+      const coordOrProj = drawerTarget.kind === 'business'
+        ? (projLabel ? projLabel + ' 项目协调者' : '')
+        : projLabel;
+      if (coordOrProj) sub.append(node('span', '', coordOrProj));
+
+      if (headerActor?.execution) {
+        const ownerLabel = headerActor.role === 'coordinator' ? '项目协调者' : '当前执行者';
+        const isRunning = headerActor.status === 'running' || headerActor.executionStatus === 'running';
+        const chip = renderModelEffortChip(headerActor.id, headerActor.execution, ownerLabel, true, isRunning);
+        if (chip) {
+          sub.append(node('span', 'dr-sub-sep', '·'), chip);
+        }
+      }
+
+      if (srcUrl) {
+        sub.append(node('span', 'dr-sub-sep', '·'));
+        const srcLabel = item?.sourceLabel || '外部来源';
+        const ext = node('a', 'ext-link-pill', srcLabel + ' ↗');
+        ext.href = srcUrl;
+        ext.target = '_blank';
+        ext.rel = 'noreferrer';
+        sub.append(ext);
+      }
+      left.append(sub);
+
+      const right = node('div', 'dr-head-right');
+      const tabs = node('div', 'seg-tabs');
+      const ovTab = node('button', 'seg-tab' + (drawerTab === 'overview' ? ' active' : ''), '概览与交付');
+      ovTab.id = 'drawer-tab-overview';
+      ovTab.type = 'button';
+      ovTab.addEventListener('click', () => {
+        drawerTab = 'overview';
+        closeStream();
+        renderDrawer();
+      });
+      const dgTab = node('button', 'seg-tab' + (drawerTab === 'diagnostics' ? ' active' : ''), '过程与排障');
+      dgTab.id = 'drawer-tab-diagnostics';
+      dgTab.type = 'button';
+      dgTab.addEventListener('click', () => {
+        drawerTab = 'diagnostics';
+        renderDrawer();
+        connectL3Stream();
+      });
+      tabs.append(ovTab, dgTab);
+
+      const wideBtn = node('button', 'btn-ghost', drawerWide ? '还原宽度' : '加宽');
+      wideBtn.id = 'drawer-wide-btn';
+      wideBtn.type = 'button';
+      wideBtn.title = '快速切换宽屏，也可按住抽屉左边缘拖拽调整宽度';
+      wideBtn.addEventListener('click', () => {
+        const vw = getViewportWidth();
+        const nextW = drawerWide
+          ? defaultDrawerWidthPx()
+          : Math.min(1120, Math.round(vw * 0.80));
+        applyDrawerWidth(nextW, true);
+        renderDrawer();
+      });
+      const closeBtn = node('button', 'icon-btn', '✕');
+      closeBtn.id = 'drawer-close-btn';
+      closeBtn.type = 'button';
+      closeBtn.title = '关闭抽屉 (ESC)';
+      closeBtn.addEventListener('click', closeDrawer);
+      right.append(tabs, wideBtn, closeBtn);
+      head.replaceChildren(left, right);
+      lastDrawerHeadSig = headSig;
     }
+  }
 
-    const srcUrl = drawerTarget.kind === 'business'
-      ? (drawerDetail?.businessTask?.source?.kind === 'issue' ? safeHttpUrl(drawerDetail.businessTask.source.url) : safeHttpUrl(item?.sourceUrl))
-      : safeHttpUrl(drawerDetail?.task?.sourceUrl || item?.sourceUrl);
-    if (srcUrl) {
-      sub.append(node('span', 'dr-sub-sep', '·'));
-      const srcLabel = item?.sourceLabel || '外部来源';
-      const ext = node('a', 'ext-link-pill', srcLabel + ' ↗');
-      ext.href = srcUrl;
-      ext.target = '_blank';
-      ext.rel = 'noreferrer';
-      sub.append(ext);
+  if (body && !(fromPoll && (isTypingInsideContainer(body) || hasActiveSelectionInside(body)))) {
+    const bodySig = computeDrawerBodySig(item);
+    if (!fromPoll || bodySig !== lastDrawerBodySig) {
+      if (drawerTab === 'diagnostics') {
+        renderL3BodyInto(body);
+      } else {
+        const prevBodyTop = Number(body.scrollTop) || 0;
+        renderL2OverviewInto(body);
+        if (prevBodyTop > 0) body.scrollTop = prevBodyTop;
+      }
+      lastDrawerBodySig = bodySig;
     }
-    left.append(sub);
-
-    const right = node('div', 'dr-head-right');
-    const tabs = node('div', 'seg-tabs');
-    const ovTab = node('button', 'seg-tab' + (drawerTab === 'overview' ? ' active' : ''), '概览与交付');
-    ovTab.id = 'drawer-tab-overview';
-    ovTab.type = 'button';
-    ovTab.addEventListener('click', () => {
-      drawerTab = 'overview';
-      closeStream();
-      renderDrawer();
-    });
-    const dgTab = node('button', 'seg-tab' + (drawerTab === 'diagnostics' ? ' active' : ''), '过程与排障');
-    dgTab.id = 'drawer-tab-diagnostics';
-    dgTab.type = 'button';
-    dgTab.addEventListener('click', () => {
-      drawerTab = 'diagnostics';
-      renderDrawer();
-      connectL3Stream();
-    });
-    tabs.append(ovTab, dgTab);
-
-    const wideBtn = node('button', 'btn-ghost', drawerWide ? '还原宽度' : '加宽');
-    wideBtn.id = 'drawer-wide-btn';
-    wideBtn.type = 'button';
-    wideBtn.title = '快速切换宽屏，也可按住抽屉左边缘拖拽调整宽度';
-    wideBtn.addEventListener('click', () => {
-      const vw = getViewportWidth();
-      const nextW = drawerWide
-        ? defaultDrawerWidthPx()
-        : Math.min(1120, Math.round(vw * 0.80));
-      applyDrawerWidth(nextW, true);
-      renderDrawer();
-    });
-    const closeBtn = node('button', 'icon-btn', '✕');
-    closeBtn.id = 'drawer-close-btn';
-    closeBtn.type = 'button';
-    closeBtn.title = '关闭抽屉 (ESC)';
-    closeBtn.addEventListener('click', closeDrawer);
-    right.append(tabs, wideBtn, closeBtn);
-    head.replaceChildren(left, right);
   }
-
-  if (body && !(fromPoll && isTypingInsideContainer(body))) {
-    if (drawerTab === 'diagnostics') renderL3BodyInto(body);
-    else renderL2OverviewInto(body);
-  }
-  if (!(fromPoll && isTypingInsideContainer($('dr-foot')))) {
-    renderDrawerFooter();
-  }
+  renderDrawerFooter(fromPoll);
 }
 
 /* =========================================================
@@ -4250,6 +4877,7 @@ function renderDrawer(fromPoll) {
 
 function closeAllModals() {
   openModalName = null;
+  lastCoordModalSig = '';
   const mask = $('modal-mask');
   if (mask) mask.hidden = true;
   for (const id of ['dispatch-modal', 'coord-modal', 'cmdk-modal']) {
@@ -4376,9 +5004,16 @@ async function submitDispatchModal() {
   }
 }
 
-function renderCoordModalBody() {
+function renderCoordModalBody(fromPoll) {
   const body = $('coord-modal-body');
   if (!body) return;
+  if (fromPoll && hasActiveSelectionInside(body)) return;
+  const sig = JSON.stringify({
+    c: supView.coordinators || [],
+    s: supView.workerSlots || [],
+  });
+  if (fromPoll && sig === lastCoordModalSig) return;
+  const prevTop = Number(body.scrollTop) || 0;
   const frag = document.createDocumentFragment();
 
   frag.append(node('div', 'form-label', '项目协调者运行态 (' + (supView.coordinators || []).length + ')'));
@@ -4436,6 +5071,8 @@ function renderCoordModalBody() {
   }
 
   body.replaceChildren(frag);
+  if (prevTop > 0) body.scrollTop = prevTop;
+  lastCoordModalSig = sig;
 }
 
 function cmdkEntries() {
@@ -4539,7 +5176,7 @@ function renderAll(opts) {
   renderCalmStrip();
   renderBoardHost(fromPoll);
   if (drawerTarget) renderDrawer(fromPoll);
-  if (openModalName === 'coord') renderCoordModalBody();
+  if (openModalName === 'coord') renderCoordModalBody(fromPoll);
 }
 
 async function refreshSnapshot(force) {

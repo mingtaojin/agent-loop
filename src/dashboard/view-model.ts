@@ -1247,9 +1247,12 @@ const DEFAULT_SUMMARY_MAX_LEN = 180;
 const CLEAN_TITLE_SECTION_HEADING = /(?:\r?\n|\s+)#{1,6}\s+[\s\S]*$/;
 const CLEAN_TITLE_LEADING_BRACKET = /^(?:\[[^\]]{1,40}\]|【[^】]{1,40}】)\s*/;
 const CLEAN_TITLE_WORKER_PREFIX = /^你是[^，,。：:\n]{0,48}?Worker[，,：:\s]*(?:负责[：:\s]*)?/i;
+const CLEAN_TITLE_ROLE_ASSIGN_PREFIX = /^(?:你是负责|请负责)(?:对|处理|排查|修复|调研|推进)?\s*/;
 const CLEAN_TITLE_SKILL_PREFIX = /^(?:请)?(?:使用|按|按照|遵循)\s*[`'""「《]?[^，,。：:\n`'"」》]{1,48}[`'""」》]?\s*(?:技能|流程|模式|规范)?\s*端到端(?:完成|推进|处理|执行|排查|修复)?[：:，,\s]*/i;
 const CLEAN_TITLE_E2E_PREFIX = /^(?:请)?端到端(?:完成|推进|处理|执行|排查|修复)[：:，,\s]*/i;
 const CLEAN_TITLE_FEISHU_ID = /\b(?:om_x[a-z0-9]+|(?:om|oc|ou)_[a-zA-Z0-9_-]{8,})\b/gi;
+const CLEAN_TITLE_PAREN_URL = /[（(]\s*https?:\/\/[^)）\s]+\s*[)）]/gi;
+const CLEAN_TITLE_TRUNCATED_URL = /[（(]\s*https?:\/\/\S*$/gi;
 
 function boundSingleLineText(text: string, maxLen: number): string {
   const normalized = text.replace(/\s+/g, ' ').trim();
@@ -1270,6 +1273,8 @@ export function deriveCleanActorTitle(rawTitle: string, explicitTitle?: string |
   text = text.replace(/\*\*([^*]+)\*\*/g, '$1');
   text = text.replace(/`([^`]+)`/g, '$1');
   text = text.replace(CLEAN_TITLE_FEISHU_ID, '');
+  text = text.replace(CLEAN_TITLE_PAREN_URL, ' ');
+  text = text.replace(CLEAN_TITLE_TRUNCATED_URL, '');
   text = text.replace(/[（(]\s*[)）]/g, '');
 
   for (let i = 0; i < 6; i++) {
@@ -1277,6 +1282,7 @@ export function deriveCleanActorTitle(rawTitle: string, explicitTitle?: string |
     text = text.trim();
     text = text.replace(CLEAN_TITLE_LEADING_BRACKET, '');
     text = text.replace(CLEAN_TITLE_WORKER_PREFIX, '');
+    text = text.replace(CLEAN_TITLE_ROLE_ASSIGN_PREFIX, '');
     text = text.replace(CLEAN_TITLE_SKILL_PREFIX, '');
     text = text.replace(CLEAN_TITLE_E2E_PREFIX, '');
     text = text.replace(/^[：:，,、·\-—\s]+/, '');
