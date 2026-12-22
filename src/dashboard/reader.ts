@@ -10,6 +10,7 @@ import {
   deriveActorSupervisory,
   deriveBusinessRollup,
   deriveBusinessSupervisory,
+  deriveCleanActorTitle,
   deriveDecisionSummary,
   RETIRED_BINDING_ERROR_LIST,
   SUPERVISORY_STATUS_META,
@@ -39,7 +40,7 @@ import {
   type WorkerSlotQueuedInfo,
   type WorkerSlotStatusSource,
 } from '../domain.js';
-import { normalizeExecutionNode } from '../execution.js';
+import { allowedReasoningEfforts, normalizeExecutionNode, type ExecutionProfile, type ReasoningEffort } from '../execution.js';
 import { parseStoredExecutionPlan, type VisibleExecution } from '../execution-events.js';
 import {
   WORKBENCH_APPROVAL_CHAT_ID,
@@ -345,6 +346,15 @@ export interface SupervisoryOverview {
   recentReceipts: WorkbenchReceiptItem[];
 }
 
+export interface DirectChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  createdAt: number | null;
+  channel?: 'dashboard' | 'feishu' | 'other';
+  status?: string;
+}
+
 export interface DashboardBusinessTaskDetail {
   businessTask: BusinessTaskCard;
   coordinator: ProjectTaskCard | null;
@@ -352,6 +362,7 @@ export interface DashboardBusinessTaskDetail {
   decisions: ProjectDecision[];
   milestones: SupervisoryMilestone[];
   taskRecords: TaskRecordItem[];
+  directChats: Record<string, DirectChatMessage[]>;
   cursor: string;
   deliveryAudit: DeliveryAuditSummary;
   timeline: BusinessTimelineEntry[];
@@ -363,6 +374,8 @@ export interface ProjectTaskCard {
   projectId: string | null;
   role: 'coordinator' | 'worker' | null;
   title: string;
+  displayTitle: string;
+  rawPrompt?: string;
   sourceLabel: string;
   sourceKind: Task['source']['kind'];
   sourceUrl: string | null;
@@ -407,6 +420,7 @@ export interface DashboardExecutionIdentity {
   node: string;
   model: string;
   reasoningEffort: string;
+  allowedEfforts: ReasoningEffort[];
 }
 
 export interface ProjectDashboard {
@@ -421,6 +435,7 @@ export interface ProjectDashboard {
 export interface BusinessWorkerRow {
   id: string;
   title: string;
+  displayTitle: string;
   role: 'worker';
   status: Task['status'];
   executionStatus: Task['executionStatus'];
@@ -476,7 +491,7 @@ function businessWorker(task: ProjectTaskCard): BusinessWorkerRow {
       ? { kind: work.kind, source: '等待或阻塞原因', text: compactText(work.text), at: null }
       : { kind: work.kind, source: '无可用记录', text: '', at: null };
   return {
-    id: task.id, title: compactText(task.title), role: 'worker', status: task.status, executionStatus: task.executionStatus,
+    id: task.id, title: compactText(task.title), displayTitle: task.displayTitle, role: 'worker', status: task.status, executionStatus: task.executionStatus,
     formalCompletion: task.lifecycle.kind === 'completed' ? task.lifecycle.outcome : 'open', summary, updatedAt: task.updatedAt,
     threadNode: task.threadNode, execution: task.execution, watchdog: task.watchdog, currentPlan: task.currentPlan, operational: task.operational,
     supervisory: task.supervisory, decisionSummary: task.decisionSummary,
@@ -490,6 +505,7 @@ export interface DashboardTaskDetail {
   inputs: Inbox[];
   outputs: Outbox[];
   messages: DashboardMessageItem[];
+  directChat: DirectChatMessage[];
   decisions: ProjectDecision[];
   milestones: SupervisoryMilestone[];
   taskRecords: TaskRecordItem[];
@@ -513,6 +529,7 @@ export interface HistoryPageOptions {
 }
 
 const BUSINESS_TIMELINE_LIMIT = 400;
+const DIRECT_CHAT_LIMIT = 40;
 const DEFAULT_HISTORY_PAGE_LIMIT = 80;
 const MAX_HISTORY_PAGE_LIMIT = 200;
 const EXHAUSTED_SOURCE_CURSOR = 0;
@@ -636,8 +653,9 @@ export function toWorkbenchOverview(overview: DashboardOverview): DashboardOverv
   const compactCard = (card: ProjectTaskCard): ProjectTaskCard => {
     const lifecycle = compactLifecycle(card.lifecycle);
     const keepGuidance = card.operational.status === 'attention' || card.operational.status === 'failed';
+    const { rawPrompt: _omittedPrompt, ...rest } = card;
     return {
-      ...card,
+      ...rest,
       completion: lifecycle,
       lifecycle,
       completionHistory: [],
@@ -738,6 +756,7 @@ interface DashboardContext {
   latestWorkerReports: Map<string, { text: string; createdAt: number }>;
   lastFinalSummaries: Map<string, { text: string; updatedAt: number }>;
   coordinatorSessions: Map<string, { sessionGeneration: number; sessionTurnCount: number }>;
+  coordinatorReasoningEfforts: Map<string, ReasoningEffort>;
   interruptCards: Map<string, InterruptCardSummary[]>;
   nextReminders: Map<string, NextActorReminder>;
   taskTitles: Map<string, string>;
@@ -793,6 +812,95 @@ function normalizeProjectedEvent(event: VisibleExecution): VisibleExecution {
   return event.kind === 'agent_start' ? { ...event, kind: 'agent_delta' } : event;
 }
 
+function projectDirectChat(
+  inputs: readonly Inbox[],
+  outputs: readonly Outbox[],
+  events: readonly VisibleExecution[],
+  limit = DIRECT_CHAT_LIMIT,
+): DirectChatMessage[] {
+  interface DirectChatSortItem {
+    message: DirectChatMessage;
+    sortRole: number;
+    sortSeq: number;
+  }
+  const items: DirectChatSortItem[] = [];
+  const seenInputIds = new Set<string>();
+  const explicitGroupTexts = new Set<string>();
+
+  for (const input of inputs) {
+    if (input.provenance.kind !== 'user' || seenInputIds.has(input.id)) continue;
+    const trimmed = input.message.text.trim();
+    if (!trimmed) continue;
+    seenInputIds.add(input.id);
+    const channel: DirectChatMessage['channel'] = input.id.startsWith('dashboard:')
+      ? 'dashboard'
+      : input.message.chatId
+        ? 'feishu'
+        : 'other';
+    items.push({
+      message: {
+        id: `chat:in:${input.id}`,
+        role: 'user',
+        text: boundedDashboardText(input.message.text),
+        createdAt: input.message.createdAt,
+        channel,
+        status: input.status,
+      },
+      sortRole: 0,
+      sortSeq: input.seq,
+    });
+  }
+
+  for (const out of outputs) {
+    if (out.kind !== 'explicit_group') continue;
+    if (classifyOutboxDelivery(out) === 'filtered_no_group') continue;
+    const trimmed = out.text.trim();
+    if (!trimmed) continue;
+    explicitGroupTexts.add(trimmed);
+    items.push({
+      message: {
+        id: `chat:out:${out.id}`,
+        role: 'assistant',
+        text: boundedDashboardText(out.text),
+        createdAt: out.created_at,
+        channel: 'feishu',
+        status: out.status,
+      },
+      sortRole: 1,
+      sortSeq: out.seq,
+    });
+  }
+
+  const seenEventKeys = new Set<string>();
+  for (const event of events) {
+    if (event.kind !== 'agent_message') continue;
+    const trimmed = event.text.trim();
+    if (!trimmed) continue;
+    if (explicitGroupTexts.has(trimmed)) continue;
+    const dedupeKey = `${event.threadId}:${event.key}`;
+    if (seenEventKeys.has(dedupeKey)) continue;
+    seenEventKeys.add(dedupeKey);
+    items.push({
+      message: {
+        id: `chat:exec:${event.threadId}:${event.key}`,
+        role: 'assistant',
+        text: boundedDashboardText(event.text),
+        createdAt: event.createdAt,
+      },
+      sortRole: 1,
+      sortSeq: event.seq,
+    });
+  }
+
+  items.sort((a, b) =>
+    (a.message.createdAt ?? Infinity) - (b.message.createdAt ?? Infinity)
+    || a.sortRole - b.sortRole
+    || a.sortSeq - b.sortSeq
+    || a.message.id.localeCompare(b.message.id));
+
+  return items.slice(-limit).map(item => item.message);
+}
+
 function compareBusinessEntries(a: BusinessTimelineEntry, b: BusinessTimelineEntry): number {
   return (a.createdAt ?? Infinity) - (b.createdAt ?? Infinity) || a.seq - b.seq || a.id.localeCompare(b.id);
 }
@@ -811,6 +919,7 @@ export class ProjectDashboardReader {
     private readonly execution = new LiveExecution(),
     private readonly watchdog?: WatchdogStatusSource,
     private readonly workerSlots?: WorkerSlotStatusSource,
+    private readonly coordinatorExecution?: ExecutionProfile,
   ) {}
 
   private createTitleLookup(initial?: Map<string, string>): TitleLookup {
@@ -828,10 +937,7 @@ export class ProjectDashboardReader {
           cache.set(id, id);
           continue;
         }
-        const taskSource: Task['source'] = src.role === 'coordinator'
-          ? { kind: 'coordinator', projectId: src.projectId, prompt: src.prompt }
-          : { kind: 'dispatch', projectId: src.projectId, prompt: src.prompt, dispatchedAt: src.dispatchedAt ?? 0 };
-        cache.set(id, presentTaskSource(taskSource, 200).title);
+        cache.set(id, deriveCleanActorTitle(src.prompt, src.displayTitle));
       }
     };
     const resolve = (actorId: string | null): string | null => {
@@ -842,6 +948,25 @@ export class ProjectDashboardReader {
       return cache.get(actorId) ?? actorId;
     };
     return { resolve, prefetch };
+  }
+
+  private loadDirectChatForActor(task: Task, prefetched?: { inputs?: readonly Inbox[]; outputs?: readonly Outbox[]; events?: readonly VisibleExecution[] }): DirectChatMessage[] {
+    const inputs = prefetched?.inputs ?? this.store.mailbox.inputs(task.id);
+    const outputs = prefetched?.outputs ?? this.store.outbox.outputs(task.id);
+    let events: readonly VisibleExecution[];
+    if (prefetched?.events) {
+      events = prefetched.events;
+    } else {
+      const persisted = this.store.actors.readExecutionEvents(task.id).map(normalizeProjectedEvent);
+      const merged = new Map<string, VisibleExecution>(
+        persisted.map(event => [`${event.threadId}:${event.key}`, event]),
+      );
+      for (const live of this.execution.current(task.id)) {
+        merged.set(`${live.threadId}:${live.key}`, live);
+      }
+      events = [...merged.values()];
+    }
+    return projectDirectChat(inputs, outputs, events);
   }
 
   private overviewContext(tasks: Task[], light = false): DashboardContext {
@@ -878,6 +1003,7 @@ export class ProjectDashboardReader {
     const latestWorkerReports = this.store.mailbox.latestWorkerAgentReports();
     const lastFinalSummaries = this.store.actors.allLastFinalSummaries();
     const coordinatorSessions = this.store.actors.coordinatorSessionStates();
+    const coordinatorReasoningEfforts = this.store.actors.allCoordinatorReasoningEfforts();
     const rawInterruptCards = this.store.outbox.allOpenInterruptCardsByActor();
     const interruptCards = new Map<string, InterruptCardSummary[]>();
     for (const [actorId, cards] of rawInterruptCards) {
@@ -893,7 +1019,8 @@ export class ProjectDashboardReader {
     const nextReminders = this.store.mailbox.nextScheduledRemindersByActor();
     const taskTitles = new Map<string, string>();
     for (const task of tasks) {
-      taskTitles.set(task.id, presentTaskSource(task.source, 200).title);
+      const explicitTitle = task.source.kind === 'dispatch' ? task.source.title : undefined;
+      taskTitles.set(task.id, deriveCleanActorTitle(task.source.prompt, explicitTitle));
     }
     const watchdogStates = this.watchdog?.snapshot() ?? new Map<string, WatchdogStallState>();
     const workerSlotSnapshot = this.workerSlots?.snapshot() ?? [];
@@ -908,7 +1035,7 @@ export class ProjectDashboardReader {
       oldestUncertainBarrierAt, pendingRequestObservedAt, filteredOutboxCounts,
       openDecisionsByActor, openDecisionsByBusinessTask, completions, latestEvents, liveLatestByActorThread,
       latestPlans, livePlansByActorThread, latestGroupReports, latestTaskRecords, latestWorkerReports,
-      lastFinalSummaries, coordinatorSessions, interruptCards, nextReminders, taskTitles,
+      lastFinalSummaries, coordinatorSessions, coordinatorReasoningEfforts, interruptCards, nextReminders, taskTitles,
       watchdogStates, workerSlotSnapshot, slotQueuedByActor,
     };
   }
@@ -957,12 +1084,14 @@ export class ProjectDashboardReader {
     const slotQueued = this.workerSlots?.queuedFor(task.id) ?? null;
     const rawFinalSummary = this.store.actors.lastFinalSummary(task.id);
     const lastFinalSummary = rawFinalSummary && rawFinalSummary.trim() ? { text: rawFinalSummary, updatedAt: task.updatedAt } : null;
+    const coordinatorReasoningEffort = role === 'coordinator' ? this.store.actors.coordinatorReasoningEffort(task.id) : null;
     const card = this.assembleCard(task, {
       projectId,
       role,
       issueId,
       issue,
       coordinatorChatId,
+      coordinatorReasoningEffort,
       latestActivity,
       completion,
       interruptCards,
@@ -1249,6 +1378,7 @@ export class ProjectDashboardReader {
       issueId: string | null;
       issue: ProjectIssueRef | null;
       coordinatorChatId: string | null;
+      coordinatorReasoningEffort: ReasoningEffort | null;
       latestActivity: VisibleExecution | null;
       completion: TaskCompletionLedger;
       interruptCards: InterruptCardSummary[];
@@ -1274,10 +1404,33 @@ export class ProjectDashboardReader {
     const workSummary: DashboardWorkSummary = visibleActivity ? { kind: 'event', event: visibleActivity }
       : waitingReason ? { kind: 'waiting', text: waitingReason, createdAt: null } : { kind: 'no-record' };
     const source = presentTaskSource(task.source, 200);
+    const explicitTitle = task.source.kind === 'dispatch' ? task.source.title : undefined;
+    const displayTitle = task.source.kind === 'coordinator'
+      ? '项目协调者'
+      : deriveCleanActorTitle(task.source.prompt, explicitTitle);
+    const rawPrompt = boundedDashboardText(task.source.prompt);
     const profile = task.workerExecution?.profile ?? null;
-    const execution = profile
-      ? { backend: profile.backend, node: normalizeExecutionNode(profile.node), model: profile.model, reasoningEffort: profile.reasoningEffort }
-      : null;
+    let execution: DashboardExecutionIdentity | null = null;
+    if (profile) {
+      execution = {
+        backend: profile.backend,
+        node: normalizeExecutionNode(profile.node),
+        model: profile.model,
+        reasoningEffort: profile.reasoningEffort,
+        allowedEfforts: [...allowedReasoningEfforts(profile.backend, profile.model)],
+      };
+    } else if (params.role === 'coordinator' && this.coordinatorExecution) {
+      const allowed = allowedReasoningEfforts(this.coordinatorExecution.backend, this.coordinatorExecution.model);
+      const override = params.coordinatorReasoningEffort;
+      const effectiveEffort = override && allowed.includes(override) ? override : this.coordinatorExecution.reasoningEffort;
+      execution = {
+        backend: this.coordinatorExecution.backend,
+        node: normalizeExecutionNode(this.coordinatorExecution.node),
+        model: this.coordinatorExecution.model,
+        reasoningEffort: effectiveEffort,
+        allowedEfforts: [...allowed],
+      };
+    }
     const reason = task.reason ? boundedDashboardText(task.reason) : null;
     const requests = task.requests.map(request => ({ kind: request.kind, prompt: boundedDashboardText(request.prompt) }));
     const pendingRequests: PendingRequestSummary[] = task.requests.map(request => ({
@@ -1357,6 +1510,8 @@ export class ProjectDashboardReader {
       projectId: params.projectId,
       role: params.role,
       title: source.title,
+      displayTitle,
+      rawPrompt,
       sourceLabel: params.issue ? 'GitHub' : source.label,
       sourceKind: task.source.kind,
       sourceUrl,
@@ -1423,6 +1578,7 @@ export class ProjectDashboardReader {
       issueId,
       issue,
       coordinatorChatId: projectId ? (context.coordinatorChatIds.get(projectId) ?? null) : null,
+      coordinatorReasoningEffort: role === 'coordinator' ? (context.coordinatorReasoningEfforts.get(task.id) ?? null) : null,
       latestActivity,
       completion,
       interruptCards,
@@ -2317,7 +2473,7 @@ export class ProjectDashboardReader {
       || pExec < execDesc.length
       || execSource.hasCanonicalRemainder;
 
-    const titles = this.createTitleLookup(new Map([[taskId, presentTaskSource(task.source, 200).title]]));
+    const titles = this.createTitleLookup(new Map([[taskId, deriveCleanActorTitle(task.source.prompt, task.source.kind === 'dispatch' ? task.source.title : undefined)]]));
     const messages = this.buildTaskMessages(
       taskId,
       chosenIn.slice().reverse(),
@@ -2437,6 +2593,7 @@ export class ProjectDashboardReader {
   }
 
   private appendCompletionMilestones(target: SupervisoryMilestone[], card: ProjectTaskCard): void {
+    const seen = new Set<string>();
     const pushCompleted = (
       id: string,
       outcome: 'delivered' | 'terminated',
@@ -2444,13 +2601,16 @@ export class ProjectDashboardReader {
       refs: string[],
       completedAt: number,
     ) => {
+      const dedupeKey = JSON.stringify([completedAt, outcome, summary]);
+      if (seen.has(dedupeKey)) return;
+      seen.add(dedupeKey);
       target.push({
         id,
         kind: 'delivery',
         badge: outcome === 'delivered' ? '执行者完工' : '执行者终止',
         tone: outcome === 'delivered' ? 'info' : 'calm',
         actorId: card.id,
-        actorTitle: card.title,
+        actorTitle: card.displayTitle,
         text: boundedDashboardText(summary || (outcome === 'delivered' ? '已正式完工交付' : '已终止执行')),
         ...(refs.length > 0 ? { references: refs } : {}),
         createdAt: completedAt,
@@ -2516,7 +2676,7 @@ export class ProjectDashboardReader {
           badge: '对外汇报',
           tone: 'info',
           actorId: msg.fromActorId,
-          actorTitle: msg.fromActorTitle ?? card.title,
+          actorTitle: msg.fromActorTitle ?? card.displayTitle,
           text: msg.text,
           createdAt: msg.createdAt,
         });
@@ -2656,9 +2816,10 @@ export class ProjectDashboardReader {
       this.store.mailbox.auditData(taskId),
       this.store.outbox.auditData(taskId, RETIRED_BINDING_ERROR_LIST),
     );
-    const titles = this.createTitleLookup(new Map([[taskId, card.title]]));
+    const titles = this.createTitleLookup(new Map([[taskId, card.displayTitle]]));
     const taskRecords = this.loadTaskRecords(ownership?.projectId ?? null, [taskId], titles);
     const milestones = this.buildActorMilestones(card, page.messages, decisions, taskRecords);
+    const directChat = this.loadDirectChatForActor(current);
     const diagnostics = this.store.diagnostics().filter(row => row.scope === taskId || row.scope.endsWith(':' + taskId));
 
     return {
@@ -2668,6 +2829,7 @@ export class ProjectDashboardReader {
       inputs: options.compact ? page.fallbackInputs : page.fallbackInputs,
       outputs: options.compact ? page.fallbackOutputs : page.fallbackOutputs,
       messages: page.messages,
+      directChat,
       decisions,
       milestones,
       taskRecords,
@@ -2724,12 +2886,15 @@ export class ProjectDashboardReader {
       : [];
     const initialTitles = new Map<string, string>();
     if (tasks) {
-      for (const item of tasks) initialTitles.set(item.id, presentTaskSource(item.source, 200).title);
+      for (const item of tasks) {
+        initialTitles.set(item.id, deriveCleanActorTitle(item.source.prompt, item.source.kind === 'dispatch' ? item.source.title : undefined));
+      }
     } else {
-      initialTitles.set(taskId, presentTaskSource(current.source, 200).title);
+      initialTitles.set(taskId, card.displayTitle);
     }
     const titles = this.createTitleLookup(initialTitles);
     const messages = this.buildTaskMessages(taskId, inputs, sent, outputs, titles);
+    const directChat = projectDirectChat(inputs, outputs, entries);
     const taskRecords = this.loadTaskRecords(ownership?.projectId ?? null, [taskId], titles);
     const milestones = this.buildActorMilestones(card, messages, decisions, taskRecords);
     return {
@@ -2739,6 +2904,7 @@ export class ProjectDashboardReader {
       inputs,
       outputs,
       messages,
+      directChat,
       decisions,
       milestones,
       taskRecords,
@@ -2762,6 +2928,7 @@ export class ProjectDashboardReader {
     coordinatorInputs: Inbox[];
     allWorkerInputs: Inbox[];
     allWorkerOutputs: Outbox[];
+    workerDirectChats: Record<string, DirectChatMessage[]>;
   }> {
     const timeline: BusinessTimelineEntry[] = [];
     const refIds = new Set<string>([business.coordinatorTaskId, ...business.workerTaskIds]);
@@ -2807,6 +2974,7 @@ export class ProjectDashboardReader {
 
     const allWorkerInputs: Inbox[] = [];
     const allWorkerOutputs: Outbox[] = [];
+    const workerDirectChats: Record<string, DirectChatMessage[]> = {};
     const seenAgentMessages = new Set<string>();
     const seenUserInputs = new Set<string>();
 
@@ -2884,9 +3052,10 @@ export class ProjectDashboardReader {
       const workerTitle = titles.resolve(workerId) ?? workerId;
       const inputs = this.store.mailbox.inputs(workerId);
       const sent = this.store.mailbox.sentByActor(workerId);
+      const outputs = collectAudit ? this.store.outbox.outputs(workerId) : [];
       if (collectAudit) {
         allWorkerInputs.push(...inputs);
-        allWorkerOutputs.push(...this.store.outbox.outputs(workerId));
+        allWorkerOutputs.push(...outputs);
       }
 
       for (const item of inputs) {
@@ -2963,6 +3132,10 @@ export class ProjectDashboardReader {
         visibleEntries = [...merged.values()];
       }
 
+      if (collectAudit) {
+        workerDirectChats[workerId] = projectDirectChat(inputs, outputs, visibleEntries);
+      }
+
       for (const raw of visibleEntries) {
         if (raw.kind === 'plan_update') continue;
         const event = dashboardEvent(raw);
@@ -3009,7 +3182,7 @@ export class ProjectDashboardReader {
     }
 
     timeline.sort(compareBusinessEntries);
-    return { timeline, coordinatorInputs, allWorkerInputs, allWorkerOutputs };
+    return { timeline, coordinatorInputs, allWorkerInputs, allWorkerOutputs, workerDirectChats };
   }
 
   async businessTaskDetail(
@@ -3036,7 +3209,7 @@ export class ProjectDashboardReader {
       const { card, ownership } = this.buildSingleActorCard(task);
       cardsById.set(id, card);
       if (ownership) rolesById.set(id, ownership.role);
-      initialTitles.set(id, card.title);
+      initialTitles.set(id, card.displayTitle);
     }
 
     const decisions = this.store.projects.listDecisions(business.projectId, { businessTaskId: business.id }).slice(-100);
@@ -3056,13 +3229,19 @@ export class ProjectDashboardReader {
       rolesById.get(actorId) ?? (actorId === business.coordinatorTaskId ? 'coordinator' : null);
 
     const titles = this.createTitleLookup(initialTitles);
-    const { timeline, coordinatorInputs, allWorkerInputs, allWorkerOutputs } = await this.assembleBusinessTimeline(
+    const { timeline, coordinatorInputs, allWorkerInputs, allWorkerOutputs, workerDirectChats } = await this.assembleBusinessTimeline(
       business,
       rawById,
       titles,
       roleFor,
       true,
     );
+
+    const directChats: Record<string, DirectChatMessage[]> = { ...workerDirectChats };
+    const coordinatorTask = rawById.get(business.coordinatorTaskId);
+    if (coordinatorTask) {
+      directChats[business.coordinatorTaskId] = this.loadDirectChatForActor(coordinatorTask);
+    }
 
     const taskRecords = this.loadTaskRecords(business.projectId, business.workerTaskIds, titles);
     const milestones = this.buildBusinessMilestones(
@@ -3096,6 +3275,7 @@ export class ProjectDashboardReader {
       decisions,
       milestones,
       taskRecords,
+      directChats,
       cursor,
       deliveryAudit: buildDeliveryAudit(allWorkerInputs, allWorkerOutputs),
       timeline: boundedTimeline,
@@ -3112,7 +3292,9 @@ export class ProjectDashboardReader {
     const relevantIds = [business.coordinatorTaskId, ...business.workerTaskIds];
     const rawById = this.store.actors.tasksByIds(relevantIds);
     const initialTitles = new Map<string, string>();
-    for (const [id, task] of rawById) initialTitles.set(id, presentTaskSource(task.source, 200).title);
+    for (const [id, task] of rawById) {
+      initialTitles.set(id, deriveCleanActorTitle(task.source.prompt, task.source.kind === 'dispatch' ? task.source.title : undefined));
+    }
     const titles = this.createTitleLookup(initialTitles);
     const roleFor = (actorId: string): 'coordinator' | 'worker' | null =>
       actorId === business.coordinatorTaskId ? 'coordinator' : (rawById.has(actorId) ? 'worker' : null);

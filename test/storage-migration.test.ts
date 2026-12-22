@@ -91,10 +91,141 @@ function rebuildExecutionEventsToV6(db: DatabaseSync): void {
   db.exec('PRAGMA foreign_keys = ON;');
 }
 
+const V7_ACTORS_DDL = `CREATE TABLE actors__v7 (
+  id                              TEXT    PRIMARY KEY,
+  project_id                      TEXT    NOT NULL REFERENCES projects(id),
+  source_id                       TEXT    NOT NULL UNIQUE,
+  role                            TEXT    NOT NULL CHECK (role IN ('coordinator', 'worker')),
+  context_directory               TEXT    NOT NULL,
+  skill_path                      TEXT,
+  lifecycle_status                TEXT    NOT NULL CHECK (lifecycle_status IN ('pending', 'running', 'idle', 'paused', 'failed')),
+  execution_status                TEXT    NOT NULL CHECK (execution_status IN ('unbound', 'idle', 'running', 'completed', 'interrupted', 'failed', 'unknown')),
+  reason                          TEXT,
+  coordinator_prompt              TEXT,
+  delegation_prompt               TEXT,
+  dispatched_at                   INTEGER,
+  dispatch_request_id             TEXT,
+  dispatched_by_actor_id          TEXT    REFERENCES actors(id),
+  issue_id                        TEXT,
+  business_task_id                TEXT    REFERENCES business_tasks(id),
+  predecessor_actor_id            TEXT    REFERENCES actors(id),
+  execution_backend               TEXT    CHECK (execution_backend IS NULL OR execution_backend IN ('codex', 'agy')),
+  execution_model                 TEXT,
+  execution_effort                TEXT    CHECK (execution_effort IS NULL OR execution_effort IN ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh')),
+  execution_node                  TEXT    CHECK (execution_node IS NULL OR length(trim(execution_node)) > 0),
+  chat_id                         TEXT    UNIQUE,
+  group_generation                INTEGER NOT NULL DEFAULT 0 CHECK (group_generation >= 0),
+  thread_id                       TEXT    UNIQUE,
+  thread_backend                  TEXT    CHECK (thread_backend IS NULL OR thread_backend IN ('codex', 'agy')),
+  thread_node                     TEXT    CHECK (thread_node IS NULL OR length(trim(thread_node)) > 0),
+  turn_id                         TEXT,
+  last_handled_turn_id            TEXT,
+  session_generation              INTEGER NOT NULL DEFAULT 0 CHECK (session_generation >= 0),
+  last_rotated_generation         INTEGER,
+  session_turn_count              INTEGER NOT NULL DEFAULT 0 CHECK (session_turn_count >= 0),
+  last_counted_turn_id            TEXT,
+  delivered_instructions_hash     TEXT,
+  last_final_summary              TEXT,
+  completion_state                TEXT    NOT NULL DEFAULT 'open' CHECK (completion_state IN ('open', 'delivered', 'terminated')),
+  recovery_attempts               INTEGER NOT NULL DEFAULT 0 CHECK (recovery_attempts >= 0),
+  recovery_next_attempt_at        INTEGER,
+  recovery_last_error             TEXT,
+  recovery_interrupted_turn_id    TEXT,
+  recovery_last_continuation_seq  INTEGER,
+  created_at                      INTEGER NOT NULL,
+  updated_at                      INTEGER NOT NULL,
+  FOREIGN KEY (project_id, issue_id) REFERENCES project_issues(project_id, issue_id),
+  CHECK (
+    (thread_id IS NULL AND thread_backend IS NULL AND thread_node IS NULL)
+    OR (thread_id IS NOT NULL AND thread_backend IS NOT NULL AND thread_node IS NOT NULL)
+  ),
+  CHECK (
+    (
+      role = 'coordinator'
+      AND coordinator_prompt IS NOT NULL AND length(trim(coordinator_prompt)) > 0
+      AND delegation_prompt IS NULL
+      AND dispatched_at IS NULL
+      AND dispatch_request_id IS NULL
+      AND dispatched_by_actor_id IS NULL
+      AND issue_id IS NULL
+      AND business_task_id IS NULL
+      AND predecessor_actor_id IS NULL
+      AND execution_backend IS NULL
+      AND execution_model IS NULL
+      AND execution_effort IS NULL
+      AND execution_node IS NULL
+      AND completion_state = 'open'
+    )
+    OR (
+      role = 'worker'
+      AND coordinator_prompt IS NULL
+      AND delegation_prompt IS NOT NULL AND length(trim(delegation_prompt)) > 0
+      AND dispatched_at IS NOT NULL
+      AND dispatch_request_id IS NOT NULL
+      AND dispatched_by_actor_id IS NOT NULL
+      AND execution_backend IS NOT NULL
+      AND execution_model IS NOT NULL
+      AND execution_effort IS NOT NULL
+      AND execution_node IS NOT NULL
+    )
+  )
+) STRICT;`;
+
+function rebuildActorsToV7(db: DatabaseSync): void {
+  db.exec('PRAGMA foreign_keys = OFF;');
+  db.exec(V7_ACTORS_DDL);
+  db.exec(`
+    INSERT INTO actors__v7 (
+      id, project_id, source_id, role, context_directory, skill_path, lifecycle_status, execution_status, reason,
+      coordinator_prompt, delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+      issue_id, business_task_id, predecessor_actor_id,
+      execution_backend, execution_model, execution_effort, execution_node,
+      chat_id, group_generation, thread_id, thread_backend, thread_node, turn_id, last_handled_turn_id,
+      session_generation, last_rotated_generation, session_turn_count, last_counted_turn_id,
+      delivered_instructions_hash, last_final_summary, completion_state,
+      recovery_attempts, recovery_next_attempt_at, recovery_last_error, recovery_interrupted_turn_id,
+      recovery_last_continuation_seq, created_at, updated_at
+    )
+    SELECT
+      id, project_id, source_id, role, context_directory, skill_path, lifecycle_status, execution_status, reason,
+      coordinator_prompt, delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+      issue_id, business_task_id, predecessor_actor_id,
+      execution_backend, execution_model, CASE WHEN role = 'coordinator' THEN NULL ELSE execution_effort END, execution_node,
+      chat_id, group_generation, thread_id, thread_backend, thread_node, turn_id, last_handled_turn_id,
+      session_generation, last_rotated_generation, session_turn_count, last_counted_turn_id,
+      delivered_instructions_hash, last_final_summary, completion_state,
+      recovery_attempts, recovery_next_attempt_at, recovery_last_error, recovery_interrupted_turn_id,
+      recovery_last_continuation_seq, created_at, updated_at
+    FROM actors;
+    DROP TABLE actors;
+    ALTER TABLE actors__v7 RENAME TO actors;
+    CREATE UNIQUE INDEX idx_actors_one_coordinator_per_project ON actors (project_id) WHERE role = 'coordinator';
+    CREATE UNIQUE INDEX idx_actors_worker_dispatch_unique ON actors (project_id, dispatched_by_actor_id, dispatch_request_id) WHERE role = 'worker';
+    CREATE INDEX idx_actors_project_role ON actors (project_id, role, updated_at DESC);
+    CREATE INDEX idx_actors_business_task ON actors (business_task_id) WHERE business_task_id IS NOT NULL;
+    CREATE INDEX idx_actors_project_issue ON actors (project_id, issue_id) WHERE issue_id IS NOT NULL;
+  `);
+  db.exec('PRAGMA foreign_keys = ON;');
+}
+
+function createV7Database(dir: string, seed?: (db: DatabaseSync) => void): void {
+  new ControlPlaneStore(dir).close();
+  const db = new DatabaseSync(join(dir, 'tasks.sqlite'));
+  try {
+    rebuildActorsToV7(db);
+    db.exec('PRAGMA foreign_keys=ON; BEGIN IMMEDIATE');
+    seed?.(db);
+    db.exec('PRAGMA user_version = 7; COMMIT');
+  } finally {
+    db.close();
+  }
+}
+
 function createV6Database(dir: string, seed?: (db: DatabaseSync) => void): void {
   new ControlPlaneStore(dir).close();
   const db = new DatabaseSync(join(dir, 'tasks.sqlite'));
   try {
+    rebuildActorsToV7(db);
     rebuildExecutionEventsToV6(db);
     db.exec('PRAGMA foreign_keys=ON; BEGIN IMMEDIATE');
     seed?.(db);
@@ -108,6 +239,7 @@ function createV5Database(dir: string, seed?: (db: DatabaseSync) => void): void 
   new ControlPlaneStore(dir).close();
   const db = new DatabaseSync(join(dir, 'tasks.sqlite'));
   try {
+    rebuildActorsToV7(db);
     rebuildExecutionEventsToV6(db);
     db.exec('PRAGMA foreign_keys=ON; BEGIN IMMEDIATE');
     db.exec('DROP TABLE project_decisions');
@@ -289,7 +421,7 @@ test('read-write open chains v5 -> v6 -> v7 upgrade in place, preserves data, an
 
   const store = new ControlPlaneStore(dir);
   t.after(() => store.close());
-  assert.equal((store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 7);
+  assert.equal((store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION);
   assert.equal(store.actors.task('worker-a').threadNode, 'neo');
   assert.deepEqual(store.projects.project('p1')?.records.map(r => r.text), ['Keep v5 record']);
   assert.deepEqual(store.actors.readExecutionEvents('worker-a').map(e => e.text), ['V5 event']);
@@ -411,7 +543,7 @@ test('read-write open upgrades a real v6 database to v7 losslessly, preserves al
   }
 
   const store = new ControlPlaneStore(dir);
-  assert.equal((store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 7);
+  assert.equal((store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION);
 
   // Exact row-for-row preservation of all 13 columns of execution_events.
   const afterEvents = store.db.prepare('SELECT * FROM execution_events ORDER BY actor_id, seq').all().map(row => ({ ...row }));
@@ -462,10 +594,9 @@ test('read-write open upgrades a real v6 database to v7 losslessly, preserves al
   const upgradedIndexes = indexesByName(store.db);
   store.close();
 
-  // Reopen is idempotent and matches fresh v7 schema columns + indexes.
   const reopened = new ControlPlaneStore(dir);
   t.after(() => reopened.close());
-  assert.equal((reopened.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 7);
+  assert.equal((reopened.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION);
   assert.equal(reopened.actors.executionEventCount('worker-1'), initialCount + 1);
 
   const freshDir = await mkdtemp(join(tmpdir(), 'agent-loop-v7-fresh-compare-'));
@@ -517,7 +648,141 @@ test('a failed v6 -> v7 upgrade rolls back completely to v6, releases owner lock
 
   const store = new ControlPlaneStore(dir);
   t.after(() => store.close());
-  assert.equal((store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 7);
+  assert.equal((store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, SCHEMA_VERSION);
+});
+
+test('read-write open upgrades a real v7 database to v8 losslessly, preserves actors, enables display_title and coordinator execution_effort, and is idempotent', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v7-to-v8-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  createV7Database(dir, db => {
+    db.exec(`
+      INSERT INTO projects (id, name, canonical_directory, created_at, updated_at) VALUES ('p1', 'P1', '/work/p1', 1, 1);
+      INSERT INTO actors (
+        id, project_id, source_id, role, context_directory, lifecycle_status, execution_status, coordinator_prompt,
+        thread_id, thread_backend, thread_node, session_generation, created_at, updated_at
+      ) VALUES ('coord', 'p1', 'project:p1', 'coordinator', '/data/tasks/coord', 'idle', 'idle', 'Coordinate p1',
+        'thread-coord', 'agy', 'local', 1, 1, 1);
+      INSERT INTO actors (
+        id, project_id, source_id, role, context_directory, lifecycle_status, execution_status,
+        delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+        execution_backend, execution_model, execution_effort, execution_node,
+        thread_id, thread_backend, thread_node, session_generation, created_at, updated_at
+      ) VALUES ('worker-1', 'p1', 'project:p1:dispatch:coord:req-1', 'worker', '/data/tasks/worker-1', 'idle', 'idle',
+        'Implement v7 work', 2, 'req-1', 'coord', 'agy', 'claude-opus-5-5', 'high', 'local',
+        'thread-w1', 'agy', 'local', 0, 2, 2);
+      INSERT INTO execution_events (
+        actor_id, thread_id, thread_backend, thread_node, turn_id, item_id, event_key, seq,
+        kind, label, text, is_final_answer, created_at
+      ) VALUES ('worker-1', 'thread-w1', 'agy', 'local', 'turn-1', 'plan', 'k-plan', 1, 'plan_update', '任务步骤 · 0/1', '{"steps":[{"title":"Done","status":"done"}],"totalCount":1,"completedCount":1,"inProgressCount":0,"pendingCount":0,"skippedCount":0,"failedCount":0,"currentStepIndex":null,"currentStepTitle":null,"currentStepStartedAt":null,"updatedAt":10}', 0, 10);
+    `);
+  });
+
+  {
+    const pre = new DatabaseSync(join(dir, 'tasks.sqlite'));
+    try {
+      assert.equal((pre.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 7);
+      const cols = (pre.prepare('PRAGMA table_info(actors)').all() as Array<{ name: string }>).map(row => row.name);
+      assert.equal(cols.includes('display_title'), false);
+      assert.throws(
+        () => pre.prepare("UPDATE actors SET execution_effort = 'medium' WHERE id = 'coord'").run(),
+        /CHECK constraint failed/,
+      );
+    } finally {
+      pre.close();
+    }
+  }
+
+  assert.throws(
+    () => new ControlPlaneStore(dir, { readOnly: true }),
+    error => error instanceof SchemaVersionMismatchError && error.foundVersion === 7 && error.expectedVersion === SCHEMA_VERSION,
+  );
+  assertOwnerLockReleased(dir);
+
+  const store = new ControlPlaneStore(dir);
+  assert.equal((store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 8);
+
+  const migratedWorker = store.actors.task('worker-1');
+  assert.equal(migratedWorker.source.kind, 'dispatch');
+  if (migratedWorker.source.kind === 'dispatch') {
+    assert.equal(migratedWorker.source.prompt, 'Implement v7 work');
+    assert.equal(migratedWorker.source.title, undefined);
+  }
+  assert.equal(store.actors.coordinatorReasoningEffort('coord'), null);
+
+  const coordUpdate = store.actors.updateReasoningEffort('coord', 'medium', 100);
+  assert.deepEqual(coordUpdate, { role: 'coordinator', previousEffort: null, nextEffort: 'medium' });
+  assert.equal(store.actors.coordinatorReasoningEffort('coord'), 'medium');
+
+  const titledWorker = store.actors.createWorker({
+    id: 'worker-2',
+    projectId: 'p1',
+    sourceId: 'project:p1:dispatch:coord:req-2',
+    prompt: 'Long raw prompt body',
+    displayTitle: '精简短标题',
+    dispatchedAt: 200,
+    dispatchRequestId: 'req-2',
+    dispatchedByActorId: 'coord',
+    contextDirectory: '/data/tasks/worker-2',
+    skillPath: null,
+    execution: { backend: 'codex', model: 'gpt-6.1-sol', reasoningEffort: 'high' },
+  });
+  assert.equal(titledWorker.source.kind === 'dispatch' ? titledWorker.source.title : null, '精简短标题');
+
+  const upgradedColumns = columnsByTable(store.db);
+  const upgradedIndexes = indexesByName(store.db);
+  store.close();
+
+  const reopened = new ControlPlaneStore(dir);
+  t.after(() => reopened.close());
+  assert.equal((reopened.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 8);
+  assert.equal(reopened.actors.coordinatorReasoningEffort('coord'), 'medium');
+  const reopenedWorker2 = reopened.actors.task('worker-2');
+  assert.equal(reopenedWorker2.source.kind === 'dispatch' ? reopenedWorker2.source.title : null, '精简短标题');
+
+  const freshDir = await mkdtemp(join(tmpdir(), 'agent-loop-v8-fresh-compare-'));
+  t.after(() => rm(freshDir, { recursive: true, force: true }));
+  const fresh = new ControlPlaneStore(freshDir);
+  t.after(() => fresh.close());
+  assert.deepEqual(upgradedColumns, columnsByTable(fresh.db));
+  assert.deepEqual(upgradedIndexes, indexesByName(fresh.db));
+});
+
+test('a failed v7 -> v8 upgrade rolls back completely to v7, releases owner lock, and succeeds once fixed', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v7-upgrade-abort-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  createV7Database(dir, db => {
+    db.exec(`
+      INSERT INTO projects (id, name, canonical_directory, created_at, updated_at) VALUES ('p1', 'P1', '/work/p1', 1, 1);
+      INSERT INTO actors (
+        id, project_id, source_id, role, context_directory, lifecycle_status, execution_status, coordinator_prompt,
+        session_generation, created_at, updated_at
+      ) VALUES ('coord', 'p1', 'project:p1', 'coordinator', '/data/tasks/coord', 'idle', 'unbound', 'Coordinate p1', 0, 1, 1);
+    `);
+  });
+
+  const corrupt = new DatabaseSync(join(dir, 'tasks.sqlite'));
+  corrupt.exec(`
+    PRAGMA foreign_keys = OFF;
+    INSERT INTO execution_events (
+      actor_id, thread_id, thread_backend, thread_node, turn_id, item_id, event_key, seq,
+      kind, label, text, is_final_answer, created_at
+    ) VALUES ('missing-actor', 'thread-orphan', 'agy', 'local', 'turn-1', 'item-1', 'orphan-key', 1, 'error', 'err', 'orphan', 0, 11);
+  `);
+  corrupt.close();
+
+  assert.throws(() => new ControlPlaneStore(dir), /foreign key integrity/);
+  assertOwnerLockReleased(dir);
+
+  const raw = new DatabaseSync(join(dir, 'tasks.sqlite'));
+  assert.equal((raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 7);
+  assert.equal((raw.prepare('PRAGMA table_info(actors)').all() as Array<{ name: string }>).some(row => row.name === 'display_title'), false);
+  raw.exec("DELETE FROM execution_events WHERE actor_id = 'missing-actor'");
+  raw.close();
+
+  const store = new ControlPlaneStore(dir);
+  t.after(() => store.close());
+  assert.equal((store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 8);
 });
 
 test('read-only stores refuse an unmigrated v6 database without modifying it and read after read-write upgrade', async t => {

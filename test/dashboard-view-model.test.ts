@@ -9,6 +9,7 @@ import {
   deriveBusinessRollup,
   type ActorOperationalInput,
 } from '../src/dashboard/view-model.js';
+import { allowedReasoningEfforts } from '../src/execution.js';
 import { ProjectDashboardReader } from '../src/dashboard/reader.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import { ExecutionFixture } from './execution-fixture.js';
@@ -395,7 +396,12 @@ test('ProjectDashboardReader projects execution profile, interruptCards, nextRem
 
   const cardA = overview.tasks.find(item => item.id === workerA.id);
   assert.ok(cardA);
-  assert.deepEqual(cardA.execution, { ...testExecution.worker, node: 'local' });
+  const expectedWorkerExecution = {
+    ...testExecution.worker,
+    node: 'local',
+    allowedEfforts: [...allowedReasoningEfforts(testExecution.worker.backend, testExecution.worker.model)],
+  };
+  assert.deepEqual(cardA.execution, expectedWorkerExecution);
   assert.equal(cardA.interruptCards.length, 1);
   assert.equal(cardA.interruptCards[0]?.cardId, 'IC-9001');
   assert.equal(cardA.operational.status, 'attention');
@@ -416,6 +422,6 @@ test('ProjectDashboardReader projects execution profile, interruptCards, nextRem
   assert.deepEqual(bizCard.rollup.counts, { attention: 1, failed: 0, running: 0, idle: 1, completed: 0 });
   assert.equal('status' in bizCard, false);
   assert.equal('percentage' in bizCard, false);
-  assert.deepEqual(bizCard.workers[0]?.execution, { ...testExecution.worker, node: 'local' });
+  assert.deepEqual(bizCard.workers[0]?.execution, expectedWorkerExecution);
   assert.deepEqual(bizCard.workers[0]?.operational, cardA.operational);
 });

@@ -776,17 +776,30 @@ test('real HTTP server (compiled dist/ when present) + VM /app.js end-to-end: To
   assert.match(bizWrap.textContent, /2\/5/);
   assert.equal(bizWrap.querySelectorAll('.node-badge').length, 1);
 
-  // 2. Click business row -> opens L2 Overview drawer showing native <progress max="5" value="2"> & 5 Todo steps (still ZERO SSE).
   bizWrap.querySelectorAll('.m-row')[0]!.click();
   await settle();
   assert.equal(getEl('detail-drawer').hidden, false);
   assert.equal(activeEventSources.length, 0, 'L2 drawer must not open SSE');
   const drBody = getEl('dr-body');
   const progEls = drBody.querySelectorAll('progress');
-  assert.ok(progEls.length >= 2, 'shows live plans for both workers');
+  assert.equal(progEls.length, 1, 'primary active worker plan is expanded by default while completed prior worker is collapsed');
   assert.equal(progEls[0]!.getAttribute('max'), '5');
   assert.equal(progEls[0]!.getAttribute('value'), '2');
+  assert.equal(drBody.querySelectorAll('.todo-step.done').length, 2, 'done steps render .done class with checkmarks');
+  assert.match(drBody.querySelectorAll('.todo-step.done')[0]!.textContent, /✓/);
   assert.match(drBody.textContent, /实现吸顶 Todo 面板/);
+  assert.match(drBody.textContent, /此前执行记录 \(1\)/);
+
+  const priorToggle = drBody.descendants().find(el => el.dataset.priorToggle === 'true');
+  assert.ok(priorToggle);
+  priorToggle.click();
+  const priorHead = drBody.descendants().find(el => el.dataset.workerRole === 'prior')?.querySelectorAll('.round-summary-head')[0];
+  assert.ok(priorHead);
+  priorHead.click();
+  const allProgsAfterExpand = drBody.querySelectorAll('progress');
+  assert.equal(allProgsAfterExpand.length, 2, 'shows live plans for both workers after expanding prior worker');
+  assert.equal(allProgsAfterExpand[1]!.getAttribute('max'), '2');
+  assert.equal(allProgsAfterExpand[1]!.getAttribute('value'), '2');
 
   // 3. Trigger Watchdog warn & hard_warn -> refreshSnapshot + reloadDrawerDetail highlights stalled step classes.
   watchdog.set({

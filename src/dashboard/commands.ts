@@ -1,4 +1,6 @@
 import type { BusinessTask, ProjectDecision, Task } from '../domain.js';
+import type { ReasoningEffort } from '../execution.js';
+import type { DashboardExecutionIdentity } from './reader.js';
 
 export type WorkbenchCommandStatusCode = 400 | 403 | 404 | 409 | 503;
 
@@ -138,6 +140,20 @@ export interface WorkbenchRespondDecisionResult {
   mirrorOutputId?: string | null;
 }
 
+export interface WorkbenchUpdateReasoningEffortInput {
+  taskId: string;
+  reasoningEffort: ReasoningEffort;
+  idempotencyKey: string;
+}
+
+export interface WorkbenchUpdateReasoningEffortResult {
+  ok: true;
+  taskId: string;
+  role: 'coordinator' | 'worker';
+  execution: DashboardExecutionIdentity & { allowedEfforts: readonly ReasoningEffort[] };
+  appliesOn: 'next_turn' | 'next_interaction';
+}
+
 export interface WorkbenchCommands {
   respondApproval(input: WorkbenchApprovalInput): Promise<WorkbenchApprovalResult>;
   controlActor(input: WorkbenchControlInput): Promise<WorkbenchControlResult>;
@@ -145,4 +161,5 @@ export interface WorkbenchCommands {
   sendCoordinatorMessage(input: WorkbenchSendMessageInput): Promise<WorkbenchSendMessageResult>;
   sendWorkerMessage(input: WorkbenchSendWorkerMessageInput): Promise<WorkbenchSendWorkerMessageResult>;
   respondDecision(input: WorkbenchRespondDecisionInput): Promise<WorkbenchRespondDecisionResult>;
+  updateReasoningEffort(input: WorkbenchUpdateReasoningEffortInput): Promise<WorkbenchUpdateReasoningEffortResult>;
 }

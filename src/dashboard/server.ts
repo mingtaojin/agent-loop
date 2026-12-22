@@ -7,6 +7,7 @@ import { gzipSync } from 'node:zlib';
 import { z } from 'zod';
 import { ControlPlaneStore, type DiagnosticEntry, type RuntimeHeartbeat } from '../storage/index.js';
 import { businessLifecycleChangeSchema, errorMessage, idSchema, type WatchdogStatusSource, type WorkerSlotStatusSource } from '../domain.js';
+import { reasoningEffortSchema, type ExecutionProfile } from '../execution.js';
 import { WorkbenchCommandError, type WorkbenchCommands } from './commands.js';
 import { LiveExecution } from './live-execution.js';
 import { boundedDashboardText, dashboardEvent, ProjectDashboardReader, toWorkbenchOverview } from './reader.js';
@@ -99,6 +100,11 @@ const respondDecisionBodySchema = z.strictObject({
   interruptCurrentTurn: z.boolean().default(false),
 });
 
+const updateReasoningEffortBodySchema = z.strictObject({
+  reasoningEffort: reasoningEffortSchema,
+  idempotencyKey: idempotencyKeySchema.optional(),
+});
+
 function decodeRouteParam(raw: string): string {
   try {
     return decodeURIComponent(raw);
@@ -146,14 +152,23 @@ async function readJsonObjectBody(request: IncomingMessage, maxBytes = MAX_POST_
   return parsed as Record<string, unknown>;
 }
 
-export async function startDashboard(options: { execution?: LiveExecution; commands?: WorkbenchCommands; watchdog?: WatchdogStatusSource; workerSlots?: WorkerSlotStatusSource; dataDir: string; port: number; host?: '127.0.0.1' | '0.0.0.0' }) {
+export async function startDashboard(options: {
+  execution?: LiveExecution;
+  commands?: WorkbenchCommands;
+  watchdog?: WatchdogStatusSource;
+  workerSlots?: WorkerSlotStatusSource;
+  coordinatorExecution?: ExecutionProfile;
+  dataDir: string;
+  port: number;
+  host?: '127.0.0.1' | '0.0.0.0';
+}) {
   const execution = options.execution ?? new LiveExecution();
   const listenHost = options.host ?? '0.0.0.0';
   const networkAddresses = () => Object.values(networkInterfaces()).flatMap(addresses => (addresses ?? []).filter(address => address.family === 'IPv4' && !address.internal).map(address => address.address));
   let store: ControlPlaneStore | null = null;
   const clients = new Set<ServerResponse>();
   let dashboardReader: ProjectDashboardReader | null = null;
-  const readerFor = (db: ControlPlaneStore) => dashboardReader ??= new ProjectDashboardReader(db, execution, options.watchdog, options.workerSlots);
+  const readerFor = (db: ControlPlaneStore) => dashboardReader ??= new ProjectDashboardReader(db, execution, options.watchdog, options.workerSlots, options.coordinatorExecution);
   interface SerializedSnapshotEntry {
     builtAt: number;
     raw: Buffer;
@@ -361,6 +376,19 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
           invalidateReadCaches();
           json(response, 200, result); return;
         }
+        const reasoningEffortMatch = /^\/api\/tasks\/([^/]+)\/reasoning-effort$/.exec(url.pathname);
+        if (reasoningEffortMatch?.[1]) {
+          const taskId = decodeRouteParam(reasoningEffortMatch[1]);
+          const body = updateReasoningEffortBodySchema.parse(await readJsonObjectBody(request));
+          const idempotencyKey = resolveIdempotencyKey(request, body.idempotencyKey);
+          const result = await options.commands.updateReasoningEffort({
+            taskId,
+            reasoningEffort: body.reasoningEffort,
+            idempotencyKey,
+          });
+          invalidateReadCaches();
+          json(response, 200, result); return;
+        }
         const lifecycleMatch = /^\/api\/business-tasks\/([^/]+)\/lifecycle$/.exec(url.pathname);
         if (lifecycleMatch?.[1]) {
           const businessTaskId = decodeRouteParam(lifecycleMatch[1]);
@@ -540,6 +568,7 @@ export async function startDashboard(options: { execution?: LiveExecution; comma
           inputs: detail.inputs.map(input => ({ id: input.id, text: boundedDashboardText(input.message.text), createdAt: input.message.createdAt, origin: input.origin, status: input.status, error: input.error ? boundedDashboardText(input.error) : null, attachments: input.message.attachments.map(attachment => ({ name: attachment.name, kind: attachment.kind })) })),
           outputs: detail.outputs.map(output => ({ id: output.id, task_id: output.task_id, text: boundedDashboardText(output.text), status: output.status, error: output.error ? boundedDashboardText(output.error) : null })),
           messages: detail.messages,
+          directChat: detail.directChat,
           decisions: detail.decisions,
           deliveryAudit: detail.deliveryAudit,
           milestones: detail.milestones,
