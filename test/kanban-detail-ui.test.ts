@@ -290,8 +290,28 @@ function createDetailHarness(options: {
     ],
     milestones: [
       {
-        id: 'ms-life',
+        id: 'ms-created',
         kind: 'lifecycle',
+        badge: '任务建档',
+        tone: 'info',
+        actorId: 'coord-1',
+        actorTitle: 'OpenTest 项目协调者',
+        text: '建立 #1482 缺陷修复业务任务',
+        createdAt: 1000,
+      },
+      {
+        id: 'ms-dec',
+        kind: 'decision',
+        badge: '已拍板',
+        tone: 'ok',
+        actorId: 'coord-1',
+        actorTitle: '工作台负责人',
+        text: '先评估 com0com 方案再推进',
+        createdAt: 3500,
+      },
+      {
+        id: 'ms-life',
+        kind: 'delivery',
         badge: '执行者完工',
         tone: 'ok',
         actorId: 'w-current',
@@ -346,7 +366,7 @@ function createDetailHarness(options: {
       source: { kind: 'manual', messageId: 'm1', chatId: 'oc_1', senderId: 'owner', text: '单执行者目标', createdAt: 1000 },
       lifecycle: { kind: 'active', summary: '单执行者任务', at: 1000, authorTaskId: 'coord-1' },
       owner: { taskId: 'coord-1', title: 'OpenTest 项目协调者' },
-      project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
+      project: { id: 'proj-1', name: 'OpenTest 项目协调者', directory: '/opentest' },
       supervisory: { status: 'pending_acceptance', subStatus: 'awaiting_acceptance', subLabel: '待验收归档', rank: 4, tone: 'info', requiresTriage: true, agingSinceAt: 4000, detail: '子执行者已完工' },
       decisionSummary: { text: '单执行者已完成全部验收步骤。', sourceKind: 'acceptance', sourceLabel: '交付结论', updatedAt: 4000 },
       updatedAt: 4000,
@@ -371,7 +391,13 @@ function createDetailHarness(options: {
         updatedAt: 4000,
         execution: { backend: 'agy', node: 'local', model: 'single-opt-model', reasoningEffort: singleEffort, allowedEfforts: [singleEffort] },
         supervisory: { status: 'archived', subStatus: 'delivered', subLabel: '已交付', rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: 4000, detail: null },
-        completion: { kind: 'completed', outcome: 'delivered', summary: '全部完成', deliveryReferences: [], at: 4000 },
+        completion: {
+          kind: 'completed',
+          outcome: 'delivered',
+          summary: '全部完成，所有回归测试均已绿灯通过。',
+          deliveryReferences: ['https://github.com/mingtaojin/agent-loop/pull/113'],
+          at: 4000,
+        },
         currentPlan: {
           threadId: 'thr-only',
           turnId: 'turn-only',
@@ -460,7 +486,7 @@ function createDetailHarness(options: {
           id: 'biz:biz-single',
           kind: 'business_task',
           projectId: 'proj-1',
-          projectName: 'OpenTest',
+          projectName: 'OpenTest 项目协调者',
           businessTaskId: 'biz-single',
           actorId: 'w-only',
           coordinatorTaskId: 'coord-1',
@@ -478,7 +504,35 @@ function createDetailHarness(options: {
           activeWorkerCount: 0,
           openDecisionCount: 0,
           updatedAt: 4000,
-          inlineAction: null,
+          inlineAction: {
+            kind: 'acceptance',
+            businessTaskId: 'biz-single',
+            projectId: 'proj-1',
+            coordinatorTaskId: 'coord-1',
+            version: 1,
+            title: '单执行者独立功能交付',
+            feishuBound: true,
+            workerCount: 2,
+            workerSummaries: [
+              {
+                actorId: 'w-only',
+                title: '单执行者实现与测试',
+                outcome: 'delivered',
+                summary: '全部完成，所有回归测试均已绿灯通过。',
+                references: ['https://github.com/mingtaojin/agent-loop/pull/113'],
+                completedAt: 4000,
+              },
+              {
+                actorId: 'w-old',
+                title: '初版方案验证',
+                outcome: 'delivered',
+                summary: '初版原型验证完成。',
+                references: [],
+                completedAt: 2000,
+              },
+            ],
+            completedAt: 4000,
+          },
         },
       ],
       coordinators: [],
@@ -614,7 +668,7 @@ function createDetailHarness(options: {
   };
 }
 
-test('redesigned detail drawer: plan done checkmarks, semantic deliverables dedup, primary vs prior workers, milestone filters & truncation', async () => {
+test('3-layer detail drawer: compact top overview, immediate unified progress & chat stream, all/chat-only filter, semantic deliverables, and zero-empty completion fallback', async () => {
   assert.match(dashboardHtml, /id="drawer-resize-handle"/);
   assert.doesNotMatch(dashboardScript, /innerHTML|outerHTML|insertAdjacentHTML/);
   assert.doesNotMatch(dashboardHtml, /\bstyle\s*=/);
@@ -634,6 +688,8 @@ test('redesigned detail drawer: plan done checkmarks, semantic deliverables dedu
 
   assert.match(drHead.textContent, /业务/);
   assert.match(drHead.textContent, /待你拍板/);
+  assert.match(drHead.textContent, /OpenTest 项目协调者/);
+  assert.doesNotMatch(drHead.textContent, /项目协调者\s*项目协调者/);
   assert.match(drHead.textContent, /gpt-5\.4/);
   assert.match(drHead.textContent, /推理 高/);
   assert.match(drHead.textContent, /GitHub #1482 ↗/);
@@ -643,7 +699,8 @@ test('redesigned detail drawer: plan done checkmarks, semantic deliverables dedu
   const hero = drBody.descendants().find(el => el.classList.contains('hero-card'))!;
   assert.ok(hero);
   assert.match(hero.textContent, /两轮纯后端修复均已先红后绿验证通过/);
-  assert.equal(hero.descendants().filter(el => el.classList.contains('kpi-cell')).length, 3);
+  assert.equal(drBody.descendants().find(el => el.dataset.section === 'milestones'), undefined, 'standalone milestones card must be removed');
+  assert.doesNotMatch(drBody.textContent, /关键进展时间线/);
 
   const delivSec = drBody.descendants().find(el => el.dataset.section === 'deliverables')!;
   assert.ok(delivSec);
@@ -699,43 +756,59 @@ test('redesigned detail drawer: plan done checkmarks, semantic deliverables dedu
   assert.equal(activeSteps.length, 1);
   assert.match(activeSteps[0]!.textContent, /▸/);
 
-  const msSec = drBody.descendants().find(el => el.dataset.section === 'milestones')!;
-  assert.equal(msSec.descendants().filter(el => el.classList.contains('tl-item')).length, 3);
-  const expandLongBtn = msSec.descendants().find(el => el.classList.contains('tl-expand-btn'))!;
-  assert.equal(expandLongBtn.textContent, '展开完整结论');
-  expandLongBtn.click();
-  const msSecAfterExp = h.getEl('dr-body').descendants().find(el => el.dataset.section === 'milestones')!;
-  assert.equal(msSecAfterExp.descendants().find(el => el.classList.contains('tl-expand-btn'))!.textContent, '收起完整结论');
+  const streamEl = drBody.findById('drawer-unified-stream')!;
+  assert.ok(streamEl, 'unified stream renders immediately on drawer open');
+  const dividers = streamEl.descendants().filter(el => el.dataset.streamKind === 'system_event');
+  assert.equal(dividers.length, 5, 'system event dividers render in chronological order without standalone milestones card');
+  assert.match(dividers[0]!.textContent, /任务建档/);
+  assert.ok(dividers.some(d => /工作台负责人已拍板：先评估 com0com/.test(d.textContent)));
+  assert.ok(dividers.some(d => /执行者完工/.test(d.textContent)));
+  assert.match(streamEl.textContent, /旧工程导入会受影响吗/);
+  assert.match(streamEl.textContent, /无影响，历史合法通道完全走原校验路径/);
+  assert.match(streamEl.textContent, /完工汇报/, 'completion summary appears as fallback assistant bubble when not duplicated in chat');
 
-  msSecAfterExp.descendants().find(el => el.dataset.msFilter === 'report')!.click();
-  const msReportOnly = h.getEl('dr-body').descendants().find(el => el.dataset.section === 'milestones')!;
-  const reportItems = msReportOnly.descendants().filter(el => el.classList.contains('tl-item'));
-  assert.equal(reportItems.length, 1);
-  assert.match(reportItems[0]!.textContent, /已在飞书群同步/);
+  drBody.descendants().find(el => el.dataset.streamFilter === 'chat_only')!.click();
+  const streamChatOnly = h.getEl('dr-body').findById('drawer-unified-stream')!;
+  assert.equal(streamChatOnly.descendants().filter(el => el.dataset.streamKind === 'system_event').length, 0);
+  assert.match(streamChatOnly.textContent, /无影响，历史合法通道完全走原校验路径/);
 
-  msReportOnly.descendants().find(el => el.dataset.msFilter === 'user_input')!.click();
-  const msUserOnly = h.getEl('dr-body').descendants().find(el => el.dataset.section === 'milestones')!;
-  assert.equal(msUserOnly.descendants().filter(el => el.classList.contains('tl-item')).length, 1);
-  assert.match(msUserOnly.textContent, /纯后端修复由协调者直接推进/);
+  drBody.descendants().find(el => el.dataset.streamFilter === 'all')!.click();
+  assert.equal(h.getEl('dr-body').findById('drawer-unified-stream')!.descendants().filter(el => el.dataset.streamKind === 'system_event').length, 5);
 
-  msUserOnly.descendants().find(el => el.dataset.msFilter === 'lifecycle')!.click();
-  const msLifeOnly = h.getEl('dr-body').descendants().find(el => el.dataset.section === 'milestones')!;
-  assert.equal(msLifeOnly.descendants().filter(el => el.classList.contains('tl-item')).length, 1);
-  assert.match(msLifeOnly.textContent, /执行者完工/);
-
-  const singleRow = h.getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-single')!.descendants().find(el => el.classList.contains('m-row'))!;
-  singleRow.click();
+  const singleRowWrap = h.getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-single')!;
+  singleRowWrap.descendants().find(el => el.tagName === 'button' && el.textContent === '详情')!.click();
   await flush();
-  const singleExec = h.getEl('dr-body').descendants().find(el => el.dataset.section === 'execution')!;
+  assert.doesNotMatch(h.getEl('dr-head').textContent, /项目协调者\s*项目协调者/, 'project name ending with 协调者 must not duplicate suffix');
+  const singleBody = h.getEl('dr-body');
+  const accPanel = singleBody.descendants().find(el => el.classList.contains('kind-acceptance'))!;
+  assert.ok(accPanel);
+  assert.match(accPanel.textContent, /单执行者实现与测试/);
+  assert.match(accPanel.textContent, /结单归档说明（将记入归档账本，可修改）/);
+  assert.match(accPanel.textContent, /查看此前 1 位执行者完工摘要/);
+  assert.ok(accPanel.descendants().some(el => el.classList.contains('artifact-chip') && el.dataset.refKind === 'pr'), 'acceptance card renders semantic PR chip');
+  assert.equal(accPanel.descendants().some(el => el.classList.contains('ref-chip')), false, 'acceptance card must not render raw monospace .ref-chip');
+
+  const singleExec = singleBody.descendants().find(el => el.dataset.section === 'execution')!;
   assert.doesNotMatch(singleExec.textContent, /此前执行记录/);
   assert.doesNotMatch(singleExec.textContent, /当前负责/);
   assert.doesNotMatch(singleExec.textContent, /轮次/);
+  assert.match(singleExec.textContent, /2\/2 ✓/);
   const singleChip = singleExec.descendants().find(el => el.classList.contains('model-chip'))!;
   assert.equal(singleChip.tagName, 'span');
   assert.equal(singleChip.classList.contains('editable'), false);
+
+  const singleStream = singleBody.findById('drawer-unified-stream')!;
+  assert.match(singleStream.textContent, /完工汇报/);
+  assert.match(singleStream.textContent, /全部完成，所有回归测试均已绿灯通过/);
+  assert.ok(singleStream.descendants().some(el => el.classList.contains('artifact-chip') && el.dataset.refKind === 'pr'));
+
+  singleBody.findById('drawer-focus-chat-toggle')!.click();
+  const accFocusBanner = h.getEl('dr-body').findById('drawer-focus-action-banner')!;
+  assert.ok(accFocusBanner);
+  assert.match(accFocusBanner.textContent, /待验收归档：单执行者独立功能交付/);
 });
 
-test('bottom 3-tier Q&A panel, directChats rendering, history target pin/dismiss, full-height decision strip, effort picker, and drawer drag resize', async () => {
+test('unified stream target switching, history pin/dismiss, focus mode with decision banner, always-ready bottom composer bar, effort picker, and drawer drag resize', async () => {
   const h = createDetailHarness({ interactive: true });
   await flush();
 
@@ -743,47 +816,51 @@ test('bottom 3-tier Q&A panel, directChats rendering, history target pin/dismiss
   multiRowWrap.descendants().find(el => el.tagName === 'button' && el.textContent === '详情')!.click();
   await flush();
 
+  const body = h.getEl('dr-body');
   const foot = h.getEl('dr-foot');
-  const quickBtns = foot.descendants().filter(el => el.classList.contains('ask-quick-btn'));
-  assert.deepEqual(quickBtns.map(b => b.textContent), ['问 当前执行者', '问 项目协调者']);
 
-  const askBeforeBtn = h.getEl('dr-body').descendants().find(el => el.id === 'drawer-ask-before-decide')!;
-  assert.ok(askBeforeBtn);
-  askBeforeBtn.click();
+  assert.equal(foot.findById('drawer-qcmd-expand'), null);
+  assert.ok(foot.findById('drawer-composer-input'), 'composer input is immediately ready on open');
+  assert.match(foot.findById('drawer-composer-target-label')!.textContent, /发给：当前执行者/);
 
-  const targetChips = foot.descendants().filter(el => el.classList.contains('ask-target-chip'));
-  assert.equal(targetChips.length, 2, 'open composer defaults to only 当前执行者 and 项目协调者');
+  const targetChips = body.descendants().filter(el => el.classList.contains('ask-target-chip'));
+  assert.equal(targetChips.length, 2, 'unified stream defaults to only 当前执行者 and 项目协调者');
   assert.equal(targetChips[0]!.dataset.targetKey, 'worker:w-current');
   assert.equal(targetChips[0]!.classList.contains('active'), true);
 
-  const threadText = foot.findById('drawer-ask-thread')!.textContent;
-  assert.match(threadText, /我（追问）/);
-  assert.match(threadText, /旧工程导入会受影响吗/);
-  assert.match(threadText, /无影响，历史合法通道完全走原校验路径/);
+  const askBeforeBtn = body.descendants().find(el => el.id === 'drawer-ask-before-decide')!;
+  assert.ok(askBeforeBtn);
+  askBeforeBtn.click();
+  assert.match(foot.findById('drawer-composer-target-label')!.textContent, /发给：当前执行者/);
 
-  h.getEl('dr-body').descendants().find(el => el.dataset.priorToggle === 'true')!.click();
+  const streamText = body.findById('drawer-unified-stream')!.textContent;
+  assert.match(streamText, /旧工程导入会受影响吗/);
+  assert.match(streamText, /无影响，历史合法通道完全走原校验路径/);
+
+  body.descendants().find(el => el.dataset.priorToggle === 'true')!.click();
   const askPriorBtn = h.getEl('dr-body').descendants().find(el => el.dataset.workerRole === 'prior')!.descendants().find(el => el.classList.contains('round-ask-btn'))!;
-  assert.equal(askPriorBtn.textContent, '追问此历史执行者');
+  assert.equal(askPriorBtn.textContent, '查看对话 / 追问');
   askPriorBtn.click();
 
-  const chipsWithHist = foot.descendants().filter(el => el.classList.contains('ask-target-chip'));
+  const chipsWithHist = h.getEl('dr-body').descendants().filter(el => el.classList.contains('ask-target-chip'));
   assert.equal(chipsWithHist.length, 3);
   const histChip = chipsWithHist.find(c => c.classList.contains('history-chip'))!;
   assert.ok(histChip);
-  assert.match(foot.findById('drawer-ask-thread')!.textContent, /首轮初查确认属于纯后端契约问题/);
+  assert.match(h.getEl('dr-body').findById('drawer-unified-stream')!.textContent, /首轮初查确认属于纯后端契约问题/);
+  assert.match(foot.findById('drawer-composer-target-label')!.textContent, /发给：历史 ·/);
 
   histChip.descendants().find(el => el.classList.contains('ask-chip-dismiss'))!.click();
-  assert.equal(foot.descendants().filter(el => el.classList.contains('ask-target-chip')).length, 2);
+  assert.equal(h.getEl('dr-body').descendants().filter(el => el.classList.contains('ask-target-chip')).length, 2);
 
-  foot.findById('drawer-composer-full-toggle')!.click();
-  assert.equal(h.getEl('dr-body').classList.contains('is-hidden'), true);
-  assert.equal(foot.classList.contains('is-full'), true);
-  const decStrip = foot.findById('drawer-ask-decision-strip')!;
+  h.getEl('dr-body').findById('drawer-focus-chat-toggle')!.click();
+  assert.equal(h.getEl('dr-body').classList.contains('focus-chat'), true);
+  assert.equal(h.getEl('dr-body').descendants().some(el => el.classList.contains('overview-top')), false);
+  const decStrip = h.getEl('dr-body').findById('drawer-focus-action-banner')!;
   assert.ok(decStrip);
   assert.match(decStrip.textContent, /待你拍板：是否授权创建 #1482 打包 PR/);
   decStrip.descendants().find(el => el.tagName === 'button')!.click();
-  assert.equal(h.getEl('dr-body').classList.contains('is-hidden'), false);
-  assert.equal(foot.classList.contains('is-full'), false);
+  assert.equal(h.getEl('dr-body').classList.contains('focus-chat'), false);
+  assert.equal(h.getEl('dr-body').descendants().some(el => el.classList.contains('overview-top')), true);
 
   const input = foot.findById('drawer-composer-input')!;
   input.value = '确认边界测试覆盖率';
@@ -793,8 +870,9 @@ test('bottom 3-tier Q&A panel, directChats rendering, history target pin/dismiss
   assert.equal(h.posts.at(-1)?.url, '/api/tasks/w-current/messages');
   assert.equal(h.posts.at(-1)?.body.mirrorToFeishu, false);
 
-  foot.descendants().find(el => el.dataset.targetKey === 'coord:proj-1:biz-multi')!.click();
-  assert.match(foot.findById('drawer-ask-thread')!.textContent, /只等你的确认即可建 PR/);
+  h.getEl('dr-body').descendants().find(el => el.dataset.targetKey === 'coord:proj-1:biz-multi')!.click();
+  assert.match(foot.findById('drawer-composer-target-label')!.textContent, /发给：项目协调者/);
+  assert.match(h.getEl('dr-body').findById('drawer-unified-stream')!.textContent, /只等你的确认即可建 PR/);
   const coordInp = foot.findById('drawer-composer-input')!;
   coordInp.value = '准备打包 1482 和 1487';
   coordInp.dispatch('input');
@@ -842,9 +920,11 @@ test('bottom 3-tier Q&A panel, directChats rendering, history target pin/dismiss
   const roHeadChip = ro.getEl('dr-head').descendants().find(el => el.classList.contains('model-chip'))!;
   assert.equal(roHeadChip.tagName, 'span');
   assert.equal(roHeadChip.classList.contains('editable'), false);
+  assert.equal(ro.getEl('dr-foot').findById('drawer-composer-input')!.disabled, true);
+  assert.equal(ro.getEl('dr-foot').findById('drawer-composer-send')!.disabled, true);
 });
 
-test('scroll jump regression: unchanged poll skips rebuild, scrolled-up chat keeps scrollTop and shows new-reply pill, near-bottom and send follow bottom', async () => {
+test('scroll jump regression on unified stream: unchanged poll skips rebuild, scrolled-up stream keeps scrollTop and shows new-reply pill, near-bottom and send follow bottom', async () => {
   const h = createDetailHarness({ interactive: true });
   await flush();
 
@@ -852,56 +932,56 @@ test('scroll jump regression: unchanged poll skips rebuild, scrolled-up chat kee
   multiRowWrap.descendants().find(el => el.tagName === 'button' && el.textContent === '详情')!.click();
   await flush();
 
+  const body = h.getEl('dr-body');
   const foot = h.getEl('dr-foot');
-  foot.findById('drawer-qcmd-expand')!.click();
 
-  const initialThread = foot.findById('drawer-ask-thread')!;
-  assert.ok(initialThread);
-  assert.equal(initialThread.scrollTop, initialThread.scrollHeight, 'initial open scrolls to bottom');
+  const initialStream = body.findById('drawer-unified-stream')!;
+  assert.ok(initialStream);
+  assert.equal(initialStream.scrollTop, initialStream.scrollHeight, 'initial open scrolls unified stream to bottom');
 
-  initialThread.scrollHeight = 900;
-  initialThread.clientHeight = 260;
-  initialThread.scrollTop = 40;
-  initialThread.dispatch('scroll');
+  initialStream.scrollHeight = 900;
+  initialStream.clientHeight = 260;
+  initialStream.scrollTop = 40;
+  initialStream.dispatch('scroll');
 
   await h.triggerPoll();
-  const threadAfterNoopPoll = foot.findById('drawer-ask-thread')!;
-  assert.strictEqual(threadAfterNoopPoll, initialThread, 'unchanged poll must NOT rebuild #dr-foot DOM');
-  assert.equal(threadAfterNoopPoll.scrollTop, 40, 'scrollTop stays at 40 across unchanged poll');
+  const streamAfterNoopPoll = body.findById('drawer-unified-stream')!;
+  assert.strictEqual(streamAfterNoopPoll, initialStream, 'unchanged poll must NOT rebuild #dr-body / unified stream DOM');
+  assert.equal(streamAfterNoopPoll.scrollTop, 40, 'scrollTop stays at 40 across unchanged poll');
 
   h.pushWorkerChat({ id: 'dc-3', role: 'assistant', text: '新增一条后台回复内容', createdAt: 5100, channel: 'dashboard' });
   await h.reloadDrawer();
 
-  const threadAfterNewMsg = foot.findById('drawer-ask-thread')!;
-  assert.equal(threadAfterNewMsg.scrollTop, 40, 'new assistant reply while scrolled up must NOT yank scrollTop to bottom');
-  const newReplyBtn = foot.findById('drawer-ask-new-reply-btn')!;
+  const streamAfterNewMsg = body.findById('drawer-unified-stream')!;
+  assert.equal(streamAfterNewMsg.scrollTop, 40, 'new assistant reply while scrolled up must NOT yank scrollTop to bottom');
+  const newReplyBtn = body.findById('drawer-unified-new-reply-btn')!;
   assert.ok(newReplyBtn);
   assert.equal(newReplyBtn.hidden, false, 'floating new-reply pill must appear when user is reading history');
   assert.match(newReplyBtn.textContent, /查看新回复/);
 
-  threadAfterNewMsg.scrollHeight = 1100;
-  threadAfterNewMsg.clientHeight = 260;
+  streamAfterNewMsg.scrollHeight = 1100;
+  streamAfterNewMsg.clientHeight = 260;
   newReplyBtn.click();
-  assert.equal(threadAfterNewMsg.scrollTop, 1100, 'clicking new-reply pill scrolls to bottom');
+  assert.equal(streamAfterNewMsg.scrollTop, 1100, 'clicking new-reply pill scrolls to bottom');
   assert.equal(newReplyBtn.hidden, true, 'clicking new-reply pill hides the pill');
 
   h.pushWorkerChat({ id: 'dc-4', role: 'assistant', text: '用户在底部时应自动跟到底部', createdAt: 5200, channel: 'dashboard' });
   await h.reloadDrawer();
-  const threadFollowing = foot.findById('drawer-ask-thread')!;
-  assert.equal(threadFollowing.scrollTop, threadFollowing.scrollHeight, 'near-bottom state auto-follows new replies');
-  assert.equal(foot.findById('drawer-ask-new-reply-btn')!.hidden, true);
+  const streamFollowing = body.findById('drawer-unified-stream')!;
+  assert.equal(streamFollowing.scrollTop, streamFollowing.scrollHeight, 'near-bottom state auto-follows new replies');
+  assert.equal(body.findById('drawer-unified-new-reply-btn')!.hidden, true);
 
-  threadFollowing.scrollHeight = 1200;
-  threadFollowing.clientHeight = 260;
-  threadFollowing.scrollTop = 20;
-  threadFollowing.dispatch('scroll');
+  streamFollowing.scrollHeight = 1200;
+  streamFollowing.clientHeight = 260;
+  streamFollowing.scrollTop = 20;
+  streamFollowing.dispatch('scroll');
   const input = foot.findById('drawer-composer-input')!;
   input.value = '再确认一下超时策略';
   input.dispatch('input');
   foot.findById('drawer-composer-send')!.click();
   await flush();
-  const threadAfterSend = foot.findById('drawer-ask-thread')!;
-  assert.equal(threadAfterSend.scrollTop, threadAfterSend.scrollHeight, 'submitting a new user message forces scroll to bottom');
+  const streamAfterSend = body.findById('drawer-unified-stream')!;
+  assert.equal(streamAfterSend.scrollTop, streamAfterSend.scrollHeight, 'submitting a new user message forces scroll to bottom');
 });
 
 test('L3 stream scrollTop, open <details> state, 5-column horizontal board scroll, and active text selection survive poll re-renders', async () => {
@@ -973,7 +1053,7 @@ test('L3 stream scrollTop, open <details> state, 5-column horizontal board scrol
   assert.match(l3BoxAfterSse.textContent, /补充事件 3/);
 });
 
-test('safe Markdown renderer in assistant chat bubbles and collapsed footer latest-reply preview', async () => {
+test('safe Markdown renderer is immediately visible in unified stream with zero extra clicks', async () => {
   const h = createDetailHarness({ interactive: true });
   h.setWorkerChats([
     { id: 'm-1', role: 'user', text: '请给出 **串口依赖** 排查结论', createdAt: 4900, channel: 'dashboard' },
@@ -1010,15 +1090,8 @@ test('safe Markdown renderer in assistant chat bubbles and collapsed footer late
   multiRowWrap.descendants().find(el => el.tagName === 'button' && el.textContent === '详情')!.click();
   await flush();
 
-  const foot = h.getEl('dr-foot');
-  const collapsedTrigger = foot.findById('drawer-qcmd-expand')!;
-  assert.match(collapsedTrigger.textContent, /当前执行者已回复（共 2 条）/);
-  assert.match(collapsedTrigger.textContent, /排查结论/);
-  assert.doesNotMatch(collapsedTrigger.textContent, /###|\*\*/);
-
-  collapsedTrigger.click();
-  const thread = foot.findById('drawer-ask-thread')!;
-  const botBody = thread.descendants().find(el => el.classList.contains('md-body'))!;
+  const streamEl = h.getEl('dr-body').findById('drawer-unified-stream')!;
+  const botBody = streamEl.descendants().find(el => el.classList.contains('md-body'))!;
   assert.ok(botBody);
 
   const h3 = botBody.descendants().find(el => el.classList.contains('md-h3'))!;
@@ -1044,15 +1117,4 @@ test('safe Markdown renderer in assistant chat bubbles and collapsed footer late
   assert.ok(botBody.descendants().some(el => el.tagName === 'code' && el.textContent === 'xss'), 'javascript: link degrades to safe <code>');
   assert.equal(botBody.descendants().some(el => el.tagName === 'script'), false, 'raw <script> must never become a script element');
   assert.match(botBody.textContent, /<script>alert\("xss"\)<\/script>/);
-
-  h.pushWorkerChat({ id: 'm-3', role: 'user', text: '好的，请继续推进下一步', createdAt: 5000, channel: 'dashboard' });
-  await h.reloadDrawer();
-  foot.findById('drawer-composer-collapse')!.click();
-  assert.match(foot.findById('drawer-qcmd-expand')!.textContent, /已追问（共 3 条）· 等待回复/);
-  assert.match(foot.findById('drawer-qcmd-expand')!.textContent, /好的，请继续推进下一步/);
-
-  const singleRow = h.getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-single')!.descendants().find(el => el.classList.contains('m-row'))!;
-  singleRow.click();
-  await flush();
-  assert.match(h.getEl('dr-foot').findById('drawer-qcmd-expand')!.textContent, /拍板前有疑问？直接追问执行者或给协调者发消息…/);
 });

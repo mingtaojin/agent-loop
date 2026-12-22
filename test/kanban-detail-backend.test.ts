@@ -167,6 +167,13 @@ test('deriveCleanActorTitle strips noisy prompt prefixes, markdown headings, and
 
   assert.equal(
     deriveCleanActorTitle(
+      '你是负责端到端排查并修复 `crysound/OpenTest#1628`（https://github.com/crysound/OpenTest/issues/1628）的工程 Worker。## 1. 缺陷现象',
+    ),
+    'crysound/OpenTest#1628',
+  );
+
+  assert.equal(
+    deriveCleanActorTitle(
       '请负责排查 crysound/OpenTest-AutoTest#470（https://github.com/crysound/OpenTest-AutoTest/issues/470',
     ),
     'crysound/OpenTest-AutoTest#470',
@@ -664,4 +671,72 @@ test('milestones filter internal decision packets and worker direct workbench fo
   const coordUserInputs = coordDetail.milestones.filter(m => m.kind === 'user_input');
   assert.equal(coordUserInputs.some(m => m.text.includes('[工作台拍板')), false, 'actor milestones must also exclude internal decision packets');
   assert.equal(coordUserInputs.some(m => m.text.includes('协调者请优先打包发布说明')), true);
+});
+
+test('acceptance inlineAction workerSummaries uses clean displayTitle instead of raw delegation prompt', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'kanban-acceptance-title-'));
+  const store = new ControlPlaneStore(root);
+  t.after(async () => {
+    store.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  store.projects.ensureProjectRow({ id: 'p1', name: 'OpenTest', directory: root, repositories: [], instructions: '' });
+  const coord = store.actors.createCoordinator({
+    id: 'coord-1',
+    projectId: 'p1',
+    sourceId: 'coord:p1',
+    prompt: 'Coordinate OpenTest',
+    contextDirectory: root,
+    skillPath: null,
+    createdAt: 100,
+  });
+  store.actors.saveTask({ ...coord, status: 'idle', executionStatus: 'idle', chatId: 'oc_p1', updatedAt: 100 });
+
+  const biz = store.projects.createBusinessTask('p1', coord.id, {
+    kind: 'coordinator-goal',
+    coordinatorTaskId: coord.id,
+    version: 1,
+    key: 'acc-clean-title',
+    text: '验收短标题测试',
+    createdAt: 100,
+  });
+  const longRawPrompt = '你是 OpenTest Worker。请严格按照 200 字以上机器派发提示词执行：先检查分支，再运行完整单元测试，不要修改其他无关目录，最后整理详细报告并汇报结果。RAW_DELEGATION_PROMPT_DUMP_MARKER';
+  const worker = store.actors.createWorker({
+    id: 'w-acc-1',
+    projectId: 'p1',
+    sourceId: 'w:acc:1',
+    prompt: longRawPrompt,
+    displayTitle: '串口驱动兼容修复',
+    dispatchedAt: 200,
+    dispatchRequestId: 'req-acc-1',
+    dispatchedByActorId: coord.id,
+    contextDirectory: root,
+    skillPath: null,
+    execution: testExecution.worker,
+    createdAt: 200,
+  });
+  store.actors.saveTask({ ...worker, status: 'idle', executionStatus: 'completed', updatedAt: 500 });
+  store.projects.assignBusinessTask('p1', biz.id, worker.id, coord.id);
+  store.actors.recordCompletion({
+    taskId: worker.id,
+    callerId: coord.id,
+    projectId: 'p1',
+    requestId: 'comp-acc-1',
+    outcome: 'delivered',
+    summary: '已完成驱动兼容性修复并通过冒烟验证',
+    deliveryReferences: ['https://github.com/mingtaojin/agent-loop/pull/113'],
+    inboxSequence: 1,
+    pendingInputIds: [],
+    at: 500,
+  });
+
+  const reader = new ProjectDashboardReader(store, undefined, undefined, undefined, testExecution.coordinator);
+  const overview = reader.workbenchOverview();
+  const accItem = overview.supervisory?.items.find(i => i.businessTaskId === biz.id);
+  assert.ok(accItem);
+  assert.equal(accItem.inlineAction?.kind, 'acceptance');
+  assert.equal(accItem.inlineAction.workerSummaries.length, 1);
+  assert.equal(accItem.inlineAction.workerSummaries[0]?.title, '串口驱动兼容修复');
+  assert.doesNotMatch(accItem.inlineAction.workerSummaries[0]?.title ?? '', /RAW_DELEGATION_PROMPT_DUMP_MARKER/);
 });

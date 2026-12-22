@@ -244,9 +244,12 @@ test('v3 workbench handles inline barrier release, acceptance lifecycle, dispatc
   assert.equal(h.posts.at(-1)?.url, '/api/tasks/w-barrier/control');
   assert.equal(h.posts.at(-1)?.body.action, 'release_uncertain');
 
-  // 3. Inline acceptance archive with expectedVersion
   const accRow = h.getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-acc')!.descendants().find(el => el.classList.contains('m-row'))!;
   accRow.click();
+  const accPanel = h.getEl('board-host').descendants().find(el => el.classList.contains('kind-acceptance'))!;
+  assert.ok(accPanel);
+  assert.match(accPanel.textContent, /结单归档说明（将记入归档账本，可修改）/);
+  assert.ok(accPanel.descendants().some(el => el.classList.contains('artifact-chip')), 'acceptance card renders semantic artifact chips');
   const delivBtn = h.getEl('board-host').descendants().find(el => el.tagName === 'button' && el.textContent === '确认交付归档')!;
   assert.ok(delivBtn);
   delivBtn.click();
