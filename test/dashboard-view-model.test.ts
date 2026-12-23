@@ -271,7 +271,7 @@ test('deriveBusinessRollup enforces active urgency precedence, zero-worker idle,
 
   const allCompletedWhileActive = deriveBusinessRollup(active, [done, done]);
   assert.equal(allCompletedWhileActive.status, 'idle');
-  assert.equal(allCompletedWhileActive.subLabel, '待验收归档');
+  assert.equal(allCompletedWhileActive.subLabel, '等待协调者收口');
   assert.equal(allCompletedWhileActive.note, '子 Worker 已完工，待协调者确认归档');
   assert.deepEqual(allCompletedWhileActive.counts, { attention: 0, failed: 0, running: 0, idle: 0, completed: 2 });
 
@@ -331,7 +331,7 @@ test('deriveActorOperational and deriveBusinessRollup treat formally terminated 
 
   const handoffDelivered = deriveBusinessRollup(active, [terminatedFailed, deliveredSuccessor]);
   assert.equal(handoffDelivered.status, 'idle');
-  assert.equal(handoffDelivered.subLabel, '待验收归档');
+  assert.equal(handoffDelivered.subLabel, '等待协调者收口');
   assert.deepEqual(handoffDelivered.counts, { attention: 0, failed: 0, running: 0, idle: 0, completed: 2 });
 
   const unclosedFailureStillBlocks = deriveBusinessRollup(active, [openFailed, deliveredSuccessor]);

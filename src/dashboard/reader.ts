@@ -259,25 +259,6 @@ export type SupervisoryInlineAction =
     stuckTool: WatchdogStallState['stuckTool'];
     currentStepTitle: string | null;
     sinceAt: number;
-  }
-  | {
-    kind: 'acceptance';
-    businessTaskId: string;
-    projectId: string;
-    coordinatorTaskId: string;
-    version: number;
-    title: string;
-    feishuBound: boolean;
-    workerCount: number;
-    workerSummaries: Array<{
-      actorId: string;
-      title: string;
-      outcome: 'delivered' | 'terminated';
-      summary: string;
-      references: string[];
-      completedAt: number;
-    }>;
-    completedAt: number;
   };
 
 export interface SupervisoryWorkItem {
@@ -1868,36 +1849,6 @@ export class ProjectDashboardReader {
           primaryWorker = topBlocked;
           inlineAction = this.buildIncidentAction(topBlocked, biz.owner.taskId, biz.id);
         }
-      } else if (biz.supervisory.status === 'pending_acceptance') {
-        const workerSummaries: Extract<SupervisoryInlineAction, { kind: 'acceptance' }>['workerSummaries'] = [];
-        let latestCompletedAt = biz.updatedAt;
-        for (const w of workerCards) {
-          const comp = context.completions.get(w.id)?.lifecycle ?? w.lifecycle;
-          if (comp.kind === 'completed') {
-            if (comp.at > latestCompletedAt) latestCompletedAt = comp.at;
-            workerSummaries.push({
-              actorId: w.id,
-              title: w.displayTitle,
-              outcome: comp.outcome,
-              summary: boundedDashboardText(comp.summary),
-              references: comp.deliveryReferences,
-              completedAt: comp.at,
-            });
-          }
-        }
-        workerSummaries.sort((a, b) => b.completedAt - a.completedAt);
-        inlineAction = {
-          kind: 'acceptance',
-          businessTaskId: biz.id,
-          projectId: biz.projectId,
-          coordinatorTaskId: biz.owner.taskId,
-          version: biz.version,
-          title: biz.title,
-          feishuBound,
-          workerCount: workerCards.length,
-          workerSummaries,
-          completedAt: latestCompletedAt,
-        };
       }
 
       if (!primaryWorker) {
@@ -2147,7 +2098,6 @@ export class ProjectDashboardReader {
     const counts: Record<SupervisoryStatus, number> = {
       needs_decision: 0,
       blocked: 0,
-      pending_acceptance: 0,
       in_progress: 0,
       queued_waiting: 0,
       archived: 0,

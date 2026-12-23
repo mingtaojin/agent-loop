@@ -230,7 +230,7 @@ function makeBusiness(
   };
 }
 
-test('v3 workbench filters by project, KPI status, unit kind, pending-only, keyword search (auto-expanding archived), and switches between list & 5-column board', async () => {
+test('v3 workbench filters by project, KPI status, unit kind, pending-only, keyword search (auto-expanding archived), and switches between list & 4-column board', async () => {
   const elements = new Map<string, Element>();
   const getEl = (id: string) => {
     let el = elements.get(id);
@@ -327,8 +327,7 @@ test('v3 workbench filters by project, KPI status, unit kind, pending-only, keyw
   searchInp.value = '';
   searchInp.dispatch('input');
 
-  // 6. Switch to 5-column state board renders .board-grid with 5 .board-col lanes
   getEl('view-board-btn').click();
-  assert.equal(getEl('board-host').querySelectorAll('.board-col').length, 5);
+  assert.equal(getEl('board-host').querySelectorAll('.board-col').length, 4);
   assert.equal(getEl('board-host').querySelectorAll('.b-card').length, 3);
 });

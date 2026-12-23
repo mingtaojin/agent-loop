@@ -673,7 +673,7 @@ test('milestones filter internal decision packets and worker direct workbench fo
   assert.equal(coordUserInputs.some(m => m.text.includes('协调者请优先打包发布说明')), true);
 });
 
-test('acceptance inlineAction workerSummaries uses clean displayTitle instead of raw delegation prompt', async t => {
+test('completed workers under active business task classify as queued_waiting/awaiting_coordinator with clean displayTitle and no acceptance inlineAction', async t => {
   const root = await mkdtemp(join(tmpdir(), 'kanban-acceptance-title-'));
   const store = new ControlPlaneStore(root);
   t.after(async () => {
@@ -735,8 +735,17 @@ test('acceptance inlineAction workerSummaries uses clean displayTitle instead of
   const overview = reader.workbenchOverview();
   const accItem = overview.supervisory?.items.find(i => i.businessTaskId === biz.id);
   assert.ok(accItem);
-  assert.equal(accItem.inlineAction?.kind, 'acceptance');
-  assert.equal(accItem.inlineAction.workerSummaries.length, 1);
-  assert.equal(accItem.inlineAction.workerSummaries[0]?.title, '串口驱动兼容修复');
-  assert.doesNotMatch(accItem.inlineAction.workerSummaries[0]?.title ?? '', /RAW_DELEGATION_PROMPT_DUMP_MARKER/);
+  assert.equal(accItem.supervisory.status, 'queued_waiting');
+  assert.equal(accItem.supervisory.subStatus, 'awaiting_coordinator');
+  assert.equal(accItem.supervisory.subLabel, '等待协调者收口');
+  assert.equal(accItem.supervisory.requiresTriage, false);
+  assert.equal(accItem.inlineAction, null);
+  assert.equal(accItem.decisionSummary.sourceKind, 'completion');
+  assert.equal(accItem.decisionSummary.sourceLabel, '已完工待收口');
+
+  const detail = await reader.businessTaskDetail(biz.id);
+  assert.ok(detail);
+  assert.equal(detail.workers.length, 1);
+  assert.equal(detail.workers[0]?.displayTitle, '串口驱动兼容修复');
+  assert.doesNotMatch(detail.workers[0]?.displayTitle ?? '', /RAW_DELEGATION_PROMPT_DUMP_MARKER/);
 });
