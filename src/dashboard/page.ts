@@ -65,7 +65,7 @@ export const dashboardHtml = String.raw`<!doctype html>
           <button type="button" class="filter-chip" id="only-pending-btn" aria-pressed="false">仅看待我处理</button>
           <div class="seg-tabs" id="view-mode-tabs" role="tablist" aria-label="全景视图模式">
             <button type="button" class="seg-tab active" id="view-list-btn" data-view-mode="list" role="tab" aria-selected="true">状态分组清单</button>
-            <button type="button" class="seg-tab" id="view-board-btn" data-view-mode="board" role="tab" aria-selected="false">5 列状态看板</button>
+            <button type="button" class="seg-tab" id="view-board-btn" data-view-mode="board" role="tab" aria-selected="false">状态看板</button>
           </div>
         </div>
       </section>

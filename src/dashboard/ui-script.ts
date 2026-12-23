@@ -36,7 +36,6 @@ const MAX_L3_EVENTS = 500;
 const STATUS_ORDER = [
   'needs_decision',
   'blocked',
-  'pending_acceptance',
   'in_progress',
   'queued_waiting',
   'archived',
@@ -45,18 +44,16 @@ const STATUS_ORDER = [
 const ACTIVE_BOARD_STATUSES = [
   'needs_decision',
   'blocked',
-  'pending_acceptance',
   'in_progress',
   'queued_waiting',
 ];
 
 const STATUS_META = {
-  needs_decision:     { key: 'needs_decision',     rank: 6, label: '待拍板 / 需审批', short: '待拍板/审批', tone: 'warn', hint: '需要你确认方案或审批执行' },
-  blocked:            { key: 'blocked',            rank: 5, label: '异常 / 卡顿阻塞', short: '异常/阻塞',   tone: 'err',  hint: '失败、投递屏障或看门狗卡顿' },
-  pending_acceptance: { key: 'pending_acceptance', rank: 4, label: '待验收归档',     short: '待验收',     tone: 'info', hint: '执行者已完工，待确认交付或终止' },
-  in_progress:        { key: 'in_progress',        rank: 3, label: '推进中',         short: '推进中',     tone: 'calm', hint: '正常自主推进' },
-  queued_waiting:     { key: 'queued_waiting',     rank: 2, label: '排队 / 等待条件', short: '排队/等待',   tone: 'calm', hint: '排队等槽位、待派发或定时唤醒' },
-  archived:           { key: 'archived',           rank: 1, label: '已归档',         short: '已归档',     tone: 'calm', hint: '已交付或已终止' },
+  needs_decision: { key: 'needs_decision', rank: 5, label: '待拍板 / 需审批', short: '待拍板/审批', tone: 'warn', hint: '需要你确认方案、授权或审批执行' },
+  blocked:        { key: 'blocked',        rank: 4, label: '异常 / 卡顿阻塞', short: '异常/阻塞',   tone: 'err',  hint: '失败、投递屏障或看门狗卡顿' },
+  in_progress:    { key: 'in_progress',    rank: 3, label: '推进中',         short: '推进中',     tone: 'calm', hint: '正常自主推进' },
+  queued_waiting: { key: 'queued_waiting', rank: 2, label: '排队 / 等待条件', short: '排队/等待',   tone: 'calm', hint: '排队等槽位、待派发、定时唤醒或等待协调者收口' },
+  archived:       { key: 'archived',       rank: 1, label: '已归档',         short: '已归档',     tone: 'calm', hint: '已交付或已终止' },
 };
 
 const DISPOSITION_LABELS = {
@@ -81,7 +78,7 @@ let snapshotStale = false;
 let snapshotReceivedAt = 0;
 let polling = false;
 let supView = {
-  counts: { needs_decision: 0, blocked: 0, pending_acceptance: 0, in_progress: 0, queued_waiting: 0, archived: 0 },
+  counts: { needs_decision: 0, blocked: 0, in_progress: 0, queued_waiting: 0, archived: 0 },
   items: [],
   coordinators: [],
   workerSlots: [],
@@ -148,7 +145,7 @@ const localReceipts = [];
 const dismissedReceiptIds = new Set();
 const externalClosedDecisions = new Map();
 const decisionDrafts = new Map();
-const acceptanceDrafts = new Map();
+const manualArchiveDrafts = new Map();
 const questionDrafts = new Map();
 const incidentDrafts = new Map();
 const composerStates = new Map();
@@ -661,7 +658,7 @@ function formatAgingLabel(sup) {
   const dur = formatDurationShort(currentNow() - sup.agingSinceAt);
   if (sup.subStatus === 'watchdog_hard_stall' || sup.subStatus === 'watchdog_warn_stall') return '卡顿 ' + dur;
   if (sup.subStatus === 'slot_queued') return '排队 ' + dur;
-  if (sup.status === 'pending_acceptance') return '完工 ' + dur;
+  if (sup.subStatus === 'awaiting_coordinator') return '已完工 ' + dur;
   return '已等 ' + dur;
 }
 
@@ -770,33 +767,33 @@ function fallbackActorSupervisory(actor) {
     const r = reqs[0];
     const subStatus = r.kind === 'approval' ? 'approval' : r.kind === 'permissions' ? 'permissions' : r.kind === 'question' ? 'question' : 'native_request';
     const subLabel = subStatus === 'approval' ? '执行审批' : subStatus === 'permissions' ? '权限确认' : subStatus === 'question' ? '等待回答' : '待处理请求';
-    return { status: 'needs_decision', subStatus, subLabel, rank: 6, tone: 'warn', requiresTriage: true, agingSinceAt: actor?.updatedAt || null, detail: r.prompt || '' };
+    return { status: 'needs_decision', subStatus, subLabel, rank: 5, tone: 'warn', requiresTriage: true, agingSinceAt: actor?.updatedAt || null, detail: r.prompt || '' };
   }
   const openDecs = (actor?.openDecisions || []).filter(d => !d.status || d.status === 'open');
   if (openDecs.length > 0) {
-    return { status: 'needs_decision', subStatus: 'decision', subLabel: openDecs.length > 1 ? '待拍板 (' + openDecs.length + ')' : '待你拍板', rank: 6, tone: 'warn', requiresTriage: true, agingSinceAt: openDecs[0].createdAt || actor?.updatedAt || null, detail: openDecs[0].title || '' };
+    return { status: 'needs_decision', subStatus: 'decision', subLabel: openDecs.length > 1 ? '待拍板 (' + openDecs.length + ')' : '待你拍板', rank: 5, tone: 'warn', requiresTriage: true, agingSinceAt: openDecs[0].createdAt || actor?.updatedAt || null, detail: openDecs[0].title || '' };
   }
   if ((actor?.uncertainBarrierCount || 0) > 0) {
-    return { status: 'blocked', subStatus: 'uncertain_barrier', subLabel: '投递屏障', rank: 5, tone: 'err', requiresTriage: true, agingSinceAt: actor?.updatedAt || null, detail: '存在未确认投递屏障' };
+    return { status: 'blocked', subStatus: 'uncertain_barrier', subLabel: '投递屏障', rank: 4, tone: 'err', requiresTriage: true, agingSinceAt: actor?.updatedAt || null, detail: '存在未确认投递屏障' };
   }
   const comp = actor?.formalCompletion || (actor?.lifecycle?.kind === 'completed' ? actor.lifecycle.outcome : 'open');
   const isDone = comp === 'delivered' || comp === 'terminated';
   if (!isDone && (actor?.status === 'failed' || actor?.executionStatus === 'failed')) {
-    return { status: 'blocked', subStatus: 'failed', subLabel: '执行失败', rank: 5, tone: 'err', requiresTriage: true, agingSinceAt: actor?.updatedAt || null, detail: actor?.recovery?.lastError || actor?.reason || '执行异常' };
+    return { status: 'blocked', subStatus: 'failed', subLabel: '执行失败', rank: 4, tone: 'err', requiresTriage: true, agingSinceAt: actor?.updatedAt || null, detail: actor?.recovery?.lastError || actor?.reason || '执行异常' };
   }
   if (!isDone && actor?.status === 'paused') {
-    return { status: 'blocked', subStatus: 'paused', subLabel: '已暂停', rank: 5, tone: 'err', requiresTriage: true, agingSinceAt: actor?.updatedAt || null, detail: actor?.reason || '执行者已暂停' };
+    return { status: 'blocked', subStatus: 'paused', subLabel: '已暂停', rank: 4, tone: 'err', requiresTriage: true, agingSinceAt: actor?.updatedAt || null, detail: actor?.reason || '执行者已暂停' };
   }
   const wd = actor?.watchdog || actor?.operational?.stall || null;
   if (!isDone && wd && wd.level === 'interrupted') {
-    return { status: 'blocked', subStatus: 'watchdog_interrupted', subLabel: '超时已中断', rank: 5, tone: 'err', requiresTriage: true, agingSinceAt: wd.interruptedAt || actor?.updatedAt || null, detail: wd.message || wd.detail || '超时已中断' };
+    return { status: 'blocked', subStatus: 'watchdog_interrupted', subLabel: '超时已中断', rank: 4, tone: 'err', requiresTriage: true, agingSinceAt: wd.interruptedAt || actor?.updatedAt || null, detail: wd.message || wd.detail || '超时已中断' };
   }
   if (actor?.status === 'running' || actor?.executionStatus === 'running') {
     if (wd && wd.level === 'hard_warn') {
-      return { status: 'blocked', subStatus: 'watchdog_hard_stall', subLabel: '严重卡顿', rank: 5, tone: 'err', requiresTriage: true, agingSinceAt: wd.sinceAt || actor?.updatedAt || null, detail: wd.message || wd.detail || '严重卡顿' };
+      return { status: 'blocked', subStatus: 'watchdog_hard_stall', subLabel: '严重卡顿', rank: 4, tone: 'err', requiresTriage: true, agingSinceAt: wd.sinceAt || actor?.updatedAt || null, detail: wd.message || wd.detail || '严重卡顿' };
     }
     if (wd && wd.level === 'warn') {
-      return { status: 'blocked', subStatus: 'watchdog_warn_stall', subLabel: '疑似卡顿', rank: 5, tone: 'warn', requiresTriage: false, agingSinceAt: wd.sinceAt || actor?.updatedAt || null, detail: wd.message || wd.detail || '疑似卡顿' };
+      return { status: 'blocked', subStatus: 'watchdog_warn_stall', subLabel: '疑似卡顿', rank: 4, tone: 'warn', requiresTriage: false, agingSinceAt: wd.sinceAt || actor?.updatedAt || null, detail: wd.message || wd.detail || '疑似卡顿' };
     }
     return { status: 'in_progress', subStatus: 'running', subLabel: '推进中', rank: 3, tone: 'calm', requiresTriage: false, agingSinceAt: null, detail: null };
   }
@@ -807,7 +804,7 @@ function fallbackActorSupervisory(actor) {
 }
 
 function buildFallbackSupervisory(snap) {
-  const counts = { needs_decision: 0, blocked: 0, pending_acceptance: 0, in_progress: 0, queued_waiting: 0, archived: 0 };
+  const counts = { needs_decision: 0, blocked: 0, in_progress: 0, queued_waiting: 0, archived: 0 };
   const items = [];
   const taskById = new Map();
   for (const t of snap?.tasks || []) taskById.set(t.id, t);
@@ -829,14 +826,14 @@ function buildFallbackSupervisory(snap) {
       if (biz.lifecycle?.kind === 'historical') {
         sup = { status: 'archived', subStatus: biz.lifecycle.outcome, subLabel: biz.lifecycle.outcome === 'delivered' ? '已交付' : '已终止', rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: biz.lifecycle.at || biz.updatedAt, detail: biz.lifecycle.summary || '' };
       } else if (openDecs.length > 0) {
-        sup = { status: 'needs_decision', subStatus: 'decision', subLabel: '待你拍板', rank: 6, tone: 'warn', requiresTriage: true, agingSinceAt: openDecs[0].createdAt || biz.updatedAt, detail: openDecs[0].title };
+        sup = { status: 'needs_decision', subStatus: 'decision', subLabel: '待你拍板', rank: 5, tone: 'warn', requiresTriage: true, agingSinceAt: openDecs[0].createdAt || biz.updatedAt, detail: openDecs[0].title };
       } else {
         const views = workerCards.map(fallbackActorSupervisory);
         const top = views.slice().sort((a, b) => b.rank - a.rank)[0] || null;
         if (!top) {
           sup = { status: 'queued_waiting', subStatus: 'pending_dispatch', subLabel: '待派发', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: biz.updatedAt, detail: '尚未委派执行者' };
         } else if (views.every(v => v.status === 'archived')) {
-          sup = { status: 'pending_acceptance', subStatus: 'awaiting_acceptance', subLabel: '待验收归档', rank: 4, tone: 'info', requiresTriage: true, agingSinceAt: biz.updatedAt, detail: '子执行者已完工' };
+          sup = { status: 'queued_waiting', subStatus: 'awaiting_coordinator', subLabel: '等待协调者收口', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: biz.updatedAt, detail: '全部子执行者已完工，等待协调者汇总或收口' };
         } else {
           sup = top;
         }
@@ -855,8 +852,6 @@ function buildFallbackSupervisory(snap) {
         : { kind: 'native_approval', actorId: reqWorker.id, actorTitle: reqWorker.title, requestId: r.id, requestKind: r.kind, prompt: r.prompt, threadId: r.threadId, turnId: r.turnId, connectionEpoch: r.connectionEpoch, expiresAt: null, channelMode: 'workbench', chatId: null, observedAt: reqWorker.updatedAt || Date.now() };
     } else if (sup.status === 'blocked' && primary) {
       inlineAction = { kind: 'incident', subKind: sup.subStatus || 'failed', actorId: primary.id, actorTitle: primary.title, coordinatorTaskId: biz.owner?.taskId || null, projectId: biz.projectId, businessTaskId: biz.id, status: primary.status, executionStatus: primary.executionStatus, barrierCount: primary.uncertainBarrierCount || 0, recoveryAttempts: primary.recovery?.attempts || 0, detail: sup.detail || '', stuckTool: primary.watchdog?.stuckTool || null, currentStepTitle: primary.currentPlan?.currentStepTitle || null, sinceAt: sup.agingSinceAt || biz.updatedAt };
-    } else if (sup.status === 'pending_acceptance') {
-      inlineAction = { kind: 'acceptance', businessTaskId: biz.id, projectId: biz.projectId, coordinatorTaskId: biz.owner?.taskId || '', version: biz.version || 1, title: biz.title, feishuBound: true, workerCount: workerCards.length, workerSummaries: [], completedAt: biz.updatedAt || Date.now() };
     }
     const summaryText = biz.decisionSummary?.text || sup.detail || biz.rollup?.note || '推进中';
     items.push({
@@ -927,7 +922,7 @@ function buildFallbackSupervisory(snap) {
 
   for (const d of snap?.decisions || []) {
     if (d.status !== 'open' || d.businessTaskId) continue;
-    const sup = { status: 'needs_decision', subStatus: 'decision', subLabel: '项目待拍板', rank: 6, tone: 'warn', requiresTriage: true, agingSinceAt: d.createdAt, detail: d.title };
+    const sup = { status: 'needs_decision', subStatus: 'decision', subLabel: '项目待拍板', rank: 5, tone: 'warn', requiresTriage: true, agingSinceAt: d.createdAt, detail: d.title };
     items.push({
       id: 'coord:decision:' + d.id,
       kind: 'coordinator_item',
@@ -1036,11 +1031,11 @@ function matchesSearch(item, q) {
 function isItemTriageable(item) {
   if (!item || !item.supervisory) return false;
   if (item.supervisory.requiresTriage) return true;
-  return item.supervisory.status === 'needs_decision' || item.supervisory.status === 'pending_acceptance';
+  return item.supervisory.status === 'needs_decision';
 }
 
 function computeKpiCounts(items) {
-  const counts = { needs_decision: 0, blocked: 0, pending_acceptance: 0, in_progress: 0, queued_waiting: 0, archived: 0 };
+  const counts = { needs_decision: 0, blocked: 0, in_progress: 0, queued_waiting: 0, archived: 0 };
   for (const item of items) {
     if (counts[item.supervisory.status] !== undefined) counts[item.supervisory.status]++;
   }
@@ -1086,7 +1081,6 @@ function primaryActionMeta(item) {
   if (act.kind === 'native_approval') return { label: '审批', cls: 'warn' };
   if (act.kind === 'native_question') return { label: '回复', cls: 'warn' };
   if (act.kind === 'incident') return { label: '处置', cls: item.supervisory.tone === 'warn' ? 'warn' : 'err' };
-  if (act.kind === 'acceptance') return { label: '验收', cls: 'info' };
   return null;
 }
 
@@ -1333,7 +1327,7 @@ function renderCalmStrip() {
   host.hidden = false;
   const strip = node('div', 'calm-strip');
   strip.append(node('span', 'calm-check', '✓'));
-  strip.append(node('span', '', '当前所有待拍板、原生审批、异常阻塞与待验收项均已清零，' + activeCount + ' 个活跃工作单元正安静自主推进。'));
+  strip.append(node('span', '', '当前所有待拍板、原生审批与异常阻塞项均已清零，' + activeCount + ' 个活跃工作单元正安静自主推进。'));
   host.replaceChildren(strip);
 }
 
@@ -1413,17 +1407,30 @@ function getDecisionDraft(action) {
   return draft;
 }
 
-function getAcceptanceDraft(action) {
-  let draft = acceptanceDrafts.get(action.businessTaskId);
+function latestCompletedWorkerSummary(workers) {
+  let best = null;
+  for (const w of workers || []) {
+    if (w?.completion?.kind !== 'completed') continue;
+    const text = String(w.completion.summary || '').trim();
+    if (!text) continue;
+    const at = Number(w.completion.at || w.updatedAt || 0);
+    if (!best || at > best.at) best = { text, at };
+  }
+  return best ? best.text : '';
+}
+
+function getManualArchiveDraft(biz, workers, feishuBound) {
+  let draft = manualArchiveDrafts.get(biz.id);
   if (!draft) {
-    const firstSummary = action.workerSummaries?.[0]?.summary || '';
+    const latest = latestCompletedWorkerSummary(workers);
     draft = {
-      summary: firstSummary ? firstSummary.slice(0, 200) : '确认验收交付',
-      mirrorToFeishu: Boolean(action.feishuBound),
+      summary: latest ? latest.slice(0, 200) : '手动确认交付归档',
+      reopenSummary: '',
+      mirrorToFeishu: Boolean(feishuBound),
       feedback: '',
       feedbackTone: '',
     };
-    acceptanceDrafts.set(action.businessTaskId, draft);
+    manualArchiveDrafts.set(biz.id, draft);
   }
   return draft;
 }
@@ -1768,47 +1775,59 @@ async function submitIncidentHandoff(item, action) {
   }
 }
 
-async function submitAcceptanceLifecycle(item, action, outcome) {
-  const actionKey = 'lifecycle:' + action.businessTaskId;
+async function submitManualBusinessLifecycle(biz, lifecycleKind, outcome, feishuBound) {
+  const actionKey = 'lifecycle:' + biz.id;
   if (inFlightActions.has(actionKey)) return;
-  const draft = getAcceptanceDraft(action);
-  const summary = (draft.summary || '').trim() || (outcome === 'delivered' ? '确认验收交付' : '负责人确认终止归档');
+  const workers = drawerTarget?.kind === 'business' && drawerDetail?.businessTask?.id === biz.id
+    ? (drawerDetail.workers || [])
+    : [];
+  const draft = getManualArchiveDraft(biz, workers, feishuBound);
+  const isReopen = lifecycleKind === 'active';
+  const summary = isReopen
+    ? ((draft.reopenSummary || '').trim() || '工作台手动重新激活')
+    : ((draft.summary || '').trim() || (outcome === 'delivered' ? '手动确认交付归档' : '负责人确认终止归档'));
   inFlightActions.add(actionKey);
   draft.feedback = '';
   const idem = makeIdempotencyKey('life');
   const receiptId = 'local-life-' + idem;
-  const verb = outcome === 'delivered' ? '确认交付归档' : '终止归档';
+  const verb = isReopen
+    ? '重新激活'
+    : (outcome === 'delivered' ? '确认交付归档' : '终止归档');
   pushLocalReceipt({
     id: receiptId,
     matchId: 'dashboard-lifecycle:' + idem,
     kind: 'lifecycle',
-    actorId: action.coordinatorTaskId,
-    title: verb + ' · ' + action.title,
+    actorId: biz.owner?.taskId || '',
+    title: verb + ' · ' + biz.title,
     stageLabel: '正在更新业务账本…',
     tone: 'pending',
   });
   renderAll();
   try {
+    const lifecycle = isReopen
+      ? { kind: 'active', summary }
+      : { kind: 'historical', outcome, summary };
     const res = await postJson(
-      '/api/business-tasks/' + encodeURIComponent(action.businessTaskId) + '/lifecycle',
+      '/api/business-tasks/' + encodeURIComponent(biz.id) + '/lifecycle',
       {
-        expectedVersion: action.version,
-        lifecycle: { kind: 'historical', outcome, summary },
+        expectedVersion: biz.version || 1,
+        lifecycle,
         requestId: idem,
-        mirrorToFeishu: Boolean(draft.mirrorToFeishu),
+        mirrorToFeishu: Boolean(feishuBound && draft.mirrorToFeishu),
       },
       idem,
     );
     if (res.ok) {
-      acceptanceDrafts.delete(action.businessTaskId);
+      manualArchiveDrafts.delete(biz.id);
+      openDetailKeys.delete('manual-archive:' + biz.id);
+      openDetailKeys.delete('manual-reopen:' + biz.id);
       updateLocalReceipt(receiptId, {
         stageLabel: verb + '完成',
         tone: 'confirmed',
         mirrorStatus: res.payload.mirrored ? 'pending' : null,
         mirrorLabel: res.payload.mirrored ? '同步飞书群中' : null,
       });
-      showToast('已' + verb + '：' + action.title);
-      advanceAfterInlineCompletion(item.id);
+      showToast('已' + verb + '：' + biz.title);
       await refreshSnapshot(true);
       if (drawerTarget) void reloadDrawerDetail();
     } else if (res.status === 409) {
@@ -1839,7 +1858,6 @@ function buildInlineActionPanel(item, inDrawer) {
   const panel = node('div', 'inline-panel' + (inDrawer ? ' in-drawer' : ''));
   panel.dataset.inlineItemId = item.id;
   if (action.kind === 'incident') setClass(panel, 'kind-incident', true);
-  if (action.kind === 'acceptance') setClass(panel, 'kind-acceptance', true);
 
   if (action.kind === 'decision') {
     const extClosed = externalClosedDecisions.get(action.decisionId);
@@ -2163,118 +2181,6 @@ function buildInlineActionPanel(item, inDrawer) {
     return panel;
   }
 
-  if (action.kind === 'acceptance') {
-    const draft = getAcceptanceDraft(action);
-    const busy = inFlightActions.has('lifecycle:' + action.businessTaskId);
-    const left = node('div', 'ip-col');
-    const badges = node('div', 'ip-badges');
-    badges.append(node('span', 'pill info', '待验收归档'));
-    badges.append(node('span', 'pill calm tnum', '版本 v' + action.version));
-    badges.append(node('span', 'pill calm tnum', action.workerCount + ' 个子执行者已完工'));
-    left.append(badges);
-    left.append(node('h4', 'ip-title', action.title));
-
-    const buildAcceptanceWorkerBox = (ws, compact) => {
-      const box = node('div', 'kv-box');
-      const headRow = node('div', 'acc-ws-head');
-      const titleEl = node('span', 'acc-ws-title', ws.title || ws.actorId || '子执行者');
-      titleEl.title = ws.title || ws.actorId || '';
-      const metaRight = node('div', 'acc-ws-meta');
-      metaRight.append(
-        node('span', 'pill ' + (ws.outcome === 'delivered' ? 'ok' : 'calm'), ws.outcome === 'delivered' ? '完工交付' : '终止结束'),
-        node('span', 'muted-note tnum', formatClockHM(ws.completedAt)),
-      );
-      headRow.append(titleEl, metaRight);
-      box.append(headRow);
-
-      const rawSummary = String(ws.summary || '已完成执行').trim();
-      const summaryText = compact && rawSummary.length > 200 ? rawSummary.slice(0, 199) + '…' : rawSummary;
-      box.append(node('div', 'ip-body', summaryText));
-
-      if (ws.references && ws.references.length > 0) {
-        const seenRef = new Set();
-        const grid = node('div', 'artifact-grid');
-        for (const ref of ws.references) {
-          const parsed = classifyDeliveryRef(ref);
-          if (!parsed) continue;
-          const dk = parsed.dedupKey || parsed.url || parsed.copyValue || parsed.label;
-          if (seenRef.has(dk)) continue;
-          seenRef.add(dk);
-          grid.append(renderSemanticArtifactChip(parsed));
-        }
-        if (grid.childNodes.length > 0) box.append(grid);
-      }
-      return box;
-    };
-
-    const summaries = action.workerSummaries || [];
-    if (summaries.length > 0) {
-      if (inDrawer && summaries.length > 1) {
-        left.append(buildAcceptanceWorkerBox(summaries[0], true));
-        const olderDet = node('details', 'disclosure compact');
-        bindPersistentDetails(olderDet, 'acc-older:' + action.businessTaskId);
-        olderDet.append(node('summary', '', '查看此前 ' + (summaries.length - 1) + ' 位执行者完工摘要'));
-        const olderList = node('div', 'acc-older-list');
-        for (const ws of summaries.slice(1)) {
-          olderList.append(buildAcceptanceWorkerBox(ws, true));
-        }
-        olderDet.append(olderList);
-        left.append(olderDet);
-      } else {
-        for (const ws of summaries) {
-          left.append(buildAcceptanceWorkerBox(ws, Boolean(inDrawer)));
-        }
-      }
-    } else {
-      left.append(node('div', 'ip-body', '所有关联执行者已正式完工，请确认交付归档或终止。'));
-    }
-
-    const right = node('div', 'ip-col');
-    const summaryLabel = node('label', 'fc-field-label', '结单归档说明（将记入归档账本，可修改）');
-    const summaryInput = node('textarea', 'fc-input');
-    summaryInput.rows = inDrawer ? 2 : 3;
-    summaryInput.placeholder = '输入结单验收说明（将记入业务任务账本）…';
-    summaryInput.value = draft.summary || '';
-    summaryInput.disabled = !canWrite || busy;
-    summaryInput.addEventListener('input', () => { draft.summary = summaryInput.value; });
-    right.append(summaryLabel, summaryInput);
-
-    if (action.feishuBound) {
-      const chkLabel = node('label', 'inline-check');
-      const chk = node('input', '');
-      chk.type = 'checkbox';
-      chk.checked = Boolean(draft.mirrorToFeishu);
-      chk.disabled = !canWrite || busy;
-      chk.addEventListener('change', () => { draft.mirrorToFeishu = Boolean(chk.checked); });
-      chkLabel.append(chk, node('span', '', '同步验收结论到飞书项目群'));
-      right.append(chkLabel);
-    }
-
-    if (draft.feedback) right.append(node('div', 'form-feedback ' + (draft.feedbackTone || ''), draft.feedback));
-
-    const actionsRow = node('div', 'btn-row');
-    const delivBtn = node('button', 'btn-cta', busy ? '归档中…' : '确认交付归档');
-    delivBtn.type = 'button';
-    delivBtn.disabled = !canWrite || busy;
-    delivBtn.addEventListener('click', () => void submitAcceptanceLifecycle(item, action, 'delivered'));
-    const termBtn = node('button', 'btn-ghost danger', '终止归档');
-    termBtn.type = 'button';
-    termBtn.disabled = !canWrite || busy;
-    termBtn.addEventListener('click', () => void submitAcceptanceLifecycle(item, action, 'terminated'));
-    actionsRow.append(delivBtn, termBtn);
-    if (!inDrawer) {
-      const detailBtn = node('button', 'btn-ghost', '核对完整交付');
-      detailBtn.type = 'button';
-      detailBtn.addEventListener('click', () => openItemDrawer(item, 'overview'));
-      actionsRow.append(detailBtn);
-    }
-    if (!canWrite) actionsRow.append(node('span', 'muted-note', '只读模式'));
-    right.append(actionsRow);
-
-    panel.append(left, right);
-    return panel;
-  }
-
   return null;
 }
 
@@ -2311,7 +2217,7 @@ function buildListRow(item) {
 
   // Col 3: Decision Summary
   const colSum = node('div', 'col-summary');
-  const isStrong = item.supervisory.status === 'needs_decision' || item.supervisory.status === 'blocked' || item.supervisory.status === 'pending_acceptance';
+  const isStrong = item.supervisory.status === 'needs_decision' || item.supervisory.status === 'blocked';
   const sumMain = node('div', 'sum-main' + (isStrong ? ' strong' : ''), item.decisionSummary?.text || '');
   sumMain.title = item.decisionSummary?.text || '';
   colSum.append(sumMain);
@@ -2567,10 +2473,6 @@ function computeBoardHostSig(items) {
       const d = incidentDrafts.get(act.actorId);
       return { k: 'i', fb: d?.feedback, busy: [...inFlightActions].filter(k => k.includes(act.actorId)) };
     }
-    if (act.kind === 'acceptance') {
-      const d = acceptanceDrafts.get(act.businessTaskId);
-      return { k: 'ac', fb: d?.feedback, busy: inFlightActions.has('lifecycle:' + act.businessTaskId) };
-    }
     return null;
   })() : null;
 
@@ -2606,7 +2508,7 @@ function computeBoardHostSig(items) {
       it.workersCount,
       it.updatedAt,
       it.inlineAction?.kind,
-      it.inlineAction?.kind === 'decision' ? it.inlineAction.decisionId : it.inlineAction?.kind === 'acceptance' ? it.inlineAction.version : it.inlineAction?.requestId || it.inlineAction?.subKind || '',
+      it.inlineAction?.kind === 'decision' ? it.inlineAction.decisionId : it.inlineAction?.requestId || it.inlineAction?.subKind || '',
     ]),
   });
 }
@@ -3346,13 +3248,19 @@ function deriveHeroNextStep(item, sup, primaryWorker, primaryPlan, workers) {
       text: '步骤 ' + stepNo + '/' + primaryPlan.totalCount + '：' + primaryPlan.currentStepTitle + stallNote,
     };
   }
+  if (sup.subStatus === 'awaiting_coordinator') {
+    return {
+      label: '等待收口',
+      text: '全部子执行者已完工，等待协调者汇总打包或归档；如需手动结单可展开下方归档入口。',
+    };
+  }
   if (drawerTarget?.kind === 'business') {
     const biz = drawerDetail?.businessTask;
     const allDelivered = workers.length > 0 && workers.every(w => w.completion?.kind === 'completed');
-    if ((sup.status === 'pending_acceptance' || (biz?.lifecycle?.kind === 'active' && allDelivered))) {
+    if (biz?.lifecycle?.kind === 'active' && allDelivered) {
       return {
-        label: '当前等待',
-        text: '全部子执行者已正式完工，等待协调者汇总归档或由你确认验收。',
+        label: '等待收口',
+        text: '全部子执行者已完工，等待协调者汇总打包或归档；如需手动结单可展开下方归档入口。',
       };
     }
   }
@@ -3534,9 +3442,6 @@ function findPendingActionBannerForDrawer() {
   const act = item?.inlineAction || null;
   if (act?.kind === 'decision') {
     return { tone: 'warn', prefix: '待你拍板', title: act.title, btnLabel: '回到上方拍板 ↑' };
-  }
-  if (act?.kind === 'acceptance') {
-    return { tone: 'info', prefix: '待验收归档', title: act.title, btnLabel: '回到上方验收 ↑' };
   }
   if (act?.kind === 'native_approval') {
     return { tone: 'warn', prefix: '待执行审批', title: act.actorTitle || item.title, btnLabel: '回到上方审批 ↑' };
@@ -3787,6 +3692,107 @@ function renderL2OverviewInto(body) {
       }
 
       overviewCard.append(execStrip);
+    }
+
+    if (drawerTarget?.kind === 'business' && drawerDetail?.businessTask) {
+      const biz = drawerDetail.businessTask;
+      const canWrite = isInteractive();
+      const busy = inFlightActions.has('lifecycle:' + biz.id);
+      const feishuBound = Boolean(
+        drawerDetail?.coordinator?.chatId
+        || (supView.coordinators || []).find(c => c.projectId === biz.projectId)?.feishuBound,
+      );
+      const draft = getManualArchiveDraft(biz, workers, feishuBound);
+      const isHistorical = biz.lifecycle?.kind === 'historical';
+
+      const det = node('details', 'disclosure manual-archive-disclosure');
+      bindPersistentDetails(det, (isHistorical ? 'manual-reopen:' : 'manual-archive:') + biz.id);
+      det.append(node('summary', '', isHistorical ? '重新激活此业务任务…' : '手动结单归档 / 终止…'));
+
+      const bodyBox = node('div', 'manual-archive-body');
+      if (!isHistorical) {
+        bodyBox.append(node('div', 'manual-archive-note', '仅在你想提前或手动结单时使用；不会自动合入 PR 或关闭外部 Issue。'));
+        if (!canWrite) {
+          bodyBox.append(node('div', 'muted-note', '只读模式：不可执行手动归档或终止操作。'));
+        } else {
+          bodyBox.append(node('label', 'fc-field-label', '结单说明'));
+          const summaryInput = node('textarea', 'fc-input');
+          summaryInput.rows = 2;
+          summaryInput.dataset.manualArchiveField = 'summary';
+          summaryInput.placeholder = '输入结单说明（将记入业务任务账本）…';
+          summaryInput.value = draft.summary || '';
+          summaryInput.disabled = busy;
+          summaryInput.addEventListener('input', () => { draft.summary = summaryInput.value; });
+          bodyBox.append(summaryInput);
+
+          if (feishuBound) {
+            const chkLabel = node('label', 'inline-check');
+            const chk = node('input', '');
+            chk.type = 'checkbox';
+            chk.checked = Boolean(draft.mirrorToFeishu);
+            chk.disabled = busy;
+            chk.addEventListener('change', () => { draft.mirrorToFeishu = Boolean(chk.checked); });
+            chkLabel.append(chk, node('span', '', '同步归档结论到飞书项目群'));
+            bodyBox.append(chkLabel);
+          }
+
+          if (draft.feedback) {
+            bodyBox.append(node('div', 'form-feedback ' + (draft.feedbackTone || ''), draft.feedback));
+          }
+
+          const actionsRow = node('div', 'btn-row');
+          const delivBtn = node('button', 'btn-cta', busy ? '归档中…' : '确认交付归档');
+          delivBtn.type = 'button';
+          delivBtn.disabled = busy;
+          delivBtn.addEventListener('click', () => void submitManualBusinessLifecycle(biz, 'historical', 'delivered', feishuBound));
+          const termBtn = node('button', 'btn-ghost danger', '终止归档');
+          termBtn.type = 'button';
+          termBtn.disabled = busy;
+          termBtn.addEventListener('click', () => void submitManualBusinessLifecycle(biz, 'historical', 'terminated', feishuBound));
+          actionsRow.append(delivBtn, termBtn);
+          bodyBox.append(actionsRow);
+        }
+      } else {
+        bodyBox.append(node('div', 'manual-archive-note', '重新激活后，该业务任务将恢复为活跃状态，可继续由协调者跟进或派发。'));
+        if (!canWrite) {
+          bodyBox.append(node('div', 'muted-note', '只读模式：不可重新激活此业务任务。'));
+        } else {
+          const reopenInput = node('input', 'fc-input');
+          reopenInput.type = 'text';
+          reopenInput.dataset.manualArchiveField = 'reopen';
+          reopenInput.placeholder = '可选：填写重新激活原因…';
+          reopenInput.value = draft.reopenSummary || '';
+          reopenInput.disabled = busy;
+          reopenInput.addEventListener('input', () => { draft.reopenSummary = reopenInput.value; });
+          bodyBox.append(reopenInput);
+
+          if (feishuBound) {
+            const chkLabel = node('label', 'inline-check');
+            const chk = node('input', '');
+            chk.type = 'checkbox';
+            chk.checked = Boolean(draft.mirrorToFeishu);
+            chk.disabled = busy;
+            chk.addEventListener('change', () => { draft.mirrorToFeishu = Boolean(chk.checked); });
+            chkLabel.append(chk, node('span', '', '同步状态变更到飞书项目群'));
+            bodyBox.append(chkLabel);
+          }
+
+          if (draft.feedback) {
+            bodyBox.append(node('div', 'form-feedback ' + (draft.feedbackTone || ''), draft.feedback));
+          }
+
+          const actionsRow = node('div', 'btn-row');
+          const reopenBtn = node('button', 'btn-cta', busy ? '重新激活中…' : '重新激活');
+          reopenBtn.type = 'button';
+          reopenBtn.disabled = busy;
+          reopenBtn.addEventListener('click', () => void submitManualBusinessLifecycle(biz, 'active', null, feishuBound));
+          actionsRow.append(reopenBtn);
+          bodyBox.append(actionsRow);
+        }
+      }
+
+      det.append(bodyBox);
+      overviewCard.append(det);
     }
 
     topWrap.append(overviewCard);
@@ -4603,9 +4609,6 @@ function computeDrawerBodySig(item) {
   if (act?.kind === 'decision') {
     const d = decisionDrafts.get(act.decisionId);
     actDraft = [d?.selectedOptionId, d?.customMode, d?.feedback, externalClosedDecisions.has(act.decisionId), inFlightActions.has('decision:' + act.decisionId)];
-  } else if (act?.kind === 'acceptance') {
-    const d = acceptanceDrafts.get(act.businessTaskId);
-    actDraft = [d?.feedback, inFlightActions.has('lifecycle:' + act.businessTaskId)];
   } else if (act?.kind === 'native_question') {
     const d = questionDrafts.get(act.actorId + ':' + act.requestId);
     actDraft = [d?.feedback, inFlightActions.has('question:' + act.actorId + ':' + act.requestId)];
@@ -4613,6 +4616,10 @@ function computeDrawerBodySig(item) {
     const d = incidentDrafts.get(act.actorId);
     actDraft = [d?.feedback, [...inFlightActions].filter(k => k.includes(act.actorId))];
   }
+  const bizIdForManual = drawerTarget?.kind === 'business' ? drawerDetail?.businessTask?.id : null;
+  const manualArchiveSig = bizIdForManual
+    ? [manualArchiveDrafts.get(bizIdForManual)?.feedback || '', inFlightActions.has('lifecycle:' + bizIdForManual)]
+    : null;
   const targets = drawerComposerTargets();
   const currentTarget = targets.find(t => t.key === composerSelectedTargetKey) || targets[0] || null;
   const directMsgs = currentTarget ? resolveDirectChatMessages(currentTarget) : [];
@@ -4631,6 +4638,7 @@ function computeDrawerBodySig(item) {
     msgs: directMsgs.map(m => [m.id, m.role, m.text, m.createdAt, m.status]),
     act,
     actDraft,
+    manualArchiveSig,
     bt: drawerDetail?.businessTask ? [
       drawerDetail.businessTask.updatedAt,
       drawerDetail.businessTask.version,
@@ -5017,7 +5025,7 @@ function cmdkEntries() {
     });
   }
   list.push({
-    label: viewMode === 'list' ? '切换到「5 列状态看板」视图' : '切换到「状态分组清单」视图',
+    label: viewMode === 'list' ? '切换到「状态看板」视图' : '切换到「状态分组清单」视图',
     sub: '视图',
     run: () => { closeAllModals(); viewMode = viewMode === 'list' ? 'board' : 'list'; renderAll(); },
   });
@@ -5078,7 +5086,7 @@ function startRapidClear() {
   const list = actionableItemsList();
   if (list.length === 0) {
     rapidClearMode = false;
-    showToast('当前没有待处理的拍板、审批、阻塞或验收项');
+    showToast('当前没有待处理的拍板、审批或异常阻塞项');
     renderAll();
     return;
   }

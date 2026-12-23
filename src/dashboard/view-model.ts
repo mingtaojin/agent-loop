@@ -675,7 +675,7 @@ export function deriveBusinessRollup(
   if (top.status === 'completed') {
     return {
       status: 'idle',
-      subLabel: '待验收归档',
+      subLabel: '等待协调者收口',
       rank: OPERATIONAL_STATUS_META.idle.rank,
       counts,
       note: '子 Worker 已完工，待协调者确认归档',
@@ -768,7 +768,6 @@ export function deriveActorPlanView(
 export type SupervisoryStatus =
   | 'needs_decision'
   | 'blocked'
-  | 'pending_acceptance'
   | 'in_progress'
   | 'queued_waiting'
   | 'archived';
@@ -787,11 +786,11 @@ export type SupervisorySubStatus =
   | 'watchdog_interrupted'
   | 'watchdog_hard_stall'
   | 'watchdog_warn_stall'
-  | 'awaiting_acceptance'
   | 'running'
   | 'slot_queued'
   | 'pending_dispatch'
   | 'scheduled_wakeup'
+  | 'awaiting_coordinator'
   | 'waiting_input'
   | 'delivered'
   | 'terminated';
@@ -805,12 +804,11 @@ export interface SupervisoryStatusMeta {
 }
 
 export const SUPERVISORY_STATUS_META: Readonly<Record<SupervisoryStatus, SupervisoryStatusMeta>> = {
-  needs_decision:     { key: 'needs_decision',     rank: 6, label: '待拍板 / 需审批', shortLabel: '待拍板/审批', tone: 'warn' },
-  blocked:            { key: 'blocked',            rank: 5, label: '异常 / 卡顿阻塞', shortLabel: '异常/阻塞',   tone: 'err'  },
-  pending_acceptance: { key: 'pending_acceptance', rank: 4, label: '待验收归档',     shortLabel: '待验收',     tone: 'info' },
-  in_progress:        { key: 'in_progress',        rank: 3, label: '推进中',         shortLabel: '推进中',     tone: 'calm' },
-  queued_waiting:     { key: 'queued_waiting',     rank: 2, label: '排队 / 等待条件', shortLabel: '排队/等待',   tone: 'calm' },
-  archived:           { key: 'archived',           rank: 1, label: '已归档',         shortLabel: '已归档',     tone: 'calm' },
+  needs_decision: { key: 'needs_decision', rank: 5, label: '待拍板 / 需审批', shortLabel: '待拍板/审批', tone: 'warn' },
+  blocked:        { key: 'blocked',        rank: 4, label: '异常 / 卡顿阻塞', shortLabel: '异常/阻塞',   tone: 'err'  },
+  in_progress:    { key: 'in_progress',    rank: 3, label: '推进中',         shortLabel: '推进中',     tone: 'calm' },
+  queued_waiting: { key: 'queued_waiting', rank: 2, label: '排队 / 等待条件', shortLabel: '排队/等待',   tone: 'calm' },
+  archived:       { key: 'archived',       rank: 1, label: '已归档',         shortLabel: '已归档',     tone: 'calm' },
 };
 
 export interface SupervisoryStateView {
@@ -854,11 +852,11 @@ const SUB_STATUS_PRIORITY: Readonly<Record<SupervisorySubStatus, number>> = {
   watchdog_hard_stall: 74,
   paused: 72,
   watchdog_warn_stall: 65,
-  awaiting_acceptance: 50,
   running: 40,
   slot_queued: 30,
   pending_dispatch: 28,
   scheduled_wakeup: 25,
+  awaiting_coordinator: 22,
   waiting_input: 20,
   delivered: 10,
   terminated: 9,
@@ -1207,14 +1205,14 @@ export function deriveBusinessSupervisory(input: BusinessSupervisoryInput): Supe
 
   // All assigned workers are formally completed while the business task is still active
   return {
-    status: 'pending_acceptance',
-    subStatus: 'awaiting_acceptance',
-    subLabel: '待验收归档',
-    rank: SUPERVISORY_STATUS_META.pending_acceptance.rank,
-    tone: 'info',
-    requiresTriage: true,
+    status: 'queued_waiting',
+    subStatus: 'awaiting_coordinator',
+    subLabel: '等待协调者收口',
+    rank: SUPERVISORY_STATUS_META.queued_waiting.rank,
+    tone: 'calm',
+    requiresTriage: false,
     agingSinceAt: input.latestWorkerCompletedAt ?? input.updatedAt,
-    detail: '全部子执行者已正式完工，待确认交付或终止归档',
+    detail: '全部子执行者已完工，等待协调者汇总或收口',
   };
 }
 
@@ -1225,7 +1223,7 @@ export type DecisionSummarySourceKind =
   | 'watchdog'
   | 'failure'
   | 'paused'
-  | 'acceptance'
+  | 'completion'
   | 'archived'
   | 'plan'
   | 'group_report'
@@ -1418,13 +1416,13 @@ export function deriveDecisionSummary(input: DecisionSummaryInput): DecisionSumm
     };
   }
 
-  if (sup.status === 'pending_acceptance') {
+  if (sup.status === 'queued_waiting' && sup.subStatus === 'awaiting_coordinator') {
     const cleaned = cleanSummarySentence(input.latestCompletionSummary ?? '');
     const refSuffix = (input.latestCompletionRefCount ?? 0) > 0 ? `（含 ${input.latestCompletionRefCount} 项交付引用）` : '';
     return {
-      text: cleaned ? `${cleaned}${refSuffix}` : `全部子执行者已完工${refSuffix}，待确认交付或终止`,
-      sourceKind: 'acceptance',
-      sourceLabel: '交付结论',
+      text: cleaned ? `${cleaned}${refSuffix}` : `全部子执行者已完工${refSuffix}，等待协调者汇总或收口`,
+      sourceKind: 'completion',
+      sourceLabel: '已完工待收口',
       updatedAt: input.latestCompletionAt ?? sup.agingSinceAt,
     };
   }

@@ -90,8 +90,68 @@ function createHarness(options: {
   const docListeners = new Map<string, ((ev: unknown) => void)[]>();
 
   let barrierBlocked = true;
-  let acceptanceOpen = true;
   let decisionOpen = true;
+  let bizLifecycle: { kind: 'active'; summary: string; at: number; authorTaskId: string } | { kind: 'historical'; outcome: 'delivered' | 'terminated'; summary: string; at: number; authorTaskId: string } = {
+    kind: 'active',
+    summary: '完成 RT60 断连回归修复',
+    at: 1000,
+    authorTaskId: 'coord-1',
+  };
+  let bizVersion = 4;
+
+  const buildBizDetail = () => ({
+    businessTask: {
+      id: 'biz-acc',
+      projectId: 'proj-1',
+      title: '完成 RT60 断连回归修复',
+      version: bizVersion,
+      source: { kind: 'issue', issueId: 'gh:842', repository: 'org/opentest', number: 842, url: 'https://github.com/org/opentest/issues/842', title: '完成 RT60 断连回归修复' },
+      lifecycle: bizLifecycle,
+      owner: { taskId: 'coord-1', title: 'OpenTest 协调者' },
+      project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
+      supervisory: bizLifecycle.kind === 'historical'
+        ? { status: 'archived', subStatus: bizLifecycle.outcome, subLabel: bizLifecycle.outcome === 'delivered' ? '已交付' : '已终止', rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: bizLifecycle.at, detail: bizLifecycle.summary }
+        : { status: 'queued_waiting', subStatus: 'awaiting_coordinator', subLabel: '等待协调者收口', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: 3000, detail: '全部子执行者已完工，等待协调者汇总或收口' },
+      decisionSummary: bizLifecycle.kind === 'historical'
+        ? { text: (bizLifecycle.outcome === 'delivered' ? '已交付：' : '已终止：') + bizLifecycle.summary, sourceKind: 'archived', sourceLabel: '结单摘要', updatedAt: bizLifecycle.at }
+        : { text: '已通过全部回归测试（含 1 项交付引用）', sourceKind: 'completion', sourceLabel: '已完工待收口', updatedAt: 3000 },
+      updatedAt: 3000,
+    },
+    coordinator: {
+      id: 'coord-1',
+      role: 'coordinator',
+      title: 'OpenTest 协调者',
+      chatId: 'oc_1',
+      status: 'idle',
+      executionStatus: 'idle',
+    },
+    workers: [
+      {
+        id: 'w-done',
+        role: 'worker',
+        title: '后端修复',
+        displayTitle: '后端修复',
+        status: 'idle',
+        executionStatus: 'completed',
+        updatedAt: 3000,
+        supervisory: { status: 'archived', subStatus: 'delivered', subLabel: '已交付', rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: 3000, detail: null },
+        completion: {
+          kind: 'completed',
+          outcome: 'delivered',
+          summary: '已通过全部回归测试',
+          deliveryReferences: ['https://github.com/org/opentest/pull/843'],
+          at: 3000,
+        },
+      },
+    ],
+    decisions: [],
+    milestones: [],
+    taskRecords: [],
+    directChats: {},
+    deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+    cursor: 'ep:1',
+    timeline: [],
+  });
 
   const buildSnapshot = () => {
     const items: unknown[] = [];
@@ -100,7 +160,7 @@ function createHarness(options: {
         id: 'coord:decision:dec-1', kind: 'coordinator_item', projectId: 'proj-1', projectName: 'OpenTest',
         businessTaskId: null, actorId: 'coord-1', coordinatorTaskId: 'coord-1',
         title: '是否合并 PR #110 到主干？', sourceLabel: '项目协调者', sourceUrl: null, version: null,
-        supervisory: { status: 'needs_decision', subStatus: 'decision', subLabel: '项目待拍板', rank: 6, tone: 'warn', requiresTriage: true, agingSinceAt: 1000, detail: '是否合并 PR #110' },
+        supervisory: { status: 'needs_decision', subStatus: 'decision', subLabel: '项目待拍板', rank: 5, tone: 'warn', requiresTriage: true, agingSinceAt: 1000, detail: '是否合并 PR #110' },
         decisionSummary: { text: '待确认：是否合并 PR #110 到主干？', sourceKind: 'decision', sourceLabel: '未决待拍板', updatedAt: 1000 },
         node: 'local', backend: 'codex', model: null, planProgress: null, workersCount: 0, activeWorkerCount: 0, openDecisionCount: 1, updatedAt: 1000,
         inlineAction: {
@@ -116,7 +176,7 @@ function createHarness(options: {
         id: 'worker:w-barrier', kind: 'standalone_worker', projectId: 'proj-1', projectName: 'OpenTest',
         businessTaskId: null, actorId: 'w-barrier', coordinatorTaskId: 'coord-1',
         title: '修复 USB 重连异常', sourceLabel: '派单', sourceUrl: null, version: null,
-        supervisory: { status: 'blocked', subStatus: 'uncertain_barrier', subLabel: '投递屏障', rank: 5, tone: 'err', requiresTriage: true, agingSinceAt: 2000, detail: '2 条未确认投递屏障' },
+        supervisory: { status: 'blocked', subStatus: 'uncertain_barrier', subLabel: '投递屏障', rank: 4, tone: 'err', requiresTriage: true, agingSinceAt: 2000, detail: '2 条未确认投递屏障' },
         decisionSummary: { text: '存在 2 条未确认投递屏障', sourceKind: 'barrier', sourceLabel: '投递屏障阻塞', updatedAt: 2000 },
         node: 'win-qa', backend: 'agy', model: 'gemini', planProgress: null, workersCount: 1, activeWorkerCount: 0, openDecisionCount: 0, updatedAt: 2000,
         inlineAction: {
@@ -126,29 +186,27 @@ function createHarness(options: {
         },
       });
     }
-    if (acceptanceOpen) {
-      items.push({
-        id: 'biz:biz-acc', kind: 'business_task', projectId: 'proj-1', projectName: 'OpenTest',
-        businessTaskId: 'biz-acc', actorId: 'w-done', coordinatorTaskId: 'coord-1',
-        title: '完成 RT60 断连回归修复', sourceLabel: 'GitHub #842', sourceUrl: 'https://github.com/org/opentest/issues/842', version: 4,
-        supervisory: { status: 'pending_acceptance', subStatus: 'awaiting_acceptance', subLabel: '待验收归档', rank: 4, tone: 'info', requiresTriage: true, agingSinceAt: 3000, detail: '子执行者已完工' },
-        decisionSummary: { text: '已通过全部回归测试（含 1 项交付引用）', sourceKind: 'acceptance', sourceLabel: '交付结论', updatedAt: 3000 },
-        node: 'local', backend: 'codex', model: 'gpt-5.4', planProgress: null, workersCount: 1, activeWorkerCount: 0, openDecisionCount: 0, updatedAt: 3000,
-        inlineAction: {
-          kind: 'acceptance', businessTaskId: 'biz-acc', projectId: 'proj-1', coordinatorTaskId: 'coord-1', version: 4,
-          title: '完成 RT60 断连回归修复', feishuBound: true, workerCount: 1,
-          workerSummaries: [{ actorId: 'w-done', title: '后端修复', outcome: 'delivered', summary: '已通过全部回归测试', references: ['PR #843'], completedAt: 3000 }],
-          completedAt: 3000,
-        },
-      });
-    }
+    const bizIsArchived = bizLifecycle.kind === 'historical';
+    items.push({
+      id: 'biz:biz-acc', kind: 'business_task', projectId: 'proj-1', projectName: 'OpenTest',
+      businessTaskId: 'biz-acc', actorId: 'w-done', coordinatorTaskId: 'coord-1',
+      title: '完成 RT60 断连回归修复', sourceLabel: 'GitHub #842', sourceUrl: 'https://github.com/org/opentest/issues/842', version: bizVersion,
+      supervisory: bizLifecycle.kind === 'historical'
+        ? { status: 'archived', subStatus: bizLifecycle.outcome, subLabel: bizLifecycle.outcome === 'delivered' ? '已交付' : '已终止', rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: bizLifecycle.at, detail: bizLifecycle.summary }
+        : { status: 'queued_waiting', subStatus: 'awaiting_coordinator', subLabel: '等待协调者收口', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: 3000, detail: '全部子执行者已完工，等待协调者汇总或收口' },
+      decisionSummary: bizLifecycle.kind === 'historical'
+        ? { text: (bizLifecycle.outcome === 'delivered' ? '已交付：' : '已终止：') + bizLifecycle.summary, sourceKind: 'archived', sourceLabel: '结单摘要', updatedAt: bizLifecycle.at }
+        : { text: '已通过全部回归测试（含 1 项交付引用）', sourceKind: 'completion', sourceLabel: '已完工待收口', updatedAt: 3000 },
+      node: 'local', backend: 'codex', model: 'gpt-5.4', planProgress: null, workersCount: 1, activeWorkerCount: 0, openDecisionCount: 0, updatedAt: 3000,
+      inlineAction: null,
+    });
     return {
       now: 10_000, interactive: options.interactive ?? true, dataDir: '/data',
       runtime: { pid: 10, status: 'running', lastSeenAt: 9_900, intervalMs: 2000 },
       projects: [{ id: 'proj-1', name: 'OpenTest', directory: '/opentest', coordinatorTaskId: 'coord-1', members: [], tasks: [] }],
       tasks: [], businessTasks: [], unassociatedWorkers: [], decisions: [],
       supervisory: {
-        counts: { needs_decision: decisionOpen ? 1 : 0, blocked: barrierBlocked ? 1 : 0, pending_acceptance: acceptanceOpen ? 1 : 0, in_progress: 0, queued_waiting: 0, archived: 0 },
+        counts: { needs_decision: decisionOpen ? 1 : 0, blocked: barrierBlocked ? 1 : 0, in_progress: 0, queued_waiting: bizIsArchived ? 0 : 1, archived: bizIsArchived ? 1 : 0 },
         items,
         coordinators: [{
           projectId: 'proj-1', projectName: 'OpenTest', coordinatorTaskId: 'coord-1', title: 'OpenTest 协调者',
@@ -201,10 +259,17 @@ function createHarness(options: {
           return { ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true }) };
         }
         if (url.includes('/business-tasks/biz-acc/lifecycle')) {
-          acceptanceOpen = false;
-          return { ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true, mirrored: true }) };
+          const nextLifecycle = body.lifecycle as { kind: 'active' | 'historical'; outcome?: 'delivered' | 'terminated'; summary: string };
+          bizVersion += 1;
+          bizLifecycle = nextLifecycle.kind === 'active'
+            ? { kind: 'active', summary: nextLifecycle.summary, at: 9_950, authorTaskId: 'coord-1' }
+            : { kind: 'historical', outcome: nextLifecycle.outcome ?? 'delivered', summary: nextLifecycle.summary, at: 9_950, authorTaskId: 'coord-1' };
+          return { ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true, mirrored: Boolean(body.mirrorToFeishu) }) };
         }
         return { ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true, status: 'delivered', mirrored: true }) };
+      }
+      if (url.startsWith('/api/business-tasks/biz-acc')) {
+        return { ok: true, status: 200, headers: new Map(), json: async () => buildBizDetail() };
       }
       return { ok: true, status: 200, headers: new Map(), json: async () => buildSnapshot() };
     },
@@ -224,6 +289,15 @@ test('v3 workbench handles inline barrier release, acceptance lifecycle, dispatc
 
   const h = createHarness({ interactive: true });
   await flush();
+
+  const kpiCards = h.getEl('kpi-strip').descendants().filter(el => el.classList.contains('kpi-card'));
+  assert.equal(kpiCards.length, 5, 'KPI strip renders exactly 5 orthogonal states');
+  assert.equal(kpiCards.some(el => el.dataset.status === 'pending_acceptance'), false);
+  assert.match(h.getEl('rapid-clear-btn').textContent, /\(2\)/, 'only decision + barrier count toward rapid-clear, not awaiting_coordinator');
+
+  h.getEl('view-board-btn').click();
+  assert.equal(h.getEl('board-host').descendants().filter(el => el.classList.contains('board-col')).length, 4);
+  h.getEl('view-list-btn').click();
 
   // 1. Theme toggle cycles dark -> graphite -> light -> dark
   assert.equal(h.docRoot.getAttribute('data-theme'), 'dark');
@@ -246,16 +320,41 @@ test('v3 workbench handles inline barrier release, acceptance lifecycle, dispatc
 
   const accRow = h.getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-acc')!.descendants().find(el => el.classList.contains('m-row'))!;
   accRow.click();
-  const accPanel = h.getEl('board-host').descendants().find(el => el.classList.contains('kind-acceptance'))!;
-  assert.ok(accPanel);
-  assert.match(accPanel.textContent, /结单归档说明（将记入归档账本，可修改）/);
-  assert.ok(accPanel.descendants().some(el => el.classList.contains('artifact-chip')), 'acceptance card renders semantic artifact chips');
-  const delivBtn = h.getEl('board-host').descendants().find(el => el.tagName === 'button' && el.textContent === '确认交付归档')!;
+  await flush();
+  assert.equal(h.getEl('board-host').descendants().some(el => el.classList.contains('kind-acceptance')), false);
+  const drBody = h.getEl('dr-body');
+  assert.equal(drBody.descendants().some(el => el.classList.contains('kind-acceptance')), false);
+  const archiveDet = drBody.descendants().find(el => el.classList.contains('manual-archive-disclosure'))!;
+  assert.ok(archiveDet);
+  assert.equal(archiveDet.open, false, 'manual archive disclosure is collapsed by default');
+  assert.match(archiveDet.textContent, /手动结单归档 \/ 终止…/);
+  assert.match(archiveDet.textContent, /不会自动合入 PR 或关闭外部 Issue/);
+  const delivBtn = archiveDet.descendants().find(el => el.tagName === 'button' && el.textContent === '确认交付归档')!;
   assert.ok(delivBtn);
   delivBtn.click();
   await flush();
   assert.equal(h.posts.at(-1)?.url, '/api/business-tasks/biz-acc/lifecycle');
   assert.equal(h.posts.at(-1)?.body.expectedVersion, 4);
+  assert.deepEqual(h.posts.at(-1)?.body.lifecycle, { kind: 'historical', outcome: 'delivered', summary: '已通过全部回归测试' });
+
+  const reopenDet = h.getEl('dr-body').descendants().find(el => el.classList.contains('manual-archive-disclosure'))!;
+  assert.ok(reopenDet);
+  assert.equal(reopenDet.open, false);
+  assert.match(reopenDet.textContent, /重新激活此业务任务…/);
+  const reopenBtn = reopenDet.descendants().find(el => el.tagName === 'button' && el.textContent === '重新激活')!;
+  reopenBtn.click();
+  await flush();
+  assert.equal(h.posts.at(-1)?.url, '/api/business-tasks/biz-acc/lifecycle');
+  assert.equal(h.posts.at(-1)?.body.expectedVersion, 5);
+  assert.deepEqual(h.posts.at(-1)?.body.lifecycle, { kind: 'active', summary: '工作台手动重新激活' });
+
+  const termBtn = h.getEl('dr-body').descendants().find(el => el.classList.contains('manual-archive-disclosure'))!.descendants().find(el => el.tagName === 'button' && el.textContent === '终止归档')!;
+  termBtn.click();
+  await flush();
+  assert.equal(h.posts.at(-1)?.url, '/api/business-tasks/biz-acc/lifecycle');
+  assert.equal(h.posts.at(-1)?.body.expectedVersion, 6);
+  assert.equal((h.posts.at(-1)?.body.lifecycle as { outcome?: string }).outcome, 'terminated');
+  h.getEl('drawer-close-btn')?.click();
 
   // 4. Coordinator & Worker slots modal displays coordinator generation and slot load
   h.getEl('open-coord-btn').click();

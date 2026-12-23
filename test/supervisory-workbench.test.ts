@@ -63,13 +63,12 @@ class MutableSlotSource implements WorkerSlotStatusSource {
   }
 }
 
-test('SUPERVISORY_STATUS_META and deriveActorSupervisory / deriveBusinessSupervisory classify all 6 orthogonal states accurately', () => {
+test('SUPERVISORY_STATUS_META and deriveActorSupervisory / deriveBusinessSupervisory classify all 5 orthogonal states accurately', () => {
   assert.deepEqual(
     Object.values(SUPERVISORY_STATUS_META).map(m => [m.key, m.rank]),
     [
-      ['needs_decision', 6],
-      ['blocked', 5],
-      ['pending_acceptance', 4],
+      ['needs_decision', 5],
+      ['blocked', 4],
       ['in_progress', 3],
       ['queued_waiting', 2],
       ['archived', 1],
@@ -163,9 +162,8 @@ test('SUPERVISORY_STATUS_META and deriveActorSupervisory / deriveBusinessSupervi
   assert.equal(terminatedFailedView.status, 'archived');
   assert.equal(terminatedFailedView.subStatus, 'terminated');
 
-  // 4. Business supervisory rollup: pending_acceptance when all workers formally completed while business active
   const activeBiz: BusinessTask['lifecycle'] = { kind: 'active', summary: 'Feature', at: 1_000, authorTaskId: 'coord' };
-  const pendingAcc = deriveBusinessSupervisory({
+  const awaitingCoord = deriveBusinessSupervisory({
     lifecycle: activeBiz,
     workerViews: [terminatedFailedView, deriveActorSupervisory(supInput({ formalCompletion: 'delivered', completedAt: 9_900 }))],
     openDecisions: [],
@@ -173,9 +171,12 @@ test('SUPERVISORY_STATUS_META and deriveActorSupervisory / deriveBusinessSupervi
     createdAt: 1_000,
     updatedAt: 9_900,
   });
-  assert.equal(pendingAcc.status, 'pending_acceptance');
-  assert.equal(pendingAcc.requiresTriage, true);
-  assert.equal(pendingAcc.agingSinceAt, 9_900);
+  assert.equal(awaitingCoord.status, 'queued_waiting');
+  assert.equal(awaitingCoord.subStatus, 'awaiting_coordinator');
+  assert.equal(awaitingCoord.subLabel, '等待协调者收口');
+  assert.equal(awaitingCoord.tone, 'calm');
+  assert.equal(awaitingCoord.requiresTriage, false);
+  assert.equal(awaitingCoord.agingSinceAt, 9_900);
 
   const pendingDispatch = deriveBusinessSupervisory({
     lifecycle: activeBiz,
@@ -218,7 +219,8 @@ test('deriveDecisionSummary prioritizes interrupts, cleans markdown noise, and s
     latestCompletionRefCount: 2,
     latestCompletionAt: 5_000,
   });
-  assert.equal(accSummary.sourceKind, 'acceptance');
+  assert.equal(accSummary.sourceKind, 'completion');
+  assert.equal(accSummary.sourceLabel, '已完工待收口');
   assert.match(accSummary.text, /含 2 项交付引用/);
 });
 
@@ -312,14 +314,18 @@ test('replacePendingRequests preserves observed_at, reader projects supervisory 
   const ov = reader.workbenchOverview();
   assert.equal(ov.supervisory.items.length, 3, '1 business task + 1 standalone worker + 1 project-level decision');
   assert.equal(ov.supervisory.counts.needs_decision, 2);
-  assert.equal(ov.supervisory.counts.pending_acceptance, 1);
+  assert.equal(ov.supervisory.counts.queued_waiting, 1);
+  assert.equal('pending_acceptance' in ov.supervisory.counts, false);
   const accItem = ov.supervisory.items.find(i => i.businessTaskId === bizAcc.id);
-  assert.equal(accItem?.inlineAction?.kind, 'acceptance');
-  if (accItem?.inlineAction?.kind === 'acceptance') {
-    assert.equal(accItem.inlineAction.workerSummaries.length, 1);
-    assert.match(accItem.inlineAction.workerSummaries[0]!.summary, /42 个单测/);
-    assert.deepEqual(accItem.inlineAction.workerSummaries[0]!.references, ['PR #111']);
-  }
+  assert.equal(accItem?.supervisory.status, 'queued_waiting');
+  assert.equal(accItem?.supervisory.subStatus, 'awaiting_coordinator');
+  assert.equal(accItem?.supervisory.subLabel, '等待协调者收口');
+  assert.equal(accItem?.supervisory.requiresTriage, false);
+  assert.equal(accItem?.inlineAction, null);
+  assert.equal(accItem?.decisionSummary.sourceKind, 'completion');
+  assert.equal(accItem?.decisionSummary.sourceLabel, '已完工待收口');
+  assert.match(accItem?.decisionSummary.text ?? '', /42 个单测/);
+  assert.match(accItem?.decisionSummary.text ?? '', /含 1 项交付引用/);
 
   // L2 milestones on businessTaskDetail exclude tool calls & agent chatter
   const bizDetail = await reader.businessTaskDetail(bizAcc.id);
@@ -580,7 +586,7 @@ test('v3 supervisory UI VM flow: zero SSE on L1/L2, inline rapid clear, 409 conv
       projects: [{ id: 'p1', name: 'Core', directory: '/core', coordinatorTaskId: 'c1', members: [], tasks: [] }],
       tasks: [], businessTasks: [], unassociatedWorkers: [], decisions: [],
       supervisory: {
-        counts: { needs_decision: (decOpen ? 1 : 0) + (apprOpen ? 1 : 0), blocked: 0, pending_acceptance: 0, in_progress: 1, queued_waiting: 0, archived: 0 },
+        counts: { needs_decision: (decOpen ? 1 : 0) + (apprOpen ? 1 : 0), blocked: 0, in_progress: 1, queued_waiting: 0, archived: 0 },
         items, coordinators: [], workerSlots: [], recentReceipts: [],
       },
     };

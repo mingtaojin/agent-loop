@@ -560,11 +560,11 @@ code {
 .seg-tab.active { background: var(--bg-active); color: var(--fg-primary); font-weight: 600; }
 
 /* =========================================================
-   6-State KPI Strip & Filter Toolbar
+   5-State KPI Strip & Filter Toolbar
    ========================================================= */
 .kpi-strip {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 10px;
 }
 .kpi-card {
@@ -854,7 +854,6 @@ code {
   gap: 12px;
 }
 .inline-panel.kind-incident { border-left-color: var(--sig-err); }
-.inline-panel.kind-acceptance { border-left-color: var(--sig-info); }
 .inline-panel.external-closed { border-left-color: var(--calm-dot); opacity: 0.85; }
 @media (max-width: 1020px) {
   .inline-panel { grid-template-columns: 1fr; }
@@ -905,34 +904,6 @@ code {
   font-weight: 500;
   color: var(--fg-muted);
 }
-.acc-ws-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.acc-ws-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--fg-primary);
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.acc-ws-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-.acc-older-list {
-  margin-top: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
 .fc-input {
   width: 100%;
   padding: 7px 10px;
@@ -942,40 +913,7 @@ code {
   font-size: 12.5px;
 }
 .fc-input::placeholder { color: var(--fg-faint); }
-textarea.fc-field-label {
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--fg-muted);
-}
-.acc-ws-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-.acc-ws-title {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--fg-primary);
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.acc-ws-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-.acc-older-list {
-  margin-top: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.fc-input { resize: vertical; }
+textarea.fc-input { resize: vertical; }
 
 .btn-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .btn-cta {
@@ -1039,11 +977,11 @@ textarea.fc-field-label {
 }
 
 /* =========================================================
-   5-Column State Board View
+   4-Column State Board View
    ========================================================= */
 .board-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(220px, 1fr));
+  grid-template-columns: repeat(4, minmax(240px, 1fr));
   gap: 12px;
   align-items: start;
   overflow-x: auto;
@@ -1459,6 +1397,28 @@ body.is-col-resizing {
   line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-word;
+}
+.manual-archive-disclosure {
+  margin-top: 2px;
+}
+.manual-archive-disclosure summary {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+}
+.manual-archive-body {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.manual-archive-note {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  line-height: 1.5;
 }
 
 .sec-card {
