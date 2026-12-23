@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
-import { RejectedInputError, TurnChangedError, UncertainOperationError, type AgentInput, type AgentOutput, type ExecutionSnapshot, type PendingRequest } from '../domain.js';
+import { RejectedInputError, TurnChangedError, UncertainOperationError, type AgentInput, type AgentOutput, type ExecutionSnapshot, type PendingRequest, type WorkerAccessMode } from '../domain.js';
 import { type Activity, type ExecutionPort, type TurnIdentity } from '../ports.js';
 import { executionKey, type ExecutionHistory, type ExecutionEvent } from '../execution-events.js';
 import { codexExecutionEvent } from './codex-events.js';
@@ -118,7 +118,7 @@ type PendingCall = { kind: 'pending'; method: string; resolve: (value: unknown) 
   | { kind: 'timed-out'; method: string; settled: (outcome: RpcOutcome) => void };
 type ThreadLoad = { kind: 'unloaded' } | { kind: 'ready' } | { kind: 'pending'; request: Promise<void> }
   | { kind: 'uncertain'; error: Error } | { kind: 'failed'; error: Error };
-type ThreadEntry = { load: ThreadLoad; untouched: boolean; instructions: string | undefined; role: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort; readOnly?: boolean };
+type ThreadEntry = { load: ThreadLoad; untouched: boolean; instructions: string | undefined; role: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort; readOnly?: boolean; workspaceAccess?: WorkerAccessMode };
 class RpcTimeoutError extends UncertainOperationError {}
 type NativeResponse = { kind: 'result'; value: unknown } | { kind: 'error'; value: { code: number; message: string } };
 type CompletedHistory = { turnId: string; status: 'completed'; error: string | null; seenInputIds: string[]; digest: string };
@@ -458,19 +458,29 @@ export class CodexAppServer implements ExecutionPort {
     };
   }
 
-  async createThread(input: { taskId?: string; cwd: string; instructions: string; role?: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort; readOnly?: boolean; ephemeral?: boolean }): Promise<string> {
+  async createThread(input: { taskId?: string; cwd: string; instructions: string; role?: ProjectRole; model?: string; reasoningEffort?: ReasoningEffort; readOnly?: boolean; workspaceAccess?: WorkerAccessMode; ephemeral?: boolean }): Promise<string> {
     if (input.reasoningEffort === 'default') throw new InvalidExecutionProfileError('Codex backend does not support reasoningEffort "default"');
     await this.ready();
     const role: ProjectRole = input.role ?? 'worker';
     const readOnly = input.readOnly === true;
+    const workspaceAccess: WorkerAccessMode = input.workspaceAccess ?? (readOnly ? 'read-only' : 'read-write');
     const dynamicTools = readOnly || !this.projectHandler ? [] : (role === 'coordinator' ? coordinatorProjectTools : workerProjectTools);
     const { thread } = threadResponseSchema.parse(await this.rpc('thread/start', { ...this.config(),
-      ...(readOnly ? { approvalPolicy: 'never', sandbox: 'read-only' } : {}),
+      ...(readOnly ? { approvalPolicy: 'never', sandbox: 'read-only' } : workspaceAccess === 'read-only' ? { sandbox: 'read-only' } : {}),
       ...(input.model ? { model: input.model } : {}),
       ...(input.reasoningEffort ? { config: { model_reasoning_effort: input.reasoningEffort } } : {}),
       allowProviderModelFallback: false, cwd: input.cwd, developerInstructions: input.instructions, dynamicTools, ephemeral: input.ephemeral ?? false }));
     if (thread.status.type !== 'idle' || thread.turns.length) throw new UncertainOperationError('New Codex thread was not empty and idle');
-    this.threads.set(thread.id, { load: { kind: 'ready' }, untouched: true, instructions: input.instructions, role, model: input.model, reasoningEffort: input.reasoningEffort, ...(readOnly ? { readOnly: true } : {}) });
+    this.threads.set(thread.id, {
+      load: { kind: 'ready' },
+      untouched: true,
+      instructions: input.instructions,
+      role,
+      model: input.model,
+      reasoningEffort: input.reasoningEffort,
+      ...(readOnly ? { readOnly: true } : {}),
+      ...(workspaceAccess === 'read-only' ? { workspaceAccess: 'read-only' } : {}),
+    });
     return thread.id;
   }
 
@@ -488,7 +498,9 @@ export class CodexAppServer implements ExecutionPort {
     this.historyObservations.delete(threadId);
     this.activeTurns.delete(threadId);
     const current: ThreadEntry = { load: { kind: 'unloaded' }, untouched: false,
-      instructions: instructions ?? entry?.instructions, role: role ?? entry?.role ?? 'worker', model: model ?? entry?.model, reasoningEffort: reasoningEffort ?? entry?.reasoningEffort };
+      instructions: instructions ?? entry?.instructions, role: role ?? entry?.role ?? 'worker', model: model ?? entry?.model, reasoningEffort: reasoningEffort ?? entry?.reasoningEffort,
+      ...(entry?.readOnly ? { readOnly: true } : {}),
+      ...(entry?.workspaceAccess ? { workspaceAccess: entry.workspaceAccess } : {}) };
     this.threads.set(threadId, current);
     const epoch = this.epoch;
     const matches = () => epoch === this.epoch && this.threads.get(threadId) === current;
@@ -680,7 +692,11 @@ export class CodexAppServer implements ExecutionPort {
     const epoch = this.epoch;
     const starting = this.rpc('turn/start', {
       ...(entry?.reasoningEffort ? { effort: entry.reasoningEffort } : {}),
-      ...(entry?.readOnly ? { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly' } } : {}),
+      ...(entry?.readOnly
+        ? { approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly' } }
+        : entry?.workspaceAccess === 'read-only'
+          ? { sandboxPolicy: { type: 'readOnly' } }
+          : {}),
       threadId: input.threadId, input: wireInput(input.input, input.deliveryId, input.additionalDeliveryIds), clientUserMessageId: input.deliveryId,
       additionalContext: this.runtimeContext(input.threadId, input.additionalContext),
     }).then(value => {

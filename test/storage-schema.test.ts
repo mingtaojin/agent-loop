@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { SchemaVersionMismatchError, projectConfigSchema, type PendingRequest } from '../src/domain.js';
-import { ControlPlaneStore, REQUIRED_V4_TABLES, REQUIRED_V5_TABLES, REQUIRED_V6_TABLES, REQUIRED_V7_TABLES, REQUIRED_V8_TABLES, REQUIRED_V9_TABLES, REQUIRED_V10_TABLES, REQUIRED_V11_TABLES, SCHEMA_VERSION, V4_SCHEMA_DDL, V5_SCHEMA_DDL, V6_SCHEMA_DDL, V7_SCHEMA_DDL, V8_SCHEMA_DDL, V9_SCHEMA_DDL, V10_SCHEMA_DDL } from '../src/storage/index.js';
+import { ControlPlaneStore, REQUIRED_V4_TABLES, REQUIRED_V5_TABLES, REQUIRED_V6_TABLES, REQUIRED_V7_TABLES, REQUIRED_V8_TABLES, REQUIRED_V9_TABLES, REQUIRED_V10_TABLES, REQUIRED_V11_TABLES, REQUIRED_V12_TABLES, SCHEMA_VERSION, V4_SCHEMA_DDL, V5_SCHEMA_DDL, V6_SCHEMA_DDL, V7_SCHEMA_DDL, V8_SCHEMA_DDL, V9_SCHEMA_DDL, V10_SCHEMA_DDL, V11_SCHEMA_DDL } from '../src/storage/index.js';
 import { createPlanUpdateEvent } from '../src/execution-events.js';
 import { testExecution } from './test-config.js';
 
@@ -24,20 +24,20 @@ function pendingRequest(overrides: Partial<PendingRequest> = {}): PendingRequest
   };
 }
 
-test('fresh v11 database creates exact 28 STRICT tables with user_version=11, node columns, record slot columns, display_title, and plan_update support', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v11-schema-'));
+test('fresh v12 database creates exact 28 STRICT tables with user_version=12, node columns, record slot columns, display_title, access_mode, dispatch_context_json, and plan_update support', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v12-schema-'));
   const store = new ControlPlaneStore(dir);
   t.after(async () => { store.close(); await rm(dir, { recursive: true, force: true }); });
 
   const versionRow = store.db.prepare('PRAGMA user_version').get() as { user_version: number };
   assert.equal(versionRow.user_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 11);
-  assert.equal(store.db.dbSchemaVersion, 11);
+  assert.equal(SCHEMA_VERSION, 12);
+  assert.equal(store.db.dbSchemaVersion, 12);
 
   const tables = (store.db.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string; sql: string }>);
   assert.deepEqual(
     tables.map(row => row.name),
-    [...REQUIRED_V11_TABLES].sort(),
+    [...REQUIRED_V12_TABLES].sort(),
   );
   assert.equal(tables.length, 28);
   for (const row of tables) {
@@ -56,6 +56,7 @@ test('fresh v11 database creates exact 28 STRICT tables with user_version=11, no
   assert.ok(completionColumns.includes('delivery_ready'));
   assert.ok(columns('actors').includes('execution_node') && columns('actors').includes('thread_node'));
   assert.ok(columns('actors').includes('display_title'));
+  assert.ok(columns('actors').includes('access_mode') && columns('actors').includes('dispatch_context_json'));
   assert.ok(columns('actor_thread_history').includes('node'));
   for (const col of ['from_node', 'to_node', 'previous_thread_node']) {
     assert.ok(columns('execution_migrations').includes(col));
@@ -116,22 +117,22 @@ test('v4 database upgrades cleanly and idempotently to v7 while preserving rows 
   assert.equal(roStore.decisions.hasOpenDecision('bt-v4'), false);
   roStore.close();
 
-  // Writable open upgrades v4 -> v11 seamlessly and preserves existing data.
+  // Writable open upgrades v4 -> v12 seamlessly and preserves existing data.
   const upgraded = new ControlPlaneStore(dir);
   const versionRow = upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number };
-  assert.equal(versionRow.user_version, 11);
-  assert.equal(upgraded.db.dbSchemaVersion, 11);
+  assert.equal(versionRow.user_version, 12);
+  assert.equal(upgraded.db.dbSchemaVersion, 12);
   const tables = (upgraded.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string }>);
-  assert.deepEqual(tables.map(r => r.name), [...REQUIRED_V11_TABLES].sort());
+  assert.deepEqual(tables.map(r => r.name), [...REQUIRED_V12_TABLES].sort());
   assert.equal(upgraded.projects.project('p-upgrade')?.coordinatorTaskId, 'coord-up');
   assert.equal(upgraded.projects.listBusinessTasks('p-upgrade')[0]?.trustLevel, 'supervised');
   assert.equal(upgraded.projects.listBusinessTasks('p-upgrade')[0]?.deliveryState, 'none');
   upgraded.close();
 
-  // Re-opening upgraded v11 store is idempotent.
+  // Re-opening upgraded v12 store is idempotent.
   const reopened = new ControlPlaneStore(dir);
   assert.equal(reopened.projects.project('p-upgrade')?.name, 'UpgradeProj');
-  assert.equal(reopened.db.dbSchemaVersion, 11);
+  assert.equal(reopened.db.dbSchemaVersion, 12);
   reopened.close();
 });
 
@@ -185,11 +186,11 @@ test('v6 database upgrades cleanly to v7 while preserving legacy decisions and s
   assert.equal(ro.decisions.listOpen('p6').length, 1);
   ro.close();
 
-  // Writable open upgrades v6 -> v11 and supports reading old rows + writing structured brief rows.
+  // Writable open upgrades v6 -> v12 and supports reading old rows + writing structured brief rows.
   const upgraded = new ControlPlaneStore(dir);
-  assert.equal(upgraded.db.dbSchemaVersion, 11);
+  assert.equal(upgraded.db.dbSchemaVersion, 12);
   const versionRow = upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number };
-  assert.equal(versionRow.user_version, 11);
+  assert.equal(versionRow.user_version, 12);
   const migratedOld = upgraded.decisions.getById('dec-v6-1');
   assert.ok(migratedOld);
   assert.equal(migratedOld.escalationReason, null);
@@ -324,8 +325,8 @@ test('v7 database upgrades via chained v7 -> v8 -> v9 migration preserving rows,
   ro.close();
 
   const upgraded = new ControlPlaneStore(dir);
-  assert.equal(upgraded.db.dbSchemaVersion, 11);
-  assert.equal((upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 11);
+  assert.equal(upgraded.db.dbSchemaVersion, 12);
+  assert.equal((upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 12);
   assert.equal(upgraded.projects.listBusinessTasks('p7')[0]?.deliveryState, 'none');
   assert.equal(upgraded.decisions.getById('dec-v7-1')?.escalationReason, 'Check scope');
   const upComp = upgraded.actors.readCompletion('w-v7');
@@ -456,10 +457,10 @@ test('v8 database upgrades cleanly to v9 preserving v6/v7/v8 rows, backfilling n
   assert.deepEqual(ro.actors.resolveThreadRoute('thr-w8'), { backend: 'agy', node: 'local' });
   ro.close();
 
-  // Writable open upgrades v8 -> v11, preserves all rows, and enforces v9/v10/v11 CHECK constraints.
+  // Writable open upgrades v8 -> v12, preserves all rows, and enforces v9/v10/v11/v12 CHECK constraints.
   const upgraded = new ControlPlaneStore(dir);
-  assert.equal(upgraded.db.dbSchemaVersion, 11);
-  assert.equal((upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 11);
+  assert.equal(upgraded.db.dbSchemaVersion, 12);
+  assert.equal((upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 12);
   assert.equal(upgraded.statusSurfaces.get('p8')?.messageId, 'msg-surf-1');
   assert.equal(upgraded.decisions.getById('dec-v8-1')?.brief?.headline, 'Ready to merge');
   assert.equal(upgraded.projects.listBusinessTasks('p8')[0]?.deliveryState, 'queued');
@@ -494,7 +495,7 @@ test('v8 database upgrades cleanly to v9 preserving v6/v7/v8 rows, backfilling n
   upgraded.close();
 
   const reopened = new ControlPlaneStore(dir);
-  assert.equal(reopened.db.dbSchemaVersion, 11);
+  assert.equal(reopened.db.dbSchemaVersion, 12);
   assert.equal(reopened.actors.task('w-mac').threadNode, 'mac-ydk');
   assert.deepEqual(reopened.actors.task('w-mac').workerExecution?.profile, { backend: 'agy', node: 'mac-ydk', model: 'gemini-4-neon', reasoningEffort: 'high' });
   reopened.close();
@@ -533,10 +534,10 @@ test('v9 database upgrades cleanly to v10 preserving legacy records, supporting 
   assert.equal(roProject?.records[0]?.archived, undefined);
   ro.close();
 
-  // Writable open upgrades v9 -> v11 and preserves existing records while enabling pinned/archived writes.
+  // Writable open upgrades v9 -> v12 and preserves existing records while enabling pinned/archived writes.
   const upgraded = new ControlPlaneStore(dir);
-  assert.equal(upgraded.db.dbSchemaVersion, 11);
-  assert.equal((upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 11);
+  assert.equal(upgraded.db.dbSchemaVersion, 12);
+  assert.equal((upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 12);
   upgraded.projects.record('p9', {
     requestId: 'req-r2',
     authorTaskId: 'coord-9',
@@ -606,10 +607,10 @@ test('v10 database upgrades cleanly to v11 preserving remote node columns, suppo
   assert.equal(ro.actors.latestPlanEvent('w-10-remote', 'thr-w10'), null);
   ro.close();
 
-  // Writable open upgrades v10 -> v11 atomically, preserving remote node columns and unlocking v11 capabilities.
+  // Writable open upgrades v10 -> v12 atomically, preserving remote node columns and unlocking v11/v12 capabilities.
   const upgraded = new ControlPlaneStore(dir);
-  assert.equal(upgraded.db.dbSchemaVersion, 11);
-  assert.equal((upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 11);
+  assert.equal(upgraded.db.dbSchemaVersion, 12);
+  assert.equal((upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 12);
   const migratedWorker = upgraded.actors.task('w-10-remote');
   assert.equal(migratedWorker.threadNode, 'mac-ydk');
   assert.equal(migratedWorker.workerExecution?.profile.node, 'mac-ydk');
@@ -657,8 +658,95 @@ test('v10 database upgrades cleanly to v11 preserving remote node columns, suppo
   upgraded.close();
 });
 
-test('incompatible schema versions, stray meta table, missing tables, or partial v6/v7/v8/v9/v10/v11 fail fast and release owner lock', async t => {
-  const cases: Array<{ name: string; seedMode: 'empty' | 'v4' | 'v5' | 'v6' | 'v7' | 'v8' | 'v9' | 'v10' | 'v11'; setup: (db: DatabaseSync) => void; expectedFound: number }> = [
+test('v11 database upgrades cleanly to v12 backfilling worker access_mode, supporting read-only v11, and persisting dispatchContext manifest', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v11-to-v12-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const raw = new DatabaseSync(join(dir, 'tasks.sqlite'));
+  raw.exec('PRAGMA foreign_keys = ON;');
+  raw.exec(V11_SCHEMA_DDL);
+  raw.exec('PRAGMA user_version = 11;');
+  raw.prepare("INSERT INTO projects (id, name, canonical_directory, created_at, updated_at) VALUES ('p11', 'Proj11', ?, 100, 100)")
+    .run(join(dir, 'repo'));
+  raw.prepare(`
+    INSERT INTO actors (
+      id, project_id, source_id, role, context_directory, skill_path,
+      lifecycle_status, execution_status, coordinator_prompt, created_at, updated_at
+    ) VALUES ('coord-11', 'p11', 'project:p11', 'coordinator', ?, NULL, 'idle', 'idle', 'Coordinate p11.', 100, 100)
+  `).run(join(dir, 'ctx-coord'));
+  raw.prepare(`
+    INSERT INTO actors (
+      id, project_id, source_id, role, context_directory, skill_path,
+      lifecycle_status, execution_status, delegation_prompt, display_title, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+      execution_backend, execution_model, execution_effort, execution_node, created_at, updated_at
+    ) VALUES (
+      'w-11-legacy', 'p11', 'dispatch:w11', 'worker', ?, NULL,
+      'idle', 'idle', 'Investigate legacy', '旧版任务', 100, 'req-w11', 'coord-11',
+      'agy', 'gemini-4-neon', 'high', 'local', 100, 200
+    )
+  `).run(join(dir, 'ctx-w11'));
+  raw.close();
+
+  // Read-only open on v11 works without mutating user_version and defaults worker accessMode.
+  const ro = new ControlPlaneStore(dir, { readOnly: true });
+  assert.equal(ro.db.dbSchemaVersion, 11);
+  const roWorker = ro.actors.task('w-11-legacy');
+  assert.equal(roWorker.accessMode, 'read-write');
+  assert.equal(roWorker.dispatchContext, null);
+  assert.ok(ro.overviewFingerprint().key.length > 0);
+  ro.close();
+
+  // Writable open upgrades v11 -> v12 atomically.
+  const upgraded = new ControlPlaneStore(dir);
+  assert.equal(upgraded.db.dbSchemaVersion, 12);
+  assert.equal((upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 12);
+  const migratedWorker = upgraded.actors.task('w-11-legacy');
+  assert.equal(migratedWorker.accessMode, 'read-write');
+  assert.equal(migratedWorker.dispatchContext, null);
+  assert.equal(upgraded.actors.task('coord-11').accessMode, undefined);
+
+  // Coordinator cannot hold access_mode or dispatch_context_json.
+  assert.throws(
+    () => upgraded.db.prepare("UPDATE actors SET access_mode = 'read-only' WHERE id = 'coord-11'").run(),
+    /CHECK constraint failed/,
+  );
+
+  // New v12 worker persists read-only accessMode and dispatchContext manifest.
+  const roWorkerCreated = upgraded.actors.createWorker({
+    id: 'w-12-ro',
+    projectId: 'p11',
+    sourceId: 'dispatch:w12',
+    prompt: 'Audit architecture',
+    displayTitle: '只读审计',
+    dispatchedAt: 320,
+    dispatchRequestId: 'req-w12',
+    dispatchedByActorId: 'coord-11',
+    contextDirectory: join(dir, 'ctx-w12'),
+    skillPath: null,
+    execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    accessMode: 'read-only',
+    dispatchContext: {
+      assembledAt: 320,
+      accessMode: 'read-only',
+      hasStructuredBrief: true,
+      workerPromptPath: '/repo/worker.md',
+      issue: null,
+      manualSourceIncluded: false,
+      forwardedImageCount: 0,
+      overrideKeys: ['override:audit-only'],
+      predecessor: null,
+      artifactPaths: ['docs/spec.md'],
+      recordPolicy: { workerRecordLimit: 8, workerPinnedRecordLimit: 4, recordTextLimit: 4_000 },
+    },
+  });
+  assert.equal(roWorkerCreated.accessMode, 'read-only');
+  assert.equal(roWorkerCreated.dispatchContext?.hasStructuredBrief, true);
+  assert.deepEqual(roWorkerCreated.dispatchContext?.overrideKeys, ['override:audit-only']);
+  upgraded.close();
+});
+
+test('incompatible schema versions, stray meta table, missing tables, or partial v6/v7/v8/v9/v10/v11/v12 fail fast and release owner lock', async t => {
+  const cases: Array<{ name: string; seedMode: 'empty' | 'v4' | 'v5' | 'v6' | 'v7' | 'v8' | 'v9' | 'v10' | 'v11' | 'v12'; setup: (db: DatabaseSync) => void; expectedFound: number }> = [
     {
       name: 'old user_version=3 database',
       seedMode: 'empty',
@@ -827,15 +915,36 @@ test('incompatible schema versions, stray meta table, missing tables, or partial
       },
       expectedFound: 11,
     },
+    {
+      name: 'v12 database with stray meta table',
+      seedMode: 'v12',
+      setup: db => {
+        db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)');
+      },
+      expectedFound: 12,
+    },
+    {
+      name: 'v12 database with partially migrated v11 schema missing access_mode and dispatch_context_json',
+      seedMode: 'v11',
+      setup: db => {
+        db.exec('PRAGMA user_version = 12;');
+      },
+      expectedFound: 12,
+    },
   ];
 
   for (const scenario of cases) {
-    const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v11-mismatch-'));
+    const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v12-mismatch-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
 
-    if (scenario.seedMode === 'v11') {
+    if (scenario.seedMode === 'v12') {
       const seed = new ControlPlaneStore(dir);
       seed.close();
+    } else if (scenario.seedMode === 'v11') {
+      const init = new DatabaseSync(join(dir, 'tasks.sqlite'));
+      init.exec(V11_SCHEMA_DDL);
+      init.exec('PRAGMA user_version = 11');
+      init.close();
     } else if (scenario.seedMode === 'v10') {
       const init = new DatabaseSync(join(dir, 'tasks.sqlite'));
       init.exec(V10_SCHEMA_DDL);

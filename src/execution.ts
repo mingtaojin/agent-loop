@@ -13,6 +13,7 @@ export type ReasoningEffort = z.infer<typeof reasoningEffortSchema>;
 export interface ExecutionCapabilities {
   readonly backend: ExecutionBackend;
   readonly supportsMidTurnSteer: boolean;
+  readonly defersSteerDuringNativeRequest?: boolean;
   readonly supportsNativeApprovals: boolean;
   readonly supportsNativeQuestions: boolean;
   readonly supportsStatelessTitle: boolean;
@@ -24,6 +25,7 @@ export const defaultCapabilitiesByBackend: Readonly<Record<ExecutionBackend, Exe
   codex: {
     backend: 'codex',
     supportsMidTurnSteer: true,
+    defersSteerDuringNativeRequest: false,
     supportsNativeApprovals: true,
     supportsNativeQuestions: true,
     supportsStatelessTitle: true,
@@ -32,7 +34,8 @@ export const defaultCapabilitiesByBackend: Readonly<Record<ExecutionBackend, Exe
   },
   agy: {
     backend: 'agy',
-    supportsMidTurnSteer: false,
+    supportsMidTurnSteer: true,
+    defersSteerDuringNativeRequest: true,
     supportsNativeApprovals: true,
     supportsNativeQuestions: true,
     supportsStatelessTitle: true,

@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { SchemaVersionMismatchError } from '../domain.js';
 import { sanitizeSecretText } from '../security.js';
 
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
 
 export const REQUIRED_V4_TABLES = [
   'runtime_state',
@@ -52,6 +52,7 @@ export const REQUIRED_V8_TABLES = REQUIRED_V7_TABLES;
 export const REQUIRED_V9_TABLES = REQUIRED_V8_TABLES;
 export const REQUIRED_V10_TABLES = REQUIRED_V9_TABLES;
 export const REQUIRED_V11_TABLES = REQUIRED_V10_TABLES;
+export const REQUIRED_V12_TABLES = REQUIRED_V11_TABLES;
 
 const REQUIRED_V4_TABLE_SET = new Set<string>(REQUIRED_V4_TABLES);
 const REQUIRED_V5_TABLE_SET = new Set<string>(REQUIRED_V5_TABLES);
@@ -61,6 +62,7 @@ const REQUIRED_V8_TABLE_SET = new Set<string>(REQUIRED_V8_TABLES);
 const REQUIRED_V9_TABLE_SET = new Set<string>(REQUIRED_V9_TABLES);
 const REQUIRED_V10_TABLE_SET = new Set<string>(REQUIRED_V10_TABLES);
 const REQUIRED_V11_TABLE_SET = new Set<string>(REQUIRED_V11_TABLES);
+const REQUIRED_V12_TABLE_SET = new Set<string>(REQUIRED_V12_TABLES);
 const REQUIRED_V6_BUSINESS_TASK_COLUMNS = ['trust_level', 'trust_source', 'trust_updated_at'] as const;
 const REQUIRED_V7_DECISION_COLUMNS = ['escalation_reason', 'brief_json'] as const;
 const REQUIRED_V8_BUSINESS_TASK_COLUMNS = ['delivery_state', 'delivery_state_at'] as const;
@@ -73,6 +75,7 @@ const REQUIRED_V9_COLUMNS: Readonly<Record<string, readonly string[]>> = {
 };
 const REQUIRED_V10_RECORD_COLUMNS = ['pinned', 'archived'] as const;
 const REQUIRED_V11_ACTOR_COLUMNS = ['display_title'] as const;
+const REQUIRED_V12_ACTOR_COLUMNS = ['access_mode', 'dispatch_context_json'] as const;
 
 export const diagnosticRetentionLimit = 1_000;
 const diagnosticReadLimit = 100;
@@ -245,7 +248,12 @@ CREATE INDEX idx_business_tasks_project
   ON business_tasks (project_id, lifecycle_kind, updated_at DESC);`;
 }
 
-function actorsTableDdl(tableName: string, includeNodeColumns: boolean, includeV11Columns = false): string {
+function actorsTableDdl(
+  tableName: string,
+  includeNodeColumns: boolean,
+  includeV11Columns = false,
+  includeV12Columns = false,
+): string {
   const executionNodeCol = includeNodeColumns
     ? `
   execution_node                  TEXT    CHECK (execution_node IS NULL OR length(trim(execution_node)) > 0),`
@@ -257,6 +265,11 @@ function actorsTableDdl(tableName: string, includeNodeColumns: boolean, includeV
   const displayTitleCol = includeV11Columns
     ? `
   display_title                   TEXT    CHECK (display_title IS NULL OR length(trim(display_title)) > 0),`
+    : '';
+  const v12Columns = includeV12Columns
+    ? `
+  access_mode                     TEXT    CHECK (access_mode IS NULL OR access_mode IN ('read-write', 'read-only')),
+  dispatch_context_json           TEXT,`
     : '';
   const threadCheck = includeNodeColumns
     ? `  CHECK (
@@ -273,6 +286,9 @@ function actorsTableDdl(tableName: string, includeNodeColumns: boolean, includeV
     ? "AND (execution_effort IS NULL OR execution_effort IN ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'))"
     : 'AND execution_effort IS NULL';
   const coordinatorTitleCheck = includeV11Columns ? '\n      AND display_title IS NULL' : '';
+  const coordinatorV12Check = includeV12Columns
+    ? '\n      AND access_mode IS NULL\n      AND dispatch_context_json IS NULL'
+    : '';
   return `
 CREATE TABLE ${tableName} (
   id                              TEXT    PRIMARY KEY,
@@ -296,7 +312,7 @@ CREATE TABLE ${tableName} (
   predecessor_actor_id            TEXT    REFERENCES actors(id),
   execution_backend               TEXT    CHECK (execution_backend IS NULL OR execution_backend IN ('codex', 'agy')),
   execution_model                 TEXT,
-  execution_effort                TEXT    CHECK (execution_effort IS NULL OR execution_effort IN ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh')),${executionNodeCol}
+  execution_effort                TEXT    CHECK (execution_effort IS NULL OR execution_effort IN ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh')),${executionNodeCol}${v12Columns}
 
   chat_id                         TEXT    UNIQUE,
   group_generation                INTEGER NOT NULL DEFAULT 0 CHECK (group_generation >= 0),
@@ -338,7 +354,7 @@ ${threadCheck}
       AND predecessor_actor_id IS NULL
       AND execution_backend IS NULL
       AND execution_model IS NULL
-      ${coordinatorEffortCheck}${coordinatorNodeCheck}
+      ${coordinatorEffortCheck}${coordinatorNodeCheck}${coordinatorV12Check}
       AND completion_state = 'open'
     )
     OR (
@@ -800,15 +816,17 @@ function buildBaseSchemaDdl(options: {
   includeNodeColumns?: boolean;
   includeRecordSlotColumns?: boolean;
   includeV11Columns?: boolean;
+  includeV12Columns?: boolean;
 }): string {
   const includeDelivery = options.includeDeliveryColumns ?? false;
   const includeNode = options.includeNodeColumns ?? false;
   const includeRecordSlots = options.includeRecordSlotColumns ?? false;
   const includeV11 = options.includeV11Columns ?? false;
+  const includeV12 = options.includeV12Columns ?? false;
   return [
     V4_CORE_PREFIX_DDL,
     businessTasksDdl(options.includeTrustColumns, includeDelivery),
-    actorsTableDdl('actors', includeNode, includeV11),
+    actorsTableDdl('actors', includeNode, includeV11, includeV12),
     ACTORS_INDEXES_DDL,
     V4_CORE_MID_POST_ACTORS_BEFORE_RECORDS_DDL,
     projectRecordsDdl(includeRecordSlots),
@@ -987,6 +1005,16 @@ export const V11_SCHEMA_DDL = `${buildBaseSchemaDdl({
   includeNodeColumns: true,
   includeRecordSlotColumns: true,
   includeV11Columns: true,
+})}\n${STATUS_SURFACE_DDL}\n${DECISION_V7_DDL}`;
+
+export const V12_SCHEMA_DDL = `${buildBaseSchemaDdl({
+  includeTrustColumns: true,
+  includeDecisionResolutionProvenance: true,
+  includeDeliveryColumns: true,
+  includeNodeColumns: true,
+  includeRecordSlotColumns: true,
+  includeV11Columns: true,
+  includeV12Columns: true,
 })}\n${STATUS_SURFACE_DDL}\n${DECISION_V7_DDL}`;
 
 export class ControlPlaneDatabase {
@@ -1315,7 +1343,68 @@ export class ControlPlaneDatabase {
 
         const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
         if (fkViolations.length > 0) {
-          throw new Error(`Foreign key check failed during v10 -> v${SCHEMA_VERSION} migration`);
+          throw new Error('Foreign key check failed during v10 -> v11 migration');
+        }
+        db.exec('PRAGMA user_version = 11');
+        db.exec('COMMIT');
+      } catch (error) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw error;
+      }
+    } finally {
+      try { db.exec('PRAGMA foreign_keys = ON;'); } catch {}
+    }
+  }
+
+  private migrateToV12(db: DatabaseSync): void {
+    db.exec('PRAGMA foreign_keys = OFF;');
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.exec(actorsTableDdl('actors_v12_new', true, true, true));
+        db.exec(`
+          INSERT INTO actors_v12_new (
+            id, project_id, source_id, role, context_directory, skill_path,
+            lifecycle_status, execution_status, reason,
+            coordinator_prompt,
+            delegation_prompt, display_title, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+            issue_id, business_task_id, predecessor_actor_id,
+            execution_backend, execution_model, execution_effort, execution_node,
+            access_mode, dispatch_context_json,
+            chat_id, group_generation,
+            thread_id, thread_backend, thread_node, turn_id, last_handled_turn_id,
+            session_generation, last_rotated_generation, session_turn_count, last_counted_turn_id,
+            delivered_instructions_hash, last_final_summary,
+            completion_state,
+            recovery_attempts, recovery_next_attempt_at, recovery_last_error,
+            recovery_interrupted_turn_id, recovery_last_continuation_seq,
+            created_at, updated_at
+          )
+          SELECT
+            id, project_id, source_id, role, context_directory, skill_path,
+            lifecycle_status, execution_status, reason,
+            coordinator_prompt,
+            delegation_prompt, display_title, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+            issue_id, business_task_id, predecessor_actor_id,
+            execution_backend, execution_model, execution_effort, execution_node,
+            CASE WHEN role = 'worker' THEN 'read-write' ELSE NULL END, NULL,
+            chat_id, group_generation,
+            thread_id, thread_backend, thread_node, turn_id, last_handled_turn_id,
+            session_generation, last_rotated_generation, session_turn_count, last_counted_turn_id,
+            delivered_instructions_hash, last_final_summary,
+            completion_state,
+            recovery_attempts, recovery_next_attempt_at, recovery_last_error,
+            recovery_interrupted_turn_id, recovery_last_continuation_seq,
+            created_at, updated_at
+          FROM actors;
+        `);
+        db.exec('DROP TABLE actors;');
+        db.exec('ALTER TABLE actors_v12_new RENAME TO actors;');
+        db.exec(ACTORS_INDEXES_DDL);
+
+        const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
+        if (fkViolations.length > 0) {
+          throw new Error(`Foreign key check failed during v11 -> v${SCHEMA_VERSION} migration`);
         }
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
         db.exec('COMMIT');
@@ -1433,6 +1522,20 @@ export class ControlPlaneDatabase {
     }
   }
 
+  private verifyV12Invariants(db: DatabaseSync, version: number): void {
+    const actorColumns = new Set(
+      db.prepare('PRAGMA table_info(actors)').all().map(row => tableInfoRow.parse(row).name),
+    );
+    const missingActorCols = REQUIRED_V12_ACTOR_COLUMNS.filter(col => !actorColumns.has(col));
+    if (missingActorCols.length > 0) {
+      throw new SchemaVersionMismatchError(
+        `Partially migrated or incompatible v${version} database schema in ${this.dataDir} (missing actors columns: ${missingActorCols.join(', ')}). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+        version,
+        SCHEMA_VERSION,
+      );
+    }
+  }
+
   private initializeOrVerifySchema(db: DatabaseSync): void {
     const version = userVersionRow.parse(db.prepare('PRAGMA user_version').get()).user_version;
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
@@ -1449,7 +1552,7 @@ export class ControlPlaneDatabase {
       }
       db.exec('BEGIN IMMEDIATE');
       try {
-        db.exec(V11_SCHEMA_DDL);
+        db.exec(V12_SCHEMA_DDL);
         db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
         db.exec('COMMIT');
       } catch (error) {
@@ -1480,6 +1583,7 @@ export class ControlPlaneDatabase {
       this.migrateToV9(db);
       this.migrateToV10(db);
       this.migrateToV11(db);
+      this.migrateToV12(db);
       this._dbSchemaVersion = SCHEMA_VERSION;
       return;
     }
@@ -1504,6 +1608,7 @@ export class ControlPlaneDatabase {
       this.migrateToV9(db);
       this.migrateToV10(db);
       this.migrateToV11(db);
+      this.migrateToV12(db);
       this._dbSchemaVersion = SCHEMA_VERSION;
       return;
     }
@@ -1528,6 +1633,7 @@ export class ControlPlaneDatabase {
       this.migrateToV9(db);
       this.migrateToV10(db);
       this.migrateToV11(db);
+      this.migrateToV12(db);
       this._dbSchemaVersion = SCHEMA_VERSION;
       return;
     }
@@ -1552,6 +1658,7 @@ export class ControlPlaneDatabase {
       this.migrateToV9(db);
       this.migrateToV10(db);
       this.migrateToV11(db);
+      this.migrateToV12(db);
       this._dbSchemaVersion = SCHEMA_VERSION;
       return;
     }
@@ -1576,6 +1683,7 @@ export class ControlPlaneDatabase {
       this.migrateToV9(db);
       this.migrateToV10(db);
       this.migrateToV11(db);
+      this.migrateToV12(db);
       this._dbSchemaVersion = SCHEMA_VERSION;
       return;
     }
@@ -1600,6 +1708,7 @@ export class ControlPlaneDatabase {
       }
       this.migrateToV10(db);
       this.migrateToV11(db);
+      this.migrateToV12(db);
       this._dbSchemaVersion = SCHEMA_VERSION;
       return;
     }
@@ -1624,13 +1733,39 @@ export class ControlPlaneDatabase {
         return;
       }
       this.migrateToV11(db);
+      this.migrateToV12(db);
+      this._dbSchemaVersion = SCHEMA_VERSION;
+      return;
+    }
+
+    if (version === 11) {
+      const missing = REQUIRED_V11_TABLES.filter(name => !tables.includes(name));
+      const extra = tables.filter(name => !REQUIRED_V11_TABLE_SET.has(name));
+      if (missing.length > 0 || extra.length > 0) {
+        throw new SchemaVersionMismatchError(
+          `Corrupted or incompatible v11 database schema in ${this.dataDir} (missing: ${missing.join(', ') || 'none'}; unexpected: ${extra.join(', ') || 'none'}). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+          version,
+          SCHEMA_VERSION,
+        );
+      }
+      this.verifyV6Invariants(db, 11);
+      this.verifyV7Invariants(db, 11);
+      this.verifyV8Invariants(db, 11);
+      this.verifyV9Invariants(db, 11);
+      this.verifyV10Invariants(db, 11);
+      this.verifyV11Invariants(db, 11);
+      if (this.readOnly) {
+        this._dbSchemaVersion = 11;
+        return;
+      }
+      this.migrateToV12(db);
       this._dbSchemaVersion = SCHEMA_VERSION;
       return;
     }
 
     if (version === SCHEMA_VERSION) {
-      const missing = REQUIRED_V11_TABLES.filter(name => !tables.includes(name));
-      const extra = tables.filter(name => !REQUIRED_V11_TABLE_SET.has(name));
+      const missing = REQUIRED_V12_TABLES.filter(name => !tables.includes(name));
+      const extra = tables.filter(name => !REQUIRED_V12_TABLE_SET.has(name));
       if (missing.length > 0 || extra.length > 0) {
         throw new SchemaVersionMismatchError(
           `Corrupted or incompatible v${SCHEMA_VERSION} database schema in ${this.dataDir} (missing: ${missing.join(', ') || 'none'}; unexpected: ${extra.join(', ') || 'none'}). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
@@ -1644,6 +1779,7 @@ export class ControlPlaneDatabase {
       this.verifyV9Invariants(db, version);
       this.verifyV10Invariants(db, version);
       this.verifyV11Invariants(db, version);
+      this.verifyV12Invariants(db, version);
       this._dbSchemaVersion = SCHEMA_VERSION;
       return;
     }
@@ -1770,11 +1906,13 @@ export class ControlPlaneDatabase {
     const hasV8 = this._dbSchemaVersion >= 8;
     const hasV9 = this._dbSchemaVersion >= 9;
     const hasV11 = this._dbSchemaVersion >= 11;
+    const hasV12 = this._dbSchemaVersion >= 12;
     const trustExpr = hasV6 ? "coalesce(trust_level, '')" : "''";
     const deliveryBizExpr = hasV8 ? "coalesce(delivery_state, 'none') || '|' || coalesce(delivery_state_at, 0)" : "'none|0'";
     const deliveryCompExpr = hasV8 ? " || ':' || coalesce(sum(delivery_ready), 0)" : '';
     const actorNodeExpr = hasV9 ? "coalesce(execution_node, '') || '|' || coalesce(thread_node, '')" : "'|'";
     const actorTitleExpr = hasV11 ? "length(coalesce(display_title, ''))" : "'0'";
+    const actorContextExpr = hasV12 ? "coalesce(access_mode, '') || '|' || length(coalesce(dispatch_context_json, ''))" : "'|0'";
     const decisionsExpr = hasV6
       ? "(SELECT count(*) || ':' || coalesce(max(updated_at), 0) || ':' || coalesce(sum(version), 0) FROM decision_interrupts)"
       : "'0:0:0'";
@@ -1788,7 +1926,7 @@ export class ControlPlaneDatabase {
             coalesce(reason, '') || '|' || coalesce(completion_state, '') || '|' ||
             coalesce(business_task_id, '') || '|' || coalesce(issue_id, '') || '|' ||
             coalesce(execution_backend, '') || '|' || coalesce(execution_model, '') || '|' ||
-            coalesce(execution_effort, '') || '|' || ${actorNodeExpr} || '|' || ${actorTitleExpr} || '|' || updated_at || '|' ||
+            coalesce(execution_effort, '') || '|' || ${actorNodeExpr} || '|' || ${actorTitleExpr} || '|' || ${actorContextExpr} || '|' || updated_at || '|' ||
             recovery_attempts || '|' || coalesce(recovery_last_error, '') || '|' ||
             coalesce(recovery_next_attempt_at, 0) || '|' || length(coalesce(last_final_summary, '')) AS sig
           FROM actors ORDER BY id

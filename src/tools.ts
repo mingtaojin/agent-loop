@@ -3,11 +3,13 @@ import {
   businessLifecycleChangeSchema,
   businessSourceSelectorSchema,
   businessTaskIdSchema,
+  decisionBriefSchema,
   decisionEscalationReasonSchema,
   decisionInterruptSchema,
   decisionKindSchema,
   decisionOptionSchema,
   decisionReviewStageSchema,
+  dispatchBriefSchema,
   epochMillisecondsSchema,
   idSchema,
   projectRoleSchema,
@@ -15,9 +17,9 @@ import {
   recordRequestSchema,
   recordScopeSchema,
   refineRecordRequest,
-  sbarDecisionBriefSchema,
   textSchema,
   versionSchema,
+  workerAccessModeSchema,
   type ProjectRole,
   type RecordScope,
 } from './domain.js';
@@ -47,47 +49,28 @@ const requestDecisionActionSchema = z.strictObject({
   kind: decisionKindSchema,
   reviewStage: decisionReviewStageSchema.optional(),
   title: decisionInterruptSchema.shape.title,
-  summary: decisionInterruptSchema.shape.summary.optional().describe('Legacy plain summary; optional when brief is supplied (defaults to brief.headline or brief.situation.observedPhenomenon).'),
-  brief: sbarDecisionBriefSchema.describe('Mandatory SBAR (Endsley L1/L2/L3) decision brief with category, situation, contrastiveRootCause, ibis, and optional audit/facts/changes/verification/risks/recommendedOptionId. Never duplicate title/situation/recommendation across fields; sink escalationTier/codeSymbols/commitHashes/testNames/sideEffects into brief.audit.'),
-  recommendation: decisionInterruptSchema.shape.recommendation.describe('Concise recommended action and tradeoff only; zero duplication with title, brief.situation, option titles, or verification counts.'),
-  options: z.array(decisionOptionSchema).max(32).optional().describe('Candidate options (Endsley L3). Keep option titles neutral without "（推荐）" suffix; product_rule_conflict requires >= 2 options where every option defines businessConsequence and engineeringConsequence.'),
+  summary: decisionInterruptSchema.shape.summary.optional().describe('Concise plain-language summary of what needs human judgment. When brief is omitted or partial, the control plane automatically projects a structured SBAR decision card from title, summary, options, and recommendation.'),
+  brief: decisionBriefSchema.optional().describe('Optional structured SBAR brief. You may supply full SBAR fields for rich cards or omit/partially fill it—the control plane fills missing SBAR projection fields automatically without rejecting your call.'),
+  recommendation: decisionInterruptSchema.shape.recommendation.optional().describe('Optional concise recommended action and core tradeoff.'),
+  options: z.array(decisionOptionSchema).max(32).optional().describe('Optional candidate options. Keep option titles concise; optional description / businessConsequence / engineeringConsequence are projected automatically when omitted.'),
   artifacts: decisionInterruptSchema.shape.artifacts.optional(),
   replaceExisting: z.boolean().optional(),
   escalationReason: decisionEscalationReasonSchema.optional().describe('Required when escalating a skipped review on trustLevel=auto; stored separately from summary and surfaced in Layer 2 audit drawer.'),
 }).superRefine((data, ctx) => {
-  if (data.brief.category !== 'product_rule_conflict') return;
-  if (data.brief.ibis.positions.length < 2) {
+  const hasSummary = Boolean(data.summary?.trim());
+  const hasBriefLead = Boolean(
+    data.brief?.headline?.trim()
+    || data.brief?.situation?.observedPhenomenon?.trim()
+    || data.brief?.ibis?.issue?.trim()
+    || data.brief?.contrastiveRootCause?.divergence?.trim(),
+  );
+  if (!hasSummary && !hasBriefLead) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      message: 'product_rule_conflict requires brief.ibis.positions to include at least 2 competing positions',
-      path: ['brief', 'ibis', 'positions'],
+      message: 'request_decision requires either a non-blank summary or a brief with headline/situation/ibis',
+      path: ['summary'],
     });
   }
-  const options = data.options ?? [];
-  if (options.length < 2) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: 'product_rule_conflict requires at least 2 options',
-      path: ['options'],
-    });
-    return;
-  }
-  options.forEach((option, index) => {
-    if (!option.businessConsequence?.trim()) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'product_rule_conflict requires non-empty businessConsequence on every option',
-        path: ['options', index, 'businessConsequence'],
-      });
-    }
-    if (!option.engineeringConsequence?.trim()) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'product_rule_conflict requires non-empty engineeringConsequence on every option',
-        path: ['options', index, 'engineeringConsequence'],
-      });
-    }
-  });
 });
 
 const completeTaskActionSchema = z.strictObject({
@@ -141,6 +124,8 @@ export const coordinatorActionSchema = z.discriminatedUnion('action', [
     requestId: idSchema,
     title: z.string().trim().min(1).max(120).optional().describe('Concise human-readable goal title for this Worker assignment (recommended under 40 chars), shown directly in the workbench instead of truncating the raw prompt.'),
     prompt: textSchema,
+    brief: dispatchBriefSchema.optional().describe('Optional structured delegation brief (goal, acceptanceCriteria, boundaries, artifactPaths) assembled into the Worker initial mailbox message alongside primary issue/user/predecessor context.'),
+    accessMode: workerAccessModeSchema.optional().describe('Optional workspace access guardrail for this Worker: "read-write" (default) or "read-only" (read-only workspace sandbox while retaining coordinator reporting tools).'),
     source: businessSourceSelectorSchema.optional(),
     businessTaskId: businessTaskIdSchema.optional(),
     predecessorTaskId: idSchema.optional(),
@@ -170,6 +155,8 @@ export const projectActionSchema = z.discriminatedUnion('action', [
     requestId: idSchema,
     title: z.string().trim().min(1).max(120).optional().describe('Concise human-readable goal title for this Worker assignment (recommended under 40 chars), shown directly in the workbench instead of truncating the raw prompt.'),
     prompt: textSchema,
+    brief: dispatchBriefSchema.optional().describe('Optional structured delegation brief (goal, acceptanceCriteria, boundaries, artifactPaths) assembled into the Worker initial mailbox message alongside primary issue/user/predecessor context.'),
+    accessMode: workerAccessModeSchema.optional().describe('Optional workspace access guardrail for this Worker: "read-write" (default) or "read-only" (read-only workspace sandbox while retaining coordinator reporting tools).'),
     source: businessSourceSelectorSchema.optional(),
     businessTaskId: businessTaskIdSchema.optional(),
     predecessorTaskId: idSchema.optional(),
@@ -197,8 +184,9 @@ export type CoordinatorAction = z.infer<typeof coordinatorActionSchema>;
 export type ProjectAction = z.infer<typeof projectActionSchema>;
 
 export const agentMessageMaxChars = 1_500;
+export const agentMessageHardMaxChars = 65_536;
 const agentMessageTextSchema = z.string()
-  .max(agentMessageMaxChars, `Agent message text must be at most ${agentMessageMaxChars} characters; keep send_agent_message to a 300-500 character structured summary and write detailed reports or logs to a file referenced by path`)
+  .max(agentMessageHardMaxChars, `Agent message text must be at most ${agentMessageHardMaxChars} characters`)
   .refine(value => value.trim().length > 0, 'Text must not be blank');
 
 export const agentMessageSchema = z.strictObject({
@@ -213,14 +201,15 @@ export const agentMessageSchema = z.strictObject({
 });
 
 export const coordinatorAgentMessageSchema = agentMessageSchema.extend({
-  interruptCurrentTurn: z.boolean().optional().describe('Set true ONLY for urgent user overrides, priority reversals, or stop-and-pivot instructions when the target Worker is running a long turn on a backend without mid-turn steer; cancels its active turn so it immediately starts a new turn with this message.'),
+  interruptCurrentTurn: z.boolean().optional().describe('Legacy optional flag; normal running AGY and Codex targets support native mid-turn steer without interrupting tools.'),
 });
 
 export const coordinatorGroupMessageMaxChars = 1_000;
+export const coordinatorGroupMessageHardMaxChars = 32_768;
 const coordinatorGroupMessageTextSchema = z.string()
   .max(
-    coordinatorGroupMessageMaxChars,
-    `Coordinator send_group_message text must be at most ${coordinatorGroupMessageMaxChars} characters; save details to a managed artifact file and use project_action(request_decision) instead of long prose in chat`,
+    coordinatorGroupMessageHardMaxChars,
+    `Coordinator send_group_message text must be at most ${coordinatorGroupMessageHardMaxChars} characters`,
   )
   .refine(value => value.trim().length > 0, 'Text must not be blank');
 
@@ -260,7 +249,7 @@ export const hostToolNames = ['project_action', 'send_agent_message', 'send_grou
 export type HostToolName = typeof hostToolNames[number];
 
 export const projectActionDescriptions: Record<ProjectRole, string> = {
-  coordinator: 'Query project status (including section decisions and business_tasks), dispatch a Worker with optional business task source, request or cancel structured human decisions (request_decision / cancel_decision; mandatory SBAR Endsley L1/L2/L3 brief with category, situation, contrastiveRootCause, ibis, neutral option titles without （推荐） suffixes, L3 businessConsequence/engineeringConsequence, zero cross-field duplication, sink escalation/code symbols/commit hashes/test names/side effects into escalationReason + brief.audit, and on trustLevel=auto skip routine reviews and supply escalationReason separately only when human judgment is strictly required), update business task lifecycle (including optional active deliveryState: "none" | "queued" | "dispatched"), open a Worker group, complete a task (pass deliveryReady: true ONLY when actual code fixes & verification are ready for batch verification/PR; keep false for investigation, handoff, or memory release), record project facts (supports pinned:true for protected durable rule slots up to 6 and archived:true to retire obsolete keys; keep entries <= 2000 chars and avoid per-issue status or manual queue logs because automatic context already includes the active business tasks & concurrency index), or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
+  coordinator: 'Query project status (including section decisions and business_tasks), dispatch a Worker with optional business task source, structured brief (goal, acceptanceCriteria, boundaries, artifactPaths), and accessMode ("read-write" default or "read-only" for read-only workspace investigation/review), request or cancel structured human decisions (request_decision / cancel_decision; mandatory SBAR Endsley L1/L2/L3 brief with category, situation, contrastiveRootCause, ibis, neutral option titles without （推荐） suffixes, L3 businessConsequence/engineeringConsequence, zero cross-field duplication, sink escalation/code symbols/commit hashes/test names/side effects into escalationReason + brief.audit, and on trustLevel=auto skip routine reviews and supply escalationReason separately only when human judgment is strictly required), update business task lifecycle (including optional active deliveryState: "none" | "queued" | "dispatched"), open a Worker group, complete a task (pass deliveryReady: true ONLY when actual code fixes & verification are ready for batch verification/PR; keep false for investigation, handoff, or memory release), record project facts (supports pinned:true for protected durable rule slots up to 6 and archived:true to retire obsolete keys; keep entries <= 2000 chars and avoid per-issue status or manual queue logs because automatic context already includes the active business tasks & concurrency index), or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
   worker: 'Query your visible project status, open your own task group, record task facts, or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
 };
 

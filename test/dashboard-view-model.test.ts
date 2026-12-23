@@ -285,6 +285,8 @@ test('ProjectDashboardReader projects execution profile, interruptCards, nextRem
     ...testExecution.worker,
     node: 'local',
     allowedEfforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+    supportsMidTurnSteer: true,
+    defersSteerDuringNativeRequest: false,
   });
   assert.equal(cardA.interruptCards.length, 1);
   assert.equal(cardA.interruptCards[0]?.cardId, 'IC-9001');
@@ -310,6 +312,8 @@ test('ProjectDashboardReader projects execution profile, interruptCards, nextRem
     ...testExecution.worker,
     node: 'local',
     allowedEfforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+    supportsMidTurnSteer: true,
+    defersSteerDuringNativeRequest: false,
   });
   assert.deepEqual(bizCard.workers[0]?.operational, cardA.operational);
   assert.equal(bizCard.trustLevel, 'supervised');

@@ -1090,9 +1090,27 @@ test('message references preserve actual owner provenance and reject forged sour
   for (const target of [worker.id, sibling.id, foreign.id, f.coordinator('docs').id])
     await assert.rejects(nativeMessage(f, worker.id, { tool: 'send_agent_message', arguments: { requestId: `forbidden:${target}`, taskId: target, text: 'Cannot route here.' } }), /coordinator.*Workers/);
   await assert.rejects(f.loop.projects.call(worker.id, { tool: 'send_agent_message', arguments: { requestId: 'spoof', taskId: f.coordinator().id, text: 'Spoof', fromTaskId: sibling.id } }));
+  const oversizedBody = `Oversized report header\n${'x'.repeat(agentMessageMaxChars + 400)}`;
+  const oversizedReceipt = agentReceipt.extend({
+    autoArchivedArtifactPath: z.string().min(1),
+    autoTruncated: z.literal(true),
+  }).parse(await nativeMessage(f, worker.id, {
+    tool: 'send_agent_message',
+    arguments: { requestId: 'too-long-auto-archive', taskId: f.coordinator().id, text: oversizedBody },
+  }));
+  assert.ok(oversizedReceipt.inputId);
+  const archivedInput = f.loop.store.mailbox.input(f.coordinator().id, oversizedReceipt.inputId);
+  assert.ok(archivedInput);
+  assert.ok(archivedInput.message.text.length <= agentMessageMaxChars);
+  assert.ok(archivedInput.message.text.includes(oversizedReceipt.autoArchivedArtifactPath));
+  assert.equal(await readFile(oversizedReceipt.autoArchivedArtifactPath, 'utf8'), oversizedBody);
+  assert.equal(archivedInput.provenance.kind, 'agent_message');
+  if (archivedInput.provenance.kind === 'agent_message') {
+    assert.ok(archivedInput.provenance.references.includes(oversizedReceipt.autoArchivedArtifactPath));
+  }
   await assert.rejects(
-    f.loop.projects.call(worker.id, { tool: 'send_agent_message', arguments: { requestId: 'too-long', taskId: f.coordinator().id, text: 'x'.repeat(agentMessageMaxChars + 1) } }),
-    /at most 1500 characters.*referenced by path/,
+    f.loop.projects.call(worker.id, { tool: 'send_agent_message', arguments: { requestId: 'beyond-hard-limit', taskId: f.coordinator().id, text: 'x'.repeat(65_537) } }),
+    z.ZodError,
   );
   const boundaryReceipt = agentReceipt.parse(await nativeMessage(f, worker.id, {
     tool: 'send_agent_message',

@@ -29,6 +29,7 @@ import {
   type ClientAuthResult,
 } from './auth-guard.js';
 import { buildDeliveryQueues } from './delivery-queue.js';
+import { buildDashboardStats } from './stats.js';
 import { LiveExecution, type ControlPlaneEvent } from './live-execution.js';
 import { boundedDashboardText, ProjectDashboardReader } from './reader.js';
 import { projectDecisionForDashboard } from '../decision-content.js';
@@ -65,7 +66,27 @@ const resolveDecisionBodySchema = z.strictObject({
   action: decisionResolutionActionSchema,
   optionId: idSchema.optional(),
   note: z.string().max(131_072).optional(),
+  customPlan: z.string().trim().min(1).max(32_768).optional(),
+  reassignTo: z.string().trim().min(1).max(64).optional(),
   idempotencyKey: idSchema.optional(),
+});
+
+const reassignDecisionBodySchema = z.strictObject({
+  expectedVersion: z.number().int().positive(),
+  assignee: z.string().trim().min(1).max(64),
+  note: z.string().max(32_768).optional(),
+  customPlan: z.string().trim().min(1).max(32_768).optional(),
+  resolveDecision: z.boolean().optional(),
+  idempotencyKey: idSchema.optional(),
+});
+
+const reassignWorkerBodySchema = z.strictObject({
+  targetNode: z.string().trim().min(1).max(128),
+  targetBackend: z.enum(['codex', 'agy']).optional(),
+  targetModel: z.string().trim().min(1).max(128).optional(),
+  targetReasoningEffort: reasoningEffortSchema.optional(),
+  carryHandoffBundle: z.boolean().optional(),
+  reason: z.string().trim().max(500).optional(),
 });
 
 const resolveApprovalBodySchema = z.strictObject({
@@ -324,6 +345,32 @@ export async function startDashboard(options: DashboardServerOptions) {
       issueLabelsByKey,
       nowMs,
     });
+    const stats = buildDashboardStats({
+      nowMs,
+      tasks: overview.tasks,
+      businessTasks: overview.businessTasks,
+      openDecisions: overview.openDecisions,
+      recentDecisions: overview.recentDecisions,
+      deliveryQueues,
+    });
+    const workerProfiles = (options.config?.execution.worker ?? []).map(p => ({
+      backend: p.backend,
+      node: p.node ?? 'local',
+      model: p.model,
+      reasoningEffort: p.reasoningEffort,
+    }));
+    const dcPolicy = projectConfigs[0]?.dispatchContext;
+    const workerGovernance = {
+      contextQuotaK: 40,
+      workerRecordLimit: dcPolicy?.workerRecordLimit ?? 12,
+      workerPinnedRecordLimit: dcPolicy?.workerPinnedRecordLimit ?? 4,
+      recordTextLimit: dcPolicy?.recordTextLimit ?? 1200,
+      autoHandoffBundle: dcPolicy?.includePredecessorHandoff ?? true,
+      enforceReadonlyRole: true,
+      readOnlyEnforcement: 'default_for_research',
+      specSource: projectConfigs[0]?.workerPromptPath ?? '默认项目配置文件热生效',
+      workerPromptSource: projectConfigs[0]?.workerPromptPath ?? '默认项目配置文件热生效',
+    };
     const hasPendingDelivery = deliveryQueues.some(queue => queue.totalPendingCount > 0);
     const projectsJson = JSON.stringify(overview.projects);
     const snapshotTail = Buffer.from(
@@ -337,6 +384,9 @@ export async function startDashboard(options: DashboardServerOptions) {
       + ',"recentDecisions":' + JSON.stringify(overview.recentDecisions)
       + ',"pendingNativeApprovals":' + JSON.stringify(overview.pendingNativeApprovals)
       + ',"deliveryQueues":' + JSON.stringify(deliveryQueues)
+      + ',"stats":' + JSON.stringify(stats)
+      + ',"workerProfiles":' + JSON.stringify(workerProfiles)
+      + ',"workerGovernance":' + JSON.stringify(workerGovernance)
       + ',"diagnostics":' + JSON.stringify(diagnostics)
       + '}',
     );
@@ -669,12 +719,38 @@ export async function startDashboard(options: DashboardServerOptions) {
           json(response, 400, { error: formatZodError(parsedBody.error) });
           return;
         }
+        const mergedNoteParts = [
+          parsedBody.data.customPlan ? `自定义方案：${parsedBody.data.customPlan}` : '',
+          parsedBody.data.note?.trim() || '',
+        ].filter(Boolean);
+        const mergedNote = mergedNoteParts.length > 0 ? mergedNoteParts.join('\n') : undefined;
+        const effectiveAction = parsedBody.data.customPlan && parsedBody.data.action === 'approve' && !parsedBody.data.optionId
+          ? 'approve_with_edits'
+          : parsedBody.data.action;
+
+        if (parsedBody.data.reassignTo && options.commands.reassignDecisionIssue) {
+          const reassignReceipt = await options.commands.reassignDecisionIssue({
+            decisionId: parsedId.data,
+            expectedVersion: parsedBody.data.expectedVersion,
+            assignee: parsedBody.data.reassignTo,
+            ...(parsedBody.data.customPlan ? { customPlan: parsedBody.data.customPlan } : {}),
+            ...(parsedBody.data.note ? { note: parsedBody.data.note } : {}),
+            resolveDecision: true,
+            channel: auth.channel,
+            actorIdentity: auth.actorIdentity,
+            idempotencyKey: parsedBody.data.idempotencyKey ?? `http:${auth.channel}:${randomUUID()}`,
+          });
+          readModelCache = null;
+          json(response, 200, { outcome: 'resolved', reassigned: reassignReceipt });
+          return;
+        }
+
         const result = await options.commands.resolveDecision({
           decisionId: parsedId.data,
           expectedVersion: parsedBody.data.expectedVersion,
-          action: parsedBody.data.action,
+          action: effectiveAction,
           ...(parsedBody.data.optionId !== undefined ? { optionId: parsedBody.data.optionId } : {}),
-          ...(parsedBody.data.note !== undefined ? { note: parsedBody.data.note } : {}),
+          ...(mergedNote !== undefined ? { note: mergedNote } : {}),
           channel: auth.channel,
           actorIdentity: auth.actorIdentity,
           idempotencyKey: parsedBody.data.idempotencyKey ?? `http:${auth.channel}:${randomUUID()}`,
@@ -984,6 +1060,138 @@ export async function startDashboard(options: DashboardServerOptions) {
           else if (/closing/i.test(msg)) json(response, 503, { error: msg });
           else json(response, 400, { error: msg });
         }
+      }
+      return;
+    }
+
+    const decisionReassignMatch = /^\/api\/v1\/decisions\/([^/]+)\/reassign$/.exec(url.pathname);
+    if (decisionReassignMatch?.[1]) {
+      if (method !== 'POST') {
+        response.setHeader('allow', 'POST');
+        json(response, 405, { error: '不支持的请求方法' });
+        return;
+      }
+      const auth = requireAuthorizedWrite();
+      if (!auth) return;
+      if (!options.commands?.reassignDecisionIssue) {
+        json(response, 503, { error: '当前控制平面未启用就地转派能力' });
+        return;
+      }
+      let rawDecisionId: string;
+      try { rawDecisionId = decodeURIComponent(decisionReassignMatch[1]); }
+      catch { json(response, 400, { error: '无效的决策标识' }); return; }
+      const parsedId = idSchema.safeParse(rawDecisionId);
+      if (!parsedId.success) { json(response, 400, { error: '无效的决策标识' }); return; }
+      try {
+        const body = await readJsonBody(request);
+        const parsedBody = reassignDecisionBodySchema.safeParse(body);
+        if (!parsedBody.success) { json(response, 400, { error: formatZodError(parsedBody.error) }); return; }
+        const receipt = await options.commands.reassignDecisionIssue({
+          decisionId: parsedId.data,
+          expectedVersion: parsedBody.data.expectedVersion,
+          assignee: parsedBody.data.assignee,
+          ...(parsedBody.data.note !== undefined ? { note: parsedBody.data.note } : {}),
+          ...(parsedBody.data.customPlan !== undefined ? { customPlan: parsedBody.data.customPlan } : {}),
+          ...(parsedBody.data.resolveDecision !== undefined ? { resolveDecision: parsedBody.data.resolveDecision } : {}),
+          channel: auth.channel,
+          actorIdentity: auth.actorIdentity,
+          idempotencyKey: parsedBody.data.idempotencyKey ?? `http:${auth.channel}:${randomUUID()}`,
+        });
+        readModelCache = null;
+        json(response, 200, receipt);
+      } catch (error) {
+        if (error instanceof ActorCommandError) json(response, error.statusCode, { error: error.message });
+        else if (error instanceof HttpRequestError) json(response, error.status, { error: error.message });
+        else json(response, 400, { error: errorMessage(error) });
+      }
+      return;
+    }
+
+    if (url.pathname === '/api/v1/github/assignees') {
+      if (method !== 'GET') {
+        response.setHeader('allow', 'GET');
+        json(response, 405, { error: '不支持的请求方法' });
+        return;
+      }
+      const projectId = url.searchParams.get('projectId')?.trim() || undefined;
+      const repository = url.searchParams.get('repo')?.trim() || undefined;
+      const refresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true';
+      try {
+        if (options.commands?.listGitHubAssignees) {
+          const result = await options.commands.listGitHubAssignees({
+            ...(projectId ? { projectId } : {}),
+            ...(repository ? { repository } : {}),
+            refresh,
+          });
+          json(response, 200, result);
+          return;
+        }
+        // Fallback when dashboard runs standalone without commandPort
+        const db = readStore();
+        const assignees: Array<{ login: string; name: null; avatarUrl: null }> = [];
+        const seen = new Set<string>();
+        if (db) {
+          const pids = projectId ? [projectId] : db.projects.projectIds();
+          for (const pid of pids) {
+            const st = db.projects.project(pid);
+            if (!st) continue;
+            for (const iss of st.issues) {
+              if (repository && iss.repository.toLowerCase() !== repository.toLowerCase()) continue;
+              for (const login of iss.assignees) {
+                const k = login.toLowerCase();
+                if (seen.has(k)) continue;
+                seen.add(k);
+                assignees.push({ login, name: null, avatarUrl: null });
+              }
+            }
+          }
+        }
+        json(response, 200, { repository: repository ?? null, assignees, syncedAt: Date.now(), source: 'local_fallback' });
+      } catch (error) {
+        json(response, 500, { error: errorMessage(error) });
+      }
+      return;
+    }
+
+    const actorReassignMatch = /^\/api\/v1\/actors\/([^/]+)\/reassign$/.exec(url.pathname);
+    if (actorReassignMatch?.[1]) {
+      if (method !== 'POST') {
+        response.setHeader('allow', 'POST');
+        json(response, 405, { error: '不支持的请求方法' });
+        return;
+      }
+      const auth = requireAuthorizedWrite();
+      if (!auth) return;
+      if (!options.commands?.reassignWorker) {
+        json(response, 503, { error: '当前看板以只读观测模式运行，未连接节点改派通道' });
+        return;
+      }
+      let rawTaskId: string;
+      try { rawTaskId = decodeURIComponent(actorReassignMatch[1]); }
+      catch { json(response, 400, { error: '无效的任务标识' }); return; }
+      const parsedTaskId = idSchema.safeParse(rawTaskId);
+      if (!parsedTaskId.success) { json(response, 400, { error: '无效的任务标识' }); return; }
+      try {
+        const body = await readJsonBody(request);
+        const parsedBody = reassignWorkerBodySchema.safeParse(body);
+        if (!parsedBody.success) { json(response, 400, { error: formatZodError(parsedBody.error) }); return; }
+        const receipt = await options.commands.reassignWorker({
+          taskId: parsedTaskId.data,
+          targetNode: parsedBody.data.targetNode,
+          ...(parsedBody.data.targetBackend !== undefined ? { targetBackend: parsedBody.data.targetBackend } : {}),
+          ...(parsedBody.data.targetModel !== undefined ? { targetModel: parsedBody.data.targetModel } : {}),
+          ...(parsedBody.data.targetReasoningEffort !== undefined ? { targetReasoningEffort: parsedBody.data.targetReasoningEffort } : {}),
+          ...(parsedBody.data.carryHandoffBundle !== undefined ? { carryHandoffBundle: parsedBody.data.carryHandoffBundle } : {}),
+          ...(parsedBody.data.reason !== undefined ? { reason: parsedBody.data.reason } : {}),
+          channel: auth.channel,
+          actorIdentity: auth.actorIdentity,
+        });
+        readModelCache = null;
+        json(response, 200, receipt);
+      } catch (error) {
+        if (error instanceof ActorCommandError) json(response, error.statusCode, { error: error.message });
+        else if (error instanceof HttpRequestError) json(response, error.status, { error: error.message });
+        else json(response, 400, { error: errorMessage(error) });
       }
       return;
     }

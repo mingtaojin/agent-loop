@@ -167,7 +167,7 @@ async function createToolsFixture(t: TestContext) {
   };
 }
 
-test('coordinator send_group_message enforces 1000-char guardrail while worker send_group_message remains unrestricted', async t => {
+test('coordinator send_group_message auto-archives texts over 1000 chars while worker send_group_message remains unrestricted', async t => {
   const fx = await createToolsFixture(t);
   fx.receiveOwner('goal-1', 'Run task');
   const { taskId: workerId } = await fx.dispatch('d1', { kind: 'input', inputId: 'goal-1' });
@@ -175,6 +175,7 @@ test('coordinator send_group_message enforces 1000-char guardrail while worker s
 
   const exactly1000 = 'a'.repeat(coordinatorGroupMessageMaxChars);
   const over1000 = 'a'.repeat(coordinatorGroupMessageMaxChars + 1);
+  const overHardLimit = 'a'.repeat(32_769);
 
   assert.equal(
     coordinatorToolCallSchema.safeParse({
@@ -183,17 +184,24 @@ test('coordinator send_group_message enforces 1000-char guardrail while worker s
     }).success,
     true,
   );
-  const rejected = coordinatorToolCallSchema.safeParse({
-    tool: 'send_group_message',
-    arguments: { requestId: 'gm-too-long', text: over1000 },
-  });
-  assert.equal(rejected.success, false);
-  if (!rejected.success) {
-    assert.match(rejected.error.issues[0]!.message, /request_decision/);
-    assert.match(rejected.error.issues[0]!.message, /1000/);
-  }
+  // Over 1000 chars (within hard safety cap) is now accepted at schema level and auto-archived at runtime.
+  assert.equal(
+    coordinatorToolCallSchema.safeParse({
+      tool: 'send_group_message',
+      arguments: { requestId: 'gm-auto-archive', text: over1000 },
+    }).success,
+    true,
+  );
+  // Beyond hard safety limit still rejected by schema.
+  assert.equal(
+    coordinatorToolCallSchema.safeParse({
+      tool: 'send_group_message',
+      arguments: { requestId: 'gm-too-long', text: overHardLimit },
+    }).success,
+    false,
+  );
 
-  // Worker schema & runtime accept >1000 chars.
+  // Worker schema & runtime accept >1000 chars without truncation.
   assert.equal(
     workerToolCallSchema.safeParse({
       tool: 'send_group_message',
@@ -202,20 +210,30 @@ test('coordinator send_group_message enforces 1000-char guardrail while worker s
     true,
   );
 
-  // Runtime rejects coordinator call > 1000 chars and accepts worker call > 1000 chars.
+  // Runtime auto-archives coordinator call > 1000 chars into managed artifact & sends bounded summary; worker passes verbatim.
   await fx.runtime.projectAction(fx.coordinator(), { action: 'open_group', requestId: 'open-w1', taskId: workerId });
-  await assert.rejects(
-    () => fx.runtime.projectCall(fx.coordinator(), {
-      tool: 'send_group_message',
-      arguments: { requestId: 'coord-long', text: over1000 },
-    }),
-    /request_decision/,
-  );
-
-  await fx.runtime.projectCall(workerId, {
+  const coordReceipt = z.object({
+    outputId: z.string(),
+    autoArchivedArtifactPath: z.string().min(1),
+    autoTruncated: z.literal(true),
+  }).parse(await fx.runtime.projectCall(fx.coordinator(), {
     tool: 'send_group_message',
-    arguments: { requestId: 'worker-long-call', text: over1000 },
-  });
+    arguments: { requestId: 'coord-long', text: over1000 },
+  }));
+  const coordOutput = fx.runtime.store.outbox.outputs(fx.coordinator()).find(o => o.id === coordReceipt.outputId);
+  assert.ok(coordOutput);
+  assert.ok(coordOutput.text.length <= coordinatorGroupMessageMaxChars);
+  assert.ok(coordOutput.text.includes(coordReceipt.autoArchivedArtifactPath));
+
+  const workerReceipt = z.object({ outputId: z.string(), autoTruncated: z.boolean().optional() }).parse(
+    await fx.runtime.projectCall(workerId, {
+      tool: 'send_group_message',
+      arguments: { requestId: 'worker-long-call', text: over1000 },
+    }),
+  );
+  assert.equal(workerReceipt.autoTruncated, undefined);
+  const workerOutput = fx.runtime.store.outbox.outputs(workerId).find(o => o.id === workerReceipt.outputId);
+  assert.equal(workerOutput?.text, over1000);
 });
 
 test('request_decision & cancel_decision are coordinator-only, block archiving while open, and drive status sections', async t => {
@@ -596,29 +614,34 @@ test('request_decision enforces mandatory SBAR brief, Cognitive Forcing invarian
   assert.equal(created.decision.brief?.recommendedOptionId, 'opt-approve');
   assert.equal(created.decision.escalationReason, null);
 
-  // Rejects tool calls omitting brief or missing SBAR fields (situation / contrastiveRootCause / ibis) or invalid evidenceSnapshotAt.
+  // Lightweight calls (omitting brief or recommendation) auto-project into structured SBAR; omitting both summary & brief or passing invalid evidenceSnapshotAt still rejects.
+  const lightweightCreated = z.object({ decision: decisionInterruptSchema }).parse(await fx.runtime.projects.action(fx.coordinator(), {
+    action: 'request_decision',
+    requestId: 'dec-lightweight-auto-sbar',
+    businessTaskId: w.businessTaskId,
+    kind: 'question',
+    title: 'Lightweight question',
+    summary: 'Need quick confirmation on fallback policy.',
+    options: [
+      { id: 'opt-keep', title: 'Keep current behavior (Recommended)' },
+      { id: 'opt-change', title: 'Switch to strict mode' },
+    ],
+    replaceExisting: true,
+  }));
+  assert.equal(lightweightCreated.decision.brief?.situation?.observedPhenomenon, 'Need quick confirmation on fallback policy.');
+  assert.equal(lightweightCreated.decision.brief?.category, 'general');
+  assert.ok((lightweightCreated.decision.brief?.ibis?.positions.length ?? 0) >= 2);
+  assert.equal(lightweightCreated.decision.brief?.recommendedOptionId, 'opt-keep');
+  assert.equal(lightweightCreated.decision.options[0]?.title, 'Keep current behavior');
+  assert.ok(lightweightCreated.decision.recommendation.includes('Keep current behavior'));
+
   await assert.rejects(
     () => fx.runtime.projects.action(fx.coordinator(), {
       action: 'request_decision',
-      requestId: 'dec-missing-brief',
+      requestId: 'dec-empty-both',
       businessTaskId: w.businessTaskId,
       kind: 'question',
-      title: 'Missing brief',
-      summary: 'Legacy summary only',
-      recommendation: 'Cannot proceed',
-      replaceExisting: true,
-    }),
-    z.ZodError,
-  );
-  await assert.rejects(
-    () => fx.runtime.projects.action(fx.coordinator(), {
-      action: 'request_decision',
-      requestId: 'dec-missing-sbar-fields',
-      businessTaskId: w.businessTaskId,
-      kind: 'question',
-      title: 'Missing SBAR fields',
-      brief: { category: 'general', headline: 'Legacy headline without SBAR' },
-      recommendation: 'Cannot proceed',
+      title: 'Missing both summary and brief',
       replaceExisting: true,
     }),
     z.ZodError,
@@ -644,77 +667,24 @@ test('request_decision enforces mandatory SBAR brief, Cognitive Forcing invarian
     z.ZodError,
   );
 
-  // Rejects product_rule_conflict when < 2 IBIS positions, < 2 options, or option misses consequences.
-  await assert.rejects(
-    () => fx.action({
-      action: 'request_decision',
-      requestId: 'dec-prc-one-pos',
-      businessTaskId: w.businessTaskId,
-      kind: 'question',
-      title: 'Product conflict 1 pos',
-      brief: makeSbarBrief('product_rule_conflict', 'Conflicting judgment rule'),
-      recommendation: 'Pick stance',
-      options: [
-        { id: 'opt-a', title: 'Option A', businessConsequence: 'Biz A', engineeringConsequence: 'Eng A' },
-        { id: 'opt-b', title: 'Option B', businessConsequence: 'Biz B', engineeringConsequence: 'Eng B' },
-      ],
-      replaceExisting: true,
-    }),
-    z.ZodError,
-  );
-  await assert.rejects(
-    () => fx.action({
-      action: 'request_decision',
-      requestId: 'dec-prc-one-opt',
-      businessTaskId: w.businessTaskId,
-      kind: 'question',
-      title: 'Product conflict 1 opt',
-      brief: makeSbarBrief('product_rule_conflict', 'Conflicting judgment rule', {
-        ibis: {
-          issue: 'AND vs OR',
-          positions: [
-            { id: 'p1', label: 'AND', stance: 'Keep AND', supportingEvidence: ['Current code'] },
-            { id: 'p2', label: 'OR', stance: 'Switch OR', supportingEvidence: ['Issue spec'] },
-          ],
-          unverifiedBoundaries: [],
-          evidenceSnapshotAt: 1_700_000_000_000,
-        },
-      }),
-      recommendation: 'Pick option',
-      options: [
-        { id: 'opt-a', title: 'Option A', businessConsequence: 'Biz A', engineeringConsequence: 'Eng A' },
-      ],
-      replaceExisting: true,
-    }),
-    z.ZodError,
-  );
-  await assert.rejects(
-    () => fx.action({
-      action: 'request_decision',
-      requestId: 'dec-prc-missing-conseq',
-      businessTaskId: w.businessTaskId,
-      kind: 'question',
-      title: 'Product conflict missing consequences',
-      brief: makeSbarBrief('product_rule_conflict', 'Conflicting judgment rule', {
-        ibis: {
-          issue: 'AND vs OR',
-          positions: [
-            { id: 'p1', label: 'AND', stance: 'Keep AND', supportingEvidence: ['Current code'] },
-            { id: 'p2', label: 'OR', stance: 'Switch OR', supportingEvidence: ['Issue spec'] },
-          ],
-          unverifiedBoundaries: [],
-          evidenceSnapshotAt: 1_700_000_000_000,
-        },
-      }),
-      recommendation: 'Pick option',
-      options: [
-        { id: 'opt-a', title: 'Option A', businessConsequence: 'Biz A', engineeringConsequence: 'Eng A' },
-        { id: 'opt-b', title: 'Option B', businessConsequence: 'Biz B' },
-      ],
-      replaceExisting: true,
-    }),
-    z.ZodError,
-  );
+  // Partial product_rule_conflict input auto-projects missing positions & option consequences cleanly.
+  const projectedConflict = z.object({ decision: decisionInterruptSchema }).parse(await fx.action({
+    action: 'request_decision',
+    requestId: 'dec-prc-auto-projected',
+    businessTaskId: w.businessTaskId,
+    kind: 'question',
+    title: 'Product conflict auto projection',
+    brief: makeSbarBrief('product_rule_conflict', 'Conflicting judgment rule'),
+    recommendation: 'Pick stance',
+    options: [
+      { id: 'opt-a', title: 'Option A', businessConsequence: 'Biz A', engineeringConsequence: 'Eng A' },
+      { id: 'opt-b', title: 'Option B', businessConsequence: 'Biz B' },
+    ],
+    replaceExisting: true,
+  }));
+  assert.equal(projectedConflict.decision.brief?.category, 'product_rule_conflict');
+  assert.ok((projectedConflict.decision.brief?.ibis?.positions.length ?? 0) >= 2);
+  assert.ok(projectedConflict.decision.options[1]?.engineeringConsequence);
 
   // Valid product_rule_conflict persists and hydrates cleanly across runtime restart.
   const conflictBrief = makeSbarBrief('product_rule_conflict', '固定框线模式下超限点数与偏差总和存在两种组合口径', {

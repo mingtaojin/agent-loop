@@ -7,6 +7,9 @@ import {
   composeCoordinatorInstructions,
   composeWorkerInstructions,
   CoordinatorPromptRegistry,
+  formatWorkerDelegationAnchor,
+  formatWorkerOverlaySection,
+  WORKER_READ_ONLY_GUARDRAIL,
 } from './coordinator-prompts.js';
 import { errorMessage, ExecutionBackendMismatchError, presentTaskSource, type ProjectConfig, type Task } from '../domain.js';
 import {
@@ -200,20 +203,42 @@ export class PromptAssembler {
           runtime,
         }).text;
       }
+      const project = this.projects.config(task.id);
       const workerBaseContent = await readFile(builtInRolePromptPath('worker'), 'utf8');
-      const delegation = task.source.kind === 'dispatch' ? task.source.prompt : null;
+      const workerOverlay = project
+        ? await this.coordinatorPrompts.resolveWorkerOverlay(project, this.reportProblem)
+        : { layer: null, fallback: false, error: null };
+      const delegation = task.source.kind === 'dispatch'
+        ? formatWorkerDelegationAnchor({ title: task.source.title, prompt: task.source.prompt })
+        : null;
       return composeWorkerInstructions({
         workerBaseContent,
+        workerOverlayContent: workerOverlay.layer?.content ?? null,
+        accessMode: task.accessMode ?? 'read-write',
         delegation,
         runtime,
       });
     }
 
     const rolePrompt = await this.rolePrompt(membership.role);
+    const project = this.projects.config(task.id);
+    const workerOverlay = membership.role === 'worker' && project
+      ? await this.coordinatorPrompts.resolveWorkerOverlay(project, this.reportProblem)
+      : { layer: null, fallback: false, error: null };
     const backendNote = guidance ? `\n${guidance}` : '';
-    const delegation = membership.role === 'worker' && task.source.kind === 'dispatch' ? task.source.prompt : null;
-    const prompt = rolePrompt + (delegation ? `\nDelegation from your project coordinator:\n${delegation}` : '')
-      + this.projects.instructions(task.id) + backendNote;
+    const delegation = membership.role === 'worker' && task.source.kind === 'dispatch'
+      ? formatWorkerDelegationAnchor({ title: task.source.title, prompt: task.source.prompt })
+      : null;
+    const workerOverlayBlock = workerOverlay.layer?.content ? `\n\n${formatWorkerOverlaySection(workerOverlay.layer.content)}` : '';
+    const readOnlyBlock = membership.role === 'worker' && task.accessMode === 'read-only'
+      ? `\n\n${WORKER_READ_ONLY_GUARDRAIL}`
+      : '';
+    const prompt = rolePrompt
+      + workerOverlayBlock
+      + readOnlyBlock
+      + (delegation ? `\nDelegation from your project coordinator:\n${delegation}` : '')
+      + this.projects.instructions(task.id)
+      + backendNote;
     const environment = { cwd: this.executionDirectory(task), taskDataDirectory: this.executionContextDirectory(task) };
     return `${prompt}\nExecution environment: ${JSON.stringify(environment)}. Follow the project instructions in the current working directory.${skill ? ` Engineering skill path: ${JSON.stringify(skill)}.` : ''}`;
   }

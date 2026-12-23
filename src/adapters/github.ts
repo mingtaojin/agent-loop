@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import {
   GitHubRateLimitError,
+  type GitHubAssignee,
   type GitHubCommentsOptions,
   type GitHubListOptions,
   type GitHubPort,
@@ -71,6 +72,11 @@ function source(raw: z.infer<typeof issueSchema>, repository: string): Source {
     isPullRequest: raw.pull_request !== undefined,
   };
 }
+const assigneeSchema = z.object({
+  login: z.string().min(1),
+  name: z.string().nullable().optional(),
+  avatar_url: z.string().url().nullable().optional(),
+});
 const commentSchema = z.object({
   node_id: z.string().min(1), html_url: z.string().url(), body: z.string(),
   user: z.object({ login: z.string().min(1) }).nullable(),
@@ -235,5 +241,59 @@ export class GitHubAdapter implements GitHubPort {
       }
       url = next;
     }
+  }
+  async listAssignees(repository: string): Promise<GitHubAssignee[]> {
+    const out: GitHubAssignee[] = [];
+    const seen = new Set<string>();
+    const seenUrls = new Set<string>();
+    let url: URL | null = new URL(`repos/${repository}/assignees?per_page=100`, this.apiUrl);
+    let pages = 0;
+    while (url && pages < 3) {
+      if (seenUrls.has(url.href)) break;
+      seenUrls.add(url.href);
+      pages += 1;
+      const { body, next } = await this.requestJson(url);
+      for (const raw of z.array(assigneeSchema).parse(body)) {
+        const key = raw.login.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({
+          login: raw.login,
+          name: raw.name ?? null,
+          avatarUrl: raw.avatar_url ?? null,
+        });
+      }
+      url = next;
+    }
+    return out;
+  }
+  async reassignIssue(repository: string, number: number, input: { assignees: string[] }): Promise<Source> {
+    const url = new URL(`repos/${repository}/issues/${number}`, this.apiUrl);
+    if (url.origin !== this.apiUrl.origin || !url.pathname.startsWith(this.apiUrl.pathname)) {
+      throw new Error('GitHub request escaped the configured API');
+    }
+    const response = await this.fetcher(url, {
+      method: 'PATCH',
+      headers: {
+        Authorization: `Bearer ${this.options.token}`,
+        Accept: 'application/vnd.github+json',
+        'Content-Type': 'application/json',
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+      body: JSON.stringify({ assignees: input.assignees }),
+      signal: AbortSignal.timeout(this.options.requestTimeoutMs ?? 30_000),
+      redirect: 'error',
+    });
+    if (!response.ok) {
+      const bodyText = await response.text().catch(() => '');
+      const nowMs = this.now();
+      const retryAtMs = parseRateLimitRetryAtMs(response, bodyText, nowMs);
+      if (retryAtMs !== null) {
+        throw new GitHubRateLimitError(response.status, retryAtMs, `retry after ${Math.ceil((retryAtMs - nowMs) / 1000)}s`);
+      }
+      throw new Error(`GitHub reassign failed with HTTP ${response.status}`);
+    }
+    const body = await response.json();
+    return source(issueSchema.parse(body), repository);
   }
 }

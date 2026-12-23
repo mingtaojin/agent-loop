@@ -59,6 +59,7 @@ export class LiveExecution {
   private readonly evictedGapTasks = new Set<string>();
   private readonly items = new Map<string, LiveItem>();
   private readonly plans = new Map<string, VisibleExecution>();
+  private readonly toolStartedAt = new Map<string, number>();
   private planRev = 0;
   private readonly latestEvents = new Map<string, VisibleExecution>();
   private readonly latestSummaries = new Map<string, VisibleExecution>();
@@ -208,6 +209,16 @@ export class LiveExecution {
     }
     const text = (event.kind === 'agent_delta' || event.kind === 'agent_start') && previous?.text.startsWith(streamText) ? previous.text : streamText;
     const item: VisibleExecution = { ...event, kind: event.kind === 'agent_start' ? 'agent_delta' : event.kind, key, taskId, seq: ++this.sequence, text };
+    if (item.kind === 'tool_start' && item.createdAt !== null) {
+      if (!this.toolStartedAt.has(key)) {
+        this.toolStartedAt.set(key, item.createdAt);
+        while (this.toolStartedAt.size > this.capacity) {
+          const oldest = this.toolStartedAt.keys().next().value;
+          if (oldest !== undefined) this.toolStartedAt.delete(oldest);
+          else break;
+        }
+      }
+    }
     this.remember(key, { kind: 'snapshot', event: item, streamText });
     this.rememberLatest(item);
     if (isSummaryExecutionEvent(item)) this.rememberSummary(item);
@@ -235,6 +246,24 @@ export class LiveExecution {
   }
   current(taskId: string, threadId?: string | null): VisibleExecution[] {
     return [...this.items.values()].flatMap(item => item.kind === 'snapshot' && item.event.taskId === taskId && (threadId === undefined || item.event.threadId === threadId) ? [item.event] : []);
+  }
+  liveToolEvents(taskId: string, threadId: string): VisibleExecution[] {
+    const out: VisibleExecution[] = [];
+    for (const item of this.items.values()) {
+      if (item.kind !== 'snapshot') continue;
+      const ev = item.event;
+      if (ev.taskId !== taskId || ev.threadId !== threadId) continue;
+      if (ev.kind === 'tool_start') {
+        out.push(ev);
+      } else if (ev.kind === 'tool_end') {
+        const startedAt = this.toolStartedAt.get(ev.key);
+        if (startedAt !== undefined && (ev.createdAt === null || startedAt < ev.createdAt)) {
+          out.push({ ...ev, kind: 'tool_start', createdAt: startedAt });
+        }
+        out.push(ev);
+      }
+    }
+    return out;
   }
   planRevision(): number {
     return this.planRev;

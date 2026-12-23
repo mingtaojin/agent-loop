@@ -13,11 +13,14 @@ import {
   errorMessage,
   RejectedInputError,
   RetryableCreationError,
+  SteerDeferredError,
+  TurnChangedError,
   UncertainOperationError,
   type AgentInput,
   type AgentOutput,
   type ExecutionSnapshot,
   type PendingRequest,
+  type WorkerAccessMode,
 } from '../domain.js';
 import {
   InvalidExecutionProfileError,
@@ -139,6 +142,13 @@ const rpcMessageSchema = z.object({
     data: z.unknown().optional(),
   }).optional(),
 });
+
+const initializeResultSchema = z.object({
+  agentInfo: z.object({
+    name: z.string().optional(),
+    version: z.string().optional(),
+  }).passthrough().optional(),
+}).passthrough();
 
 const configOptionChoiceSchema = z.object({
   value: z.string(),
@@ -262,6 +272,26 @@ function isSessionNotFoundError(error: unknown): boolean {
   return error instanceof RpcError && error.code === -32002;
 }
 
+export function supportsConcurrentPromptVersion(version: string | undefined): boolean {
+  if (!version) return true;
+  const match = version.trim().match(/^v?(\d+)\.(\d+)/);
+  if (!match) return true;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  if (!Number.isFinite(major) || !Number.isFinite(minor)) return true;
+  return major > 1 || (major === 1 && minor >= 5);
+}
+
+function isSteerBlockedByPendingRequestError(error: unknown): boolean {
+  return error instanceof RpcError
+    && /waiting for a permission or question answer|pending permission|pending question|answer it or send session\/cancel/i.test(error.message);
+}
+
+function isSteerUnsupportedByServerError(error: unknown): boolean {
+  return error instanceof RpcError
+    && /already has an active prompt|prompt already in progress|session is busy|concurrent prompt.*not supported/i.test(error.message);
+}
+
 const permanentAuthErrorPattern = new RegExp(
   [
     '(?:http(?:/\\d(?:\\.\\d)?)?(?:\\s+status)?|status(?:\\s+code)?|http\\s+code|status_code)\\s*[:=]?\\s*(?<![-\\d])(?:401|403)\\b',
@@ -372,6 +402,16 @@ type SessionLoadState =
   | { kind: 'pending'; request: Promise<void> }
   | { kind: 'failed'; error: Error };
 
+interface PromptInvocation {
+  readonly seq: number;
+  readonly isSteer: boolean;
+  readonly deliveryIds: string[];
+  readonly additionalContextHash: string | null;
+  settled: boolean;
+  sawServerActivity: boolean;
+  ackNotifiers: Set<(error?: Error) => void>;
+}
+
 interface ActiveTurnState {
   turnId: string;
   connectionEpoch: string;
@@ -379,11 +419,14 @@ interface ActiveTurnState {
   segmentIndex: number;
   currentText: string;
   hadToolActivity: boolean;
-  promptSettled: boolean;
+  turnSettled: boolean;
+  hadCancelledStopReason: boolean;
+  hadNormalStopReason: boolean;
   sawServerActivity: boolean;
   turnStartEmitted: boolean;
   additionalContextHash: string | null;
-  ackNotifiers: Set<(error?: Error) => void>;
+  nextPromptSeq: number;
+  activePrompts: Map<number, PromptInvocation>;
   planToolCallIds: Set<string>;
   lastPlan: StoredExecutionPlan | null;
 }
@@ -398,6 +441,7 @@ interface SessionEntry {
   reasoningEffort: ReasoningEffort | undefined;
   mcpToken: string | null;
   readOnly?: boolean;
+  workspaceAccess?: WorkerAccessMode;
   load: SessionLoadState;
   untouched: boolean;
   activeTurn: ActiveTurnState | null;
@@ -1401,14 +1445,18 @@ async function buildPromptBlocks(
 
 export class AgyAppServer implements ExecutionPort {
   readonly backend = 'agy' as const;
-  readonly capabilities: ExecutionCapabilities = {
-    backend: 'agy',
-    supportsMidTurnSteer: false,
-    supportsNativeApprovals: true,
-    supportsNativeQuestions: true,
-    supportsStatelessTitle: true,
-    ownsCanonicalHistory: false,
-  };
+  private midTurnSteerSupported = true;
+  get capabilities(): ExecutionCapabilities {
+    return {
+      backend: 'agy',
+      supportsMidTurnSteer: this.midTurnSteerSupported,
+      defersSteerDuringNativeRequest: true,
+      supportsNativeApprovals: true,
+      supportsNativeQuestions: true,
+      supportsStatelessTitle: true,
+      ownsCanonicalHistory: false,
+    };
+  }
   readonly promptGuidance = 'The orchestrator provides project_action, send_agent_message, and send_group_message directly as MCP tools; invoke them directly rather than shell fallback scripts. Do not create background daemon schedules that outlive the current turn.';
   titleTimeoutMs: number;
   readonly mcpBridge: AgyMcpBridge;
@@ -1597,6 +1645,7 @@ export class AgyAppServer implements ExecutionPort {
     this.transport = undefined;
     this.initialized = undefined;
     this.failure = undefined;
+    this.midTurnSteerSupported = true;
     this.transportClosed = transport ? transport.close().then(() => undefined, () => undefined) : Promise.resolve();
     await this.transportClosed;
   }
@@ -1640,6 +1689,7 @@ export class AgyAppServer implements ExecutionPort {
     model?: string;
     reasoningEffort?: ReasoningEffort;
     readOnly?: boolean;
+    workspaceAccess?: WorkerAccessMode;
     ephemeral?: boolean;
   }): Promise<string> {
     if (input.model !== undefined) {
@@ -1665,6 +1715,8 @@ export class AgyAppServer implements ExecutionPort {
     const epoch = this.epoch;
     const signal = this.retryAbort.signal;
     const readOnly = input.readOnly === true;
+    const workspaceAccess: WorkerAccessMode = input.workspaceAccess ?? (readOnly ? 'read-only' : 'read-write');
+    const workspaceReadOnly = readOnly || workspaceAccess === 'read-only';
 
     const connectionChangedError = (fallback: string, cause?: unknown): UncertainOperationError => {
       if (this.failure instanceof UncertainOperationError) return this.failure;
@@ -1739,7 +1791,7 @@ export class AgyAppServer implements ExecutionPort {
 
       if (mcp) this.mcpBridge.bindSession(mcp.token, sessionId, input.taskId);
       try {
-        await this.applyAndVerifyConfig(sessionId, initialConfigOptions, input.model, input.reasoningEffort, readOnly);
+        await this.applyAndVerifyConfig(sessionId, initialConfigOptions, input.model, input.reasoningEffort, workspaceReadOnly);
         if (epoch !== this.epoch || this.failure || this.closed || this.closing) {
           throw connectionChangedError('agy connection changed during session creation');
         }
@@ -1780,6 +1832,7 @@ export class AgyAppServer implements ExecutionPort {
         reasoningEffort: input.reasoningEffort,
         mcpToken: mcp ? mcp.token : null,
         ...(readOnly ? { readOnly: true } : {}),
+        ...(workspaceAccess === 'read-only' ? { workspaceAccess: 'read-only' } : {}),
         load: { kind: 'ready' },
         untouched: true,
         activeTurn: null,
@@ -1935,18 +1988,30 @@ export class AgyAppServer implements ExecutionPort {
     }
 
     const turnId = randomUUID();
+    const initialInvocation: PromptInvocation = {
+      seq: 1,
+      isSteer: false,
+      deliveryIds: [...deliveryIds],
+      additionalContextHash,
+      settled: false,
+      sawServerActivity: false,
+      ackNotifiers: new Set(),
+    };
     const activeTurn: ActiveTurnState = {
       turnId,
       connectionEpoch: epoch,
-      deliveryIds,
+      deliveryIds: [...deliveryIds],
       segmentIndex: 0,
       currentText: '',
       hadToolActivity: false,
-      promptSettled: false,
+      turnSettled: false,
+      hadCancelledStopReason: false,
+      hadNormalStopReason: false,
       sawServerActivity: false,
       turnStartEmitted: false,
       additionalContextHash,
-      ackNotifiers: new Set(),
+      nextPromptSeq: 1,
+      activePrompts: new Map([[1, initialInvocation]]),
       planToolCallIds: new Set(),
       lastPlan: null,
     };
@@ -1975,7 +2040,7 @@ export class AgyAppServer implements ExecutionPort {
       }
       settleAck({ kind: 'ack' });
     };
-    activeTurn.ackNotifiers.add(onAckSignal);
+    initialInvocation.ackNotifiers.add(onAckSignal);
     const ackTimer = setTimeout(() => {
       if (epoch !== this.epoch || this.failure || this.closed) {
         settleAck({ kind: 'error', error: this.failure ?? new UncertainOperationError('agy connection closed during prompt start') });
@@ -1991,7 +2056,7 @@ export class AgyAppServer implements ExecutionPort {
 
     void promptRpc.then(
       rawResult => {
-        const providerError = this.finalizePromptSuccess(entry, activeTurn, rawResult);
+        const providerError = this.finalizePromptSuccess(entry, activeTurn, initialInvocation, rawResult);
         if (providerError) {
           settleAck({ kind: 'error', error: providerError });
         } else {
@@ -2003,7 +2068,8 @@ export class AgyAppServer implements ExecutionPort {
         const shouldReload = !ackSettled
           && allowSessionReload
           && isSessionNotFoundError(error)
-          && !activeTurn.sawServerActivity
+          && !initialInvocation.sawServerActivity
+          && activeTurn.activePrompts.size <= 1
           && activeTurn.connectionEpoch === this.epoch
           && !this.failure
           && !this.closed;
@@ -2012,7 +2078,7 @@ export class AgyAppServer implements ExecutionPort {
           settleAck({ kind: 'error', error, reloadSession: true });
           return;
         }
-        this.finalizePromptFailure(entry, activeTurn, error);
+        this.finalizePromptFailure(entry, activeTurn, initialInvocation, error);
         settleAck({ kind: 'error', error });
       },
     );
@@ -2022,7 +2088,7 @@ export class AgyAppServer implements ExecutionPort {
       outcome = await ackPromise;
     } finally {
       clearTimeout(ackTimer);
-      activeTurn.ackNotifiers.delete(onAckSignal);
+      initialInvocation.ackNotifiers.delete(onAckSignal);
     }
 
     if (outcome.kind === 'ack') {
@@ -2060,8 +2126,156 @@ export class AgyAppServer implements ExecutionPort {
     return await this.dispatchPromptTurn(entry, deliveryIds, promptBlocks, false, additionalContextHash);
   }
 
-  async steer(_input: Parameters<ExecutionPort['steer']>[0]): Promise<void> {
-    throw new RejectedInputError('agy backend does not support mid-turn steer; queue pending input until turn ends');
+  async steer(input: Parameters<ExecutionPort['steer']>[0]): Promise<void> {
+    await this.ready();
+    const epoch = this.epoch;
+    const entry = this.sessions.get(input.threadId);
+    const activeTurn = entry?.activeTurn;
+    if (
+      !entry
+      || entry.load.kind !== 'ready'
+      || !activeTurn
+      || activeTurn.turnSettled
+      || activeTurn.connectionEpoch !== epoch
+      || activeTurn.turnId !== input.turnId
+    ) {
+      throw new TurnChangedError(`agy session ${input.threadId} turn ${input.turnId} is no longer active`);
+    }
+    if (!this.midTurnSteerSupported) {
+      throw new SteerDeferredError('agy server does not support concurrent mid-turn prompt injection; queue until turn ends');
+    }
+    if (this.requestsForTurn(input.threadId, input.turnId).some(request => request.isBlocking)) {
+      throw new SteerDeferredError('agy session is waiting for a native permission or question answer; deferring mid-turn steer');
+    }
+
+    const candidateContextHash = input.additionalContext !== undefined
+      ? digestAdditionalContext(input.additionalContext)
+      : null;
+    const shouldSendAdditionalContext = candidateContextHash !== null
+      && entry.deliveredAdditionalContextHash !== candidateContextHash;
+    const sentContextHash = shouldSendAdditionalContext ? candidateContextHash : null;
+    const promptBlocks = await buildPromptBlocks(
+      input.input,
+      input.deliveryId,
+      [],
+      shouldSendAdditionalContext ? input.additionalContext : undefined,
+    );
+
+    // Re-check invariants after async image/block encoding so a race with turn end or new approval stays safe.
+    if (
+      this.epoch !== epoch
+      || this.failure
+      || this.closed
+      || this.sessions.get(input.threadId) !== entry
+      || entry.load.kind !== 'ready'
+    ) {
+      throw this.failure ?? new UncertainOperationError('agy connection changed before mid-turn steer dispatch');
+    }
+    if (entry.activeTurn !== activeTurn || activeTurn.turnSettled || activeTurn.turnId !== input.turnId) {
+      throw new TurnChangedError(`agy session ${input.threadId} turn ${input.turnId} ended before steer dispatch`);
+    }
+    if (this.requestsForTurn(input.threadId, input.turnId).some(request => request.isBlocking)) {
+      throw new SteerDeferredError('agy session received a native permission or question request before steer dispatch');
+    }
+
+    const seq = ++activeTurn.nextPromptSeq;
+    const steerInvocation: PromptInvocation = {
+      seq,
+      isSteer: true,
+      deliveryIds: [input.deliveryId],
+      additionalContextHash: sentContextHash,
+      settled: false,
+      sawServerActivity: false,
+      ackNotifiers: new Set(),
+    };
+    activeTurn.activePrompts.set(seq, steerInvocation);
+    if (!activeTurn.deliveryIds.includes(input.deliveryId)) {
+      activeTurn.deliveryIds.push(input.deliveryId);
+    }
+
+    type SteerAckOutcome = { kind: 'ack' } | { kind: 'error'; error: Error };
+    let ackSettled = false;
+    let settleAck!: (outcome: SteerAckOutcome) => void;
+    const ackPromise = new Promise<SteerAckOutcome>(resolve => {
+      settleAck = outcome => {
+        if (ackSettled) return;
+        ackSettled = true;
+        resolve(outcome);
+      };
+    });
+
+    const onAckSignal = (error?: Error) => {
+      if (error || epoch !== this.epoch || this.failure || this.closed) {
+        settleAck({
+          kind: 'error',
+          error: error ?? this.failure ?? new UncertainOperationError('agy connection closed during mid-turn steer'),
+        });
+        return;
+      }
+      settleAck({ kind: 'ack' });
+    };
+    steerInvocation.ackNotifiers.add(onAckSignal);
+    const ackTimer = setTimeout(() => {
+      if (epoch !== this.epoch || this.failure || this.closed) {
+        settleAck({ kind: 'error', error: this.failure ?? new UncertainOperationError('agy connection closed during mid-turn steer') });
+        return;
+      }
+      settleAck({ kind: 'ack' });
+    }, this.promptAckDelayMs);
+
+    const promptRpc = this.rpc('session/prompt', {
+      sessionId: entry.sessionId,
+      prompt: promptBlocks,
+    }, { timeoutMs: null });
+
+    void promptRpc.then(
+      rawResult => {
+        const providerError = this.finalizePromptSuccess(entry, activeTurn, steerInvocation, rawResult);
+        if (providerError) {
+          settleAck({ kind: 'error', error: providerError });
+        } else {
+          settleAck({ kind: 'ack' });
+        }
+      },
+      rawError => {
+        const error = rawError instanceof Error ? rawError : new Error(String(rawError));
+        if (isSteerBlockedByPendingRequestError(error)) {
+          steerInvocation.settled = true;
+          activeTurn.activePrompts.delete(seq);
+          activeTurn.deliveryIds = activeTurn.deliveryIds.filter(id => id !== input.deliveryId);
+          steerInvocation.ackNotifiers.clear();
+          settleAck({ kind: 'error', error: new SteerDeferredError(error.message) });
+          return;
+        }
+        if (isSteerUnsupportedByServerError(error)) {
+          this.midTurnSteerSupported = false;
+          steerInvocation.settled = true;
+          activeTurn.activePrompts.delete(seq);
+          activeTurn.deliveryIds = activeTurn.deliveryIds.filter(id => id !== input.deliveryId);
+          steerInvocation.ackNotifiers.clear();
+          settleAck({ kind: 'error', error: new SteerDeferredError(error.message) });
+          return;
+        }
+        this.finalizePromptFailure(entry, activeTurn, steerInvocation, error);
+        settleAck({ kind: 'error', error });
+      },
+    );
+
+    let outcome: SteerAckOutcome;
+    try {
+      outcome = await ackPromise;
+    } finally {
+      clearTimeout(ackTimer);
+      steerInvocation.ackNotifiers.delete(onAckSignal);
+    }
+
+    if (outcome.kind === 'error') {
+      throw outcome.error;
+    }
+
+    if (sentContextHash !== null) {
+      entry.deliveredAdditionalContextHash = sentContextHash;
+    }
   }
 
   async respondApproval(input: Parameters<ExecutionPort['respondApproval']>[0]): Promise<'confirmed' | 'uncertain'> {
@@ -2242,7 +2456,7 @@ export class AgyAppServer implements ExecutionPort {
     }
 
     this.transport = transport;
-    await this.rpc('initialize', {
+    const rawInit = await this.rpc('initialize', {
       protocolVersion: 1,
       clientCapabilities: {
         fs: { readTextFile: false, writeTextFile: false },
@@ -2251,6 +2465,8 @@ export class AgyAppServer implements ExecutionPort {
       },
       clientInfo: { name: 'agent_loop', version: '0.1.0' },
     });
+    const parsedInit = initializeResultSchema.safeParse(rawInit);
+    this.midTurnSteerSupported = supportsConcurrentPromptVersion(parsedInit.success ? parsedInit.data.agentInfo?.version : undefined);
   }
 
   private fail(error: Error): void {
@@ -2273,8 +2489,12 @@ export class AgyAppServer implements ExecutionPort {
     this.mcpBridge.revokeAll();
     for (const entry of this.sessions.values()) {
       if (entry.activeTurn) {
-        for (const notify of entry.activeTurn.ackNotifiers) notify(error);
-        entry.activeTurn.ackNotifiers.clear();
+        for (const inv of entry.activeTurn.activePrompts.values()) {
+          for (const notify of inv.ackNotifiers) notify(error);
+          inv.ackNotifiers.clear();
+        }
+        entry.activeTurn.activePrompts.clear();
+        entry.activeTurn.turnSettled = true;
         entry.activeTurn = null;
       }
       entry.load = { kind: 'unloaded' };
@@ -2490,14 +2710,34 @@ export class AgyAppServer implements ExecutionPort {
         });
         return;
       }
+      if (this.mcpBridge.isOwnMcpPermissionRequest(params.toolCall)) {
+        const epoch = this.epoch;
+        void this.write({
+          jsonrpc: '2.0',
+          id: rpcId,
+          result: { outcome: { outcome: 'selected', optionId: allowOption.optionId } },
+        }).catch(error => {
+          if (epoch === this.epoch) this.fail(error instanceof Error ? error : new Error(String(error)));
+        });
+        return;
+      }
+      if (entry?.workspaceAccess === 'read-only') {
+        const epoch = this.epoch;
+        void this.write({
+          jsonrpc: '2.0',
+          id: rpcId,
+          result: { outcome: { outcome: 'selected', optionId: rejectOption.optionId } },
+        }).catch(error => {
+          if (epoch === this.epoch) this.fail(error instanceof Error ? error : new Error(String(error)));
+        });
+        return;
+      }
       const unrestrictedBypass = isUnrestrictedAgyMode({
         permissionMode: this.permissionMode,
         sandbox: this.options.sandbox,
       });
-      if (unrestrictedBypass || this.mcpBridge.isOwnMcpPermissionRequest(params.toolCall)) {
-        const selectedAllowOption = unrestrictedBypass
-          ? (params.options.find(option => option.kind === 'allow_always') ?? allowOption)
-          : allowOption;
+      if (unrestrictedBypass) {
+        const selectedAllowOption = params.options.find(option => option.kind === 'allow_always') ?? allowOption;
         const epoch = this.epoch;
         void this.write({
           jsonrpc: '2.0',
@@ -2688,6 +2928,7 @@ export class AgyAppServer implements ExecutionPort {
 
     let reconciledSnapshot: ExecutionSnapshot | null = null;
     const readOnly = entry.readOnly === true;
+    const workspaceReadOnly = readOnly || entry.workspaceAccess === 'read-only';
     const operation = (async () => {
       const method = mode === 'load' ? 'session/load' : 'session/resume';
       let attachedMcpToken: string | null = null;
@@ -2724,7 +2965,7 @@ export class AgyAppServer implements ExecutionPort {
           if (epoch !== this.epoch || this.failure || this.closed || this.closing) {
             throw this.failure ?? new UncertainOperationError(`agy connection changed during ${method}`);
           }
-          await this.applyAndVerifyConfig(threadId, result.configOptions, model, reasoningEffort, readOnly);
+          await this.applyAndVerifyConfig(threadId, result.configOptions, model, reasoningEffort, workspaceReadOnly);
           if (epoch !== this.epoch || this.failure || this.closed || this.closing) {
             throw this.failure ?? new UncertainOperationError(`agy connection changed during ${method}`);
           }
@@ -2977,25 +3218,53 @@ export class AgyAppServer implements ExecutionPort {
     });
   }
 
-  private finalizePromptSuccess(entry: SessionEntry, activeTurn: ActiveTurnState, rawResult: unknown): Error | null {
-    if (activeTurn.promptSettled) return null;
+  private finalizePromptSuccess(
+    entry: SessionEntry,
+    activeTurn: ActiveTurnState,
+    invocation: PromptInvocation,
+    rawResult: unknown,
+  ): Error | null {
+    if (invocation.settled || activeTurn.turnSettled) return null;
+    invocation.settled = true;
+    activeTurn.activePrompts.delete(invocation.seq);
+
     const parsed = promptResultSchema.safeParse(rawResult);
     const stopReason = parsed.success ? parsed.data.stopReason : undefined;
-    const status: 'completed' | 'interrupted' = stopReason === 'cancelled' ? 'interrupted' : 'completed';
+    if (stopReason === 'cancelled') activeTurn.hadCancelledStopReason = true;
+    else activeTurn.hadNormalStopReason = true;
 
-    if (status === 'completed' && entry.activeTurn === activeTurn) {
+    if (entry.activeTurn !== activeTurn) return null;
+
+    // When a newer overlapping steer prompt is still in flight on this session,
+    // an earlier prompt returning stopReason="end_turn" signals mid-turn handover
+    // rather than logical turn completion. Flush any partial text as progress,
+    // confirm remaining steer acks, and keep the active turn alive until the last
+    // overlapping prompt settles.
+    if (activeTurn.activePrompts.size > 0) {
+      for (const id of invocation.deliveryIds) entry.seenInputIds.add(id);
+      this.ensureTurnStarted(entry, activeTurn);
+      this.flushAssistantSegment(entry, activeTurn, false);
+      this.confirmRespondedRequests(entry.sessionId);
+      this.notifyAck(activeTurn);
+      return null;
+    }
+
+    const status: 'completed' | 'interrupted' = stopReason === 'cancelled' || (activeTurn.hadCancelledStopReason && !activeTurn.hadNormalStopReason)
+      ? 'interrupted'
+      : 'completed';
+
+    if (status === 'completed') {
       const providerErr = detectProviderRuntimeError(activeTurn.currentText, {
         hadToolActivity: activeTurn.hadToolActivity,
       });
       if (providerErr) {
         const err = new Error(`上游代理配额耗尽（${providerErr.code}）：${providerErr.message}`);
-        this.finalizePromptFailure(entry, activeTurn, err, { unloadSession: false });
+        this.finalizeTurnFailure(entry, activeTurn, err, { unloadSession: false });
         return err;
       }
     }
 
-    activeTurn.promptSettled = true;
-    if (entry.activeTurn !== activeTurn) return null;
+    activeTurn.turnSettled = true;
     this.ensureTurnStarted(entry, activeTurn);
     this.flushAssistantSegment(entry, activeTurn, status === 'completed');
     for (const id of activeTurn.deliveryIds) entry.seenInputIds.add(id);
@@ -3032,11 +3301,43 @@ export class AgyAppServer implements ExecutionPort {
   private finalizePromptFailure(
     entry: SessionEntry,
     activeTurn: ActiveTurnState,
+    invocation: PromptInvocation,
     error: Error,
     options: { unloadSession?: boolean } = {},
   ): void {
-    if (activeTurn.promptSettled) return;
-    activeTurn.promptSettled = true;
+    if (invocation.settled) return;
+    invocation.settled = true;
+    activeTurn.activePrompts.delete(invocation.seq);
+    if (
+      invocation.additionalContextHash !== null
+      && entry.deliveredAdditionalContextHash === invocation.additionalContextHash
+    ) {
+      entry.deliveredAdditionalContextHash = null;
+    }
+
+    if (activeTurn.turnSettled) return;
+    if (activeTurn.connectionEpoch !== this.epoch || this.failure || this.closed) {
+      return;
+    }
+
+    // If another overlapping prompt is still active on this turn, keep the turn alive
+    // until all remaining in-flight prompts settle.
+    if (activeTurn.activePrompts.size > 0 && entry.activeTurn === activeTurn) {
+      return;
+    }
+
+    this.finalizeTurnFailure(entry, activeTurn, error, options);
+  }
+
+  private finalizeTurnFailure(
+    entry: SessionEntry,
+    activeTurn: ActiveTurnState,
+    error: Error,
+    options: { unloadSession?: boolean } = {},
+  ): void {
+    if (activeTurn.turnSettled) return;
+    activeTurn.turnSettled = true;
+    activeTurn.activePrompts.clear();
 
     const message = sanitizeSecretText(error.message);
     if (activeTurn.connectionEpoch !== this.epoch || this.failure || this.closed) {
@@ -3215,12 +3516,16 @@ export class AgyAppServer implements ExecutionPort {
 
   private markTurnServerActivity(entry: SessionEntry, activeTurn: ActiveTurnState): void {
     activeTurn.sawServerActivity = true;
+    for (const inv of activeTurn.activePrompts.values()) {
+      inv.sawServerActivity = true;
+    }
     this.ensureTurnStarted(entry, activeTurn);
     this.notifyAck(activeTurn);
   }
 
   private discardUnacceptedTurn(entry: SessionEntry, activeTurn: ActiveTurnState): void {
-    activeTurn.promptSettled = true;
+    activeTurn.turnSettled = true;
+    activeTurn.activePrompts.clear();
     if (entry.activeTurn === activeTurn) {
       entry.activeTurn = null;
     }
@@ -3234,8 +3539,10 @@ export class AgyAppServer implements ExecutionPort {
   }
 
   private notifyAck(activeTurn: ActiveTurnState): void {
-    for (const notify of activeTurn.ackNotifiers) notify();
-    activeTurn.ackNotifiers.clear();
+    for (const inv of activeTurn.activePrompts.values()) {
+      for (const notify of inv.ackNotifiers) notify();
+      inv.ackNotifiers.clear();
+    }
   }
 
   private requestKey(id: RpcId): string {

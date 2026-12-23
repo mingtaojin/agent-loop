@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { access, mkdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { basename, extname, join, resolve } from 'node:path';
 import type { Config } from '../config.js';
-import { errorMessage, isCleanCreationError, isCollaboratorProvenance, RejectedInputError, TurnChangedError, type AgentInput, type ExecutionSnapshot, type Task } from '../domain.js';
+import { errorMessage, isCleanCreationError, isCollaboratorProvenance, RejectedInputError, SteerDeferredError, TurnChangedError, type AgentInput, type ExecutionSnapshot, type Task } from '../domain.js';
 import { remoteAttachmentPath } from '../execution.js';
 import type { FeishuPort, RemoteFilesPort, RunningActivity } from '../ports.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
@@ -111,6 +111,7 @@ export class MailboxDriver {
           role: member.role,
           model: profile.model,
           reasoningEffort: profile.reasoningEffort,
+          ...(member.role === 'worker' ? { workspaceAccess: task.accessMode ?? 'read-write' } : {}),
         });
       });
       task.threadBackend = backend;
@@ -127,7 +128,9 @@ export class MailboxDriver {
   async drain(task: Task, helpers: MailboxDrainHelpers): Promise<void> {
     this.prompts.requireMember(task);
     const threadId = task.threadId;
-    const supportsMidTurnSteer = threadId ? this.executionRouter.capabilitiesForThread(threadId).supportsMidTurnSteer : false;
+    const capabilities = threadId ? this.executionRouter.capabilitiesForThread(threadId) : null;
+    const supportsMidTurnSteer = capabilities?.supportsMidTurnSteer ?? false;
+    const defersSteerDuringNativeRequest = capabilities?.defersSteerDuringNativeRequest ?? false;
     const inputs = this.pendingInputs(task.id);
     for (let index = 0; index < inputs.length; index++) {
       const input = inputs[index]!;
@@ -155,9 +158,16 @@ export class MailboxDriver {
         && !isCollaboratorProvenance(input.provenance)
         && input.provenance.message.chatId === task.chatId;
       const questions = userQuestion || agentQuestion ? snapshot.requests.filter(request => request.kind === 'question') : [];
+      const hasBlockingRequest = snapshot.requests.some(request => request.isBlocking);
+      const hasOpenQuestion = snapshot.requests.some(request => request.kind === 'question');
       const isRunning = ('kind' in snapshot ? snapshot.kind : snapshot.status) === 'running' && Boolean(snapshot.turnId);
-      if (questions.length === 0 && isRunning && !supportsMidTurnSteer) {
-        break;
+      if (questions.length === 0 && isRunning) {
+        if (!supportsMidTurnSteer) break;
+        if (defersSteerDuringNativeRequest && hasBlockingRequest) {
+          // Avoid FIFO head-of-line deadlock when an authorized answer to an open native question is queued behind ordinary input.
+          if (hasOpenQuestion) continue;
+          break;
+        }
       }
       let prepared: AgentInput[];
       try {
@@ -173,7 +183,6 @@ export class MailboxDriver {
         break;
       }
       const question = questions[0];
-      const hasOpenQuestion = snapshot.requests.some(request => request.kind === 'question');
       const batch: Inbox[] = [input];
       const batchPrepared: AgentInput[] = [...prepared];
       let nextIndex = index;
@@ -234,6 +243,9 @@ export class MailboxDriver {
                 continue;
               }
               if (current.status === 'running' && current.turnId) {
+                if (defersSteerDuringNativeRequest && current.requests.some(request => request.isBlocking)) {
+                  throw new SteerDeferredError('Target turn is waiting for a blocking native request');
+                }
                 await this.executionRouter.steer({
                   threadId, turnId: current.turnId, input: deliveryInput, deliveryId: input.id, additionalContext: this.projects.context(task.id),
                 });
@@ -265,6 +277,12 @@ export class MailboxDriver {
         index = nextIndex;
         if (!question && !supportsMidTurnSteer) break;
       } catch (error) {
+        if (error instanceof SteerDeferredError) {
+          this.store.transaction(() => {
+            for (const item of batch) this.store.mailbox.markInput(item.id, 'pending');
+          });
+          break;
+        }
         if (error instanceof RejectedInputError) {
           this.store.transaction(() => {
             for (const item of batch) this.store.mailbox.markInput(item.id, 'failed', errorMessage(error));

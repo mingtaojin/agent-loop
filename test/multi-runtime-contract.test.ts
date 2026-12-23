@@ -323,7 +323,12 @@ class ContractAcpHarness {
             reply({ stopReason });
           },
         };
+        const previousPrompt = this.activePrompts.get(sessionId);
         this.activePrompts.set(sessionId, control);
+        if (previousPrompt && previousPrompt !== control) {
+          // Mirror real agy 1.6.1 handover: concurrent session/prompt settles the earlier prompt with end_turn.
+          queueMicrotask(() => previousPrompt.complete('end_turn'));
+        }
         if (this.autoComplete) {
           control.sendUpdate({
             sessionUpdate: 'tool_call',
@@ -740,29 +745,32 @@ for (const backend of ['codex', 'agy'] as const) {
       await waitFor(() => f.agyHarness.activePrompts.has(worker.threadId!));
       const promptsDuringTurn1 = f.agyHarness.promptHistory.filter(p => p.sessionId === worker.threadId).length;
 
+      // With AGY native mid-turn steer, a follow-up while running injects concurrently without waiting for turn_end.
       await f.loop.receive({
         id: 'agy-race-turn-2',
         chatId: worker.chatId,
         senderId: 'owner',
         chatType: 'group',
-        text: 'Queued mid-turn follow-up',
+        text: 'Mid-turn steer follow-up',
         attachments: [],
         createdAt: Date.now() + 1,
       });
-      assert.equal(f.loop.store.mailbox.input(f.workerTaskId, 'agy-race-turn-2')?.status, 'pending');
-      assert.equal(
-        f.agyHarness.promptHistory.filter(p => p.sessionId === worker.threadId).length,
-        promptsDuringTurn1,
-        'agy must not dispatch mid-turn prompt before turn_end',
-      );
-
-      f.agyHarness.autoComplete = true;
-      f.agyHarness.activePrompts.get(worker.threadId)!.complete('end_turn');
-      await waitFor(() => f.loop.store.mailbox.input(f.workerTaskId, 'agy-race-turn-2')?.status === 'delivered');
+      assert.equal(f.loop.store.mailbox.input(f.workerTaskId, 'agy-race-turn-2')?.status, 'delivered');
       assert.equal(
         f.agyHarness.promptHistory.filter(p => p.sessionId === worker.threadId).length,
         promptsDuringTurn1 + 1,
+        'agy must inject mid-turn follow-up via concurrent session/prompt',
       );
+      assert.equal(f.loop.store.actors.task(f.workerTaskId).executionStatus, 'running');
+
+      // Completing the newest overlapping prompt finishes the logical turn cleanly.
+      f.agyHarness.autoComplete = true;
+      f.agyHarness.activePrompts.get(worker.threadId)!.complete('end_turn');
+      for (let i = 0; i < 40 && f.loop.store.actors.task(f.workerTaskId).executionStatus !== 'completed'; i++) {
+        await f.loop.tick();
+        await new Promise(resolve => setTimeout(resolve, 15));
+      }
+      assert.equal(f.loop.store.actors.task(f.workerTaskId).executionStatus, 'completed');
     }
   });
 

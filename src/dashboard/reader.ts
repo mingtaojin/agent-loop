@@ -25,6 +25,7 @@ import {
   type BusinessDeliveryState,
   type BusinessTask,
   type DecisionInterrupt,
+  type DispatchContextManifest,
   type ProjectState,
   type Task,
   type TaskCompletionLedger,
@@ -32,10 +33,12 @@ import {
   type TrustSource,
   type WatchdogStallState,
   type WatchdogStatusSource,
+  type WorkerAccessMode,
 } from '../domain.js';
 import { projectDecisionForDashboard, type DecisionPresentation } from '../decision-content.js';
 import {
   allowedReasoningEfforts,
+  defaultExecutionCapabilities,
   isSupportedExecutionBackend,
   normalizeExecutionNode,
   type ExecutionProfile,
@@ -91,8 +94,34 @@ export type DashboardWorkSummary =
   | { kind: 'waiting'; text: string; createdAt: null }
   | { kind: 'no-record' };
 
+export interface WorkerToolSpan {
+  id: string;
+  name: string;
+  summary: string;
+  status: 'running' | 'completed' | 'failed';
+  startedAt: number | null;
+  endedAt: number | null;
+  durationMs: number | null;
+}
+
+export interface WorkerPredecessorHandoffView {
+  taskId: string;
+  shortCode: string | null;
+  node: string | null;
+  outcome: string;
+  errorSummary: string | null;
+  carriedArtifacts: string[];
+}
+
 export interface ProjectTaskCard {
   id: string;
+  shortCode?: string | null;
+  predecessorTaskId?: string | null;
+  reassignedFromShortCode?: string | null;
+  reassignedToTaskId?: string | null;
+  reassignedToShortCode?: string | null;
+  predecessorHandoff?: WorkerPredecessorHandoffView | null;
+  toolSpans?: WorkerToolSpan[];
   projectId: string | null;
   role: 'coordinator' | 'worker' | null;
   title: string;
@@ -116,13 +145,15 @@ export interface ProjectTaskCard {
   currentTurn: string | null;
   latestActivity: DashboardExecutionEvent | null;
   waitingReason: string | null;
-  requests: { kind: string; prompt: string }[];
+  requests: { kind: string; prompt: string; isBlocking?: boolean }[];
   recovery: Task['recovery'];
   createdAt: number;
   updatedAt: number;
   completion: TaskCompletionLedger['lifecycle'];
   completionHistory: TaskCompletionLedger['completionHistory'];
   execution: DashboardExecutionIdentity | null;
+  accessMode?: WorkerAccessMode;
+  dispatchContext?: DispatchContextManifest | null;
   interruptCards: InterruptCardSummary[];
   nextReminder: NextReminderSummary | null;
   watchdog: WatchdogStallState | null;
@@ -137,6 +168,8 @@ export interface DashboardExecutionIdentity {
   model: string;
   reasoningEffort: string;
   allowedEfforts: ReasoningEffort[];
+  supportsMidTurnSteer?: boolean;
+  defersSteerDuringNativeRequest?: boolean;
 }
 
 export interface DirectChatMessage {
@@ -159,6 +192,13 @@ export interface ProjectDashboard {
 
 export interface BusinessWorkerRow {
   id: string;
+  shortCode?: string | null;
+  predecessorTaskId?: string | null;
+  reassignedFromShortCode?: string | null;
+  reassignedToTaskId?: string | null;
+  reassignedToShortCode?: string | null;
+  predecessorHandoff?: WorkerPredecessorHandoffView | null;
+  toolSpans?: WorkerToolSpan[];
   title: string;
   displayTitle: string;
   role: 'worker';
@@ -173,6 +213,8 @@ export interface BusinessWorkerRow {
   updatedAt: number;
   threadNode?: string | null;
   execution: DashboardExecutionIdentity | null;
+  accessMode?: WorkerAccessMode;
+  dispatchContext?: DispatchContextManifest | null;
   watchdog: WatchdogStallState | null;
   currentPlan: ActorPlanView | null;
   operational: ActorOperationalView;
@@ -254,6 +296,50 @@ export interface DashboardInbox {
 
 const compactText = (value: string) => value.length > 240 ? value.slice(0, 240) + '…' : value;
 const boundedReceiptText = (value: string) => value.length > 8_192 ? value.slice(0, 8_192) + '\n…' : value;
+function sanitizeToolFirstLine(value: string): string {
+  const firstLine = (value || '').split(/\r?\n/, 1)[0]?.trim() ?? '';
+  return compactText(firstLine);
+}
+
+function extractToolSpans(events: readonly VisibleExecution[], fallbackEndAt: number | null): WorkerToolSpan[] {
+  const byKey = new Map<string, WorkerToolSpan>();
+  const ordered: WorkerToolSpan[] = [];
+  for (const ev of events) {
+    if (ev.kind !== 'tool_start' && ev.kind !== 'tool_end') continue;
+    const spanId = ev.itemId || ev.key;
+    const safeSummary = sanitizeToolFirstLine(ev.text || '');
+    let span = byKey.get(spanId);
+    if (!span) {
+      const startedAt = ev.createdAt ?? null;
+      const endedAt = ev.kind === 'tool_end' ? (ev.createdAt ?? fallbackEndAt) : null;
+      span = {
+        id: spanId,
+        name: ev.label || '工具调用',
+        summary: safeSummary,
+        status: ev.kind === 'tool_end'
+          ? (/fail|error|exit code [1-9]|exit [1-9]|失败|超时/i.test(ev.label + ' ' + safeSummary) ? 'failed' : 'completed')
+          : 'running',
+        startedAt,
+        endedAt,
+        durationMs: startedAt != null && endedAt != null ? Math.max(0, endedAt - startedAt) : null,
+      };
+      byKey.set(spanId, span);
+      ordered.push(span);
+    } else {
+      if (ev.label) span.name = ev.label;
+      if (safeSummary) span.summary = safeSummary;
+      if (ev.kind === 'tool_end') {
+        span.status = /fail|error|exit code [1-9]|exit [1-9]|失败|超时/i.test((ev.label || '') + ' ' + safeSummary) ? 'failed' : 'completed';
+        span.endedAt = ev.createdAt ?? fallbackEndAt;
+        if (span.startedAt != null && span.endedAt != null) {
+          span.durationMs = Math.max(0, span.endedAt - span.startedAt);
+        }
+      }
+    }
+  }
+  return ordered.slice(-24);
+}
+
 function businessWorker(task: ProjectTaskCard, assignedInCurrentCycle = true): BusinessWorkerRow {
   const work = task.workSummary;
   const summary: BusinessWorkerRow['summary'] = work.kind === 'event'
@@ -266,7 +352,15 @@ function businessWorker(task: ProjectTaskCard, assignedInCurrentCycle = true): B
   const deliveryReady = task.lifecycle.kind === 'completed' ? task.lifecycle.deliveryReady : false;
   const completedAt = task.lifecycle.kind === 'completed' ? task.lifecycle.at : null;
   return {
-    id: task.id, title: compactText(task.title), displayTitle: task.displayTitle, role: 'worker', status: task.status, executionStatus: task.executionStatus,
+    id: task.id,
+    ...(task.shortCode ? { shortCode: task.shortCode } : {}),
+    ...(task.predecessorTaskId ? { predecessorTaskId: task.predecessorTaskId } : {}),
+    ...(task.reassignedFromShortCode ? { reassignedFromShortCode: task.reassignedFromShortCode } : {}),
+    ...(task.reassignedToTaskId ? { reassignedToTaskId: task.reassignedToTaskId } : {}),
+    ...(task.reassignedToShortCode ? { reassignedToShortCode: task.reassignedToShortCode } : {}),
+    ...(task.predecessorHandoff ? { predecessorHandoff: task.predecessorHandoff } : {}),
+    ...(task.toolSpans && task.toolSpans.length > 0 ? { toolSpans: task.toolSpans } : {}),
+    title: compactText(task.title), displayTitle: task.displayTitle, role: 'worker', status: task.status, executionStatus: task.executionStatus,
     formalCompletion: task.lifecycle.kind === 'completed' ? task.lifecycle.outcome : 'open',
     deliveryReady,
     createdAt: task.createdAt,
@@ -274,7 +368,10 @@ function businessWorker(task: ProjectTaskCard, assignedInCurrentCycle = true): B
     assignedInCurrentCycle,
     summary, updatedAt: task.updatedAt,
     threadNode: task.threadNode,
-    execution: task.execution, watchdog: task.watchdog, currentPlan: task.currentPlan, operational: task.operational,
+    execution: task.execution,
+    ...(task.accessMode ? { accessMode: task.accessMode } : {}),
+    ...(task.dispatchContext !== undefined ? { dispatchContext: task.dispatchContext } : {}),
+    watchdog: task.watchdog, currentPlan: task.currentPlan, operational: task.operational,
     completionSummary,
     deliveryReferences,
     display: task.display,
@@ -686,6 +783,8 @@ export class ProjectDashboardReader {
         task.turnId, task.chatId, task.reason, task.createdAt, task.updatedAt,
         source.label, source.title, source.url, task.source.kind,
         task.source.kind === 'dispatch' ? (task.source.title ?? null) : null,
+        task.accessMode ?? null,
+        task.dispatchContext ?? null,
         projectId, projectName, role, effectiveIssueId, coordinatorChatId,
         issue ? [issue.repository, issue.number, issue.title, issue.url] : null,
         profile ? [profile.backend, normalizeExecutionNode(profile.node), profile.model, profile.reasoningEffort] : null,
@@ -718,20 +817,28 @@ export class ProjectDashboardReader {
     const completion = this.store.actors.readCompletion(task.id);
     let execution: DashboardExecutionIdentity | null = null;
     if (profile) {
-      const allowed = isSupportedExecutionBackend(profile.backend)
-        ? [...allowedReasoningEfforts(profile.backend, profile.model)]
+      const supportedBackend = isSupportedExecutionBackend(profile.backend) ? profile.backend : null;
+      const allowed = supportedBackend
+        ? [...allowedReasoningEfforts(supportedBackend, profile.model)]
         : [];
+      const caps = supportedBackend ? defaultExecutionCapabilities(supportedBackend) : null;
       execution = {
         backend: profile.backend,
         node: normalizeExecutionNode(profile.node),
         model: profile.model,
         reasoningEffort: profile.reasoningEffort,
         allowedEfforts: allowed,
+        ...(caps ? {
+          supportsMidTurnSteer: caps.supportsMidTurnSteer,
+          defersSteerDuringNativeRequest: Boolean(caps.defersSteerDuringNativeRequest),
+        } : {}),
       };
     } else if (role === 'coordinator' && coordinatorExec) {
-      const allowed = isSupportedExecutionBackend(coordinatorExec.backend)
-        ? [...allowedReasoningEfforts(coordinatorExec.backend, coordinatorExec.model)]
+      const supportedBackend = isSupportedExecutionBackend(coordinatorExec.backend) ? coordinatorExec.backend : null;
+      const allowed = supportedBackend
+        ? [...allowedReasoningEfforts(supportedBackend, coordinatorExec.model)]
         : [];
+      const caps = supportedBackend ? defaultExecutionCapabilities(supportedBackend) : null;
       const effectiveEffort = coordinatorEffortOverride && allowed.includes(coordinatorEffortOverride)
         ? coordinatorEffortOverride
         : coordinatorExec.reasoningEffort;
@@ -741,10 +848,18 @@ export class ProjectDashboardReader {
         model: coordinatorExec.model,
         reasoningEffort: effectiveEffort,
         allowedEfforts: allowed,
+        ...(caps ? {
+          supportsMidTurnSteer: caps.supportsMidTurnSteer,
+          defersSteerDuringNativeRequest: Boolean(caps.defersSteerDuringNativeRequest),
+        } : {}),
       };
     }
     const reason = task.reason ? boundedDashboardText(task.reason) : null;
-    const requests = task.requests.map(request => ({ kind: request.kind, prompt: boundedDashboardText(request.prompt) }));
+    const requests = task.requests.map(request => ({
+      kind: request.kind,
+      prompt: boundedDashboardText(request.prompt),
+      isBlocking: request.isBlocking,
+    }));
     const sourceUrl = role === 'coordinator' ? null : (issue?.url ?? source.url);
     const formalCompletion = completion.lifecycle.kind === 'completed' ? completion.lifecycle.outcome : 'open';
     const operational = deriveActorOperational({
@@ -792,6 +907,9 @@ export class ProjectDashboardReader {
     const rawPrompt = boundedDashboardText(task.source.prompt);
     const workSummary: DashboardWorkSummary = visibleActivity ? { kind: 'event', event: visibleActivity }
       : waitingReason ? { kind: 'waiting', text: waitingReason, createdAt: null } : { kind: 'no-record' };
+    const liveTools = task.threadId ? this.execution.liveToolEvents(task.id, task.threadId) : [];
+    const toolSpans = liveTools.length > 0 ? extractToolSpans(liveTools, task.updatedAt) : undefined;
+    const predecessorTaskId = task.dispatchContext?.predecessor?.taskId ?? null;
     const card: ProjectTaskCard = {
       completion: completion.lifecycle,
       completionHistory: completion.completionHistory,
@@ -809,7 +927,14 @@ export class ProjectDashboardReader {
       latestActivity: visibleActivity, waitingReason,
       requests,
       recovery: task.recovery, createdAt: task.createdAt, updatedAt: task.updatedAt,
-      execution, interruptCards, nextReminder, watchdog: watchdogState, currentPlan, operational, display,
+      execution,
+      ...(role === 'worker' ? {
+        accessMode: task.accessMode ?? 'read-write',
+        dispatchContext: task.dispatchContext ?? null,
+        ...(predecessorTaskId ? { predecessorTaskId } : {}),
+        ...(toolSpans && toolSpans.length > 0 ? { toolSpans } : {}),
+      } : {}),
+      interruptCards, nextReminder, watchdog: watchdogState, currentPlan, operational, display,
     };
     if (cardKey !== null) {
       this.cardCache.set(task.id, { key: cardKey, activity: latestActivity, summary: latestSummary, card, summaryText: latestSummaryText });
@@ -965,7 +1090,50 @@ export class ProjectDashboardReader {
         return cachedBiz.card;
       }
       const cycleWorkerIds = currentCycleWorkerIds(business);
-      const workers = workerCards.map(taskCard => businessWorker(taskCard, cycleWorkerIds.has(taskCard.id)));
+      const orderedByCreation = [...workerCards].sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+      const shortCodeById = new Map<string, string>();
+      orderedByCreation.forEach((wc, idx) => shortCodeById.set(wc.id, `W${idx + 1}`));
+      const reassignedToById = new Map<string, { id: string; shortCode: string }>();
+      for (const wc of orderedByCreation) {
+        const predId = wc.predecessorTaskId ?? wc.dispatchContext?.predecessor?.taskId ?? null;
+        if (predId && shortCodeById.has(predId)) {
+          reassignedToById.set(predId, { id: wc.id, shortCode: shortCodeById.get(wc.id)! });
+        }
+      }
+      const enrichedWorkerCards = workerCards.map(wc => {
+        const sc = shortCodeById.get(wc.id) ?? null;
+        const predId = wc.predecessorTaskId ?? wc.dispatchContext?.predecessor?.taskId ?? null;
+        const fromSc = predId ? (shortCodeById.get(predId) ?? null) : null;
+        const toInfo = reassignedToById.get(wc.id) ?? null;
+        const predCard = predId ? byTask.get(predId) ?? null : null;
+        const predecessorHandoff: WorkerPredecessorHandoffView | null = predId && wc.dispatchContext?.predecessor
+          ? {
+              taskId: predId,
+              shortCode: fromSc,
+              node: predCard?.threadNode ?? predCard?.execution?.node ?? null,
+              outcome: wc.dispatchContext.predecessor.outcome,
+              errorSummary: [
+                predCard?.reason,
+                predCard?.recovery?.lastError,
+                predCard?.lifecycle?.kind === 'completed' ? predCard.lifecycle.summary : null,
+              ].filter((part): part is string => Boolean(part && part.trim())).join(' · ') || null,
+              carriedArtifacts: predCard?.lifecycle?.kind === 'completed'
+                ? predCard.lifecycle.deliveryReferences.slice(0, 20)
+                : [],
+            }
+          : null;
+        const enriched: ProjectTaskCard = {
+          ...wc,
+          ...(sc ? { shortCode: sc } : {}),
+          ...(predId ? { predecessorTaskId: predId } : {}),
+          ...(fromSc ? { reassignedFromShortCode: fromSc } : {}),
+          ...(toInfo ? { reassignedToTaskId: toInfo.id, reassignedToShortCode: toInfo.shortCode } : {}),
+          ...(predecessorHandoff ? { predecessorHandoff } : {}),
+        };
+        byTask.set(wc.id, enriched);
+        return enriched;
+      });
+      const workers = enrichedWorkerCards.map(taskCard => businessWorker(taskCard, cycleWorkerIds.has(taskCard.id)));
       const counts: BusinessTaskCard['counts'] = {
         taskStatus: { pending: 0, running: 0, idle: 0, paused: 0, failed: 0 },
         executionStatus: { unbound: 0, idle: 0, running: 0, completed: 0, interrupted: 0, failed: 0, unknown: 0 },
@@ -1092,12 +1260,17 @@ export class ProjectDashboardReader {
       }
     }
     pendingNativeApprovals.sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+    const enrichedTasks = projected.map(task => byTask.get(task.id) ?? task);
+    const enrichedProjects = projects.map(proj => ({
+      ...proj,
+      tasks: proj.tasks.map(task => byTask.get(task.id) ?? task),
+    }));
     const assigned = new Set(businessTasks.flatMap(task => task.workers.map(worker => worker.id)));
     const result: DashboardOverview = {
-      tasks: projected,
-      projects,
+      tasks: enrichedTasks,
+      projects: enrichedProjects,
       businessTasks,
-      unassociatedWorkers: projected.filter(task => task.role === 'worker' && !assigned.has(task.id)),
+      unassociatedWorkers: enrichedTasks.filter(task => task.role === 'worker' && !assigned.has(task.id)),
       openDecisions,
       recentDecisions,
       pendingNativeApprovals,
@@ -1229,9 +1402,11 @@ export class ProjectDashboardReader {
     const inputs = this.store.mailbox.inputs(taskId);
     const outputs = this.store.outbox.outputs(taskId);
     const card = this.card(task, context, ownership?.issueId ?? null);
+    const detailToolSpans = extractToolSpans(entries, task.updatedAt);
+    const enrichedCard: ProjectTaskCard = detailToolSpans.length > 0 ? { ...card, toolSpans: detailToolSpans } : card;
     const directChat = projectDirectChat(inputs, outputs, entries);
     return {
-      task: card,
+      task: enrichedCard,
       threadId: task.threadId, projectId: ownership?.projectId ?? null,
       inputs, outputs, directChat, currentPlan: card.currentPlan,
       cursor: observation.cursor, history: observation.history,

@@ -725,142 +725,45 @@ test('DecisionManager.resolveDecision rejects invalid optionId on open multi-opt
   assert.equal(afterResolved.outcome, 'already_resolved');
 });
 
-test('DecisionManager enforces product_rule_conflict SBAR invariants and falls back summary from situation.observedPhenomenon', async t => {
+test('DecisionManager auto-projects partial SBAR and product_rule_conflict inputs while preserving full SBAR fidelity', async t => {
   const fx = await createStandaloneFixture(t);
 
-  // Missing situation / contrastiveRootCause / ibis for product_rule_conflict rejects cleanly.
-  await assert.rejects(
-    () => fx.manager.requestDecision({
-      projectId: 'proj-1',
-      businessTaskId: fx.businessTask.id,
-      coordinatorId: fx.coord.id,
-      kind: 'question',
-      title: 'Rule conflict missing SBAR',
-      brief: {
-        category: 'product_rule_conflict',
-        headline: 'Missing situation',
-      },
-      recommendation: 'Reject',
-      options: [
-        { id: 'opt-1', title: 'A', businessConsequence: 'Biz A', engineeringConsequence: 'Eng A' },
-        { id: 'opt-2', title: 'B', businessConsequence: 'Biz B', engineeringConsequence: 'Eng B' },
-      ],
-      requestId: 'req-prc-dm-1',
-    }),
-    /requires brief\.situation, brief\.contrastiveRootCause, and brief\.ibis/,
-  );
+  // Partial product_rule_conflict input (missing situation / contrastiveRootCause / ibis / consequences) is auto-projected instead of hard-failing.
+  const projected = await fx.manager.requestDecision({
+    projectId: 'proj-1',
+    businessTaskId: fx.businessTask.id,
+    coordinatorId: fx.coord.id,
+    kind: 'question',
+    title: 'Rule conflict missing SBAR',
+    summary: 'Save flow diverges between legacy rule and new spec.',
+    brief: {
+      category: 'product_rule_conflict',
+      headline: 'Save rule divergence',
+    },
+    options: [
+      { id: 'opt-1', title: 'Keep legacy rule（推荐）', businessConsequence: 'Biz A', engineeringConsequence: 'Eng A' },
+      { id: 'opt-2', title: 'Switch to new rule', businessConsequence: 'Biz B' },
+    ],
+    requestId: 'req-prc-dm-projected',
+  });
+  assert.equal(projected.created, true);
+  assert.equal(projected.decision.brief?.category, 'product_rule_conflict');
+  assert.equal(projected.decision.brief?.situation?.observedPhenomenon, 'Save flow diverges between legacy rule and new spec.');
+  assert.ok(projected.decision.brief?.contrastiveRootCause?.divergence);
+  assert.ok((projected.decision.brief?.ibis?.positions.length ?? 0) >= 2);
+  assert.equal(projected.decision.brief?.recommendedOptionId, 'opt-1');
+  assert.equal(projected.decision.options[0]?.title, 'Keep legacy rule');
+  assert.ok(projected.decision.options[1]?.engineeringConsequence);
+  assert.ok(projected.decision.recommendation.length > 0);
 
-  // Fewer than 2 IBIS positions rejects cleanly.
-  await assert.rejects(
-    () => fx.manager.requestDecision({
-      projectId: 'proj-1',
-      businessTaskId: fx.businessTask.id,
-      coordinatorId: fx.coord.id,
-      kind: 'question',
-      title: 'Rule conflict 1 position',
-      brief: {
-        category: 'product_rule_conflict',
-        situation: { observedPhenomenon: 'Rule divergence on save' },
-        contrastiveRootCause: {
-          scenario: 'Save flow',
-          currentBehavior: 'Keeps old value',
-          expectedBehavior: 'Applies new value',
-          divergence: 'Persistence divergence',
-        },
-        ibis: {
-          issue: 'Which rule applies?',
-          positions: [{ label: 'Old', stance: 'Keep old', supportingEvidence: ['Legacy tests'] }],
-          unverifiedBoundaries: [],
-          evidenceSnapshotAt: 10_000,
-        },
-      },
-      recommendation: 'Reject',
-      options: [
-        { id: 'opt-1', title: 'A', businessConsequence: 'Biz A', engineeringConsequence: 'Eng A' },
-        { id: 'opt-2', title: 'B', businessConsequence: 'Biz B', engineeringConsequence: 'Eng B' },
-      ],
-      requestId: 'req-prc-dm-2',
-    }),
-    /at least 2 competing positions/,
-  );
-
-  // Fewer than 2 options or missing option consequences rejects cleanly.
-  await assert.rejects(
-    () => fx.manager.requestDecision({
-      projectId: 'proj-1',
-      businessTaskId: fx.businessTask.id,
-      coordinatorId: fx.coord.id,
-      kind: 'question',
-      title: 'Rule conflict 1 option',
-      brief: {
-        category: 'product_rule_conflict',
-        situation: { observedPhenomenon: 'Rule divergence on save' },
-        contrastiveRootCause: {
-          scenario: 'Save flow',
-          currentBehavior: 'Keeps old value',
-          expectedBehavior: 'Applies new value',
-          divergence: 'Persistence divergence',
-        },
-        ibis: {
-          issue: 'Which rule applies?',
-          positions: [
-            { label: 'Old', stance: 'Keep old', supportingEvidence: ['Legacy tests'] },
-            { label: 'New', stance: 'Use new', supportingEvidence: ['Issue spec'] },
-          ],
-          unverifiedBoundaries: [],
-          evidenceSnapshotAt: 10_000,
-        },
-      },
-      recommendation: 'Reject',
-      options: [{ id: 'opt-1', title: 'A', businessConsequence: 'Biz A', engineeringConsequence: 'Eng A' }],
-      requestId: 'req-prc-dm-3',
-    }),
-    /at least 2 options/,
-  );
-
-  await assert.rejects(
-    () => fx.manager.requestDecision({
-      projectId: 'proj-1',
-      businessTaskId: fx.businessTask.id,
-      coordinatorId: fx.coord.id,
-      kind: 'question',
-      title: 'Rule conflict missing consequence',
-      brief: {
-        category: 'product_rule_conflict',
-        situation: { observedPhenomenon: 'Rule divergence on save' },
-        contrastiveRootCause: {
-          scenario: 'Save flow',
-          currentBehavior: 'Keeps old value',
-          expectedBehavior: 'Applies new value',
-          divergence: 'Persistence divergence',
-        },
-        ibis: {
-          issue: 'Which rule applies?',
-          positions: [
-            { label: 'Old', stance: 'Keep old', supportingEvidence: ['Legacy tests'] },
-            { label: 'New', stance: 'Use new', supportingEvidence: ['Issue spec'] },
-          ],
-          unverifiedBoundaries: [],
-          evidenceSnapshotAt: 10_000,
-        },
-      },
-      recommendation: 'Reject',
-      options: [
-        { id: 'opt-1', title: 'A', businessConsequence: 'Biz A', engineeringConsequence: 'Eng A' },
-        { id: 'opt-2', title: 'B', businessConsequence: 'Biz B' },
-      ],
-      requestId: 'req-prc-dm-4',
-    }),
-    /businessConsequence and engineeringConsequence/,
-  );
-
-  // Valid product_rule_conflict succeeds and synthesizes summary from situation.observedPhenomenon when headline/summary omitted.
+  // Valid full product_rule_conflict succeeds and synthesizes summary from situation.observedPhenomenon when headline/summary omitted.
   const valid = await fx.manager.requestDecision({
     projectId: 'proj-1',
     businessTaskId: fx.businessTask.id,
     coordinatorId: fx.coord.id,
     kind: 'question',
     title: 'Save rule conflict',
+    replaceExisting: true,
     brief: {
       category: 'product_rule_conflict',
       situation: { observedPhenomenon: 'Observed plain business phenomenon for save rule.' },

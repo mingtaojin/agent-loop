@@ -15,6 +15,35 @@ export const versionSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_
 export const projectRoleSchema = z.enum(['coordinator', 'worker']);
 export type ProjectRole = z.infer<typeof projectRoleSchema>;
 
+export const workerAccessModeSchema = z.enum(['read-write', 'read-only']);
+export type WorkerAccessMode = z.infer<typeof workerAccessModeSchema>;
+
+export const dispatchBriefSchema = z.strictObject({
+  goal: z.string().trim().min(1).max(1_000).optional()
+    .describe('Concrete task goal in 1-2 sentences.'),
+  acceptanceCriteria: z.array(z.string().trim().min(1).max(600)).max(20).optional()
+    .describe('Verifiable acceptance criteria or completion checks.'),
+  boundaries: z.array(z.string().trim().min(1).max(600)).max(20).optional()
+    .describe('Explicit out-of-scope boundaries, guardrails, or do-not-touch rules.'),
+  artifactPaths: z.array(z.string().trim().min(1).max(1_024)).max(20).optional()
+    .describe('Optional reference artifact file paths (e.g. specs, repro logs, predecessor notes).'),
+});
+export type DispatchBrief = z.infer<typeof dispatchBriefSchema>;
+
+export const dispatchContextPolicySchema = z.strictObject({
+  includeIssueDetails: z.boolean().default(true),
+  maxIssueComments: z.number().int().min(0).max(50).default(10),
+  maxIssueBodyChars: z.number().int().min(500).max(65_536).default(16_000),
+  maxCommentChars: z.number().int().min(200).max(16_384).default(4_000),
+  includeUserOverrides: z.boolean().default(true),
+  includePredecessorHandoff: z.boolean().default(true),
+  workerRecordLimit: z.number().int().min(0).max(32).default(8),
+  workerPinnedRecordLimit: z.number().int().min(0).max(16).default(4),
+  recordTextLimit: z.number().int().min(200).max(16_384).default(4_000),
+});
+export type DispatchContextPolicy = z.infer<typeof dispatchContextPolicySchema>;
+export const DEFAULT_DISPATCH_CONTEXT_POLICY: DispatchContextPolicy = dispatchContextPolicySchema.parse({});
+
 export const recordScopeSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('project') }),
   z.strictObject({ kind: z.literal('task'), taskId: idSchema }),
@@ -233,15 +262,54 @@ export const projectConfigSchema = z.strictObject({
   repositories: z.array(collectionRepositorySchema).max(1_000),
   instructions: z.string().max(131_072).default(''),
   coordinatorPromptPath: z.string().trim().min(1).optional(),
+  workerPromptPath: z.string().trim().min(1).optional(),
   githubFilter: githubCommentFilterSchema.optional(),
   trust: trustPolicySchema.prefault({}),
   delivery: deliveryPolicySchema.prefault({}),
+  dispatchContext: dispatchContextPolicySchema.prefault({}),
 }).refine(
   value => new Set(value.repositories.map(repository => repository.name.toLowerCase())).size === value.repositories.length,
   'Duplicate project repository',
 );
 export type ProjectConfig = z.infer<typeof projectConfigSchema>;
 export type ProjectConfigInput = z.input<typeof projectConfigSchema>;
+
+export const dispatchContextManifestSchema = z.strictObject({
+  assembledAt: z.number().int(),
+  accessMode: workerAccessModeSchema.default('read-write'),
+  hasStructuredBrief: z.boolean().default(false),
+  workerPromptPath: z.string().min(1).max(4_096).nullable().default(null),
+  issue: z.strictObject({
+    id: idSchema,
+    repository: repositoryNameSchema,
+    number: z.number().int().positive(),
+    bodyIncluded: z.boolean(),
+    bodyTruncated: z.boolean().default(false),
+    commentsIncluded: z.number().int().nonnegative(),
+    commentsFilteredOut: z.number().int().nonnegative().default(0),
+    commentsOmitted: z.number().int().nonnegative().default(0),
+  }).nullable().default(null),
+  manualSourceIncluded: z.boolean().default(false),
+  forwardedImageCount: z.number().int().nonnegative().default(0),
+  overrideKeys: z.array(idSchema).max(32).default([]),
+  predecessor: z.strictObject({
+    taskId: idSchema,
+    outcome: z.enum(['open', 'delivered', 'terminated']),
+    hasFailureDetails: z.boolean().default(false),
+    deliveryReferenceCount: z.number().int().nonnegative().default(0),
+    node: z.string().min(1).max(128).nullable().optional(),
+    errorSummary: z.string().max(1_000).nullable().optional(),
+    carriedArtifacts: z.array(z.string().min(1).max(1_024)).max(20).optional(),
+  }).nullable().default(null),
+  brief: dispatchBriefSchema.nullable().optional(),
+  artifactPaths: z.array(z.string().min(1).max(1_024)).max(20).default([]),
+  recordPolicy: z.strictObject({
+    workerRecordLimit: z.number().int().nonnegative(),
+    workerPinnedRecordLimit: z.number().int().nonnegative(),
+    recordTextLimit: z.number().int().positive(),
+  }).optional(),
+});
+export type DispatchContextManifest = z.infer<typeof dispatchContextManifestSchema>;
 
 export const sourceSchema = z.object({
   id: z.string(), repository: z.string(), number: z.number().int().positive(), url: z.string(),
@@ -462,16 +530,92 @@ export function selectCoordinatorContextRecords(records: ProjectState['records']
   };
 }
 
-export function selectWorkerContextRecords(records: ProjectState['records']): ContextRecordEntry[] {
+export interface WorkerContextRecordSelectionOptions {
+  maxTotal?: number;
+  maxPinned?: number;
+  maxTextChars?: number;
+  relevanceTerms?: readonly string[];
+}
+
+function normalizeRelevanceTerms(terms: readonly string[] | undefined): string[] {
+  if (!terms || terms.length === 0) return [];
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of terms) {
+    const term = raw.trim().toLowerCase();
+    if (term.length < 2 || seen.has(term)) continue;
+    seen.add(term);
+    normalized.push(term);
+  }
+  return normalized;
+}
+
+function scoreRecordRelevance(
+  record: ProjectState['records'][number],
+  terms: readonly string[],
+): number {
+  if (terms.length === 0) return 0;
+  const keyLower = record.key.toLowerCase();
+  const textLower = record.text.toLowerCase();
+  let score = 0;
+  for (const term of terms) {
+    if (keyLower.includes(term)) score += 3;
+    if (textLower.includes(term)) score += 1;
+  }
+  return score;
+}
+
+function pickRelevantAndRecentRecords(
+  pool: ProjectState['records'],
+  limit: number,
+  terms: readonly string[],
+  reservedRecentCount: number,
+): ProjectState['records'] {
+  if (limit <= 0 || pool.length === 0) return [];
+  if (pool.length <= limit) return pool;
+  if (terms.length === 0) return pool.slice(-limit);
+
+  const keepRecent = Math.min(limit, Math.max(0, reservedRecentCount));
+  const recentTail = keepRecent > 0 ? pool.slice(-keepRecent) : [];
+  const remainingSlots = limit - recentTail.length;
+  if (remainingSlots <= 0) return recentTail;
+
+  const older = keepRecent > 0 ? pool.slice(0, -keepRecent) : pool;
+  const scored = older
+    .map((record, index) => ({ record, index, score: scoreRecordRelevance(record, terms) }))
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return b.index - a.index;
+    })
+    .slice(0, remainingSlots)
+    .map(item => item.record);
+
+  return [...scored, ...recentTail].sort((a, b) => a.version - b.version);
+}
+
+export function selectWorkerContextRecords(
+  records: ProjectState['records'],
+  options?: WorkerContextRecordSelectionOptions,
+): ContextRecordEntry[] {
+  const maxTotal = Math.max(0, options?.maxTotal ?? WORKER_CONTEXT_RECORD_LIMIT);
+  const maxPinned = Math.max(0, options?.maxPinned ?? WORKER_PINNED_RECORD_LIMIT);
+  const maxTextChars = Math.max(1, options?.maxTextChars ?? RECORD_CONTEXT_TEXT_LIMIT);
+  const terms = normalizeRelevanceTerms(options?.relevanceTerms);
+  if (maxTotal === 0) return [];
+
   const active = currentRecords(records);
-  const pinned = active.filter(record => record.pinned === true).slice(-WORKER_PINNED_RECORD_LIMIT);
-  const recentLimit = Math.max(0, WORKER_CONTEXT_RECORD_LIMIT - pinned.length);
-  const recent = active.filter(record => record.pinned !== true).slice(-recentLimit);
+  const pinnedCap = Math.min(maxTotal, maxPinned);
+  const pinnedPool = active.filter(record => record.pinned === true);
+  const pinned = pickRelevantAndRecentRecords(pinnedPool, pinnedCap, terms, Math.min(2, pinnedCap));
+  const recentLimit = Math.max(0, maxTotal - pinned.length);
+  const nonPinnedPool = active.filter(record => record.pinned !== true);
+  const recent = pickRelevantAndRecentRecords(nonPinnedPool, recentLimit, terms, Math.min(2, recentLimit));
+
   return [...pinned, ...recent].map(record => ({
     key: record.key,
     ...(record.scope ? { scope: record.scope } : {}),
-    text: record.text.slice(0, RECORD_CONTEXT_TEXT_LIMIT),
-    truncated: record.text.length > RECORD_CONTEXT_TEXT_LIMIT,
+    text: record.text.slice(0, maxTextChars),
+    truncated: record.text.length > maxTextChars,
     ...(record.pinned === true ? { pinned: true as const } : {}),
   }));
 }
@@ -1117,6 +1261,8 @@ const taskObjectSchema = z.object({
   chatId: z.string().nullable(), threadId: z.string().nullable(), threadBackend: z.string().nullable().optional(),
   threadNode: z.string().nullable().optional(), turnId: z.string().nullable(),
   workerExecution: workerExecutionIdentitySchema.optional(),
+  accessMode: workerAccessModeSchema.optional(),
+  dispatchContext: dispatchContextManifestSchema.nullable().optional(),
   executionStatus: z.enum(['unbound', 'idle', 'running', 'completed', 'interrupted', 'failed', 'unknown']).default('unbound'),
   lastHandledTurnId: z.string().nullable(), requests: z.array(requestSchema),
   recovery: recoverySchema.default({ attempts: 0, nextAttemptAt: null, lastError: null, interruptedTurnId: null, lastUserInputSeq: null }),
@@ -1344,6 +1490,7 @@ export class ExecutionBackendMismatchError extends Error {
 }
 export class UncertainOperationError extends Error {}
 export class TurnChangedError extends Error {}
+export class SteerDeferredError extends Error {}
 export class RejectedInputError extends Error {}
 
 export class CleanCreationError extends Error {

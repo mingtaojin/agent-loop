@@ -28,6 +28,147 @@ import { KeyedLaneQueue, type ActorWakeup, type RuntimeLifecycle } from './lanes
 
 const BACKOFF_STEPS_MS = [5_000, 15_000, 45_000, 120_000] as const;
 const MIN_AUTO_ESCALATION_REASON_CHARS = 6;
+const RECOMMENDED_SUFFIX_RE = /\s*[（(\[【]\s*(?:推荐|recommended)\s*[）)\]】]/gi;
+const PRODUCT_CONFLICT_HINT_RE = /产品规则冲突|口径冲突|规格分歧|产品定义冲突|第\s*[23]\s*级/;
+
+function inferDecisionCategory(input: {
+  kind: DecisionKind;
+  reviewStage?: DecisionReviewStage | null;
+  title: string;
+  summary: string;
+  explicitCategory?: DecisionBrief['category'];
+}): NonNullable<DecisionBrief['category']> {
+  if (input.explicitCategory) return input.explicitCategory;
+  if (PRODUCT_CONFLICT_HINT_RE.test(`${input.title}\n${input.summary}`)) return 'product_rule_conflict';
+  if (input.reviewStage === 'merge') return 'merge_gate';
+  if (input.reviewStage === 'scope') return 'scope_or_contract';
+  if (input.reviewStage === 'plan') return 'technical_plan';
+  return input.kind === 'question' ? 'general' : 'technical_plan';
+}
+
+function projectDecisionBriefAndOptions(input: {
+  kind: DecisionKind;
+  reviewStage?: DecisionReviewStage | null;
+  title: string;
+  summary: string;
+  recommendation: string;
+  brief: DecisionBrief | null;
+  options: DecisionOption[];
+  now: number;
+}): {
+  brief: DecisionBrief;
+  options: DecisionOption[];
+  recommendation: string;
+} {
+  let inferredRecommendedId: string | undefined;
+  const cleanedOptions = input.options.map(option => {
+    const hadRecMarker = RECOMMENDED_SUFFIX_RE.test(option.title);
+    RECOMMENDED_SUFFIX_RE.lastIndex = 0;
+    const cleanTitle = option.title.replace(RECOMMENDED_SUFFIX_RE, '').trim() || option.title.trim();
+    if (hadRecMarker && !inferredRecommendedId) inferredRecommendedId = option.id;
+    return {
+      ...option,
+      title: cleanTitle,
+    };
+  });
+
+  const category = inferDecisionCategory({
+    kind: input.kind,
+    reviewStage: input.reviewStage,
+    title: input.title,
+    summary: input.summary,
+    explicitCategory: input.brief?.category,
+  });
+
+  const enrichedOptions: DecisionOption[] = cleanedOptions.map(option => {
+    if (category !== 'product_rule_conflict') return option;
+    const fallbackBiz = option.businessConsequence?.trim()
+      || option.description?.trim()
+      || `按「${option.title}」统一当前产品口径`;
+    const fallbackEng = option.engineeringConsequence?.trim()
+      || `按「${option.title}」落地代码与回归验证`;
+    return {
+      ...option,
+      businessConsequence: fallbackBiz.slice(0, 1_000),
+      engineeringConsequence: fallbackEng.slice(0, 1_000),
+    };
+  });
+
+  const recommendedOptionId = input.brief?.recommendedOptionId ?? inferredRecommendedId;
+  const recommendation = input.recommendation.trim()
+    || (recommendedOptionId
+      ? `建议采纳「${enrichedOptions.find(o => o.id === recommendedOptionId)?.title ?? recommendedOptionId}」`
+      : enrichedOptions[0]
+        ? `请结合业务口径在候选方案中拍板（首选参考：${enrichedOptions[0].title}）`
+        : '请确认处理方向后继续推进');
+
+  const situation = input.brief?.situation ?? {
+    observedPhenomenon: input.summary.slice(0, 600),
+  };
+
+  const contrastiveRootCause = input.brief?.contrastiveRootCause ?? (
+    category === 'product_rule_conflict'
+      ? {
+          scenario: input.title.slice(0, 240),
+          currentBehavior: enrichedOptions[0]?.description?.slice(0, 400) || enrichedOptions[0]?.title || input.summary.slice(0, 400),
+          expectedBehavior: enrichedOptions[1]?.description?.slice(0, 400) || enrichedOptions[1]?.title || recommendation.slice(0, 400),
+          divergence: input.summary.slice(0, 400),
+        }
+      : undefined
+  );
+
+  let ibis = input.brief?.ibis;
+  if (!ibis && (category === 'product_rule_conflict' || enrichedOptions.length >= 2)) {
+    const positions = enrichedOptions.slice(0, 6).map(option => ({
+      id: option.id,
+      label: option.title.slice(0, 120),
+      stance: (option.description?.trim() || option.businessConsequence?.trim() || option.title).slice(0, 400),
+      supportingEvidence: [
+        (option.businessConsequence?.trim() || option.description?.trim() || `方案：${option.title}`).slice(0, 300),
+      ],
+      ...(option.engineeringConsequence?.trim()
+        ? { opposingEvidence: [option.engineeringConsequence.trim().slice(0, 300)] }
+        : {}),
+    }));
+    if (positions.length >= 1) {
+      ibis = {
+        issue: input.title.slice(0, 240),
+        positions,
+        unverifiedBoundaries: [],
+        evidenceSnapshotAt: new Date(input.now).toISOString(),
+      };
+    }
+  } else if (ibis && category === 'product_rule_conflict' && ibis.positions.length < 2 && enrichedOptions.length >= 2) {
+    const existingIds = new Set(ibis.positions.map(p => p.id).filter(Boolean));
+    const extras = enrichedOptions
+      .filter(option => !existingIds.has(option.id))
+      .map(option => ({
+        id: option.id,
+        label: option.title.slice(0, 120),
+        stance: (option.description?.trim() || option.businessConsequence?.trim() || option.title).slice(0, 400),
+        supportingEvidence: [(option.businessConsequence?.trim() || option.title).slice(0, 300)],
+      }));
+    ibis = {
+      ...ibis,
+      positions: [...ibis.positions, ...extras].slice(0, 6),
+    };
+  }
+
+  const projectedBrief: DecisionBrief = decisionBriefSchema.parse({
+    ...(input.brief ?? {}),
+    category,
+    situation,
+    ...(contrastiveRootCause ? { contrastiveRootCause } : {}),
+    ...(ibis ? { ibis } : {}),
+    ...(recommendedOptionId ? { recommendedOptionId } : {}),
+  });
+
+  return {
+    brief: projectedBrief,
+    options: enrichedOptions,
+    recommendation,
+  };
+}
 
 function computeBackoffMs(consecutiveFailures: number): number {
   const idx = Math.min(Math.max(0, consecutiveFailures - 1), BACKOFF_STEPS_MS.length - 1);
@@ -55,7 +196,9 @@ function formatDecisionResolutionText(decision: DecisionInterrupt): string {
     ...(decision.resolutionOption
       ? [`option: ${decision.resolutionOption}${optionTitle ? ` (${optionTitle})` : ''}`]
       : []),
-    ...(decision.resolutionNote ? [`note: ${decision.resolutionNote}`] : []),
+    ...(decision.resolutionNote
+      ? [`${decision.resolutionAction === 'approve_with_edits' && !decision.resolutionOption ? 'custom_plan' : 'note'}: ${decision.resolutionNote}`]
+      : []),
     `channel: ${decision.resolvedChannel}`,
     `actor: ${decision.resolvedActor}`,
   ];
@@ -72,7 +215,7 @@ export interface RequestDecisionInput {
   title: string;
   summary?: string;
   brief?: DecisionBrief | null;
-  recommendation: string;
+  recommendation?: string;
   options?: DecisionOption[];
   artifacts?: string[];
   requestId: string;
@@ -162,38 +305,34 @@ export class DecisionManager {
     const escalationReason = rawEscalationReason.length > 0
       ? decisionEscalationReasonSchema.parse(rawEscalationReason)
       : null;
-    const brief = input.brief !== undefined && input.brief !== null
+    const rawBrief = input.brief !== undefined && input.brief !== null
       ? decisionBriefSchema.parse(input.brief)
       : null;
     const summary = input.summary?.trim().length
-      ? input.summary
-      : (brief?.headline ?? brief?.situation?.observedPhenomenon);
+      ? input.summary.trim()
+      : (rawBrief?.headline ?? rawBrief?.situation?.observedPhenomenon ?? rawBrief?.ibis?.issue ?? rawBrief?.contrastiveRootCause?.divergence);
     if (!summary) {
       throw new Error('Decision requires either brief or a non-blank summary');
     }
-    if (brief?.category === 'product_rule_conflict') {
-      if (!brief.situation || !brief.contrastiveRootCause || !brief.ibis) {
-        throw new Error('Decision with category "product_rule_conflict" requires brief.situation, brief.contrastiveRootCause, and brief.ibis');
-      }
-      if (brief.ibis.positions.length < 2) {
-        throw new Error('Decision with category "product_rule_conflict" requires brief.ibis.positions to include at least 2 competing positions');
-      }
-      const options = input.options ?? [];
-      if (options.length < 2) {
-        throw new Error('Decision with category "product_rule_conflict" requires at least 2 options');
-      }
-      for (const option of options) {
-        if (!option.businessConsequence?.trim() || !option.engineeringConsequence?.trim()) {
-          throw new Error(`Decision with category "product_rule_conflict" requires businessConsequence and engineeringConsequence on every option ("${option.id}")`);
-        }
-      }
-    }
-    if (brief?.recommendedOptionId !== undefined) {
-      const hasMatchingOption = (input.options ?? []).some(option => option.id === brief.recommendedOptionId);
+    if (rawBrief?.recommendedOptionId !== undefined) {
+      const hasMatchingOption = (input.options ?? []).some(option => option.id === rawBrief.recommendedOptionId);
       if (!hasMatchingOption) {
-        throw new Error(`Decision brief recommendedOptionId "${brief.recommendedOptionId}" does not match any supplied option`);
+        throw new Error(`Decision brief recommendedOptionId "${rawBrief.recommendedOptionId}" does not match any supplied option`);
       }
     }
+    const projected = projectDecisionBriefAndOptions({
+      kind: input.kind,
+      reviewStage: input.reviewStage ?? null,
+      title: input.title,
+      summary,
+      recommendation: input.recommendation ?? '',
+      brief: rawBrief,
+      options: input.options ?? [],
+      now,
+    });
+    const brief = projected.brief;
+    const projectedOptions = projected.options;
+    const projectedRecommendation = projected.recommendation;
     const created = this.store.transaction(() => {
       const routing = this.store.projects.routing(input.projectId);
       if (!routing || routing.coordinatorTaskId !== input.coordinatorId) {
@@ -225,8 +364,8 @@ export class DecisionManager {
         title: input.title,
         summary,
         brief,
-        recommendation: input.recommendation,
-        ...(input.options !== undefined ? { options: input.options } : {}),
+        recommendation: projectedRecommendation,
+        ...(projectedOptions.length > 0 || input.options !== undefined ? { options: projectedOptions } : {}),
         ...(input.artifacts !== undefined ? { artifacts: input.artifacts } : {}),
         requestId: input.requestId,
         ...(input.replaceExisting !== undefined ? { replaceExisting: input.replaceExisting } : {}),

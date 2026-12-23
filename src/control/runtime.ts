@@ -9,6 +9,8 @@ import {
   errorMessage,
   evaluateBusinessDeliveryEligibility,
   formatDeliveryPolicyGuidance,
+  SteerDeferredError,
+  TurnChangedError,
   type ApprovalAction,
   type BusinessTask,
   type DeliveryEligibilityWorkerInput,
@@ -38,6 +40,7 @@ import {
   type FeishuDecisionCallbackAction,
   type FeishuDecisionCallbackResponse,
   type FeishuPort,
+  type GitHubAssignee,
   type GitHubPort,
   type RemoteFilesPort,
   type TurnIdentity,
@@ -46,6 +49,7 @@ import { ExecutionRouter } from '../adapters/execution-router.js';
 import { ControlPlaneStore } from '../storage/index.js';
 import { sanitizeSecretText } from '../security.js';
 import type { ProjectAction, ProjectToolCall } from '../tools.js';
+import type { ExecutionEvent } from '../execution-events.js';
 import { LiveExecution } from '../dashboard/live-execution.js';
 import { ProjectDashboardReader } from '../dashboard/reader.js';
 import { FeishuIngress } from '../ingress/feishu-ingress.js';
@@ -70,6 +74,7 @@ import { PromptAssembler } from './prompt-assembler.js';
 import { ActorReconciler, type ControlAction } from './reconciler.js';
 import { ProjectStatusSurfaceReconciler } from './status-surface-reconciler.js';
 import { SideThreadManager } from './side-thread-manager.js';
+import { ConsecutiveToolFailureGuard } from './tool-failure-guard.js';
 
 export interface ControlPlanePorts {
   github: GitHubPort;
@@ -104,6 +109,7 @@ export class ControlPlaneRuntime {
   readonly projects: ProjectCommandService;
   readonly decisions: DecisionManager;
   readonly watchdog: ControlPlaneWatchdog;
+  readonly toolFailureGuard = new ConsecutiveToolFailureGuard();
   readonly lanes = new KeyedLaneQueue();
   readonly statusSurface: ProjectStatusSurfaceReconciler;
   readonly plannedRestart: PlannedRestartStore;
@@ -114,6 +120,7 @@ export class ControlPlaneRuntime {
   private readonly mailbox: MailboxDriver;
   private readonly migrator: ExecutionMigrator;
   private readonly reconciler: ActorReconciler;
+  private readonly githubAssigneeCache = new Map<string, { at: number; assignees: GitHubAssignee[] }>();
   private readonly githubIngress: GitHubIngress;
   private readonly feishuIngress: FeishuIngress;
   private readonly sideThreads: SideThreadManager;
@@ -209,6 +216,15 @@ export class ControlPlaneRuntime {
         const profile = this.projects.executionProfile(taskId);
         if (profile && isSupportedExecutionBackend(profile.backend) && this.executionRouter.hasBackend(profile.backend, profile.node)) {
           return this.executionRouter.capabilitiesFor(profile.backend, profile.node).supportsMidTurnSteer;
+        }
+        return false;
+      },
+      defersSteerDuringNativeRequest: taskId => {
+        const target = this.store.actors.findTask(taskId);
+        if (target?.threadId) return Boolean(this.executionRouter.capabilitiesForThread(target.threadId).defersSteerDuringNativeRequest);
+        const profile = this.projects.executionProfile(taskId);
+        if (profile && isSupportedExecutionBackend(profile.backend) && this.executionRouter.hasBackend(profile.backend, profile.node)) {
+          return Boolean(this.executionRouter.capabilitiesFor(profile.backend, profile.node).defersSteerDuringNativeRequest);
         }
         return false;
       },
@@ -321,6 +337,7 @@ export class ControlPlaneRuntime {
         catch (error) { this.problem('execution-event:' + taskId, error); }
         this.execution.publish(taskId, effectiveEvent);
         this.watchdog.recordEvent(taskId, effectiveEvent);
+        this.handleToolFailureGuard(task, effectiveEvent);
         this.outbox.onWorkerEvent(taskId, event, threadId => this.reconciler.inspect(threadId));
         if (event.kind === 'turn_start' || event.kind === 'turn_end' || event.kind === 'tool_start' || event.kind === 'agent_message' || event.kind === 'error') {
           const member = this.store.actors.membership(taskId);
@@ -347,6 +364,73 @@ export class ControlPlaneRuntime {
 
   private problem(scope: string, error: unknown): void {
     this.store.diagnostic(scope, errorMessage(error));
+  }
+
+  private handleToolFailureGuard(task: Task, event: ExecutionEvent): void {
+    const member = this.store.actors.membership(task.id);
+    if (!member || member.role !== 'worker') return;
+    const alert = this.toolFailureGuard.recordEvent(task.id, event);
+    if (!alert) return;
+
+    const snippetPart = alert.lastSnippet ? `（最近调用：${alert.lastSnippet}）` : '';
+    const statusText = alert.level === 'hard'
+      ? `工具「${alert.bucket}」本轮已连续失败 ${alert.consecutiveFailures} 次（硬止损阈值 ${alert.threshold}）${snippetPart}，已自动通知协调者介入评估。`
+      : `工具「${alert.bucket}」本轮已连续失败 ${alert.consecutiveFailures} 次（软提醒阈值 ${alert.threshold}）${snippetPart}，建议暂停原地试错并结合日志与源码做一次根因复盘。`;
+
+    this.store.diagnostic(`tool-failure-guard:${task.id}`, statusText);
+    this.execution.publish(task.id, {
+      threadId: event.threadId,
+      turnId: event.turnId,
+      itemId: `tool-failure-guard:${alert.bucket}:${alert.level}`,
+      kind: 'turn_status',
+      label: alert.level === 'hard' ? '连续工具失败硬止损告警' : '连续工具失败复盘提醒',
+      text: statusText,
+      createdAt: Date.now(),
+    });
+
+    if (alert.level === 'hard') {
+      const eventKey = `tool-failure-guard:${task.id}:${alert.turnId}:${alert.bucket}:hard`;
+      const coordinatorNotice = [
+        `[控制平面自动止损告警] Worker ${task.id} 的工具「${alert.bucket}」在本轮已连续失败 ${alert.consecutiveFailures} 次（硬阈值 ${alert.threshold}）。`,
+        alert.lastSnippet ? `最近一次失败调用：${alert.lastSnippet}` : '',
+        '建议：先检查该 Worker 实时轨迹与日志，必要时通过轮中热插话纠偏、排查环境/前置阻塞，或终止原地空转并发起人工决策。',
+      ].filter(Boolean).join('\n');
+      this.projects.event(member.projectId, eventKey, coordinatorNotice, task.id, 'tool_failure_guard');
+      return;
+    }
+
+    if (this.stopping || this.isDraining()) return;
+    const threadId = task.threadId;
+    if (!threadId) return;
+    const capabilities = this.executionRouter.capabilitiesForThread(threadId);
+    if (!capabilities.supportsMidTurnSteer) return;
+    if (capabilities.defersSteerDuringNativeRequest && task.requests.some(request => request.isBlocking)) return;
+
+    const steerText = [
+      `[控制平面自动复盘提醒] 监测到你的「${alert.bucket}」工具在本轮已连续失败 ${alert.consecutiveFailures} 次${snippetPart}。`,
+      '请先暂停重复微调盲跑，结合完整日志、报错与源码定位真实根因（区分产品缺陷、环境状态与脚本假设），确认方案后再执行下一次验证；若确系外部阻塞无法自行突破，请整理证据写入产物并向协调者汇报。',
+    ].join('\n');
+    const deliveryId = `tool-failure-guard:${task.id}:${alert.turnId}:${alert.bucket}:soft`;
+    void this.lanes.run(task.id, async () => {
+      if (this.stopping || this.isDraining()) return;
+      const latest = this.store.actors.findTask(task.id);
+      if (!latest || latest.status !== 'running' || !latest.threadId || !latest.turnId) return;
+      if (latest.turnId !== alert.turnId) return;
+      const latestCaps = this.executionRouter.capabilitiesForThread(latest.threadId);
+      if (!latestCaps.supportsMidTurnSteer) return;
+      if (latestCaps.defersSteerDuringNativeRequest && latest.requests.some(request => request.isBlocking)) return;
+      try {
+        await this.executionRouter.steer({
+          threadId: latest.threadId,
+          turnId: latest.turnId,
+          input: [{ kind: 'text', text: steerText }],
+          deliveryId,
+        });
+      } catch (error) {
+        if (error instanceof SteerDeferredError || error instanceof TurnChangedError) return;
+        this.problem(`tool-failure-guard-steer:${task.id}`, error);
+      }
+    }).catch(error => this.problem(`tool-failure-guard-lane:${task.id}`, error));
   }
 
   private scheduleStatusSurfaceForTask(taskId: string, urgent = false): void {
@@ -598,13 +682,18 @@ export class ControlPlaneRuntime {
         const pendingQueueCount = this.store.mailbox.pendingForActor(result.taskId)
           .filter(item => item.status === 'pending')
           .length;
-        const supportsSteer = targetBeforeInterrupt?.threadId
-          ? this.executionRouter.capabilitiesForThread(targetBeforeInterrupt.threadId).supportsMidTurnSteer
-          : false;
+        const targetCapabilities = targetBeforeInterrupt?.threadId
+          ? this.executionRouter.capabilitiesForThread(targetBeforeInterrupt.threadId)
+          : null;
+        const supportsSteer = targetCapabilities?.supportsMidTurnSteer ?? false;
+        const hasBlockingNativeRequest = Boolean(
+          targetCapabilities?.defersSteerDuringNativeRequest
+          && targetBeforeInterrupt?.requests.some(request => request.isBlocking),
+        );
         const queuedBehindRunningTurn = Boolean(
           result.accepted
           && targetBeforeInterrupt?.executionStatus === 'running'
-          && !supportsSteer
+          && (!supportsSteer || hasBlockingNativeRequest)
           && !interrupted,
         );
         if (result.accepted) {
@@ -628,6 +717,7 @@ export class ControlPlaneRuntime {
           queuedAt,
           ...(interrupted !== undefined ? { interrupted } : {}),
           ...(queuedBehindRunningTurn ? { queuedBehindRunningTurn: true } : {}),
+          ...(queuedBehindRunningTurn && hasBlockingNativeRequest ? { deferredByNativeRequest: true } : {}),
           ...(pendingQueueCount > 0 ? { pendingQueueCount } : {}),
         };
       },
@@ -931,6 +1021,221 @@ export class ControlPlaneRuntime {
           accepted,
           queuedAt,
           summary,
+        };
+      },
+      reassignWorker: async input => {
+        if (this.stopping || this.isDraining()) {
+          throw new ActorCommandError(503, '控制平面正在停止');
+        }
+        const orig = this.store.actors.findTask(input.taskId);
+        const member = orig ? this.store.actors.membership(input.taskId) : null;
+        if (!orig || !member || member.role !== 'worker') {
+          throw new ActorCommandError(404, '仅支持对项目内 Worker 执行切换节点改派');
+        }
+        const projectState = this.store.projects.project(member.projectId);
+        if (!projectState) {
+          throw new ActorCommandError(404, `项目不存在：${member.projectId}`);
+        }
+        const biz = this.store.projects.listBusinessTasks(member.projectId)
+          .find(item => item.workerTaskIds.includes(orig.id)) ?? null;
+        if (!biz || biz.lifecycle.kind !== 'active') {
+          throw new ActorCommandError(409, '原 Worker 未关联活跃业务任务，无法自动改派');
+        }
+        const targetNode = normalizeExecutionNode(input.targetNode);
+        const allowedProfiles = this.config.execution.worker;
+        const origProfile = orig.workerExecution?.profile ?? allowedProfiles[0];
+        if (!origProfile) {
+          throw new ActorCommandError(400, '当前项目未配置可用的 Worker 执行档位');
+        }
+        const matchedProfile = allowedProfiles.find(p =>
+          normalizeExecutionNode(p.node) === targetNode
+          && (!input.targetBackend || p.backend === input.targetBackend)
+          && (!input.targetModel || p.model === input.targetModel),
+        ) ?? allowedProfiles.find(p => normalizeExecutionNode(p.node) === targetNode)
+          ?? (targetNode === 'local' ? allowedProfiles[0] : null);
+        if (!matchedProfile || !isSupportedExecutionBackend(matchedProfile.backend)) {
+          throw new ActorCommandError(400, `目标节点「${targetNode}」未在允许的 Worker 执行配置中`);
+        }
+        const targetBackend: ExecutionBackend = matchedProfile.backend;
+        const chosenEffort = input.targetReasoningEffort
+          ?? (allowedReasoningEfforts(targetBackend, matchedProfile.model).includes(origProfile.reasoningEffort)
+            ? origProfile.reasoningEffort
+            : matchedProfile.reasoningEffort);
+
+        const reason = input.reason?.trim() || `人工就地改派至节点 ${targetNode}（操作人：${input.actorIdentity}）`;
+        await this.reconciler.control(orig.id, 'pause', { reason });
+        this.watchdog.clearActor(orig.id);
+
+        const carryBundle = input.carryHandoffBundle !== false;
+        const origComp = this.store.actors.readCompletion(orig.id);
+        if (origComp.lifecycle.kind === 'open') {
+          await this.projects.call(projectState.coordinatorTaskId, {
+            tool: 'project_action',
+            arguments: {
+              action: 'complete_task',
+              requestId: `reassign-close:${orig.id}:${randomUUID().slice(0, 8)}`,
+              taskId: orig.id,
+              outcome: 'terminated',
+              summary: reason,
+            },
+          });
+        }
+
+        const brief = orig.dispatchContext?.brief ?? undefined;
+        const displayTitle = orig.source.kind === 'dispatch' ? orig.source.title : undefined;
+        const dispatchPrompt = orig.source.prompt.trim() || `承接 ${orig.id} 剩余执行目标并在节点 ${targetNode} 完成交付`;
+        const dispatched = await this.projects.call(projectState.coordinatorTaskId, {
+          tool: 'project_action',
+          arguments: {
+            action: 'dispatch',
+            requestId: `reassign:${orig.id}:${randomUUID().slice(0, 8)}`,
+            businessTaskId: biz.id,
+            ...(displayTitle ? { title: displayTitle } : {}),
+            ...(brief ? { brief } : {}),
+            accessMode: orig.accessMode ?? 'read-write',
+            prompt: dispatchPrompt,
+            ...(carryBundle ? { predecessorTaskId: orig.id } : {}),
+            execution: {
+              backend: targetBackend,
+              node: normalizeExecutionNode(matchedProfile.node),
+              model: matchedProfile.model,
+              reasoningEffort: chosenEffort,
+            },
+          },
+        }) as { taskId?: string };
+
+        const newTaskId = typeof dispatched?.taskId === 'string' ? dispatched.taskId : '';
+        if (!newTaskId) {
+          throw new ActorCommandError(503, '改派新 Worker 失败：未返回新任务标识');
+        }
+        if (this.running || !this.started) {
+          void this.lanes.run(newTaskId, () => this.reconciler.advance(newTaskId))
+            .catch(error => this.problem(newTaskId, error));
+        }
+        this.execution.publishControlEvent({
+          kind: 'message_queued',
+          projectId: member.projectId,
+          businessTaskId: biz.id,
+          taskId: newTaskId,
+        });
+        this.scheduleStatusSurfaceForTask(newTaskId, true);
+        return {
+          ok: true as const,
+          previousTaskId: orig.id,
+          newTaskId,
+          targetNode: normalizeExecutionNode(matchedProfile.node),
+          targetBackend,
+          targetModel: matchedProfile.model,
+          targetReasoningEffort: chosenEffort,
+          carriedHandoffBundle: carryBundle,
+        };
+      },
+      listGitHubAssignees: async input => {
+        const now = Date.now();
+        let repository = input.repository?.trim() || null;
+        if (!repository && input.projectId) {
+          const pCfg = this.projects.projectConfig(input.projectId);
+          repository = pCfg?.repositories[0]?.name ?? null;
+        }
+        if (!repository) {
+          repository = this.config.projects[0]?.repositories[0]?.name ?? null;
+        }
+
+        const collectLocalAssignees = (): GitHubAssignee[] => {
+          const seen = new Set<string>();
+          const list: GitHubAssignee[] = [];
+          const projectIds = input.projectId ? [input.projectId] : this.store.projects.projectIds();
+          for (const pid of projectIds) {
+            const pState = this.store.projects.project(pid);
+            if (!pState) continue;
+            for (const iss of pState.issues) {
+              if (repository && iss.repository.toLowerCase() !== repository.toLowerCase()) continue;
+              for (const login of iss.assignees) {
+                const k = login.toLowerCase();
+                if (seen.has(k)) continue;
+                seen.add(k);
+                list.push({ login, name: null, avatarUrl: null });
+              }
+            }
+          }
+          return list;
+        };
+
+        if (!repository) {
+          return { repository: null, assignees: collectLocalAssignees(), syncedAt: now, source: 'local_fallback' };
+        }
+        const cacheKey = repository.toLowerCase();
+        const cached = this.githubAssigneeCache.get(cacheKey);
+        if (!input.refresh && cached && now - cached.at < 60_000) {
+          return { repository, assignees: cached.assignees, syncedAt: cached.at, source: 'cache' };
+        }
+        if (this.ports.github.listAssignees) {
+          try {
+            const assignees = await this.ports.github.listAssignees(repository);
+            this.githubAssigneeCache.set(cacheKey, { at: now, assignees });
+            return { repository, assignees, syncedAt: now, source: 'github' };
+          } catch {
+            if (cached) return { repository, assignees: cached.assignees, syncedAt: cached.at, source: 'cache' };
+          }
+        }
+        return { repository, assignees: collectLocalAssignees(), syncedAt: now, source: 'local_fallback' };
+      },
+      reassignDecisionIssue: async input => {
+        if (this.stopping || this.isDraining()) {
+          throw new ActorCommandError(503, '控制平面正在停止');
+        }
+        const cleanAssignee = input.assignee.trim().replace(/^@+/, '');
+        if (!cleanAssignee || !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/.test(cleanAssignee)) {
+          throw new ActorCommandError(400, '请输入合法的 GitHub 账号（仅限字母、数字与连字符）');
+        }
+        const decision = this.store.decisions.getById(input.decisionId);
+        if (!decision) {
+          throw new ActorCommandError(404, '决策待办不存在');
+        }
+        const biz = this.store.projects.findBusinessTask(decision.businessTaskId);
+        const repository = biz?.source.kind === 'issue' ? biz.source.repository : null;
+        const issueNumber = biz?.source.kind === 'issue' ? biz.source.number : null;
+        let syncedToGitHub = false;
+
+        if (repository && issueNumber !== null && this.ports.github.reassignIssue) {
+          try {
+            const updatedSource = await this.ports.github.reassignIssue(repository, issueNumber, { assignees: [cleanAssignee] });
+            this.store.projects.issue(decision.projectId, updatedSource);
+            syncedToGitHub = true;
+          } catch (error) {
+            throw new ActorCommandError(503, `GitHub 转派失败：${errorMessage(error)}`);
+          }
+        }
+
+        let resolved = false;
+        if (input.resolveDecision !== false && decision.status === 'open') {
+          const noteParts = [
+            input.customPlan?.trim() ? `自定义方案：${input.customPlan.trim()}` : '',
+            input.note?.trim() ? input.note.trim() : '',
+            `已人工确认转派给 GitHub 人员 @${cleanAssignee}${syncedToGitHub ? '（已同步更新 GitHub 指派人并移除原指派人）' : '（已通知协调者同步处理）'}`,
+          ].filter(Boolean);
+          const res = await this.decisions.resolveDecision({
+            decisionId: decision.id,
+            expectedVersion: input.expectedVersion,
+            action: input.customPlan?.trim() ? 'approve_with_edits' : 'reject',
+            note: noteParts.join('；'),
+            channel: input.channel,
+            actorIdentity: input.actorIdentity,
+            idempotencyKey: input.idempotencyKey ?? `reassign:${decision.id}:${Date.now()}`,
+          });
+          if (res.outcome === 'stale_version' || res.outcome === 'already_resolved') {
+            throw new ActorCommandError(409, '该决策待办已被处理或版本已变更');
+          }
+          resolved = res.outcome === 'resolved';
+        }
+        return {
+          ok: true as const,
+          decisionId: decision.id,
+          assignee: cleanAssignee,
+          repository,
+          issueNumber,
+          syncedToGitHub,
+          resolved,
         };
       },
       listSideThreads: scopeKey => this.sideThreads.list(scopeKey),

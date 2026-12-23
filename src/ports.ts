@@ -18,6 +18,7 @@ import type {
   SourceComment,
   Task,
   TrustLevel,
+  WorkerAccessMode,
 } from './domain.js';
 import type { ExecutionEvent, ExecutionHistory } from './execution-events.js';
 import type { ProjectRole, ProjectToolCall } from './tools.js';
@@ -74,11 +75,19 @@ export class GitHubRateLimitError extends Error {
   }
 }
 
+export interface GitHubAssignee {
+  login: string;
+  name?: string | null;
+  avatarUrl?: string | null;
+}
+
 export interface GitHubPort {
   list(repository: CollectionRepository, options?: GitHubListOptions): AsyncIterable<Source>;
   get(repository: string, number: number): Promise<Source>;
   comments(repository: string, number: number, options?: GitHubCommentsOptions): AsyncIterable<SourceComment>;
   repositoryComments?(repository: string, options: { since: string }): AsyncIterable<GitHubRepositoryComment>;
+  listAssignees?(repository: string): Promise<GitHubAssignee[]>;
+  reassignIssue?(repository: string, number: number, input: { assignees: string[] }): Promise<Source>;
 }
 
 export type FeishuSendRenderMode = 'auto' | 'plain';
@@ -159,6 +168,7 @@ export interface SendActorMessageReceipt {
   queuedAt: number;
   interrupted?: boolean;
   queuedBehindRunningTurn?: boolean;
+  deferredByNativeRequest?: boolean;
   pendingQueueCount?: number;
 }
 
@@ -288,6 +298,64 @@ export class ActorCommandError extends Error {
   }
 }
 
+export interface ReassignWorkerInput {
+  taskId: string;
+  targetNode: string;
+  targetBackend?: ExecutionBackend;
+  targetModel?: string;
+  targetReasoningEffort?: ReasoningEffort;
+  carryHandoffBundle?: boolean;
+  reason?: string;
+  channel: string;
+  actorIdentity: string;
+}
+
+export interface ReassignWorkerReceipt {
+  ok: true;
+  previousTaskId: string;
+  newTaskId: string;
+  targetNode: string;
+  targetBackend: ExecutionBackend;
+  targetModel: string;
+  targetReasoningEffort: ReasoningEffort;
+  carriedHandoffBundle: boolean;
+}
+
+export interface ListGitHubAssigneesInput {
+  projectId?: string;
+  repository?: string;
+  refresh?: boolean;
+}
+
+export interface ListGitHubAssigneesResult {
+  repository: string | null;
+  assignees: GitHubAssignee[];
+  syncedAt: number;
+  source: 'github' | 'cache' | 'local_fallback';
+}
+
+export interface ReassignDecisionIssueInput {
+  decisionId: string;
+  expectedVersion: number;
+  assignee: string;
+  note?: string;
+  customPlan?: string;
+  resolveDecision?: boolean;
+  channel: string;
+  actorIdentity: string;
+  idempotencyKey?: string;
+}
+
+export interface ReassignDecisionIssueReceipt {
+  ok: true;
+  decisionId: string;
+  assignee: string;
+  repository: string | null;
+  issueNumber: number | null;
+  syncedToGitHub: boolean;
+  resolved: boolean;
+}
+
 export interface CommandPort {
   resolveDecision(input: DecisionSubmission): Promise<ResolveDecisionResult>;
   resolveNativeApproval(input: NativeApprovalCommandInput): Promise<void>;
@@ -296,6 +364,9 @@ export interface CommandPort {
   controlActor?(input: ControlActorInput): Promise<ControlActorReceipt>;
   updateActorReasoningEffort?(input: UpdateActorReasoningEffortInput): Promise<UpdateActorReasoningEffortReceipt>;
   recoverActor?(input: RecoverActorInput): Promise<RecoverActorReceipt>;
+  reassignWorker?(input: ReassignWorkerInput): Promise<ReassignWorkerReceipt>;
+  listGitHubAssignees?(input: ListGitHubAssigneesInput): Promise<ListGitHubAssigneesResult>;
+  reassignDecisionIssue?(input: ReassignDecisionIssueInput): Promise<ReassignDecisionIssueReceipt>;
   triggerDeliveryAction?(input: TriggerDeliveryActionInput): Promise<TriggerDeliveryActionReceipt>;
   listSideThreads?(scopeKey?: string): SideThreadSnapshot[];
   createSideThread?(input: CreateSideThreadInput): Promise<SideThreadSnapshot>;
@@ -386,6 +457,7 @@ export interface ExecutionPort extends ExecutionHistoryPort {
     model?: string;
     reasoningEffort?: ReasoningEffort;
     readOnly?: boolean;
+    workspaceAccess?: WorkerAccessMode;
     ephemeral?: boolean;
   }): Promise<string>;
   inspect(threadId: string, instructions?: string, model?: string, reasoningEffort?: ReasoningEffort, taskId?: string, role?: ProjectRole, cwd?: string): Promise<ExecutionSnapshot>;

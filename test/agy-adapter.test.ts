@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   AgyAppServer,
   resolveAgySubprocessEnv,
+  supportsConcurrentPromptVersion,
   type AgyOptions,
   type AgyTitleRunInput,
   type AgyTransport,
@@ -17,7 +18,7 @@ import { AgyMcpBridge, type AgyMcpServerConfig } from '../src/adapters/agy-mcp.j
 import { configSchema } from '../src/config.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { LiveExecution } from '../src/dashboard/live-execution.js';
-import { RejectedInputError, UncertainOperationError } from '../src/domain.js';
+import { RejectedInputError, SteerDeferredError, TurnChangedError, UncertainOperationError } from '../src/domain.js';
 import { InvalidExecutionProfileError } from '../src/execution.js';
 import type { ExecutionEvent } from '../src/execution-events.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
@@ -60,6 +61,7 @@ interface ActivePromptControl {
 }
 
 interface FakeAcpHooks {
+  agentVersion?: string;
   availableModels?: Record<string, string[] | null>;
   initialModel?: string;
   initialThoughtLevel?: string | null;
@@ -224,7 +226,13 @@ class FakeAcpHarness {
 
     switch (method) {
       case 'initialize': {
-        reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
+        reply({
+          protocolVersion: 1,
+          agentCapabilities: { loadSession: true },
+          ...(this.hooks.agentVersion !== undefined
+            ? { agentInfo: { name: 'Antigravity ACP Server', version: this.hooks.agentVersion } }
+            : { agentInfo: { name: 'Antigravity ACP Server', version: '1.6.1' } }),
+        });
         return;
       }
       case 'session/new': {
@@ -1368,7 +1376,7 @@ test('mid-turn crash session/load replay reconciliation recovers delivery & batc
   assert.equal(harness.calls.length, callsBeforeReadHistory);
 });
 
-test('steer rejects explicitly with RejectedInputError and summarizeTitle delegates to headless runner with AbortSignal cancellation', async t => {
+test('steer rejects inactive turn with TurnChangedError and summarizeTitle delegates to headless runner with AbortSignal cancellation', async t => {
   const harness = new FakeAcpHarness();
   const capturedTitleInputs: AgyTitleRunInput[] = [];
   const { server, anchorCwd } = await createServer(
@@ -1396,9 +1404,9 @@ test('steer rejects explicitly with RejectedInputError and summarizeTitle delega
       deliveryId: 'd-steer',
       input: [{ kind: 'text', text: 'Interrupt me' }],
     }),
-    RejectedInputError,
+    TurnChangedError,
   );
-  assert.equal(harness.connections, 0);
+  assert.equal(harness.connections, 1);
 
   const title = await server.summarizeTitle({
     taskId: 'task-title-1',
@@ -2484,4 +2492,438 @@ test('bypass without sandbox preserves full host env and auto-approves fallback 
     { outcome: { outcome: 'selected', optionId: 'reject-once' } },
   );
   activeControl!.complete('end_turn');
+});
+
+test('AgyAppServer: workspaceAccess="read-only" keeps project MCP tools while rejecting non-MCP permissions even in bypass mode', async t => {
+  let activeControl: ActivePromptControl | null = null;
+  const harness = new FakeAcpHarness({
+    onPrompt: control => {
+      activeControl = control;
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness, {
+    permissionMode: 'bypass',
+    sandbox: false,
+  });
+
+  const roWorkerSession = await server.createThread({
+    taskId: 'task-ro-worker',
+    role: 'worker',
+    cwd: anchorCwd,
+    instructions: 'Read-only worker with coordinator reporting',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'medium',
+    workspaceAccess: 'read-only',
+  });
+
+  // Unlike side-thread readOnly, a read-only Worker MUST still receive the project MCP server.
+  const createdSession = harness.sessions.get(roWorkerSession);
+  assert.ok(createdSession);
+  assert.equal(createdSession.mcpServers.length, 1);
+
+  await server.startTurn({
+    threadId: roWorkerSession,
+    deliveryId: 'ro-worker-1',
+    input: [{ kind: 'text', text: 'Inspect repo and report findings' }],
+  });
+  await waitFor(() => activeControl !== null);
+
+  // 1) Own MCP tool call (reporting to coordinator) MUST be auto-approved.
+  activeControl!.sendServerRequest('perm-ro-worker-mcp', 'session/request_permission', {
+    sessionId: roWorkerSession,
+    toolCall: {
+      toolCallId: 'tc-ro-mcp',
+      name: `mcp_${createdSession.mcpServers[0]!.name}_send_agent_message`,
+      kind: 'other',
+      title: 'send_agent_message',
+    },
+    options: [
+      { optionId: 'allow-once', kind: 'allow_once' },
+      { optionId: 'reject-once', kind: 'reject_once' },
+    ],
+  });
+  await waitFor(() => harness.clientResponses.some(r => r.id === 'perm-ro-worker-mcp'));
+  assert.deepEqual(
+    harness.clientResponses.find(r => r.id === 'perm-ro-worker-mcp')?.result,
+    { outcome: { outcome: 'selected', optionId: 'allow-once' } },
+  );
+
+  // 2) Workspace command / write permission MUST be rejected even in bypass mode.
+  activeControl!.sendServerRequest('perm-ro-worker-cmd', 'session/request_permission', {
+    sessionId: roWorkerSession,
+    toolCall: { toolCallId: 'tc-ro-cmd', name: 'run_command', kind: 'execute', title: 'git commit' },
+    options: [
+      { optionId: 'allow-once', kind: 'allow_once' },
+      { optionId: 'reject-once', kind: 'reject_once' },
+    ],
+  });
+  await waitFor(() => harness.clientResponses.some(r => r.id === 'perm-ro-worker-cmd'));
+  assert.deepEqual(
+    harness.clientResponses.find(r => r.id === 'perm-ro-worker-cmd')?.result,
+    { outcome: { outcome: 'selected', optionId: 'reject-once' } },
+  );
+
+  activeControl!.complete('end_turn');
+});
+
+test('AGY mid-turn steer injects overlapping session/prompt without premature turn_end on prior prompt handover', async t => {
+  const controls: ActivePromptControl[] = [];
+  const harness = new FakeAcpHarness({
+    onPrompt: control => {
+      controls.push(control);
+      // Mirror real agy 1.6.1 behavior: when a concurrent prompt arrives while an earlier prompt is running,
+      // the server immediately completes the earlier prompt with end_turn and transfers the turn to the new prompt.
+      if (controls.length >= 2) {
+        const previous = controls[controls.length - 2]!;
+        queueMicrotask(() => previous.complete('end_turn'));
+      }
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness, { promptAckDelayMs: 50 });
+  const events: ExecutionEvent[] = [];
+  server.setEventHandler(event => events.push(event));
+  assert.equal(server.capabilities.supportsMidTurnSteer, true);
+
+  const sessionId = await server.createThread({
+    taskId: 'task-steer-1',
+    role: 'worker',
+    cwd: anchorCwd,
+    instructions: 'Follow mid-turn directions.',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'low',
+  });
+
+  const turnId = await server.startTurn({
+    threadId: sessionId,
+    deliveryId: 'd-initial',
+    input: [{ kind: 'text', text: 'Start initial investigation' }],
+  });
+  await waitFor(() => controls.length === 1);
+  controls[0]!.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Investigating part 1...' } });
+  await waitFor(() => events.some(e => e.kind === 'agent_delta' && e.text.includes('part 1')));
+
+  // First mid-turn steer -> triggers controls[0] early end_turn handover
+  await server.steer({
+    threadId: sessionId,
+    turnId,
+    deliveryId: 'd-steer-1',
+    input: [{ kind: 'text', text: 'Pivot to sampling bug first' }],
+  });
+  await waitFor(() => controls.length === 2);
+
+  // Logical turn MUST remain active with ZERO turn_end events emitted so far!
+  const midSnap = await server.inspect(sessionId);
+  assert.equal(midSnap.status, 'running');
+  assert.equal(midSnap.turnId, turnId);
+  assert.equal(events.filter(e => e.kind === 'turn_end').length, 0);
+  assert.ok(midSnap.seenInputIds.includes('d-initial'));
+  assert.ok(
+    midSnap.outputs.some(o => o.phase === 'progress' && o.text.includes('part 1')),
+    'partial text before handover must flush as progress rather than final',
+  );
+
+  // Second consecutive mid-turn steer -> triggers controls[1] early end_turn handover
+  controls[1]!.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Pivoting now...' } });
+  await server.steer({
+    threadId: sessionId,
+    turnId,
+    deliveryId: 'd-steer-2',
+    input: [{ kind: 'text', text: 'Also add regression unit test' }],
+  });
+  await waitFor(() => controls.length === 3);
+  assert.equal(events.filter(e => e.kind === 'turn_end').length, 0);
+  assert.equal((await server.inspect(sessionId)).status, 'running');
+
+  // Final prompt completes -> logical turn now concludes with exactly one turn_end and all delivery IDs recorded
+  controls[2]!.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'STEER_DONE_WITH_TEST' } });
+  controls[2]!.complete('end_turn');
+  await waitFor(() => events.filter(e => e.kind === 'turn_end').length === 1);
+
+  const finalSnap = await server.inspect(sessionId);
+  assert.equal(finalSnap.status, 'completed');
+  assert.equal(finalSnap.turnId, turnId);
+  assert.ok(finalSnap.seenInputIds.includes('d-initial'));
+  assert.ok(finalSnap.seenInputIds.includes('d-steer-1'));
+  assert.ok(finalSnap.seenInputIds.includes('d-steer-2'));
+  assert.ok(finalSnap.outputs.some(o => o.phase === 'final' && o.text.includes('STEER_DONE_WITH_TEST')));
+  assert.equal(events.filter(e => e.kind === 'turn_end').length, 1);
+});
+
+test('AGY steer defers safely during pending native approval (both local pre-check and -32603 race) and auto-injects once resolved', async t => {
+  const controls: ActivePromptControl[] = [];
+  let rejectNextPromptWithPendingRace = false;
+  const harness = new FakeAcpHarness({
+    onPrompt: control => {
+      if (rejectNextPromptWithPendingRace) {
+        rejectNextPromptWithPendingRace = false;
+        control.fail(
+          -32603,
+          `Can't add this prompt to session ${control.sessionId}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+        );
+        return;
+      }
+      controls.push(control);
+      if (controls.length >= 2) {
+        const prev = controls[controls.length - 2]!;
+        queueMicrotask(() => prev.complete('end_turn'));
+      }
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness, { promptAckDelayMs: 40 });
+  const events: ExecutionEvent[] = [];
+  server.setEventHandler(event => events.push(event));
+  const sessionId = await server.createThread({
+    taskId: 'task-steer-perm',
+    role: 'worker',
+    cwd: anchorCwd,
+    instructions: 'Respect approvals.',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'low',
+  });
+
+  const turnId = await server.startTurn({
+    threadId: sessionId,
+    deliveryId: 'd-base',
+    input: [{ kind: 'text', text: 'Run verification' }],
+  });
+  await waitFor(() => controls.length === 1);
+
+  // 1) Microsecond race: server already paused on approval before local client receives request -> returns -32603
+  rejectNextPromptWithPendingRace = true;
+  await assert.rejects(
+    server.steer({
+      threadId: sessionId,
+      turnId,
+      deliveryId: 'd-race-deferred',
+      input: [{ kind: 'text', text: 'Steer during microsecond race' }],
+    }),
+    SteerDeferredError,
+  );
+  // Active turn MUST remain completely intact (not failed, not unloaded, no turn_end)
+  assert.equal(events.filter(e => e.kind === 'turn_end').length, 0);
+  assert.equal((await server.inspect(sessionId)).status, 'running');
+  assert.equal((await server.inspect(sessionId)).seenInputIds.includes('d-race-deferred'), false);
+
+  // 2) Local client observes blocking native approval -> steer pre-check rejects with SteerDeferredError without hitting RPC
+  controls[0]!.sendServerRequest('perm-steer-block', 'session/request_permission', {
+    sessionId,
+    toolCall: { toolCallId: 'tc-block-1', name: 'run_command', kind: 'execute', title: 'npm test' },
+    options: [
+      { optionId: 'allow-once', kind: 'allow_once' },
+      { optionId: 'reject-once', kind: 'reject_once' },
+    ],
+  });
+  for (let i = 0; i < 40 && (await server.inspect(sessionId)).requests.length === 0; i++) {
+    await delay(10);
+  }
+  assert.equal((await server.inspect(sessionId)).requests.length, 1);
+  const promptCallsBeforeBlockedSteer = harness.calls.filter(c => c.method === 'session/prompt').length;
+
+  await assert.rejects(
+    server.steer({
+      threadId: sessionId,
+      turnId,
+      deliveryId: 'd-local-deferred',
+      input: [{ kind: 'text', text: 'Steer while approval pending' }],
+    }),
+    SteerDeferredError,
+  );
+  assert.equal(
+    harness.calls.filter(c => c.method === 'session/prompt').length,
+    promptCallsBeforeBlockedSteer,
+    'local blocking request pre-check must prevent sending concurrent session/prompt',
+  );
+
+  // 3) Resolve approval -> server emits update confirming progress -> subsequent steer succeeds immediately!
+  const pendingReq = (await server.inspect(sessionId)).requests[0]!;
+  const respondPromise = server.respondApproval({ request: pendingReq, decision: 'approve' });
+  await waitFor(() => harness.clientResponses.some(r => r.id === 'perm-steer-block'));
+  controls[0]!.sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-block-1', status: 'completed', title: 'npm test' });
+  assert.equal(await respondPromise, 'confirmed');
+  assert.equal((await server.inspect(sessionId)).requests.length, 0);
+
+  await server.steer({
+    threadId: sessionId,
+    turnId,
+    deliveryId: 'd-after-approval',
+    input: [{ kind: 'text', text: 'Now include latency metrics' }],
+  });
+  await waitFor(() => controls.length === 2);
+  controls[1]!.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done with metrics.' } });
+  controls[1]!.complete('end_turn');
+  await waitFor(() => events.filter(e => e.kind === 'turn_end').length === 1);
+  const doneSnap = await server.inspect(sessionId);
+  assert.equal(doneSnap.status, 'completed');
+  assert.ok(doneSnap.seenInputIds.includes('d-after-approval'));
+});
+
+test('ControlPlaneRuntime queues AGY message during pending native approval and auto-steers once approved', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-loop-agy-steer-e2e-'));
+  const controls: ActivePromptControl[] = [];
+  const harness = new FakeAcpHarness({
+    onPrompt: control => {
+      controls.push(control);
+      // Auto-complete coordinator bootstrap prompt; keep worker prompts open for manual control
+      const promptJson = JSON.stringify(control.prompt);
+      if (promptJson.includes('Coordinate project')) {
+        control.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Ready.' } });
+        control.complete('end_turn');
+        return;
+      }
+      const sameSession = controls.filter(c => c.sessionId === control.sessionId);
+      if (sameSession.length >= 2) {
+        const prev = sameSession[sameSession.length - 2]!;
+        queueMicrotask(() => prev.complete('end_turn'));
+      }
+    },
+  });
+  const agy = new AgyAppServer({
+    anchorCwd: root,
+    requestTimeoutMs: 5_000,
+    promptAckDelayMs: 30,
+    permissionMode: 'default',
+  }, { transportFactory: harness.transportFactory });
+  const feishu = new FeishuFake();
+  const github = new GitHubFake();
+  const config = configSchema.parse({
+    dataDir: root,
+    feishu: { userOpenId: 'owner' },
+    execution: {
+      coordinator: { backend: 'agy', model: 'gemini-4-carbon', reasoningEffort: 'low' },
+      worker: [{ backend: 'agy', model: 'gemini-4-carbon', reasoningEffort: 'low' }],
+    },
+    projects: [{ id: 'steer-e2e', name: 'Steer E2E', directory: root, repositories: [] }],
+  });
+  const loop = new ControlPlaneRuntime(config, { agy, feishu, github });
+  t.after(async () => {
+    await loop.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await loop.projects.ensure();
+  await loop.tick();
+  const coordId = loop.store.projects.project('steer-e2e')!.coordinatorTaskId;
+  const disp = await loop.projectAction(coordId, {
+    action: 'dispatch',
+    requestId: 'disp-steer-e2e',
+    role: 'worker',
+    prompt: 'Fix audio stutter.',
+    execution: { backend: 'agy', model: 'gemini-4-carbon', reasoningEffort: 'low' },
+  }) as { taskId: string };
+  await loop.projectAction(coordId, {
+    action: 'open_group',
+    requestId: 'grp-steer-e2e',
+    taskId: disp.taskId,
+  });
+  await loop.tick();
+
+  const worker = loop.store.actors.task(disp.taskId);
+  assert.ok(worker.threadId && worker.chatId);
+  await waitFor(() => controls.some(c => c.sessionId === worker.threadId));
+  const workerPrompt1 = controls.find(c => c.sessionId === worker.threadId)!;
+
+  // Raise a blocking native permission request on the worker
+  workerPrompt1.sendServerRequest('perm-e2e-1', 'session/request_permission', {
+    sessionId: worker.threadId,
+    toolCall: { toolCallId: 'tc-e2e', name: 'run_command', kind: 'execute', title: 'npm run test' },
+    options: [
+      { optionId: 'allow-once', kind: 'allow_once' },
+      { optionId: 'reject-once', kind: 'reject_once' },
+    ],
+  });
+  for (let i = 0; i < 40 && loop.store.actors.task(worker.id).requests.length === 0; i++) {
+    await loop.tick();
+    await delay(10);
+  }
+  assert.equal(loop.store.actors.task(worker.id).requests.length, 1);
+
+  // Coordinator sends a follow-up message while approval is pending -> must queue cleanly as pending (NOT failed/uncertain!)
+  const sendReceipt = await loop.projectCall(coordId, {
+    tool: 'send_agent_message',
+    arguments: {
+      requestId: 'steer-while-perm',
+      taskId: worker.id,
+      text: 'Also verify 96kHz sample rate switching.',
+    },
+  }) as { inputId: string; status: string; deliveredNow?: boolean; deliveryNotice?: string };
+  await loop.lanes.drain();
+  await loop.tick();
+
+  assert.equal(sendReceipt.deliveredNow, false);
+  assert.match(sendReceipt.deliveryNotice ?? '', /permission or question/i);
+  assert.equal(loop.store.mailbox.input(worker.id, sendReceipt.inputId)?.status, 'pending');
+  assert.equal(controls.filter(c => c.sessionId === worker.threadId).length, 1);
+
+  // Approve the native permission -> queued follow-up automatically steers into the active turn!
+  const req = loop.store.actors.task(worker.id).requests[0]!;
+  await loop.commandPort().resolveNativeApproval({
+    taskId: worker.id,
+    requestId: req.id,
+    epoch: req.connectionEpoch,
+    threadId: req.threadId,
+    turnId: req.turnId,
+    decision: 'approve',
+    channel: 'local_web',
+    actorIdentity: 'operator',
+  });
+  await waitFor(() => harness.clientResponses.some(r => r.id === 'perm-e2e-1'));
+  workerPrompt1.sendUpdate({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-e2e', status: 'completed', title: 'npm run test' });
+  for (let i = 0; i < 40 && loop.store.mailbox.input(worker.id, sendReceipt.inputId)?.status !== 'delivered'; i++) {
+    await loop.tick();
+    await delay(15);
+  }
+  assert.equal(loop.store.mailbox.input(worker.id, sendReceipt.inputId)?.status, 'delivered');
+
+  assert.equal(controls.filter(c => c.sessionId === worker.threadId).length, 2);
+  const workerPrompt2 = controls.filter(c => c.sessionId === worker.threadId)[1]!;
+  workerPrompt2.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Verified 96kHz.' } });
+  workerPrompt2.complete('end_turn');
+  for (let i = 0; i < 40 && loop.store.actors.task(worker.id).executionStatus !== 'completed'; i++) {
+    await loop.tick();
+    await delay(15);
+  }
+  assert.equal(loop.store.actors.task(worker.id).executionStatus, 'completed');
+});
+
+test('AGY legacy server version (< 1.5.0) auto-downgrades supportsMidTurnSteer to false and defers steer safely', async t => {
+  assert.equal(supportsConcurrentPromptVersion('1.4.9'), false);
+  assert.equal(supportsConcurrentPromptVersion('1.5.0'), true);
+  assert.equal(supportsConcurrentPromptVersion('1.6.1'), true);
+  assert.equal(supportsConcurrentPromptVersion('2.0.0'), true);
+  assert.equal(supportsConcurrentPromptVersion(undefined), true);
+
+  const controls: ActivePromptControl[] = [];
+  const harness = new FakeAcpHarness({
+    agentVersion: '1.4.2',
+    onPrompt: control => { controls.push(control); },
+  });
+  const { server, anchorCwd } = await createServer(t, harness, { promptAckDelayMs: 25 });
+  const sessionId = await server.createThread({
+    taskId: 'task-legacy-ver',
+    role: 'worker',
+    cwd: anchorCwd,
+    instructions: 'Legacy server.',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'low',
+  });
+  assert.equal(server.capabilities.supportsMidTurnSteer, false);
+
+  const turnId = await server.startTurn({
+    threadId: sessionId,
+    deliveryId: 'd-legacy-1',
+    input: [{ kind: 'text', text: 'Initial prompt' }],
+  });
+  await waitFor(() => controls.length === 1);
+
+  await assert.rejects(
+    server.steer({
+      threadId: sessionId,
+      turnId,
+      deliveryId: 'd-legacy-2',
+      input: [{ kind: 'text', text: 'Should defer on legacy agy' }],
+    }),
+    SteerDeferredError,
+  );
+  assert.equal(controls.length, 1);
+  controls[0]!.complete('end_turn');
 });

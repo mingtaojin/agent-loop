@@ -23,6 +23,10 @@ export const dashboardHtml = String.raw`<!doctype html>
 
     <div class="topbar-center">
       <div class="mode-switch" id="view-mode-switch" role="tablist" aria-label="视图模式">
+        <button type="button" class="mode-btn cp-coord-mode-btn" id="mode-coord-btn" data-view-mode="coordinator" role="tab" aria-selected="false" title="打开当前项目协调者专属沟通工作区">
+          <span class="cp-coord-dot" aria-hidden="true"></span>
+          <span>协调者</span>
+        </button>
         <button type="button" class="mode-btn active" id="mode-panorama-btn" data-view-mode="panorama" role="tab" aria-selected="true">全景态势</button>
         <button type="button" class="mode-btn" id="mode-focus-btn" data-view-mode="focus" role="tab" aria-selected="false">
           <span>专注连批</span>
@@ -36,6 +40,11 @@ export const dashboardHtml = String.raw`<!doctype html>
         <span class="mono">⌘K</span>
       </button>
       <button type="button" class="icon-btn icon-btn-text new-task-btn" id="new-coord-task-btn" title="给项目协调者发新任务" aria-label="给项目协调者发新任务">＋ 新任务</button>
+      <button type="button" class="cp-top-pill cp-delivery-pill" id="delivery-quick-btn" hidden title="定位并展开待合批验收 / PR 发车队列">
+        <span class="cp-top-pill-dot" aria-hidden="true"></span>
+        <span>合批发车</span>
+        <span class="mono tnum" id="delivery-quick-count">0</span>
+      </button>
       <button type="button" class="health-chip" id="runtime-chip" aria-haspopup="true" aria-expanded="false">
         <span class="dot" id="connection-dot"></span>
         <span id="connection-text" role="status">正在连接</span>
@@ -48,6 +57,10 @@ export const dashboardHtml = String.raw`<!doctype html>
         <span class="rules-trigger-icon" aria-hidden="true">⚙</span>
         <span class="rules-trigger-label">规则</span>
         <span class="rules-trigger-count tnum" id="intake-rules-badge" hidden></span>
+      </button>
+      <button type="button" class="rules-trigger-btn cp-stats-trigger-btn" id="stats-trigger-btn" title="查看多维运行态势、吞吐耗时、节点可靠度与人工介入统计">
+        <span class="rules-trigger-icon" aria-hidden="true">▤</span>
+        <span class="rules-trigger-label">统计</span>
       </button>
       <button type="button" class="icon-btn theme-btn" id="theme-toggle-btn" title="切换外观主题（跟随系统 / 暗夜 / 浅雾）" aria-label="切换外观主题">◐</button>
     </div>
@@ -112,6 +125,16 @@ export const dashboardHtml = String.raw`<!doctype html>
               <h2 class="drawer-title" id="task-title"></h2>
               <span id="task-badge" class="status-badge"></span>
               <span id="task-node-badge" class="node-badge" hidden></span>
+              <div class="cp-master-plan-wrap" id="master-plan-wrap" hidden>
+                <button type="button" class="cp-master-plan-btn" id="master-plan-btn" aria-haspopup="true" aria-expanded="false" title="查看任务总体进度与整体计划清单">
+                  <span>总进度</span>
+                  <span class="cp-mp-bar" aria-hidden="true"><span class="cp-mp-fill" id="master-plan-fill"></span></span>
+                  <span class="mono tnum" id="master-plan-text">0/0</span>
+                  <span aria-hidden="true">▾</span>
+                </button>
+                <div class="cp-master-plan-popover" id="master-plan-popover" hidden></div>
+              </div>
+              <button type="button" class="cp-bottleneck-btn" id="bottleneck-jump-btn" hidden title="快速定位当前决定阻塞的静默轨道"></button>
             </div>
             <div class="drawer-header-actions">
               <button type="button" class="icon-btn icon-btn-text debug-toggle-btn" id="drawer-debug-toggle-btn" aria-expanded="false" aria-controls="drawer-debug-panel" title="展开或收起工程调试与日志过滤">⚙ 调试</button>
@@ -120,7 +143,7 @@ export const dashboardHtml = String.raw`<!doctype html>
                 <span>旁支</span>
                 <span class="side-count-badge tnum" id="side-head-count" hidden>0</span>
               </button>
-              <button type="button" class="icon-btn" id="right-insp-toggle-btn" title="展开或收起右侧文件与属性栏" aria-label="文件与属性">◫</button>
+              <button type="button" class="icon-btn" id="right-insp-toggle-btn" title="展开或收起右侧详情栏 (])" aria-label="文件与属性">◫</button>
               <button type="button" class="icon-btn icon-btn-text" id="copy" title="复制可见记录">复制</button>
               <button type="button" class="icon-btn icon-btn-close" id="drawer-close" title="关闭当前视图 (Esc)" aria-label="关闭抽屉">✕</button>
             </div>
@@ -165,10 +188,13 @@ export const dashboardHtml = String.raw`<!doctype html>
 
           <div class="composer-wrap" id="composer-wrap">
             <div class="composer-box" id="composer-box" hidden>
-              <textarea class="composer-input" id="composer-input" rows="1" aria-label="发送消息" placeholder="发送消息给当前代理…（输入 /btw 发起只读旁支追问）"></textarea>
+              <div class="cp-composer-status" id="composer-status-bar" hidden></div>
+              <textarea class="composer-input" id="composer-input" rows="1" aria-label="发送消息" placeholder="直接输入指令，回车即可在步骤边界轮中热插话…（/btw 开启只读旁支）"></textarea>
               <div class="composer-bar">
                 <div class="composer-left">
+                  <span class="cp-composer-target-chip mono" id="composer-target-chip" hidden></span>
                   <select class="select-compact composer-target" id="composer-target" aria-label="发送对象"></select>
+                  <button type="button" class="cp-btw-toggle" id="composer-btw-toggle" aria-pressed="false" title="切换 /btw 只读旁支追问（不干扰主回合）">⑂ /btw 旁支</button>
                   <div id="drawer-trust-slot" class="drawer-trust-slot" hidden></div>
                   <div id="effort-picker-slot" class="effort-picker-slot" hidden></div>
                   <span class="composer-identity mono" id="composer-identity"></span>
@@ -184,7 +210,7 @@ export const dashboardHtml = String.raw`<!doctype html>
 
           <footer class="drawer-footer">
             <span id="stream-status">等待选择</span>
-            <span id="last-event">Enter 发送 · /btw 开启只读旁支</span>
+            <span id="last-event">Enter 轮中热插话 · /btw 开启只读旁支</span>
           </footer>
         </div>
 
@@ -195,17 +221,27 @@ export const dashboardHtml = String.raw`<!doctype html>
         <aside class="right-inspector closed" id="right-inspector" aria-label="文件、旁支会话与属性">
           <header class="right-insp-head">
             <div class="right-insp-tabs" role="tablist" aria-label="右侧检视视图">
-              <button type="button" class="rinsp-tab active" id="rinsp-tab-file" data-rinsp-tab="file" role="tab" aria-selected="true">文件</button>
+              <button type="button" class="rinsp-tab" id="rinsp-tab-steps" data-rinsp-tab="steps" role="tab" aria-selected="false">
+                <span id="rinsp-steps-label">步骤明细</span>
+                <span class="rinsp-count tnum" id="rinsp-steps-count" hidden>0</span>
+              </button>
+              <button type="button" class="rinsp-tab active" id="rinsp-tab-file" data-rinsp-tab="file" role="tab" aria-selected="true">产物</button>
               <button type="button" class="rinsp-tab" id="rinsp-tab-side" data-rinsp-tab="side" role="tab" aria-selected="false">
                 <span>旁支</span>
                 <span class="rinsp-count tnum" id="rinsp-side-count" hidden>0</span>
               </button>
               <button type="button" class="rinsp-tab" id="rinsp-tab-info" data-rinsp-tab="info" role="tab" aria-selected="false">属性</button>
             </div>
-            <button type="button" class="icon-btn icon-btn-close" id="rinsp-close-btn" title="收起右侧栏" aria-label="收起右侧栏">✕</button>
+            <button type="button" class="icon-btn icon-btn-close" id="rinsp-close-btn" title="折叠右侧详情栏 (])" aria-label="收起右侧栏">⇥</button>
           </header>
 
+          <div class="right-insp-panel cp-rinsp-steps-panel" id="rinsp-panel-steps" hidden>
+            <div class="cp-rinsp-steps-head" id="rinsp-steps-head"></div>
+            <div class="cp-rinsp-steps-body" id="rinsp-steps-body"></div>
+          </div>
+
           <div class="right-insp-panel" id="rinsp-panel-file">
+            <div class="cp-startup-snapshot" id="rinsp-startup-snapshot" hidden></div>
             <div class="rinsp-empty" id="rinsp-file-empty">点击对话中的托管产物或补丁芯片，即可在此分屏只读预览。</div>
             <div class="artifact-sheet" id="artifact-sheet" hidden role="dialog" aria-label="只读产物预览">
               <header class="artifact-sheet-head">
@@ -320,6 +356,7 @@ export const dashboardHtml = String.raw`<!doctype html>
             <button type="button" class="tool-btn intake-add-btn" id="intake-add-repo">+ 添加仓库</button>
           </div>
           <div class="intake-repo-list" id="intake-repo-list"></div>
+          <div class="cp-intake-advanced" id="intake-advanced-governance"></div>
         </div>
         <div class="intake-tab-pane" id="intake-editor-delivery" hidden>
           <div class="intake-pane-bar">
@@ -430,6 +467,58 @@ export const dashboardHtml = String.raw`<!doctype html>
         </div>
       </div>
     </div>
+  </section>
+</div>
+
+<div class="cp-row-action-menu" id="cp-row-action-menu" hidden></div>
+
+<div class="modal-backdrop" id="stats-modal-backdrop" hidden>
+  <section class="cp-stats-modal" id="stats-modal" role="dialog" aria-modal="true" aria-label="多维运行与效能统计">
+    <header class="cp-modal-head">
+      <div class="cp-modal-title-group">
+        <h2 class="cp-modal-title">工作台全景运行与效能统计</h2>
+        <span class="status-badge running tnum" id="stats-runtime-pill">读取中</span>
+      </div>
+      <div class="cp-modal-head-actions">
+        <div class="cp-seg-control" id="stats-range-switch" role="tablist" aria-label="统计周期">
+          <button type="button" class="cp-seg-btn" data-stats-range="today">今日</button>
+          <button type="button" class="cp-seg-btn active" data-stats-range="7d">近 7 天</button>
+          <button type="button" class="cp-seg-btn" data-stats-range="30d">近 30 天</button>
+        </div>
+        <button type="button" class="icon-btn icon-btn-close" id="stats-modal-close" title="关闭统计面板 (Esc)" aria-label="关闭统计面板">✕</button>
+      </div>
+    </header>
+    <div class="cp-modal-tabs" id="stats-tabbar" role="tablist" aria-label="统计维度">
+      <button type="button" class="cp-modal-tab active" data-stats-tab="overview">交付效能与吞吐</button>
+      <button type="button" class="cp-modal-tab" data-stats-tab="tokens">模型与上下文分析</button>
+      <button type="button" class="cp-modal-tab" data-stats-tab="reliability">卡顿归因与节点可靠度</button>
+      <button type="button" class="cp-modal-tab" data-stats-tab="hitl">人工介入与拍板效率</button>
+    </div>
+    <div class="cp-modal-body" id="stats-modal-body"></div>
+    <footer class="cp-modal-foot">
+      <span class="mono tnum" id="stats-modal-foot-meta">实时汇总自控制平面持久化账本</span>
+      <button type="button" class="tool-btn" id="stats-modal-done">关闭</button>
+    </footer>
+  </section>
+</div>
+
+<div class="modal-backdrop" id="reassign-modal-backdrop" hidden>
+  <section class="cp-reassign-modal" id="reassign-modal" role="dialog" aria-modal="true" aria-label="切换执行节点并生成改派轨道">
+    <header class="cp-modal-head">
+      <div class="cp-modal-title-group">
+        <span class="cp-w-badge mono" id="reassign-source-badge">W?</span>
+        <h2 class="cp-modal-title" id="reassign-modal-title">切换执行节点并生成接替轨道</h2>
+      </div>
+      <button type="button" class="icon-btn icon-btn-close" id="reassign-modal-close" title="关闭 (Esc)" aria-label="关闭">✕</button>
+    </header>
+    <div class="cp-modal-body" id="reassign-modal-body"></div>
+    <footer class="cp-modal-foot">
+      <span class="cp-modal-foot-hint">原轨道将安全收口并自动移交失败现场给新接替轨道</span>
+      <div class="intake-foot-actions">
+        <button type="button" class="tool-btn" id="reassign-modal-cancel">取消</button>
+        <button type="button" class="intake-save-btn" id="reassign-modal-confirm">确认改派并移交现场</button>
+      </div>
+    </footer>
   </section>
 </div>
 

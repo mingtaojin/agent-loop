@@ -2,11 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import {
+  dispatchContextManifestSchema,
   requestSchema,
   taskCompletionSchema,
+  workerAccessModeSchema,
+  type DispatchContextManifest,
   type PendingRequest,
   type Task,
   type TaskCompletionLedger,
+  type WorkerAccessMode,
 } from '../domain.js';
 import {
   DEFAULT_EXECUTION_NODE,
@@ -62,6 +66,8 @@ const actorRowSchema = z.object({
   execution_model: z.string().nullable(),
   execution_effort: z.enum(['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh']).nullable(),
   execution_node: z.string().nullable().optional(),
+  access_mode: workerAccessModeSchema.nullable().optional(),
+  dispatch_context_json: z.string().nullable().optional(),
   chat_id: z.string().nullable(),
   group_generation: z.number(),
   thread_id: z.string().nullable(),
@@ -281,6 +287,8 @@ export interface CreateWorkerInput {
   issueId?: string | null;
   businessTaskId?: string | null;
   predecessorActorId?: string | null;
+  accessMode?: WorkerAccessMode;
+  dispatchContext?: DispatchContextManifest | null;
   createdAt?: number;
 }
 
@@ -384,6 +392,8 @@ export class ActorRepository {
           ...(displayTitle ? { title: displayTitle } : {}),
         };
     let workerExecution: WorkerExecutionIdentity | undefined;
+    let accessMode: WorkerAccessMode | undefined;
+    let dispatchContext: DispatchContextManifest | null | undefined;
     if (row.role === 'worker') {
       const migrations = this.loadWorkerMigrations(row.id);
       workerExecution = workerExecutionIdentitySchema.parse({
@@ -395,6 +405,16 @@ export class ActorRepository {
         },
         ...(migrations.length ? { migrations } : {}),
       });
+      accessMode = row.access_mode ?? 'read-write';
+      if (typeof row.dispatch_context_json === 'string' && row.dispatch_context_json.trim().length > 0) {
+        try {
+          dispatchContext = dispatchContextManifestSchema.parse(JSON.parse(row.dispatch_context_json));
+        } catch {
+          dispatchContext = null;
+        }
+      } else {
+        dispatchContext = null;
+      }
     }
     return {
       id: row.id,
@@ -410,6 +430,8 @@ export class ActorRepository {
       threadNode: row.thread_id !== null ? normalizeExecutionNode(row.thread_node) : null,
       turnId: row.turn_id,
       ...(workerExecution ? { workerExecution } : {}),
+      ...(accessMode ? { accessMode } : {}),
+      ...(dispatchContext !== undefined ? { dispatchContext } : {}),
       executionStatus: row.execution_status,
       lastHandledTurnId: row.last_handled_turn_id,
       requests,
@@ -443,6 +465,10 @@ export class ActorRepository {
     const displayTitle = typeof input.displayTitle === 'string' && input.displayTitle.trim().length > 0
       ? input.displayTitle.trim()
       : null;
+    const accessMode: WorkerAccessMode = input.accessMode ?? 'read-write';
+    const dispatchContextJson = input.dispatchContext
+      ? JSON.stringify(dispatchContextManifestSchema.parse(input.dispatchContext))
+      : null;
     this.db.prepare(`
       INSERT INTO actors (
         id, project_id, source_id, role, context_directory, skill_path,
@@ -450,13 +476,15 @@ export class ActorRepository {
         delegation_prompt, display_title, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
         issue_id, business_task_id, predecessor_actor_id,
         execution_backend, execution_model, execution_effort, execution_node,
+        access_mode, dispatch_context_json,
         created_at, updated_at
-      ) VALUES (?, ?, ?, 'worker', ?, ?, 'pending', 'unbound', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, 'worker', ?, ?, 'pending', 'unbound', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       input.id, input.projectId, input.sourceId, input.contextDirectory, input.skillPath,
       input.prompt, displayTitle, input.dispatchedAt, input.dispatchRequestId, input.dispatchedByActorId,
       input.issueId ?? null, input.businessTaskId ?? null, input.predecessorActorId ?? null,
       input.execution.backend, input.execution.model, input.execution.reasoningEffort, normalizeExecutionNode(input.execution.node),
+      accessMode, dispatchContextJson,
       now, now,
     );
     this.updateThreadIndex(input.id, null);

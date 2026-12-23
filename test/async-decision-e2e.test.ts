@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { request as httpRequest, type IncomingMessage } from 'node:http';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -1102,13 +1102,27 @@ test('4. Security boundary & role guardrails reject oversized coordinator group 
   const task = await fx.dispatch('disp-sec-1', { kind: 'issue', issueId: bugIssue.id }, 'Check guardrails.');
   await fx.runtime.tick();
 
-  // 1. Coordinator send_group_message > 1000 chars rejected; <= 1000 accepted.
+  // 1. Coordinator send_group_message > 1000 chars auto-archives to managed artifact & sends bounded summary; > hard limit still rejected.
+  const oversizedGroupText = `Long group update\n${'y'.repeat(coordinatorGroupMessageMaxChars + 300)}`;
+  const archivedGroupReceipt = z.object({
+    outputId: z.string(),
+    autoArchivedArtifactPath: z.string().min(1),
+    autoTruncated: z.literal(true),
+  }).parse(await fx.runtime.projectCall(coordId, {
+    tool: 'send_group_message',
+    arguments: { requestId: 'gm-over-limit', text: oversizedGroupText },
+  }));
+  const archivedOutput = fx.runtime.store.outbox.outputs(coordId).find(item => item.id === archivedGroupReceipt.outputId);
+  assert.ok(archivedOutput);
+  assert.ok(archivedOutput.text.length <= coordinatorGroupMessageMaxChars);
+  assert.ok(archivedOutput.text.includes(archivedGroupReceipt.autoArchivedArtifactPath));
+  assert.equal(await readFile(archivedGroupReceipt.autoArchivedArtifactPath, 'utf8'), oversizedGroupText);
   await assert.rejects(
     () => fx.runtime.projectCall(coordId, {
       tool: 'send_group_message',
-      arguments: { requestId: 'gm-over-limit', text: 'x'.repeat(coordinatorGroupMessageMaxChars + 1) },
+      arguments: { requestId: 'gm-beyond-hard-limit', text: 'x'.repeat(32_769) },
     }),
-    /1000|request_decision/,
+    z.ZodError,
   );
   await fx.runtime.projectCall(coordId, {
     tool: 'send_group_message',

@@ -193,6 +193,9 @@ export function resolveConfiguredPaths(config: Config, directory: string): Confi
     if (project.coordinatorPromptPath) {
       project.coordinatorPromptPath = resolve(directory, project.coordinatorPromptPath);
     }
+    if (project.workerPromptPath) {
+      project.workerPromptPath = resolve(directory, project.workerPromptPath);
+    }
   }
   const guidance = config.engineering;
   if (guidance) {
@@ -224,6 +227,12 @@ export async function loadConfig(path: string): Promise<Config> {
       filesToCheck.push({
         path: project.coordinatorPromptPath,
         label: `Project "${project.id}" coordinator overlay prompt`,
+      });
+    }
+    if (project.workerPromptPath) {
+      filesToCheck.push({
+        path: project.workerPromptPath,
+        label: `Project "${project.id}" worker overlay prompt`,
       });
     }
   }
@@ -283,6 +292,7 @@ export function applyReloadableConfig(target: Config, next: Config): ReloadedCon
       deliveryChangedProjectIds.push(existing.id);
     }
     existing.delivery = structuredClone(updated.delivery);
+    existing.dispatchContext = structuredClone(updated.dispatchContext);
     if (existing.coordinatorPromptPath !== updated.coordinatorPromptPath) {
       promptChanged = true;
     }
@@ -290,6 +300,14 @@ export function applyReloadableConfig(target: Config, next: Config): ReloadedCon
       existing.coordinatorPromptPath = updated.coordinatorPromptPath;
     } else {
       delete existing.coordinatorPromptPath;
+    }
+    if (existing.workerPromptPath !== updated.workerPromptPath) {
+      promptChanged = true;
+    }
+    if (updated.workerPromptPath !== undefined) {
+      existing.workerPromptPath = updated.workerPromptPath;
+    } else {
+      delete existing.workerPromptPath;
     }
     if (existing.instructions !== updated.instructions) {
       instructionsChangedProjectIds.push(existing.id);

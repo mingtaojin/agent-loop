@@ -1,4 +1,6 @@
-export const dashboardScript = String.raw`
+import { dashboardControlPlaneScript } from './ui-control-plane-script.js';
+
+const baseDashboardScript = String.raw`
 'use strict';
 
 const $ = id => document.getElementById(id);
@@ -3228,6 +3230,7 @@ function renderOverview(force = false) {
   primaryRenderKey = key;
   renderCoordinatorStrip();
   renderDeliveryQueueStrip();
+  if (typeof cpSyncTopbarStates === 'function') cpSyncTopbarStates(resolveDrawerTarget());
   renderKpiFilters();
   if (viewMode === 'focus') {
     renderFocusInbox(force);
@@ -3466,6 +3469,12 @@ function resolvePlanForTarget(target) {
 function renderTodoDock(target) {
   const dock = $('todo-dock');
   if (!dock) return;
+  if (target && target.kind === 'business' && drawerTab === 'overview' && Array.isArray(target.biz?.workers) && target.biz.workers.length > 0) {
+    drawerTodoKey = null;
+    dock.hidden = true;
+    dock.replaceChildren();
+    return;
+  }
   const plan = resolvePlanForTarget(target);
   if (!plan) {
     drawerTodoKey = null;
@@ -4385,6 +4394,10 @@ function buildDecisionCardElement(decision, biz) {
 
   if (isOpen) {
     actionBarControls = buildDecisionActionBar(decision, pres, projectedOptions, draft, recommendedOptId, forcing, busy);
+    if (typeof cpBuildDecisionCustomControls === 'function') {
+      const customBar = cpBuildDecisionCustomControls(decision, biz, busy);
+      if (customBar) actionBarControls.element.append(customBar);
+    }
     card.append(actionBarControls.element);
   }
 
@@ -4999,6 +5012,13 @@ function buildWorkerArticleCard(worker, options) {
   } else {
     headLeft.append(createStatusBadge(op.status, op.subLabel, false));
   }
+  if (typeof cpBuildWorkerBadge === 'function' && typeof cpWorkerShortCode === 'function') {
+    headLeft.append(cpBuildWorkerBadge(cpWorkerShortCode(worker, 0), false));
+  }
+  if (typeof cpBuildReadOnlyTag === 'function') {
+    const roTag = cpBuildReadOnlyTag(worker);
+    if (roTag) headLeft.append(roTag);
+  }
   headLeft.append(node('span', 'biz-worker-role', roleLabel));
   const workerNodeInfo = resolveWorkerNodeInfo(worker);
   if (workerNodeInfo) {
@@ -5143,8 +5163,12 @@ function renderBusinessOverview(target) {
     expandSig,
     sorted.map(worker => {
       const op = fallbackActorOperational(worker);
-      return [worker.id, worker.title, op.status, op.subLabel, conciseActorSummary(worker), worker.threadNode, worker.execution, worker.display];
+      return [worker.id, worker.shortCode || '', worker.title, op.status, op.subLabel, conciseActorSummary(worker), worker.threadNode, worker.execution, worker.display, worker.currentPlan, worker.toolSpans, worker.accessMode || '', worker.reassignedToShortCode || ''];
     }),
+    typeof cpDensityMode === 'string' ? cpDensityMode : '',
+    typeof cpCriticalPathOnly === 'boolean' ? cpCriticalPathOnly : false,
+    typeof cpHistoryExpanded === 'boolean' ? cpHistoryExpanded : false,
+    typeof cpSelectedWorkerId === 'string' ? cpSelectedWorkerId : '',
     snapshotStale,
   ]);
   if (nextKey === businessOverviewKey) return;
@@ -5268,6 +5292,11 @@ function renderBusinessOverview(target) {
   ));
 
   stack.append(disclosures);
+
+  // Visually placed at top via CSS flex order: -1 while preserving childNodes[0..2] DOM contract
+  if (typeof cpRenderBusinessWaterfall === 'function') {
+    cpRenderBusinessWaterfall(target, stack);
+  }
   container.replaceChildren(stack);
 }
 
@@ -5295,6 +5324,8 @@ function renderMetadataView(actor) {
     op.status,
     op.subLabel,
     actor.execution,
+    actor.accessMode || null,
+    actor.dispatchContext || null,
     actor.threadBackend,
     actor.threadNode,
     actor.projectId ? projectName(actor.projectId) : '',
@@ -5366,6 +5397,9 @@ function renderMetadataView(actor) {
     : '尚无正式结束记录';
 
   addRow('角色', actor.role === 'coordinator' ? '项目协调者 (coordinator)' : actor.role === 'worker' ? '执行者 (worker)' : '未关联角色');
+  if (actor.role === 'worker') {
+    addRow('工作区权限', actor.accessMode === 'read-only' ? '只读沙箱 (read-only · 仅可读取与汇报)' : '可读写 (read-write)');
+  }
   if (nodeInfo) addRow('运行节点', nodeInfo.summary);
   addRow('执行身份', execText);
   addRow('Actor ID', actor.id, true);
@@ -5383,6 +5417,62 @@ function renderMetadataView(actor) {
   addRow('完成记录', completionHistoryText, false, true);
   techCard.append(dl);
   frag.append(techCard);
+
+  if (actor.role === 'worker' && actor.dispatchContext) {
+    const dc = actor.dispatchContext;
+    const ctxCard = node('div', 'kv-card');
+    const ctxTitle = node('div', 'kv-card-title');
+    ctxTitle.append(
+      node('span', '', '派发上下文清单（只读）'),
+      node('span', 'meta-code', dc.accessMode === 'read-only' ? 'read-only' : 'read-write'),
+    );
+    ctxCard.append(ctxTitle);
+    const ctxDl = node('dl', 'meta-dl');
+    const addCtxRow = (label, value, prose = false) => {
+      ctxDl.append(node('dt', '', label));
+      const dd = node('dd', prose ? 'prose-dd' : '');
+      dd.textContent = value;
+      ctxDl.append(dd);
+    };
+    addCtxRow('装配时间', dc.assembledAt ? formatExactTime(dc.assembledAt) : '未知');
+    addCtxRow('结构化交办单', dc.hasStructuredBrief ? '已启用 (brief)' : '纯文本派单 (prompt)');
+    if (dc.issue) {
+      const commentParts = ['附带 ' + dc.issue.commentsIncluded + ' 条评论'];
+      if (dc.issue.commentsFilteredOut > 0) commentParts.push('过滤噪音 ' + dc.issue.commentsFilteredOut + ' 条');
+      if (dc.issue.commentsOmitted > 0) commentParts.push('省略更早 ' + dc.issue.commentsOmitted + ' 条');
+      if (dc.issue.bodyTruncated) commentParts.push('正文超长已保护截断');
+      addCtxRow('一手 GitHub Issue', dc.issue.repository + '#' + dc.issue.number + '（' + commentParts.join(' · ') + '）', true);
+    }
+    if (dc.manualSourceIncluded || dc.forwardedImageCount > 0) {
+      const userParts = [];
+      if (dc.manualSourceIncluded) userParts.push('已直附用户原话');
+      if (dc.forwardedImageCount > 0) userParts.push('自动转发原图 ' + dc.forwardedImageCount + ' 张');
+      addCtxRow('用户原始素材', userParts.join(' · '));
+    }
+    if (Array.isArray(dc.overrideKeys) && dc.overrideKeys.length > 0) {
+      addCtxRow('置顶用户覆盖口径', dc.overrideKeys.join('、'), true);
+    }
+    if (dc.predecessor) {
+      const predParts = [dc.predecessor.taskId, '结局: ' + dc.predecessor.outcome];
+      if (dc.predecessor.hasFailureDetails) predParts.push('含失败/报错线索');
+      if (dc.predecessor.deliveryReferenceCount > 0) predParts.push('交付引用 ' + dc.predecessor.deliveryReferenceCount + ' 项');
+      addCtxRow('前驱交接包', predParts.join(' · '), true);
+    }
+    if (Array.isArray(dc.artifactPaths) && dc.artifactPaths.length > 0) {
+      addCtxRow('参考产物路径', dc.artifactPaths.join('\n'), true);
+    }
+    if (dc.workerPromptPath) {
+      addCtxRow('项目 Worker 规范', dc.workerPromptPath, true);
+    }
+    if (dc.recordPolicy) {
+      addCtxRow(
+        '记录上下文配额',
+        '上限 ' + dc.recordPolicy.workerRecordLimit + ' 条（置顶最多 ' + dc.recordPolicy.workerPinnedRecordLimit + ' 条 · 单条限 ' + dc.recordPolicy.recordTextLimit + ' 字）',
+      );
+    }
+    ctxCard.append(ctxDl);
+    frag.append(ctxCard);
+  }
 
   if (actor.lifecycle?.kind === 'completed' && actor.lifecycle.deliveryReferences?.length) {
     const refCard = node('div', 'kv-card');
@@ -5706,6 +5796,10 @@ function buildEntryNode(ev) {
   card.dataset.type = ev.type;
   card.dataset.entryId = ev.id;
   const meta = node('div', 'log-meta-head');
+  const activeActorForLog = selectedId ? taskMap().get(selectedId) : null;
+  if (activeActorForLog && activeActorForLog.shortCode && typeof cpBuildWorkerBadge === 'function') {
+    meta.append(cpBuildWorkerBadge(activeActorForLog.shortCode, true));
+  }
   const tagEl = node('span', 'log-kind-tag', tagText);
   const timeEl = node('time', 'mono tnum', formatClock(ev.createdAt));
   meta.append(tagEl, timeEl);
@@ -6238,6 +6332,7 @@ function renderDrawer() {
     renderDebugPanel(null);
     if ($('jump-latest-btn')) $('jump-latest-btn').hidden = true;
     composerRenderKey = null;
+    if (typeof cpSyncDrawerHeaderControls === 'function') cpSyncDrawerHeaderControls(null);
     reconcileWorkbenchShell();
     return;
   }
@@ -6421,6 +6516,9 @@ function renderDrawer() {
   }
   if (typeof renderComposer === 'function') renderComposer(target);
   if (typeof updateSideBadges === 'function') updateSideBadges(target);
+  if (typeof cpSyncDrawerHeaderControls === 'function') cpSyncDrawerHeaderControls(target);
+  if (typeof cpRenderRightStepsPanel === 'function') cpRenderRightStepsPanel(target);
+  if (typeof cpRenderStartupSnapshot === 'function') cpRenderStartupSnapshot(target);
   if (typeof syncWorkspacePanes === 'function') syncWorkspacePanes();
 }
 
@@ -10257,6 +10355,7 @@ function renderIntakeModal() {
   syncStaleIndicator();
   renderIntakeBanner();
   renderIntakeRepoList();
+  if (typeof cpRenderIntakeAdvancedGovernance === 'function') cpRenderIntakeAdvancedGovernance();
   renderIntakePreview();
   renderDeliveryPolicyEditor();
   renderDeliveryPolicyPreview();
@@ -11356,10 +11455,10 @@ function syncWorkspacePanes() {
 }
 
 function setRightInspector(tab, open) {
-  if (tab === 'file' || tab === 'side' || tab === 'info') rightInspectorTab = tab;
+  if (tab === 'steps' || tab === 'file' || tab === 'side' || tab === 'info') rightInspectorTab = tab;
   if (typeof open === 'boolean') rightInspectorOpen = open;
 
-  const tabs = ['file', 'side', 'info'];
+  const tabs = ['steps', 'file', 'side', 'info'];
   for (const key of tabs) {
     const btn = $('rinsp-tab-' + key);
     const panel = $('rinsp-panel-' + key);
@@ -11372,6 +11471,12 @@ function setRightInspector(tab, open) {
   }
   syncWorkspacePanes();
 
+  if (rightInspectorOpen && rightInspectorTab === 'steps') {
+    if (typeof cpRenderRightStepsPanel === 'function') cpRenderRightStepsPanel(resolveDrawerTarget());
+  }
+  if (rightInspectorOpen && rightInspectorTab === 'file') {
+    if (typeof cpRenderStartupSnapshot === 'function') cpRenderStartupSnapshot(resolveDrawerTarget());
+  }
   if (rightInspectorOpen && rightInspectorTab === 'side') {
     const scope = currentScopeKey();
     if (scope && !sideThreadsLoadedScopes.has(scope)) {
@@ -11707,11 +11812,15 @@ function getComposerTargets(target) {
   }
   const list = [];
   const workers = Array.isArray(target.biz.workers) ? target.biz.workers : [];
+  const tasksById = taskMap();
   for (let i = 0; i < workers.length; i++) {
-    const w = workers[i];
-    const base = compactTargetLabel(w, 'Worker ' + (i + 1));
+    const rawW = workers[i];
+    const w = tasksById.get(rawW.id) || rawW;
+    const code = typeof cpWorkerShortCode === 'function' ? cpWorkerShortCode(w, i) : ('W' + (i + 1));
+    const base = typeof cpWorkerGoalTitle === 'function' ? cpWorkerGoalTitle(w) : compactTargetLabel(w, 'Worker ' + (i + 1));
+    const shortBase = base.length > 16 ? base.slice(0, 16) + '…' : base;
     const full = displayFullTitle(w) || formatShortId(w.id);
-    list.push({ id: w.id, label: workers.length > 1 ? base + ' #' + (i + 1) : base, full, actor: w });
+    list.push({ id: w.id, label: code + ' · ' + shortBase, full, actor: w });
   }
   const project = projectById(target.biz.projectId);
   if (project?.coordinatorTaskId && !list.some(item => item.id === project.coordinatorTaskId)) {
@@ -11758,8 +11867,8 @@ function renderComposer(target) {
   }
   const activeTarget = targets.find(item => item.id === composerTargetId) || targets[0] || null;
   const targetIsRunning = Boolean(activeTarget?.actor && (activeTarget.actor.executionStatus === 'running' || activeTarget.actor.status === 'running'));
-  if (!targetIsRunning && composerInterruptCurrentTurn) composerInterruptCurrentTurn = false;
-  const nextKey = JSON.stringify([scope, targets.map(t => t.id + ':' + t.label), composerTargetId, formatExecutionIdentity(activeTarget?.actor), composerSending, targetIsRunning, composerInterruptCurrentTurn]);
+  const targetHasBlockingRequest = Boolean(activeTarget?.actor && Array.isArray(activeTarget.actor.requests) && activeTarget.actor.requests.some(r => r && r.isBlocking !== false));
+  const nextKey = JSON.stringify([scope, targets.map(t => t.id + ':' + t.label), composerTargetId, formatExecutionIdentity(activeTarget?.actor), composerSending, targetIsRunning, targetHasBlockingRequest]);
   if (nextKey !== composerRenderKey) {
     composerRenderKey = nextKey;
     const sel = $('composer-target');
@@ -11778,38 +11887,17 @@ function renderComposer(target) {
     const idSpan = $('composer-identity');
     if (idSpan) idSpan.textContent = formatExecutionIdentity(activeTarget?.actor);
     renderEffortPicker(activeTarget?.actor || null);
-    let interruptWrap = $('composer-interrupt-wrap');
-    if (!interruptWrap && idSpan && idSpan.parentElement) {
-      interruptWrap = node('label', 'composer-interrupt-toggle');
-      interruptWrap.id = 'composer-interrupt-wrap';
-      interruptWrap.style.cssText = 'display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--text-muted);cursor:pointer;margin-left:8px;user-select:none;';
-      const chk = document.createElement('input');
-      chk.type = 'checkbox';
-      chk.id = 'composer-interrupt-chk';
-      chk.addEventListener('change', () => {
-        composerInterruptCurrentTurn = Boolean(chk.checked);
-      });
-      interruptWrap.append(chk, node('span', '', '中断当前轮并发送'));
-      idSpan.parentElement.append(interruptWrap);
-    }
-    if (interruptWrap) {
-      interruptWrap.hidden = !targetIsRunning;
-      const chk = $('composer-interrupt-chk');
-      if (chk) {
-        chk.checked = Boolean(composerInterruptCurrentTurn);
-        chk.disabled = composerSending;
-      }
-    }
     const input = $('composer-input');
     if (input) {
       input.placeholder = activeTarget
-        ? ('给 ' + activeTarget.label + ' 发消息…（/btw 旁支）')
+        ? ('给 ' + activeTarget.label + ' 发消息…（运行中自动热插话 · /btw 旁支）')
         : '当前无可发送对象';
       input.disabled = !activeTarget || composerSending;
     }
   }
   const sendBtn = $('composer-send-btn');
   if (sendBtn) sendBtn.disabled = composerSending || !activeTarget || !composerDraft.trim();
+  if (typeof cpSyncComposerVisuals === 'function') cpSyncComposerVisuals(target);
 }
 
 function buildPrimaryContextSummary(anchorText) {
@@ -11951,7 +12039,7 @@ async function sendComposerMessage() {
   const raw = String(input ? input.value : composerDraft).trim();
   if (!raw) return;
 
-  if (/^\/btw(?:\s|$)/i.test(raw)) {
+  if (/^\/btw(?:\s|$)/i.test(raw) || (typeof cpComposerMode === 'string' && cpComposerMode === 'btw')) {
     const question = raw.replace(/^\/btw\s*/i, '').trim();
     composerDraft = '';
     if (input) { input.value = ''; autoResizeTextarea(input, 140); }
@@ -11965,7 +12053,8 @@ async function sendComposerMessage() {
     showToast('当前没有可接收消息的代理');
     return;
   }
-  const wantInterrupt = Boolean(composerInterruptCurrentTurn);
+  const targetActor = taskMap().get(targetId) || null;
+  const targetWasRunning = Boolean(targetActor && (targetActor.executionStatus === 'running' || targetActor.status === 'running'));
   composerSending = true;
   renderComposer(resolveDrawerTarget());
   try {
@@ -11973,7 +12062,6 @@ async function sendComposerMessage() {
       method: 'POST',
       body: JSON.stringify({
         text: raw,
-        ...(wantInterrupt ? { interruptCurrentTurn: true } : {}),
       }),
     });
     const payload = await response.json().catch(() => ({}));
@@ -11981,10 +12069,12 @@ async function sendComposerMessage() {
     composerDraft = '';
     composerInterruptCurrentTurn = false;
     if (input) { input.value = ''; autoResizeTextarea(input, 140); }
-    if (payload?.interrupted) {
-      showToast('已中断当前轮次并投递新消息');
+    if (payload?.deferredByNativeRequest) {
+      showToast('⏳ 目标正等待原生审批，新消息已安全排队，审批通过后自动热注入');
     } else if (payload?.queuedBehindRunningTurn) {
-      showToast('已入队（目标运行中，当前排队 ' + (payload.pendingQueueCount || 1) + ' 条，将在本轮结束后送达）');
+      showToast('📥 已入队（当前排队 ' + (payload.pendingQueueCount || 1) + ' 条，将在本轮结束后送达）');
+    } else if (targetWasRunning) {
+      showToast('⚡ 已实时热注入当前活跃回合（步骤边界动态采纳）');
     } else {
       showToast('已写入持久信箱并唤醒代理');
     }
@@ -12499,3 +12589,5 @@ window.setInterval(() => {
   refresh();
 }, 1000);
 `;
+
+export const dashboardScript = baseDashboardScript + '\n' + dashboardControlPlaneScript;
