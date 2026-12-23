@@ -1178,3 +1178,116 @@ test('transaction rollback reverts SQLite rows and in-memory threadId-to-actorId
   assert.equal(store.actors.task(coordinator.id).threadId, null);
   assert.equal(store.actors.taskIdForThread('thread-rolled-back'), null);
 });
+
+test('SQLite tuning pragmas, idempotent performance indexes, and batch tasks hydration prevent temp-sort disk spills', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-sqlite-perf-'));
+  const store = new ControlPlaneStore(dir);
+  let reopened: ControlPlaneStore | undefined;
+  let ro: ControlPlaneStore | undefined;
+  t.after(async () => {
+    ro?.close();
+    reopened?.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const rwCache = store.db.prepare('PRAGMA cache_size').get() as { cache_size: number };
+  const rwTemp = store.db.prepare('PRAGMA temp_store').get() as { temp_store: number };
+  const rwSync = store.db.prepare('PRAGMA synchronous').get() as { synchronous: number };
+  assert.equal(rwCache.cache_size, -65536);
+  assert.equal(rwTemp.temp_store, 2);
+  assert.equal(rwSync.synchronous, 1);
+
+  store.projects.ensureProjectRow(projectConfigSchema.parse({ id: 'p-perf', name: 'Perf', directory: join(dir, 'repo'), repositories: [] }));
+  const coord = store.actors.createCoordinator({
+    id: 'coord-perf',
+    projectId: 'p-perf',
+    sourceId: 'project:p-perf',
+    prompt: 'Coordinate.',
+    contextDirectory: join(dir, 'ctx'),
+    skillPath: null,
+    createdAt: 100,
+  });
+  const worker1 = store.actors.createWorker({
+    id: 'w-perf-1',
+    projectId: 'p-perf',
+    sourceId: 'w-perf-1:src',
+    prompt: 'Worker 1',
+    dispatchedAt: 200,
+    dispatchRequestId: 'req-w1',
+    dispatchedByActorId: coord.id,
+    contextDirectory: join(dir, 'ctx'),
+    skillPath: null,
+    execution: testExecution.worker,
+    createdAt: 200,
+  });
+  const worker2 = store.actors.createWorker({
+    id: 'w-perf-2',
+    projectId: 'p-perf',
+    sourceId: 'w-perf-2:src',
+    prompt: 'Worker 2',
+    dispatchedAt: 150,
+    dispatchRequestId: 'req-w2',
+    dispatchedByActorId: coord.id,
+    contextDirectory: join(dir, 'ctx'),
+    skillPath: null,
+    execution: testExecution.worker,
+    createdAt: 150,
+  });
+  store.actors.replacePendingRequests(worker1.id, [pendingRequest({ id: 'req-a' }), pendingRequest({ id: 'req-b' })]);
+  store.db.prepare(`
+    INSERT INTO execution_migrations (
+      id, actor_id, request_id, fingerprint, operator_actor, reason, force_offline_abandon,
+      from_backend, from_model, from_effort, from_node,
+      to_backend, to_model, to_effort, to_node,
+      previous_thread_id, previous_thread_backend, previous_thread_node, new_generation, migrated_at
+    ) VALUES (
+      'mig-1', ?, 'req-mig-1', 'fp-1', 'owner', 'switch', 0,
+      'codex', 'gpt-5', 'medium', 'local',
+      'agy', 'gemini-4-neon', 'high', 'local',
+      'old-thread', 'codex', 'local', 2, 300
+    )
+  `).run(worker2.id);
+
+  // Batch tasks() must preserve created_at ASC ordering and match single task() hydration exactly.
+  const allTasks = store.actors.tasks();
+  assert.deepEqual(allTasks.map(task => task.id), [coord.id, worker2.id, worker1.id]);
+  for (const task of allTasks) {
+    assert.deepEqual(task, store.actors.task(task.id));
+  }
+
+  // Query plans must avoid TEMP B-TREE sorts and use covering index for membership scans.
+  const planLines = (sql: string) =>
+    (store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail: string }>).map(row => row.detail).join(' | ');
+  const tasksPlan = planLines('SELECT * FROM actors ORDER BY created_at ASC, rowid ASC');
+  assert.match(tasksPlan, /idx_actors_created_at/);
+  assert.doesNotMatch(tasksPlan, /TEMP B-TREE/i);
+
+  const membershipsPlan = planLines('SELECT id, project_id, role, issue_id FROM actors');
+  assert.match(membershipsPlan, /COVERING INDEX idx_actors_membership_cover/i);
+
+  const projectMembersPlan = planLines("SELECT id, role, issue_id FROM actors WHERE project_id = 'p-perf' ORDER BY created_at ASC, rowid ASC");
+  assert.match(projectMembersPlan, /COVERING INDEX idx_actors_membership_cover/i);
+
+  const trackedIssuesPlan = planLines("SELECT issue_id, repository, number, title, url FROM project_issues WHERE project_id = 'p-perf' AND match_status = 'tracked' ORDER BY first_seen_at ASC, rowid ASC");
+  assert.match(trackedIssuesPlan, /idx_project_issues_tracked_order/);
+  assert.doesNotMatch(trackedIssuesPlan, /TEMP B-TREE/i);
+
+  // Drop performance indexes to simulate an existing v12 database and verify re-open recreates them idempotently.
+  store.db.prepare('DROP INDEX idx_actors_created_at').run();
+  store.db.prepare('DROP INDEX idx_actors_membership_cover').run();
+  store.db.prepare('DROP INDEX idx_project_issues_tracked_order').run();
+  store.close();
+
+  reopened = new ControlPlaneStore(dir);
+  for (const indexName of ['idx_actors_created_at', 'idx_actors_membership_cover', 'idx_project_issues_tracked_order']) {
+    const found = reopened.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name=?").get(indexName);
+    assert.ok(found, `expected index ${indexName} to be recreated on existing v12 DB`);
+  }
+
+  ro = new ControlPlaneStore(dir, { readOnly: true });
+  const roCache = ro.db.prepare('PRAGMA cache_size').get() as { cache_size: number };
+  const roTemp = ro.db.prepare('PRAGMA temp_store').get() as { temp_store: number };
+  assert.equal(roCache.cache_size, -32768);
+  assert.equal(roTemp.temp_store, 2);
+});

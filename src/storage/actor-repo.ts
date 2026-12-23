@@ -338,47 +338,99 @@ export class ActorRepository {
     if (threadId) this.actorIdsByThread.set(threadId, actorId);
   }
 
+  private parsePendingRequestRow(raw: unknown): { actorId: string; request: PendingRequest } {
+    const row = pendingRequestRowSchema.parse(raw);
+    return {
+      actorId: row.actor_id,
+      request: requestSchema.parse({
+        id: row.request_id,
+        threadId: row.thread_id,
+        turnId: row.turn_id,
+        kind: row.kind,
+        prompt: row.prompt,
+        method: row.method,
+        payload: JSON.parse(row.payload_json),
+        isBlocking: row.is_blocking === 1,
+        connectionEpoch: row.connection_epoch,
+      }),
+    };
+  }
+
   private loadPendingRequests(actorId: string): PendingRequest[] {
     return this.db.prepare('SELECT * FROM actor_pending_requests WHERE actor_id = ? ORDER BY observed_at ASC, request_id ASC')
       .all(actorId)
-      .map(raw => {
-        const row = pendingRequestRowSchema.parse(raw);
-        return requestSchema.parse({
-          id: row.request_id,
-          threadId: row.thread_id,
-          turnId: row.turn_id,
-          kind: row.kind,
-          prompt: row.prompt,
-          method: row.method,
-          payload: JSON.parse(row.payload_json),
-          isBlocking: row.is_blocking === 1,
-          connectionEpoch: row.connection_epoch,
-        });
-      });
+      .map(raw => this.parsePendingRequestRow(raw).request);
+  }
+
+  private loadAllPendingRequestsByActor(): Map<string, PendingRequest[]> {
+    const byActor = new Map<string, PendingRequest[]>();
+    const rows = this.db.prepare('SELECT * FROM actor_pending_requests ORDER BY observed_at ASC, request_id ASC').all();
+    for (const raw of rows) {
+      const parsed = this.parsePendingRequestRow(raw);
+      let list = byActor.get(parsed.actorId);
+      if (!list) {
+        list = [];
+        byActor.set(parsed.actorId, list);
+      }
+      list.push(parsed.request);
+    }
+    return byActor;
+  }
+
+  private parseWorkerMigrationRow(raw: unknown): { actorId: string; migration: WorkerExecutionMigration } | null {
+    const row = migrationRowSchema.parse(raw);
+    const { from, to } = savedMigrationProfiles(row);
+    if (!from) return null;
+    return {
+      actorId: row.actor_id,
+      migration: {
+        from,
+        to,
+        previousThreadId: row.previous_thread_id,
+        previousThreadBackend: row.previous_thread_backend,
+        previousThreadNode: row.previous_thread_node ?? (row.previous_thread_id !== null ? DEFAULT_EXECUTION_NODE : null),
+        requestId: row.request_id,
+        actor: row.operator_actor,
+        migratedAt: row.migrated_at,
+      },
+    };
   }
 
   private loadWorkerMigrations(actorId: string): WorkerExecutionMigration[] {
     return this.db.prepare('SELECT * FROM execution_migrations WHERE actor_id = ? ORDER BY migrated_at ASC, new_generation ASC')
       .all(actorId)
       .flatMap(raw => {
-        const row = migrationRowSchema.parse(raw);
-        const { from, to } = savedMigrationProfiles(row);
-        if (!from) return [];
-        return [{
-          from,
-          to,
-          previousThreadId: row.previous_thread_id,
-          previousThreadBackend: row.previous_thread_backend,
-          previousThreadNode: row.previous_thread_node ?? (row.previous_thread_id !== null ? DEFAULT_EXECUTION_NODE : null),
-          requestId: row.request_id,
-          actor: row.operator_actor,
-          migratedAt: row.migrated_at,
-        }];
+        const parsed = this.parseWorkerMigrationRow(raw);
+        return parsed ? [parsed.migration] : [];
       });
   }
 
-  private hydrateTask(row: ActorRow): Task {
-    const requests = this.loadPendingRequests(row.id);
+  private loadAllWorkerMigrationsByActor(): Map<string, WorkerExecutionMigration[]> {
+    const byActor = new Map<string, WorkerExecutionMigration[]>();
+    const rows = this.db.prepare('SELECT * FROM execution_migrations ORDER BY migrated_at ASC, new_generation ASC').all();
+    for (const raw of rows) {
+      const parsed = this.parseWorkerMigrationRow(raw);
+      if (!parsed) continue;
+      let list = byActor.get(parsed.actorId);
+      if (!list) {
+        list = [];
+        byActor.set(parsed.actorId, list);
+      }
+      list.push(parsed.migration);
+    }
+    return byActor;
+  }
+
+  private hydrateTask(
+    row: ActorRow,
+    preloaded?: {
+      pendingRequestsByActor: ReadonlyMap<string, PendingRequest[]>;
+      workerMigrationsByActor: ReadonlyMap<string, WorkerExecutionMigration[]>;
+    },
+  ): Task {
+    const requests = preloaded
+      ? (preloaded.pendingRequestsByActor.get(row.id) ?? [])
+      : this.loadPendingRequests(row.id);
     const displayTitle = typeof row.display_title === 'string' && row.display_title.trim().length > 0
       ? row.display_title.trim()
       : undefined;
@@ -395,7 +447,9 @@ export class ActorRepository {
     let accessMode: WorkerAccessMode | undefined;
     let dispatchContext: DispatchContextManifest | null | undefined;
     if (row.role === 'worker') {
-      const migrations = this.loadWorkerMigrations(row.id);
+      const migrations = preloaded
+        ? (preloaded.workerMigrationsByActor.get(row.id) ?? [])
+        : this.loadWorkerMigrations(row.id);
       workerExecution = workerExecutionIdentitySchema.parse({
         profile: storedProfile(row.execution_backend!, row.execution_node, row.execution_model!, row.execution_effort!),
         source: {
@@ -628,9 +682,13 @@ export class ActorRepository {
 
   tasks(): Task[] {
     if (!this.db.isAvailable()) return [];
-    return this.db.prepare('SELECT * FROM actors ORDER BY created_at ASC, rowid ASC')
-      .all()
-      .map(row => this.hydrateTask(actorRowSchema.parse(row)));
+    const rows = this.db.prepare('SELECT * FROM actors ORDER BY created_at ASC, rowid ASC').all();
+    if (!rows.length) return [];
+    const preloaded = {
+      pendingRequestsByActor: this.loadAllPendingRequestsByActor(),
+      workerMigrationsByActor: this.loadAllWorkerMigrationsByActor(),
+    };
+    return rows.map(row => this.hydrateTask(actorRowSchema.parse(row), preloaded));
   }
 
   task(id: string): Task {

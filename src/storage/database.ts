@@ -169,6 +169,9 @@ CREATE TABLE project_issues (
 CREATE INDEX idx_project_issues_tracked
   ON project_issues (project_id, match_status, last_seen_at DESC);
 
+CREATE INDEX idx_project_issues_tracked_order
+  ON project_issues (project_id, match_status, first_seen_at ASC);
+
 CREATE TABLE project_comments (
   project_id   TEXT    NOT NULL,
   comment_id   TEXT    NOT NULL,
@@ -390,7 +393,23 @@ CREATE INDEX idx_actors_business_task
 
 CREATE INDEX idx_actors_project_issue
   ON actors (project_id, issue_id)
-  WHERE issue_id IS NOT NULL;`;
+  WHERE issue_id IS NOT NULL;
+
+CREATE INDEX idx_actors_created_at
+  ON actors (created_at ASC);
+
+CREATE INDEX idx_actors_membership_cover
+  ON actors (project_id, created_at ASC, id, role, issue_id);`;
+
+const PERFORMANCE_INDEXES_DDL = `
+CREATE INDEX IF NOT EXISTS idx_actors_created_at
+  ON actors (created_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_actors_membership_cover
+  ON actors (project_id, created_at ASC, id, role, issue_id);
+
+CREATE INDEX IF NOT EXISTS idx_project_issues_tracked_order
+  ON project_issues (project_id, match_status, first_seen_at ASC);`;
 
 function projectRecordsDdl(includeSlotColumns: boolean): string {
   const slotColumns = includeSlotColumns
@@ -1058,11 +1077,16 @@ export class ControlPlaneDatabase {
     try {
       opened = new DatabaseSync(dbPath, { readOnly: this.readOnly });
       if (!this.readOnly) {
-        opened.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
+        opened.exec(
+          'PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-65536; PRAGMA temp_store=MEMORY;',
+        );
       } else {
-        opened.exec('PRAGMA busy_timeout=5000;');
+        opened.exec('PRAGMA busy_timeout=5000; PRAGMA cache_size=-32768; PRAGMA temp_store=MEMORY;');
       }
       this.initializeOrVerifySchema(opened);
+      if (!this.readOnly) {
+        opened.exec(PERFORMANCE_INDEXES_DDL);
+      }
       this.db = opened;
     } catch (error) {
       try { opened?.close(); } catch {}

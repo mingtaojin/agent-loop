@@ -178,6 +178,9 @@ export class ActorReconciler {
   }
 
   private workerSlotPriority(taskId: string): WorkerSlotPriority {
+    if (!this.store.mailbox.hasInputs(taskId, { statuses: ['pending'], origin: 'user' })) {
+      return 'normal';
+    }
     const hasPendingUserInput = this.mailbox.pendingInputs(taskId)
       .some(input => input.status === 'pending' && input.origin === 'user');
     return hasPendingUserInput ? 'user_followup' : 'normal';
@@ -1008,11 +1011,14 @@ export class ActorReconciler {
     return work;
   }
 
-  private sweepBatch(tasks: Task[]): Task[] {
+  private sweepBatch(
+    tasks: Task[],
+    memberships?: ReadonlyMap<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }>,
+  ): Task[] {
     const running = tasks.filter(task => task.status === 'running' && task.threadId);
     if (running.length <= this.sweepConcurrency) return tasks;
     const urgent = running.filter(task => {
-      const member = this.store.actors.membership(task.id);
+      const member = memberships ? memberships.get(task.id) : this.store.actors.membership(task.id);
       return member?.role === 'coordinator' || this.store.mailbox.hasInputs(task.id, { statuses: ['pending', 'delivering', 'uncertain'] });
     });
     const workers = running.filter(task => !urgent.includes(task));
@@ -1035,8 +1041,10 @@ export class ActorReconciler {
     return tasks.filter(task => task.status !== 'running' || !task.threadId || selectedIds.has(task.id));
   }
 
-  private prioritizeTickTasks(tasks: Task[]): Task[] {
-    const memberships = this.store.actors.allMemberships();
+  private prioritizeTickTasks(
+    tasks: Task[],
+    memberships: ReadonlyMap<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }> = this.store.actors.allMemberships(),
+  ): Task[] {
     const decorated = tasks.map((task, order) => {
       const role = memberships.get(task.id)?.role;
       let tier = 4;
@@ -1073,8 +1081,9 @@ export class ActorReconciler {
       await this.releaseArchivedThread(pending.actorId, threadId, pending.route);
     }
     const allTasks = this.store.actors.tasks();
+    const memberships = this.store.actors.allMemberships();
     this.slots.pruneMissing(new Set(allTasks.map(task => task.id)));
-    const tasks = this.prioritizeTickTasks(this.sweepBatch(allTasks));
+    const tasks = this.prioritizeTickTasks(this.sweepBatch(allTasks, memberships), memberships);
     let next = 0;
     const worker = async () => {
       while (next < tasks.length) {

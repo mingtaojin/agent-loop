@@ -396,6 +396,15 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
     for (const task of tasks) {
       if (this.lifecycle.isStopping()) break;
 
+      if (
+        task.requests.length === 0
+        && (task.status !== 'running' || task.executionStatus !== 'running' || !task.threadId || !task.turnId)
+        && !this.trackers.has(task.id)
+        && !this.stalls.has(task.id)
+      ) {
+        continue;
+      }
+
       const isCompleted = this.store.actors.isCompleted(task.id);
       if (isCompleted || task.status === 'paused' || task.status === 'failed') {
         this.trackers.delete(task.id);
