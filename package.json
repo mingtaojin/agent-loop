@@ -20,6 +20,7 @@
     "win:autostart": "python scripts/windows_service.py autostart --config config.json",
     "lease": "tsx scripts/resource-lease.ts",
     "parse:issues": "tsx scripts/parse-issue-batch.ts",
+    "sync:skills": "tsx scripts/sync-remote-skills.ts",
     "verify:shared-codex": "npm run build && tsx scripts/verify-shared-codex.ts",
     "verify:codex": "tsx scripts/verify-codex.ts",
     "verify:agy": "tsx scripts/verify-agy-e2e.ts",

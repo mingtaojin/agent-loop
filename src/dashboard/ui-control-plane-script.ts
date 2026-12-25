@@ -899,6 +899,10 @@ function cpSyncTopbarStates(target) {
       delCount.textContent = totalReady > 0 ? (totalReady + '/' + totalPending) : String(totalPending);
     }
   }
+
+  if (typeof btaSyncTopbarPill === 'function') {
+    btaSyncTopbarPill();
+  }
 }
 
 /* ==================== Floating Row Intervention Menu & Reassign Handoff Modal ==================== */
@@ -998,7 +1002,7 @@ function cpCollectAvailableNodes(sourceWorker) {
   const reliabilityList = snapshot?.stats?.buckets?.['7d']?.nodes || [];
   const relByNode = new Map(reliabilityList.map(r => [r.node, r]));
   return [...map.values()].map(item => {
-    const rel = relByNode.get(item.node);
+    const rel = relByNode.get(item.node) || (item.node === 'local' ? relByNode.get('本地') : null);
     return {
       ...item,
       reliabilityRate: rel ? rel.successRatePct : null,
@@ -1641,6 +1645,41 @@ async function cpReassignDecisionIssueCommand(decision, assignee, note) {
   }
 }
 
+function cpHasOpenGhAssigneeMenu() {
+  for (const draft of cpDecisionCustomDrafts.values()) {
+    if (draft?.menuOpen) return true;
+  }
+  return false;
+}
+
+function cpCloseAllGhAssigneeMenus(exceptDecisionId) {
+  let closedAny = false;
+  for (const [id, draft] of cpDecisionCustomDrafts.entries()) {
+    if (exceptDecisionId && id === exceptDecisionId) continue;
+    if (draft?.menuOpen) {
+      draft.menuOpen = false;
+      closedAny = true;
+    }
+  }
+  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    for (const comboEl of document.querySelectorAll('[data-cp-gh-combo]')) {
+      if (exceptDecisionId && comboEl?.dataset?.cpGhCombo === exceptDecisionId) continue;
+      const menuEl = typeof comboEl.querySelector === 'function' ? comboEl.querySelector('.cp-gh-menu') : null;
+      if (menuEl && !menuEl.hidden) {
+        menuEl.hidden = true;
+        setClass(menuEl, 'is-open-down', false);
+        closedAny = true;
+      }
+      const btnEl = typeof comboEl.querySelector === 'function' ? comboEl.querySelector('.cp-gh-combo-toggle') : null;
+      if (btnEl) {
+        btnEl.textContent = '▾';
+        if (typeof btnEl.setAttribute === 'function') btnEl.setAttribute('aria-expanded', 'false');
+      }
+    }
+  }
+  return closedAny;
+}
+
 function cpBuildDecisionCustomControls(decision, biz, busy) {
   if (!isLocalWritable) return null;
   const repo = biz?.source?.kind === 'issue' ? (biz.source.repository || '') : '';
@@ -1667,6 +1706,7 @@ function cpBuildDecisionCustomControls(decision, biz, busy) {
 
   // 2. Editable GitHub Assignee Combobox
   const combo = node('div', 'cp-gh-combo');
+  combo.dataset.cpGhCombo = decision.id;
   const comboBox = node('div', 'cp-gh-combo-box');
   const atSpan = node('span', 'mono meta-muted', '@');
   const assigneeInput = node('input', 'cp-gh-combo-input mono');
@@ -1676,15 +1716,37 @@ function cpBuildDecisionCustomControls(decision, biz, busy) {
   assigneeInput.placeholder = '手动输入或选 GitHub 人员';
   assigneeInput.setAttribute('aria-label', 'GitHub 指派人');
 
-  const toggleBtn = node('button', 'cp-gh-combo-toggle', '▾');
+  const toggleBtn = node('button', 'cp-gh-combo-toggle', draft.menuOpen ? '▴' : '▾');
   toggleBtn.type = 'button';
+  toggleBtn.disabled = busy;
   toggleBtn.title = '展开仓库 GitHub 人员列表';
+  toggleBtn.setAttribute('aria-expanded', String(Boolean(draft.menuOpen)));
 
   const menu = node('div', 'cp-gh-menu');
   menu.hidden = !draft.menuOpen;
+  menu.addEventListener('click', event => stopProp(event));
+
+  const syncMenuPlacement = () => {
+    if (!draft.menuOpen) {
+      setClass(menu, 'is-open-down', false);
+      return;
+    }
+    let openDown = false;
+    if (combo.isConnected && typeof combo.getBoundingClientRect === 'function' && typeof window !== 'undefined') {
+      const rect = combo.getBoundingClientRect();
+      const vh = window.innerHeight || 0;
+      if (rect && vh > 0 && rect.top < 240 && (vh - rect.bottom) > rect.top) {
+        openDown = true;
+      }
+    }
+    setClass(menu, 'is-open-down', openDown);
+  };
 
   const renderMenu = () => {
     menu.hidden = !draft.menuOpen;
+    toggleBtn.textContent = draft.menuOpen ? '▴' : '▾';
+    toggleBtn.setAttribute('aria-expanded', String(Boolean(draft.menuOpen)));
+    syncMenuPlacement();
     if (!draft.menuOpen) return;
     const cached = cpGithubAssigneesCache.get(cacheKey);
     const frag = document.createDocumentFragment();
@@ -1710,7 +1772,10 @@ function cpBuildDecisionCustomControls(decision, biz, busy) {
     if (cached?.loading && !items.length) {
       list.append(node('div', 'cp-kpi-sub', '加载仓库协作者中…'));
     } else if (!items.length) {
-      list.append(node('div', 'cp-kpi-sub', q ? ('无匹配项，可直接按手动输入 @' + q + ' 提交') : '暂未获取到人员列表，可直接手动输入 GitHub handle'));
+      const emptyMsg = q
+        ? ('无匹配项，可直接按手动输入 @' + q + ' 提交')
+        : (cached?.error ? ('拉取人员列表失败（' + cached.error + '），可直接手动输入 GitHub handle') : '暂未获取到人员列表，可直接手动输入 GitHub handle');
+      list.append(node('div', 'cp-kpi-sub', emptyMsg));
     } else {
       for (const person of items.slice(0, 30)) {
         const opt = node('button', 'cp-gh-menu-item');
@@ -1733,10 +1798,18 @@ function cpBuildDecisionCustomControls(decision, biz, busy) {
     menu.replaceChildren(frag);
   };
 
-  assigneeInput.addEventListener('focus', () => {
+  const openMenu = () => {
+    if (busy) return;
+    cpCloseAllGhAssigneeMenus(decision.id);
     draft.menuOpen = true;
     void cpFetchGitHubAssignees(projectId, repo, false).then(renderMenu);
     renderMenu();
+  };
+
+  assigneeInput.addEventListener('focus', openMenu);
+  assigneeInput.addEventListener('click', event => {
+    stopProp(event);
+    openMenu();
   });
   assigneeInput.addEventListener('input', () => {
     draft.assignee = assigneeInput.value.replace(/^@+/, '');
@@ -1745,11 +1818,13 @@ function cpBuildDecisionCustomControls(decision, biz, busy) {
   });
   toggleBtn.addEventListener('click', event => {
     stopProp(event);
-    draft.menuOpen = !draft.menuOpen;
+    if (busy) return;
     if (draft.menuOpen) {
-      void cpFetchGitHubAssignees(projectId, repo, false).then(renderMenu);
+      draft.menuOpen = false;
+      renderMenu();
+    } else {
+      openMenu();
     }
-    renderMenu();
   });
 
   comboBox.append(atSpan, assigneeInput, toggleBtn);
@@ -2130,6 +2205,20 @@ function cpBindControlPlaneEvents() {
         const pop = $('master-plan-popover');
         if (pop) pop.hidden = true;
       }
+      if (cpHasOpenGhAssigneeMenu()) {
+        let insideCombo = false;
+        if (target && typeof target.closest === 'function' && target.closest('[data-cp-gh-combo]')) {
+          insideCombo = true;
+        } else if (target && typeof document.querySelectorAll === 'function') {
+          for (const comboEl of document.querySelectorAll('[data-cp-gh-combo]')) {
+            if (typeof comboEl.contains === 'function' && comboEl.contains(target)) {
+              insideCombo = true;
+              break;
+            }
+          }
+        }
+        if (!insideCombo) cpCloseAllGhAssigneeMenus(null);
+      }
     });
 
     document.addEventListener('keydown', event => {
@@ -2139,6 +2228,7 @@ function cpBindControlPlaneEvents() {
         if (cpStatsOpen) { cpCloseStatsModal(); return; }
         if (cpReassignOpen) { cpCloseReassignModal(); return; }
         if (cpRowMenuWorkerId) { cpCloseRowActionMenu(); return; }
+        if (cpHasOpenGhAssigneeMenu()) { cpCloseAllGhAssigneeMenus(null); return; }
         if (cpMasterPlanOpen) {
           cpMasterPlanOpen = false;
           const pop = $('master-plan-popover');

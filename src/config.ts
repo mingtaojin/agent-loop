@@ -250,6 +250,17 @@ export interface ReloadedConfigChanges {
   instructionsChangedProjectIds: string[];
   promptChanged?: boolean;
   remoteExecutionChanged?: boolean;
+  workerSlotsChanged?: boolean;
+}
+
+function extractNodeConcurrencyLimits(
+  nodes: Config['execution']['nodes'],
+): Record<string, number | undefined> {
+  const result: Record<string, number | undefined> = {};
+  for (const [name, node] of Object.entries(nodes ?? {})) {
+    result[name] = node.maxConcurrentWorkers;
+  }
+  return result;
 }
 
 export function applyReloadableConfig(target: Config, next: Config): ReloadedConfigChanges {
@@ -260,6 +271,14 @@ export function applyReloadableConfig(target: Config, next: Config): ReloadedCon
     || target.execution.backends.agy.mcpPublicHost !== next.execution.backends.agy.mcpPublicHost
     || target.execution.backends.agy.mcpHost !== next.execution.backends.agy.mcpHost
     || target.execution.backends.agy.mcpPort !== next.execution.backends.agy.mcpPort;
+  const workerSlotsChanged = !isDeepStrictEqual(
+    target.execution.maxConcurrentWorkers,
+    next.execution.maxConcurrentWorkers,
+  )
+    || !isDeepStrictEqual(
+      extractNodeConcurrencyLimits(target.execution.nodes),
+      extractNodeConcurrencyLimits(next.execution.nodes),
+    );
   target.execution = next.execution;
   target.mailbox = next.mailbox;
   target.watchdog = next.watchdog;
@@ -319,6 +338,7 @@ export function applyReloadableConfig(target: Config, next: Config): ReloadedCon
     instructionsChangedProjectIds,
     ...(promptChanged ? { promptChanged: true } : {}),
     ...(remoteExecutionChanged ? { remoteExecutionChanged: true } : {}),
+    ...(workerSlotsChanged ? { workerSlotsChanged: true } : {}),
   };
 }
 
@@ -364,6 +384,7 @@ export class ExecutionConfigWatcher {
         || changes.instructionsChangedProjectIds.length > 0
         || changes.promptChanged
         || changes.remoteExecutionChanged
+        || changes.workerSlotsChanged
       ) {
         this.onReloaded?.(changes);
       }

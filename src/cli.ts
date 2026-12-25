@@ -7,6 +7,7 @@ import { ExecutionConfigWatcher, loadConfig, loadConfigWithoutPromptFileValidati
 import { inspectCoordinatorPrompts } from './control/coordinator-prompts.js';
 import { ControlPlaneRuntime } from './control/runtime.js';
 import { createRemoteExecution, syncRemoteExecutionRuntime } from './control/remote-sync.js';
+import { checkRemoteNodeSkills, syncRemoteNodeSkills } from './control/skill-sync.js';
 import { removeRuntimeControlFileIfOwned, writeRuntimeControlFile } from './control/planned-restart.js';
 import { GitHubAdapter } from './adapters/github.js';
 import { FeishuAdapter } from './adapters/feishu.js';
@@ -26,6 +27,7 @@ import { LoopbackCsrfGuard } from './dashboard/auth-guard.js';
 import { startDashboard } from './dashboard/server.js';
 import { createIntakeRulesController } from './dashboard/intake-rules.js';
 import { createRemoteNodesController } from './dashboard/remote-nodes.js';
+import { createBugToAutotestController } from './dashboard/bug-to-autotest.js';
 
 function output(value: unknown): void { process.stdout.write(`${JSON.stringify(value, null, 2)}\n`); }
 function secret(name: string): string { const value = process.env[name]; if (!value) throw new Error(`缺少环境变量 ${name}`); return value; }
@@ -391,6 +393,7 @@ async function main(): Promise<void> {
       commands: loop.commandPort(),
       authGuard,
       watchdog: loop.watchdog,
+      config,
       coordinatorExecution: () => config.execution.coordinator,
       runtimeControl: {
         getLifecycle: () => loop.lifecycleSnapshot(),
@@ -432,6 +435,15 @@ async function main(): Promise<void> {
         configPath,
         executionRouter: loop.executionRouter,
         remoteFiles: remote.remoteFiles,
+        getWorkerSlotStatus: () => loop.workerSlotStatus(),
+        checkSkillsImpl: input => checkRemoteNodeSkills(input),
+        syncSkillsImpl: input => syncRemoteNodeSkills(input),
+        onWorkerSlotsChanged: () => loop.onConfigReload(),
+      }),
+      getWorkerSlotStatus: () => loop.workerSlotStatus(),
+      bugToAutotest: createBugToAutotestController({
+        config,
+        dataDir: config.dataDir,
       }),
     });
     const dashboard = await dashboardStart;

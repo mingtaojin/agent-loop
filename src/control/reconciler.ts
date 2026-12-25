@@ -4,6 +4,7 @@ import type { Config } from '../config.js';
 import {
   errorMessage,
   ExecutionBackendMismatchError,
+  isBatchDeliveryTaskText,
   isCollaboratorProvenance,
   isContinuationProvenance,
   isRetryableCreationError,
@@ -37,6 +38,7 @@ import {
 import type { ProjectCommandService } from './project-commands.js';
 import { sha256Hex, type PromptAssembler } from './prompt-assembler.js';
 import {
+  workerSlotPriorityRank,
   WorkerSlotScheduler,
   type WorkerRouteSlotSnapshot,
   type WorkerSlotCheckContext,
@@ -177,13 +179,59 @@ export class ActorReconciler {
     this.persist(task);
   }
 
-  private workerSlotPriority(taskId: string): WorkerSlotPriority {
+  private hasPendingUserFollowUp(taskId: string): boolean {
     if (!this.store.mailbox.hasInputs(taskId, { statuses: ['pending'], origin: 'user' })) {
-      return 'normal';
+      return false;
     }
-    const hasPendingUserInput = this.mailbox.pendingInputs(taskId)
+    return this.mailbox.pendingInputs(taskId)
       .some(input => input.status === 'pending' && input.origin === 'user');
-    return hasPendingUserInput ? 'user_followup' : 'normal';
+  }
+
+  private activeDeliveryBatchWorkerIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const entry of this.store.projects.activeBusinessWorkerSummaries()) {
+      if (entry.deliveryState === 'dispatched' || isBatchDeliveryTaskText(entry.title)) {
+        ids.add(entry.workerId);
+      }
+    }
+    return ids;
+  }
+
+  private isDeliveryBatchWorker(task: Task, activeBatchWorkerIds?: ReadonlySet<string>): boolean {
+    if (task.accessMode === 'read-only') return false;
+    const dispatchTitle = task.source.kind === 'dispatch' ? task.source.title : undefined;
+    if (
+      isBatchDeliveryTaskText(dispatchTitle)
+      || isBatchDeliveryTaskText(task.source.prompt)
+    ) {
+      return true;
+    }
+    if (activeBatchWorkerIds) {
+      return activeBatchWorkerIds.has(task.id);
+    }
+    const projectId = task.source.projectId;
+    if (projectId) {
+      const biz = this.store.projects.activeBusinessSummaryForWorker(projectId, task.id);
+      if (biz && (biz.deliveryState === 'dispatched' || isBatchDeliveryTaskText(biz.title))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private workerSlotPriority(
+    taskId: string,
+    preloadedTask?: Task | null,
+    activeBatchWorkerIds?: ReadonlySet<string>,
+  ): WorkerSlotPriority {
+    if (this.hasPendingUserFollowUp(taskId)) {
+      return 'user_followup';
+    }
+    const task = preloadedTask ?? this.store.actors.findTask(taskId);
+    if (task && this.isDeliveryBatchWorker(task, activeBatchWorkerIds)) {
+      return 'delivery_batch';
+    }
+    return 'normal';
   }
 
   private buildSlotContext(targetRouteKey: string): WorkerSlotCheckContext {
@@ -192,6 +240,8 @@ export class ActorReconciler {
     const memberships = this.store.actors.allMemberships();
     const runningTaskIds = new Set<string>();
     const pendingUserFollowUpTaskIds = new Set<string>();
+    const pendingDeliveryBatchTaskIds = new Set<string>();
+    let activeBatchWorkerIds: Set<string> | null = null;
 
     for (const candidate of tasks) {
       const route = this.resolveWorkerRouteFor(candidate, memberships);
@@ -203,13 +253,29 @@ export class ActorReconciler {
       }
       if (candidate.status === 'paused' || candidate.status === 'failed') continue;
       if (candidate.recovery.nextAttemptAt !== null && candidate.recovery.nextAttemptAt > now) continue;
+
+      const hasPendingInput = this.store.mailbox.hasInputs(candidate.id, { statuses: ['pending'] });
+      const isQueuedOrPending = this.slots.queuedEntry(candidate.id) !== null
+        || isWorkerSlotQueuedReason(candidate.reason)
+        || candidate.status === 'pending'
+        || hasPendingInput;
+      if (!isQueuedOrPending) continue;
+
       if (this.mailbox.hasUnknownInput(candidate)) continue;
-      if (this.workerSlotPriority(candidate.id) === 'user_followup') {
+      if (hasPendingInput && this.hasPendingUserFollowUp(candidate.id)) {
         pendingUserFollowUpTaskIds.add(candidate.id);
+        continue;
+      }
+      activeBatchWorkerIds ??= this.activeDeliveryBatchWorkerIds();
+      if (this.isDeliveryBatchWorker(candidate, activeBatchWorkerIds)) {
+        if (this.store.actors.isCompleted(candidate.id) && !this.hasPostCompletionContinuation(candidate.id, false)) {
+          continue;
+        }
+        pendingDeliveryBatchTaskIds.add(candidate.id);
       }
     }
 
-    return { runningTaskIds, pendingUserFollowUpTaskIds, now };
+    return { runningTaskIds, pendingUserFollowUpTaskIds, pendingDeliveryBatchTaskIds, now };
   }
 
   workerSlotStatus(): WorkerRouteSlotSnapshot[] {
@@ -236,7 +302,7 @@ export class ActorReconciler {
 
   scheduleQueuedWorkers(
     routeKey?: string,
-    options?: { excludeTaskId?: string; userFollowUpOnly?: boolean },
+    options?: { excludeTaskId?: string; userFollowUpOnly?: boolean; prioritizedOnly?: boolean },
   ): void {
     if (this.lifecycle.isStopping() || this.lifecycle.isDraining?.() || (this.lifecycle.isStarted() && !this.lifecycle.isRunning())) return;
     const now = Date.now();
@@ -252,6 +318,7 @@ export class ActorReconciler {
       sortTime: number;
       order: number;
     }>>();
+    let activeBatchWorkerIds: Set<string> | null = null;
 
     for (let index = 0; index < tasks.length; index++) {
       const task = tasks[index]!;
@@ -274,25 +341,43 @@ export class ActorReconciler {
       if (task.id === options?.excludeTaskId) continue;
       if (task.status === 'paused' || task.status === 'failed') continue;
       if (task.recovery.nextAttemptAt !== null && task.recovery.nextAttemptAt > now) continue;
+
+      const queuedEntry = this.slots.queuedEntry(task.id);
+      const hasRawPendingInput = this.store.mailbox.hasInputs(task.id, { statuses: ['pending'] });
+      if (
+        queuedEntry === null
+        && !isWorkerSlotQueuedReason(task.reason)
+        && task.status !== 'pending'
+        && !hasRawPendingInput
+      ) {
+        continue;
+      }
       if (this.mailbox.hasUnknownInput(task)) continue;
 
-      const pending = this.mailbox.pendingInputs(task.id);
+      const pending = hasRawPendingInput ? this.mailbox.pendingInputs(task.id) : [];
       const hasPendingInput = pending.some(input => input.status === 'pending');
       if (this.store.actors.isCompleted(task.id)) {
         if (!this.hasPostCompletionContinuation(task.id, false)) continue;
       }
 
-      const queuedEntry = this.slots.queuedEntry(task.id);
       const isQueuedOrPending = queuedEntry !== null
         || isWorkerSlotQueuedReason(task.reason)
         || task.status === 'pending'
         || hasPendingInput;
       if (!isQueuedOrPending) continue;
 
-      const priority: WorkerSlotPriority = pending.some(input => input.status === 'pending' && input.origin === 'user')
-        ? 'user_followup'
-        : 'normal';
+      const isUserFollowUp = pending.some(input => input.status === 'pending' && input.origin === 'user');
+      let priority: WorkerSlotPriority;
+      if (isUserFollowUp) {
+        priority = 'user_followup';
+      } else {
+        activeBatchWorkerIds ??= this.activeDeliveryBatchWorkerIds();
+        priority = this.isDeliveryBatchWorker(task, activeBatchWorkerIds)
+          ? 'delivery_batch'
+          : 'normal';
+      }
       if (options?.userFollowUpOnly && priority !== 'user_followup') continue;
+      if (options?.prioritizedOnly && priority === 'normal') continue;
 
       const sortTime = queuedEntry && queuedEntry.routeKey === key ? queuedEntry.queuedAt : task.createdAt;
       const list = candidatesByRoute.get(key) ?? [];
@@ -309,15 +394,17 @@ export class ActorReconciler {
       let activeCount = active.size;
 
       candidates.sort((left, right) => {
-        const leftRank = left.priority === 'user_followup' ? 0 : 1;
-        const rightRank = right.priority === 'user_followup' ? 0 : 1;
+        const leftRank = workerSlotPriorityRank(left.priority);
+        const rightRank = workerSlotPriorityRank(right.priority);
         if (leftRank !== rightRank) return leftRank - rightRank;
         if (left.sortTime !== right.sortTime) return left.sortTime - right.sortTime;
         return left.order - right.order;
       });
 
       const pendingUserCount = candidates.filter(candidate => candidate.priority === 'user_followup').length;
+      const pendingDeliveryBatchCount = candidates.filter(candidate => candidate.priority === 'delivery_batch').length;
       let launchedUsers = 0;
+      let launchedDeliveryBatches = 0;
 
       for (const candidate of candidates) {
         if (this.lanes.has(candidate.task.id)) continue;
@@ -325,9 +412,14 @@ export class ActorReconciler {
           if (candidate.priority === 'user_followup') {
             if (activeCount >= limit + 1) continue;
             launchedUsers += 1;
-          } else {
+          } else if (candidate.priority === 'delivery_batch') {
             const remainingUsers = Math.max(0, pendingUserCount - launchedUsers);
             if (activeCount + remainingUsers >= limit) continue;
+            launchedDeliveryBatches += 1;
+          } else {
+            const remainingUsers = Math.max(0, pendingUserCount - launchedUsers);
+            const remainingDeliveryBatches = Math.max(0, pendingDeliveryBatchCount - launchedDeliveryBatches);
+            if (activeCount + remainingUsers + remainingDeliveryBatches >= limit) continue;
           }
         }
         activeCount += 1;
@@ -582,7 +674,7 @@ export class ActorReconciler {
       const route = this.resolveWorkerRoute(currentTask);
       if (!route) return true;
       const routeKey = executionRouteKey(route.backend, route.node);
-      const priority = this.workerSlotPriority(currentTask.id);
+      const priority = this.workerSlotPriority(currentTask.id, currentTask);
       const decision = this.slots.tryAcquire(currentTask.id, route, priority, this.buildSlotContext(routeKey));
       if (decision.kind === 'acquired') {
         if (decision.reserved) {
@@ -602,6 +694,8 @@ export class ActorReconciler {
       }
       if (decision.preemptedByUserFollowUp) {
         this.scheduleQueuedWorkers(decision.routeKey, { excludeTaskId: currentTask.id, userFollowUpOnly: true });
+      } else if (decision.preemptedByDeliveryBatch) {
+        this.scheduleQueuedWorkers(decision.routeKey, { excludeTaskId: currentTask.id, prioritizedOnly: true });
       }
       return false;
     };
@@ -1055,7 +1149,7 @@ export class ActorReconciler {
         tier = 1;
       } else if (task.status !== 'paused' && task.status !== 'failed') {
         const queued = this.slots.queuedEntry(task.id);
-        if (this.workerSlotPriority(task.id) === 'user_followup') {
+        if (this.hasPendingUserFollowUp(task.id)) {
           tier = 2;
           sortTime = queued?.queuedAt ?? task.createdAt;
         } else if (queued !== null || task.status === 'pending' || this.store.mailbox.hasInputs(task.id, { statuses: ['pending'] })) {

@@ -485,6 +485,10 @@ test('Control Plane v4 UI obeys strict CSP, renders 3-tier waterfall degradation
   assert.doesNotMatch(dashboardHtml, /id="composer-mode-select"/);
   assert.doesNotMatch(dashboardHtml, /中断重导/);
   assert.match(dashboardCss, /\.mode-switch\s*\{\s*display:\s*inline-flex;/);
+  // Decision card must not clip the GitHub assignee dropdown menu, and the menu opens upward by default
+  assert.match(dashboardCss, /\.decision-card\s*\{[^}]*overflow:\s*visible;/);
+  assert.match(dashboardCss, /\.cp-gh-menu\s*\{[^}]*bottom:\s*calc\(100%\s*\+\s*6px\);/);
+  assert.match(dashboardCss, /\.cp-gh-menu\[hidden\]\s*\{\s*display:\s*none;\s*\}/);
 
   const elements = new Map<string, MockEl>();
   const getEl = (id: string) => {
@@ -779,6 +783,16 @@ test('Control Plane v4 UI obeys strict CSP, renders 3-tier waterfall degradation
   ghInput.focus();
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.match(getEl('decision-view').innerText, /@KyleHuangFromHZ/);
+  const ghMenu = decDesc.find(e => e.classList.contains('cp-gh-menu'));
+  const ghToggle = decDesc.find(e => e.classList.contains('cp-gh-combo-toggle'));
+  assert.ok(ghMenu && ghToggle);
+  assert.equal(ghMenu.hidden, false);
+  assert.equal(ghToggle.getAttribute('aria-expanded'), 'true');
+  ghToggle.click();
+  assert.equal(ghMenu.hidden, true);
+  assert.equal(ghToggle.getAttribute('aria-expanded'), 'false');
+  ghToggle.click();
+  assert.equal(ghMenu.hidden, false);
 
   customPlanInput.value = '自定义方案：桌面 60fps、远端 RDP 自动降 20fps';
   customPlanInput.dispatch('input', { target: customPlanInput });
@@ -814,4 +828,22 @@ test('Control Plane v4 UI obeys strict CSP, renders 3-tier waterfall degradation
   runInContext(`cpOpenRowActionMenu(snapshot.businessTasks[0].workers.find(w => w.id === 'w2'), document.getElementById('composer-box'));`, context);
   assert.match(getEl('cp-row-action-menu').innerText, /轮中热插话/);
   assert.doesNotMatch(getEl('cp-row-action-menu').innerText, /中断当前工具并重导/);
+
+  // Reassign modal lists configured remote nodes from snapshot.workerProfiles and matches local 7d reliability ('本地')
+  runInContext(`
+    snapshot.workerProfiles = [
+      { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high' },
+      { backend: 'agy', node: 'mac-ydk', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    ];
+    snapshot.stats.buckets['7d'].nodes = [
+      { node: '本地', runs: 10, successRatePct: 90, avgDurationMs: 60000, stallCount: 1, healthy: true },
+      { node: 'mac-ydk', runs: 8, successRatePct: 100, avgDurationMs: 50000, stallCount: 0, healthy: true },
+    ];
+    cpOpenReassignModal(snapshot.businessTasks[0].workers.find(w => w.id === 'w2'));
+  `, context);
+  const reassignText = getEl('reassign-modal-body').innerText;
+  assert.match(reassignText, /本机 \(local\)/);
+  assert.match(reassignText, /mac-ydk/);
+  assert.match(reassignText, /近 7 天可靠率 90%/);
+  assert.match(reassignText, /近 7 天可靠率 100%/);
 });

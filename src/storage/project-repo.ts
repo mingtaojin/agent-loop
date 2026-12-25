@@ -22,6 +22,7 @@ import {
   sourceSchema,
   trustLevelSchema,
   trustSourceSchema,
+  type BusinessDeliveryState,
   type BusinessSource,
   type BusinessTask,
   type ProjectConfigInput,
@@ -830,6 +831,77 @@ export class ProjectRepository {
     return this.db.prepare('SELECT * FROM business_tasks WHERE project_id = ? ORDER BY created_at ASC, rowid ASC')
       .all(projectId)
       .map(raw => this.hydrateBusinessTask(businessTaskRowSchema.parse(raw)));
+  }
+
+  activeBusinessWorkerSummaries(): Array<{
+    projectId: string;
+    workerId: string;
+    title: string;
+    deliveryState: BusinessDeliveryState;
+  }> {
+    if (!this.db.isAvailable()) return [];
+    const deliveryColumn = this.db.dbSchemaVersion >= 8 ? 'bt.delivery_state' : "'none'";
+    const rows = this.db.prepare(`
+      SELECT DISTINCT e.worker_actor_id AS worker_id, bt.project_id, bt.title, ${deliveryColumn} AS delivery_state
+      FROM business_tasks bt
+      JOIN business_task_events e
+        ON e.business_task_id = bt.id
+       AND e.event_kind = 'assigned'
+       AND e.worker_actor_id IS NOT NULL
+      WHERE bt.lifecycle_kind = 'active'
+      UNION
+      SELECT a.id AS worker_id, bt.project_id, bt.title, ${deliveryColumn} AS delivery_state
+      FROM actors a
+      JOIN business_tasks bt ON bt.id = a.business_task_id
+      WHERE bt.lifecycle_kind = 'active'
+    `).all() as Array<{
+      worker_id: string;
+      project_id: string;
+      title: string;
+      delivery_state: string | null;
+    }>;
+    return rows.map(row => ({
+      projectId: row.project_id,
+      workerId: row.worker_id,
+      title: row.title,
+      deliveryState: businessDeliveryStateSchema.catch('none').parse(row.delivery_state ?? 'none'),
+    }));
+  }
+
+  activeBusinessSummaryForWorker(
+    projectId: string,
+    workerActorId: string,
+  ): { id: string; title: string; deliveryState: BusinessDeliveryState } | null {
+    if (!this.db.isAvailable()) return null;
+    const deliveryColumn = this.db.dbSchemaVersion >= 8 ? 'bt.delivery_state' : "'none'";
+    const row = this.db.prepare(`
+      SELECT bt.id, bt.title, ${deliveryColumn} AS delivery_state
+      FROM business_tasks bt
+      WHERE bt.project_id = ?
+        AND bt.lifecycle_kind = 'active'
+        AND (
+          bt.id = (SELECT a.business_task_id FROM actors a WHERE a.id = ?)
+          OR EXISTS (
+            SELECT 1
+            FROM business_task_events e
+            WHERE e.business_task_id = bt.id
+              AND e.event_kind = 'assigned'
+              AND e.worker_actor_id = ?
+          )
+        )
+      ORDER BY bt.created_at ASC, bt.rowid ASC
+      LIMIT 1
+    `).get(projectId, workerActorId, workerActorId) as {
+      id: string;
+      title: string;
+      delivery_state: string | null;
+    } | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      title: row.title,
+      deliveryState: businessDeliveryStateSchema.catch('none').parse(row.delivery_state ?? 'none'),
+    };
   }
 
   getBusinessTask(projectId: string, businessTaskId: BusinessTask['id']): BusinessTask {

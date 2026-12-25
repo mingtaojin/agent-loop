@@ -107,7 +107,7 @@ const CASE_TAG_RE = /\b([A-Z]\d{6})\b/g;
 const FULL_SHA_RE = /\b([0-9a-f]{40})\b/g;
 const FILE_MD_LINK_RE = /\[([^\]]+)\]\((file:\/\/\/[^)\s]+)\)/gi;
 const BARE_FILE_URL_RE = /\b(file:\/\/\/[^\s)）"'<>]+)/gi;
-const WINDOWS_TASK_PATH_RE = /\b([A-Za-z]:\\[^\s"'<>）)]+\.(?:md|markdown|txt|log|json|yaml|yml|diff|patch))/gi;
+const WINDOWS_TASK_PATH_RE = /\b([A-Za-z]:\\[^\s"'`<>）)]+\.(?:md|markdown|txt|log|json|yaml|yml|diff|patch|csv|tsv|png|jpe?g|gif|webp|image))/gi;
 
 const GENERIC_USER_COMMAND_RE = /^(?:这个缺陷|这个\s*bug|该缺陷|这个\s*issue|该\s*issue|请)?\s*(?:帮我)?\s*(?:核对|核查|定位|修复|排查|看一?下|处理|分析|解决|同步修复|跟进)+(?:\s*(?:一?下|这个|该|bug|缺陷|问题|issue))+(?:\s*目前测试有最新评论.*)?$/i;
 
@@ -446,7 +446,7 @@ function extractArtifacts(
     }
   }
 
-  return result.slice(0, 8);
+  return result.slice(0, 16);
 }
 
 function extractIssueDetails(

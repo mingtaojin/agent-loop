@@ -179,9 +179,13 @@ export function formatWorkerSlotQueuedReason(
   routeKey: string,
   activeCount: number,
   limit: number,
-  priority: 'normal' | 'user_followup',
+  priority: 'normal' | 'delivery_batch' | 'user_followup',
 ): string {
-  const suffix = priority === 'user_followup' ? '，人工追问优先排队中' : '';
+  const suffix = priority === 'user_followup'
+    ? '，人工追问优先排队中'
+    : priority === 'delivery_batch'
+      ? '，合批发车优先排队中'
+      : '';
   return `${WORKER_SLOT_QUEUED_REASON_PREFIX}（${routeKey}：${activeCount}/${limit}${suffix}）`;
 }
 

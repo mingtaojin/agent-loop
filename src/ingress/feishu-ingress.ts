@@ -106,7 +106,9 @@ export class FeishuIngress {
   async backfill(): Promise<void> {
     if (this.backfilling) return this.backfilling;
     const work = Promise.all(
-      this.store.actors.tasks().filter(task => task.chatId).map(task => this.backfillTask(task)),
+      this.store.actors.tasks()
+        .filter(task => task.chatId && (!this.store.actors.isCompleted(task.id) || task.executionStatus === 'running'))
+        .map(task => this.backfillTask(task)),
     ).then(() => undefined);
     this.backfilling = work;
     try { await work; } finally { if (this.backfilling === work) this.backfilling = null; }

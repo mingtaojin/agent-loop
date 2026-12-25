@@ -593,3 +593,200 @@ test('sendActorMessage mirrors non-Feishu inputs to bound Feishu group as plain 
   assert.equal(feishu.sent.length, sentBeforeWorker);
   assert.equal(runtime.store.actors.task(worker.id).chatId, null);
 });
+
+test('side-thread UI recovers from send errors, off-scope updates, SSE reconnects, and running-state fallback polling without thrashing DOM', async () => {
+  class MiniEl {
+    private _children: MiniEl[] = [];
+    private _text = '';
+    id = '';
+    className = '';
+    value = '';
+    rows = 1;
+    placeholder = '';
+    disabled = false;
+    hidden = false;
+    open = false;
+    type = '';
+    title = '';
+    selected = false;
+    scrollHeight = 0;
+    scrollTop = 0;
+    style: Record<string, string> = {};
+    dataset: Record<string, string> = {};
+    classList = {
+      add: (n: string) => { const s = new Set(this.className.split(/\s+/).filter(Boolean)); s.add(n); this.className = [...s].join(' '); },
+      remove: (n: string) => { const s = new Set(this.className.split(/\s+/).filter(Boolean)); s.delete(n); this.className = [...s].join(' '); },
+      toggle: (n: string, f?: boolean) => { const s = new Set(this.className.split(/\s+/).filter(Boolean)); if (f ?? !s.has(n)) s.add(n); else s.delete(n); this.className = [...s].join(' '); },
+      contains: (n: string) => this.className.split(/\s+/).filter(Boolean).includes(n),
+    };
+    constructor(readonly tagName = '') {}
+    private flatten(items: MiniEl[]): MiniEl[] {
+      return items.flatMap(c => (c.tagName === 'fragment' ? c._children.splice(0) : [c]));
+    }
+    get childNodes() { return this._children; }
+    get textContent(): string { return this._children.length ? this._children.map(c => c.textContent).join('') : this._text; }
+    set textContent(v: string) { this._text = String(v ?? ''); this._children = []; }
+    append(...items: MiniEl[]) { this._children.push(...this.flatten(items)); }
+    replaceChildren(...items: MiniEl[]) { this._text = ''; this._children = this.flatten(items); }
+    addEventListener() {}
+    setAttribute() {}
+    removeAttribute() {}
+    descendants(): MiniEl[] { return this._children.flatMap(c => [c, ...c.descendants()]); }
+  }
+
+  const elements = new Map<string, MiniEl>();
+  const getEl = (id: string) => { let e = elements.get(id); if (!e) { e = new MiniEl(); e.id = id; elements.set(id, e); } return e; };
+
+  const esListeners = new Map<string, Array<(ev?: unknown) => void>>();
+  class FakeEventSource {
+    static OPEN = 1;
+    readyState = 1;
+    close() {}
+    addEventListener(type: string, cb: (ev?: unknown) => void) {
+      const list = esListeners.get(type) ?? [];
+      list.push(cb);
+      esListeners.set(type, list);
+    }
+  }
+
+  let serverSideState: Array<{
+    id: string;
+    scopeKey: string;
+    anchorLabel: string;
+    status: string;
+    error: string | null;
+    messages: Array<{ id: string; role: string; text: string; createdAt: number }>;
+  }> = [
+    {
+      id: 'side:1',
+      scopeKey: 'biz:b1',
+      anchorLabel: '当前线程快照 · /btw',
+      status: 'running',
+      error: null,
+      messages: [{ id: 'm1', role: 'user', text: '提问', createdAt: 1 }],
+    },
+  ];
+  let fetchSideCount = 0;
+
+  const testSnapshot = {
+    tasks: [],
+    projects: [{ id: 'p1', name: 'P1' }],
+    businessTasks: [
+      { id: 'b1', projectId: 'p1', lifecycle: { kind: 'active' }, display: { refKey: '#1791', shortTitle: 'A' }, rollup: { status: 'idle', label: '空闲' }, workers: [] },
+      { id: 'b2', projectId: 'p1', lifecycle: { kind: 'active' }, display: { refKey: '#1792', shortTitle: 'B' }, rollup: { status: 'idle', label: '空闲' }, workers: [] },
+    ],
+    openDecisions: [],
+    recentDecisions: [],
+    unassociatedWorkers: [],
+    pendingNativeApprovals: [],
+    now: Date.now(),
+  };
+
+  const context = createContext({
+    document: {
+      getElementById: getEl,
+      createElement: (tag = '') => new MiniEl(tag),
+      createDocumentFragment: () => new MiniEl('fragment'),
+      querySelector: (sel: string) => sel.includes('agent-loop-local-token') ? { getAttribute: () => 'tok-local' } : null,
+      querySelectorAll: () => [],
+      addEventListener() {},
+      hidden: false,
+      documentElement: new MiniEl('html'),
+    },
+    EventSource: FakeEventSource,
+    window: { addEventListener() {}, setInterval() {}, setTimeout: (fn: () => void) => { fn(); return 1; }, clearTimeout() {} },
+    fetch: async (url: string, init?: { method?: string }) => {
+      if (url.startsWith('/api/v1/side-threads?scope=')) {
+        fetchSideCount++;
+        const scope = decodeURIComponent(url.slice('/api/v1/side-threads?scope='.length));
+        const filtered = serverSideState.filter(item => item.scopeKey === scope);
+        return { ok: true, status: 200, json: async () => ({ sideThreads: filtered }) };
+      }
+      if (url.endsWith('/messages') && init?.method === 'POST') {
+        serverSideState = [{
+          ...serverSideState[0]!,
+          status: 'error',
+          error: 'agy session/new timed out after 120000ms',
+        }];
+        return { ok: false, status: 400, json: async () => ({ error: 'agy session/new timed out after 120000ms' }) };
+      }
+      return { ok: true, status: 200, headers: { get: () => null }, json: async () => testSnapshot };
+    },
+    URL,
+    Date,
+    console,
+  });
+
+  runInContext(dashboardScript, context);
+  await new Promise(r => setImmediate(r));
+  runInContext(`
+    snapshot = ${JSON.stringify(testSnapshot)};
+    selectedEntity = { kind: 'business', id: 'b1' };
+    setRightInspector('side', true);
+  `, context);
+
+  // Wait for initial loadSideThreads
+  await new Promise(r => setImmediate(r));
+  assert.match(getEl('side-messages').textContent, /旁支正在只读响应/);
+  const initialTextarea = getEl('side-composer-wrap').descendants().find(n => n.tagName === 'textarea');
+  assert.ok(initialTextarea?.disabled, 'textarea should be disabled while running');
+
+  // 1. Running-state fallback poll with unchanged payload must NOT rebuild textarea DOM
+  runInContext('lastSidePollAt = 0; maybePollRunningSideThreads(false);', context);
+  await new Promise(r => setImmediate(r));
+  const afterUnchangedTextarea = getEl('side-composer-wrap').descendants().find(n => n.tagName === 'textarea');
+  assert.strictEqual(afterUnchangedTextarea, initialTextarea, 'unchanged poll should preserve textarea node');
+
+  // 2. Off-scope SSE side_thread_updated invalidates cached scope; switching back reloads fresh state
+  runInContext(`selectedEntity = { kind: 'business', id: 'b2' };`, context);
+  serverSideState = [{
+    ...serverSideState[0]!,
+    status: 'error',
+    error: 'agy session/new timed out after 120000ms',
+  }];
+  runInContext(`scheduleSideThreadRefresh('biz:b1');`, context);
+  assert.equal(runInContext(`sideThreadsLoadedScopes.has('biz:b1')`, context), false);
+
+  const countBeforeSwitchBack = fetchSideCount;
+  runInContext(`
+    selectedEntity = { kind: 'business', id: 'b1' };
+    syncSideThreadPaneForTarget(resolveDrawerTarget());
+  `, context);
+  await new Promise(r => setImmediate(r));
+  assert.ok(fetchSideCount > countBeforeSwitchBack, 'switching back to invalidated scope must reload side threads');
+  assert.match(getEl('side-messages').textContent, /错误：agy session\/new timed out after 120000ms/);
+  const recoveredTextarea = getEl('side-composer-wrap').descendants().find(n => n.tagName === 'textarea');
+  assert.equal(recoveredTextarea?.disabled, false, 'textarea should re-enable once error state is synced');
+
+  // 3. sendSideMessage HTTP error triggers immediate state resync from server
+  serverSideState = [{
+    ...serverSideState[0]!,
+    status: 'running',
+    error: null,
+  }];
+  runInContext(`
+    sideThreadsByScope.set('biz:b1', [{
+      id: 'side:1',
+      scopeKey: 'biz:b1',
+      anchorLabel: '当前线程快照 · /btw',
+      status: 'running',
+      error: null,
+      messages: [{ id: 'm1', role: 'user', text: '提问', createdAt: 1 }],
+    }]);
+    sideScopeFingerprint.set('biz:b1', sideThreadsFingerprint(sideThreadsByScope.get('biz:b1')));
+    renderSideThreadPane(false);
+  `, context);
+  assert.match(getEl('side-messages').textContent, /旁支正在只读响应/);
+  await runInContext(`sendSideMessage('side:1', '再试一次')`, context);
+  await new Promise(r => setImmediate(r));
+  assert.match(getEl('side-messages').textContent, /错误：agy session\/new timed out after 120000ms/);
+
+  // 4. SSE reconnect ('open' fired second time) clears loaded cache and refreshes active side scope
+  const openHandlers = esListeners.get('open') ?? [];
+  assert.ok(openHandlers.length >= 1, 'control stream should attach open listener');
+  const countBeforeReconnect = fetchSideCount;
+  openHandlers.forEach(fn => fn()); // initial open
+  openHandlers.forEach(fn => fn()); // reconnect open
+  await new Promise(r => setImmediate(r));
+  assert.ok(fetchSideCount > countBeforeReconnect, 'SSE reconnect should refresh active side-thread scope');
+});

@@ -15,12 +15,17 @@ import {
   RECORD_CONTEXT_TEXT_LIMIT,
   businessSourceSchema,
   criteriaSchema,
+  currentCycleWorkerIds,
   currentRecords,
+  extractMentionedRepositoriesFromText,
+  extractTargetRepositoriesFromDeliveryReferences,
   formatDeliveryPolicyGuidance,
+  isBatchDeliveryTaskText,
   isContinuationProvenance,
   manualBusinessSource,
   matchSource,
   projectView,
+  resolveBusinessTargetRepositories,
   resolveDefaultTrustLevel,
   sameBusinessSource,
   selectCoordinatorContextRecords,
@@ -96,6 +101,17 @@ export interface BatchDeliveryReconciliation {
     dueAt: number;
     created: boolean;
   } | null;
+  recommendation: string;
+  perRepository?: Omit<BatchDeliveryReconciliation, 'perRepository'>[];
+}
+
+export interface ReadyBatchQueueWakeup {
+  repository: string;
+  status: 'ready_by_count' | 'ready_by_wait';
+  pendingCount: number;
+  batchSize: number;
+  oldestWaitMinutes: number;
+  businessTaskIds: string[];
   recommendation: string;
 }
 
@@ -912,7 +928,11 @@ Project policy: ${config.instructions}`;
           }
           const businessTask = this.store.projects.setBusinessTaskLifecycle(state.id, action.businessTaskId, action.expectedVersion, action.lifecycle, callerId);
           this.cleanupObsoleteAutoBatchReminders(state, callerId);
-          const result = { businessTask };
+          const config = this.config(callerId);
+          const readyBatchQueues = action.lifecycle.kind === 'historical' && config
+            ? this.findReadyBatchQueuesAfterCompletion(state, config, callerId)
+            : [];
+          const result = readyBatchQueues.length > 0 ? { businessTask, readyBatchQueues } : { businessTask };
           this.store.projects.saveReceipt(state.id, callerId, action.requestId, fingerprint, result, 'project_action', action.action);
           return result;
         });
@@ -1453,9 +1473,133 @@ Project policy: ${config.instructions}`;
     return { taskId: workerId };
   }
 
-  private resolveBusinessRepository(state: ProjectState, config: ProjectConfig, businessTask: BusinessTask): string {
-    if (businessTask.source.kind === 'issue') return businessTask.source.repository;
-    return config.repositories[0]?.name ?? state.id;
+  private collectReadyDeliveryReferences(businessTask: BusinessTask): string[] {
+    const cycleIds = currentCycleWorkerIds(businessTask);
+    const refs: string[] = [];
+    for (const workerId of businessTask.workerTaskIds) {
+      const worker = this.store.actors.findTask(workerId);
+      if (!worker) continue;
+      const completion = this.store.actors.readCompletion(worker.id);
+      if (completion.lifecycle.kind !== 'completed' || completion.lifecycle.outcome !== 'delivered' || !completion.lifecycle.deliveryReady) {
+        continue;
+      }
+      if (!cycleIds.has(worker.id) && completion.lifecycle.at < businessTask.lifecycle.at) {
+        continue;
+      }
+      refs.push(...completion.lifecycle.deliveryReferences);
+    }
+    return [...new Set(refs)];
+  }
+
+  private resolveBusinessTargetRepositories(state: ProjectState, config: ProjectConfig, businessTask: BusinessTask): string[] {
+    const issueRepository = businessTask.source.kind === 'issue' ? businessTask.source.repository : null;
+    const fallbackRepository = config.repositories[0]?.name ?? state.id;
+    const deliveryReferences = this.collectReadyDeliveryReferences(businessTask);
+    const resolved = resolveBusinessTargetRepositories({
+      deliveryReferences,
+      issueRepository,
+      fallbackRepository,
+      splitCrossRepoIssues: config.delivery.pr.splitCrossRepoIssues,
+    });
+    return resolved.length > 0 ? resolved : [issueRepository ?? fallbackRepository];
+  }
+
+  private activeInFlightBatchRepoKeys(
+    state: ProjectState,
+    config: ProjectConfig,
+    excludeWorkerTaskId?: string,
+  ): Set<string> {
+    const knownRepos = [
+      ...config.repositories.map(repo => repo.name),
+      ...config.delivery.pr.repoOpenPrLimits.map(entry => entry.repository),
+    ];
+    const activeRepos = new Set<string>();
+    for (const biz of this.store.projects.listBusinessTasks(state.id)) {
+      if (biz.lifecycle.kind !== 'active') continue;
+      const runningWorkers = biz.workerTaskIds
+        .filter(id => id !== excludeWorkerTaskId)
+        .map(id => this.store.actors.findTask(id))
+        .filter((worker): worker is Task =>
+          Boolean(worker && (worker.status === 'running' || worker.executionStatus === 'running')),
+        );
+      if (runningWorkers.length === 0) continue;
+      const isBatch =
+        isBatchDeliveryTaskText(biz.title)
+        || runningWorkers.some(worker => {
+          const workerTitle = worker.source.kind === 'dispatch' ? worker.source.title : undefined;
+          return isBatchDeliveryTaskText(workerTitle) || isBatchDeliveryTaskText(worker.source.prompt);
+        });
+      if (!isBatch) continue;
+      const text = [
+        biz.title,
+        ...runningWorkers.map(w => (w.source.kind === 'dispatch' ? (w.source.title ?? '') : '')),
+      ].join(' ');
+      const mentioned = extractMentionedRepositoriesFromText(text, knownRepos);
+      const refRepos = extractTargetRepositoriesFromDeliveryReferences(
+        runningWorkers.flatMap(worker => {
+          const completion = this.store.actors.readCompletion(worker.id);
+          return completion.lifecycle.kind === 'completed' ? completion.lifecycle.deliveryReferences : [];
+        }),
+      );
+      for (const repo of (mentioned.length > 0 ? mentioned : refRepos)) {
+        activeRepos.add(repo.toLowerCase());
+      }
+    }
+    return activeRepos;
+  }
+
+  private findReadyBatchQueuesAfterCompletion(
+    state: ProjectState,
+    config: ProjectConfig,
+    coordinatorId: string,
+    completedWorkerTaskId?: string,
+  ): ReadyBatchQueueWakeup[] {
+    if (config.delivery.verification.mode !== 'batch') return [];
+    const batchSize = config.delivery.verification.batchSize;
+    const maxWaitMinutes = config.delivery.verification.maxWaitMinutes;
+    const now = Date.now();
+    const inFlightRepoKeys = this.activeInFlightBatchRepoKeys(state, config, completedWorkerTaskId);
+
+    const byRepo = new Map<string, { repository: string; items: BusinessTask[] }>();
+    for (const biz of this.store.projects.listBusinessTasks(state.id)) {
+      if (biz.lifecycle.kind !== 'active' || biz.deliveryState !== 'queued') continue;
+      if (this.store.decisions.hasOpenDecision(biz.id)) continue;
+      if (this.isUrgentBusinessTask(state, config, biz)) continue;
+      for (const repo of this.resolveBusinessTargetRepositories(state, config, biz)) {
+        const key = repo.toLowerCase();
+        let bucket = byRepo.get(key);
+        if (!bucket) {
+          bucket = { repository: repo, items: [] };
+          byRepo.set(key, bucket);
+        }
+        bucket.items.push(biz);
+      }
+    }
+
+    const ready: ReadyBatchQueueWakeup[] = [];
+    for (const [repoKey, bucket] of [...byRepo.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+      if (inFlightRepoKeys.has(repoKey)) continue;
+      const oldestWaitingAt = Math.min(...bucket.items.map(item => item.deliveryStateAt ?? item.updatedAt));
+      const oldestWaitMinutes = Math.max(0, Math.floor((now - oldestWaitingAt) / 60_000));
+      const hitCount = bucket.items.length >= batchSize;
+      const hitWait = !hitCount && maxWaitMinutes > 0 && oldestWaitingAt + maxWaitMinutes * 60_000 <= now;
+      if (!hitCount && !hitWait) continue;
+
+      this.cancelAutoBatchRemindersForRepo(state.id, coordinatorId, repoKey, now);
+      const status: ReadyBatchQueueWakeup['status'] = hitCount ? 'ready_by_count' : 'ready_by_wait';
+      ready.push({
+        repository: bucket.repository,
+        status,
+        pendingCount: bucket.items.length,
+        batchSize,
+        oldestWaitMinutes,
+        businessTaskIds: bucket.items.map(item => item.id),
+        recommendation: hitCount
+          ? `前序任务已收口且仓库 ${bucket.repository} 当前无在途同仓合批，待合批项已满 ${bucket.items.length}/${batchSize}，请立即接续发车（无需等待定时复查）。`
+          : `前序任务已收口且仓库 ${bucket.repository} 当前无在途同仓合批，最早待合批项已等待 ${oldestWaitMinutes} 分钟（阈值 ${maxWaitMinutes} 分钟），请立即接续发车。`,
+      });
+    }
+    return ready;
   }
 
   private isUrgentBusinessTask(state: ProjectState, config: ProjectConfig, businessTask: BusinessTask): boolean {
@@ -1488,7 +1632,9 @@ Project policy: ${config.instructions}`;
       if (biz.lifecycle.kind !== 'active' || biz.deliveryState !== 'queued') continue;
       if (this.store.decisions.hasOpenDecision(biz.id)) continue;
       if (this.isUrgentBusinessTask(state, config, biz)) continue;
-      activeQueuedRepos.add(this.resolveBusinessRepository(state, config, biz).toLowerCase());
+      for (const repo of this.resolveBusinessTargetRepositories(state, config, biz)) {
+        activeQueuedRepos.add(repo.toLowerCase());
+      }
     }
     for (const reminder of this.store.mailbox.scheduledReminders()) {
       if (reminder.projectId !== state.id || reminder.taskId !== coordinatorId) continue;
@@ -1502,40 +1648,23 @@ Project policy: ${config.instructions}`;
     }
   }
 
-  private reconcileBatchDeliveryQueue(
+  private reconcileSingleRepositoryQueue(
     state: ProjectState,
     config: ProjectConfig,
     coordinatorId: string,
-    completedWorkerTaskId: string,
-  ): BatchDeliveryReconciliation | undefined {
-    if (config.delivery.verification.mode !== 'batch') return undefined;
-    const allBusiness = this.store.projects.listBusinessTasks(state.id);
-    const completedBiz = allBusiness.find(item => item.workerTaskIds.includes(completedWorkerTaskId));
-    if (!completedBiz || completedBiz.lifecycle.kind !== 'active' || completedBiz.deliveryState !== 'queued') {
-      return undefined;
-    }
-
-    const repository = this.resolveBusinessRepository(state, config, completedBiz);
+    allBusiness: readonly BusinessTask[],
+    completedBiz: BusinessTask,
+    repository: string,
+  ): Omit<BatchDeliveryReconciliation, 'perRepository'> | undefined {
     const repoKey = repository.toLowerCase();
     const batchSize = config.delivery.verification.batchSize;
-
-    if (this.isUrgentBusinessTask(state, config, completedBiz)) {
-      return {
-        status: 'urgent_fast_track',
-        repository,
-        pendingCount: 1,
-        batchSize,
-        businessTaskIds: [completedBiz.id],
-        recommendation: `该工单命中加急标签，可绕过合批等待直接推进验收与交付。`,
-      };
-    }
 
     const pendingItems = allBusiness.filter(biz =>
       biz.lifecycle.kind === 'active'
       && biz.deliveryState === 'queued'
       && !this.store.decisions.hasOpenDecision(biz.id)
       && !this.isUrgentBusinessTask(state, config, biz)
-      && this.resolveBusinessRepository(state, config, biz).toLowerCase() === repoKey,
+      && this.resolveBusinessTargetRepositories(state, config, biz).some(repo => repo.toLowerCase() === repoKey),
     );
     if (pendingItems.length === 0) return undefined;
 
@@ -1608,7 +1737,7 @@ Project policy: ${config.instructions}`;
       taskId: coordinatorId,
       requestId: autoRequestId,
       dueAt,
-      text: `[自动合批窗口到期] 仓库 ${repository} 待合批队列已满 ${maxWaitMinutes} 分钟兜底窗口（含 ${sampleRef} 等）。请检查当前 queued 业务任务，对仍待交付项执行批量真机验收与批量 PR 发车。`,
+      text: `[自动合批窗口到期] 目标代码仓 ${repository} 待合批队列已满 ${maxWaitMinutes} 分钟兜底窗口（含 ${sampleRef} 等）。请检查该仓库当前 queued 业务任务，对仍待交付项执行批量真机验收与批量 PR 发车（不同代码仓互不阻塞）。`,
       createdAt: now,
       status: 'scheduled',
     });
@@ -1620,6 +1749,48 @@ Project policy: ${config.instructions}`;
       businessTaskIds,
       autoReminder: { reminderId: scheduled.id, dueAt: scheduled.dueAt, created: true },
       recommendation: `仓库 ${repository} 待合批积攒中（${pendingItems.length}/${batchSize}），控制平面已自动设置 ${maxWaitMinutes} 分钟后兜底唤醒提醒。`,
+    };
+  }
+
+  private reconcileBatchDeliveryQueue(
+    state: ProjectState,
+    config: ProjectConfig,
+    coordinatorId: string,
+    completedWorkerTaskId: string,
+  ): BatchDeliveryReconciliation | undefined {
+    if (config.delivery.verification.mode !== 'batch') return undefined;
+    const allBusiness = this.store.projects.listBusinessTasks(state.id);
+    const completedBiz = allBusiness.find(item => item.workerTaskIds.includes(completedWorkerTaskId));
+    if (!completedBiz || completedBiz.lifecycle.kind !== 'active' || completedBiz.deliveryState !== 'queued') {
+      return undefined;
+    }
+
+    const targetRepos = this.resolveBusinessTargetRepositories(state, config, completedBiz);
+    const batchSize = config.delivery.verification.batchSize;
+
+    if (this.isUrgentBusinessTask(state, config, completedBiz)) {
+      return {
+        status: 'urgent_fast_track',
+        repository: targetRepos[0]!,
+        pendingCount: 1,
+        batchSize,
+        businessTaskIds: [completedBiz.id],
+        recommendation: `该工单命中加急标签，可绕过合批等待直接推进验收与交付。`,
+      };
+    }
+
+    const perRepo: Omit<BatchDeliveryReconciliation, 'perRepository'>[] = [];
+    for (const repo of targetRepos) {
+      const rec = this.reconcileSingleRepositoryQueue(state, config, coordinatorId, allBusiness, completedBiz, repo);
+      if (rec) perRepo.push(rec);
+    }
+    if (perRepo.length === 0) return undefined;
+    if (perRepo.length === 1) return perRepo[0];
+
+    const primary = perRepo.find(item => item.status === 'ready_by_count' || item.status === 'ready_by_wait') ?? perRepo[0]!;
+    return {
+      ...primary,
+      perRepository: perRepo,
     };
   }
 
@@ -1653,10 +1824,18 @@ Project policy: ${config.instructions}`;
         const batchDelivery = action.outcome === 'delivered' && action.deliveryReady === true && config
           ? this.reconcileBatchDeliveryQueue(state, config, callerId, action.taskId)
           : undefined;
+        let readyBatchQueues: ReadyBatchQueueWakeup[] = [];
         if (!batchDelivery) {
           this.cleanupObsoleteAutoBatchReminders(state, callerId);
+          if (config) {
+            readyBatchQueues = this.findReadyBatchQueuesAfterCompletion(state, config, callerId, action.taskId);
+          }
         }
-        return batchDelivery ? { ...completion, batchDelivery } : completion;
+        return {
+          ...completion,
+          ...(batchDelivery ? { batchDelivery } : {}),
+          ...(readyBatchQueues.length > 0 ? { readyBatchQueues } : {}),
+        };
       }
       case 'record': {
         this.store.projects.record(state.id, {

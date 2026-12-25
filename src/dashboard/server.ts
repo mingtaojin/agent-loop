@@ -28,6 +28,7 @@ import {
   type ClientAuthGuard,
   type ClientAuthResult,
 } from './auth-guard.js';
+import type { WorkerRouteSlotSnapshot } from '../control/worker-slots.js';
 import { buildDeliveryQueues } from './delivery-queue.js';
 import { buildDashboardStats } from './stats.js';
 import { LiveExecution, type ControlPlaneEvent } from './live-execution.js';
@@ -37,6 +38,7 @@ import { readManagedArtifact, readManagedImageArtifact, readManagedImageMeta, to
 import { dashboardHtml, dashboardCss, dashboardScript } from './page.js';
 import type { IntakeRulesController, SaveIntakeRulesResult } from './intake-rules.js';
 import type { RemoteNodesController } from './remote-nodes.js';
+import type { BugToAutotestController } from './bug-to-autotest.js';
 
 const MAX_JSON_BODY_BYTES = 64 * 1024;
 
@@ -54,11 +56,13 @@ export interface DashboardServerOptions {
   coordinatorExecution?: ExecutionProfile | (() => ExecutionProfile | null);
   config?: Config;
   getProjectConfigs?: () => readonly ProjectConfig[];
+  getWorkerSlotStatus?: () => readonly WorkerRouteSlotSnapshot[];
   dataDir: string;
   port: number;
   host?: '127.0.0.1' | '0.0.0.0';
   intakeRules?: IntakeRulesController;
   remoteNodes?: RemoteNodesController;
+  bugToAutotest?: BugToAutotestController;
 }
 
 const resolveDecisionBodySchema = z.strictObject({
@@ -152,6 +156,27 @@ const deliveryActionBodySchema = z.discriminatedUnion('action', [
   }),
 ]);
 
+const bugToAutotestDispatchBodySchema = z.strictObject({
+  issueNumbers: z.array(z.number().int().positive()).max(5_000).default([]),
+  issueSummaries: z.array(z.strictObject({
+    issueNumber: z.number().int().positive(),
+    title: z.string().max(512),
+    lane: z.string().max(64).optional(),
+    action: z.string().max(64).optional(),
+    module: z.string().max(128).optional(),
+    vdevGapIssue: z.number().int().positive().nullable().optional(),
+  })).max(5_000).optional(),
+  stageGoal: z.enum(['spec_pr', 'spec_and_implement', 'local_branch']).default('spec_pr'),
+  waveSize: z.number().int().min(3).max(30).optional(),
+  maxParallelWaves: z.number().int().min(1).max(8).optional(),
+  syncStaleLedger: z.boolean().optional(),
+  staleCaseIds: z.array(z.string().trim().min(1).max(32)).max(500).optional(),
+  syncLabels: z.boolean().optional(),
+  preferredNode: z.string().trim().min(1).max(128).optional(),
+  note: z.string().max(4_096).optional(),
+  idempotencyKey: idSchema.optional(),
+});
+
 class HttpRequestError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
@@ -226,7 +251,7 @@ async function readOptionalJsonBody(request: IncomingMessage): Promise<unknown> 
   }
 }
 
-async function readJsonBody(request: IncomingMessage): Promise<unknown> {
+async function readJsonBody(request: IncomingMessage, maxBytes = MAX_JSON_BODY_BYTES): Promise<unknown> {
   const contentType = (request.headers['content-type'] ?? '').toLowerCase();
   if (!contentType.includes('application/json')) {
     throw new HttpRequestError(415, '请求必须使用 application/json 格式');
@@ -236,8 +261,8 @@ async function readJsonBody(request: IncomingMessage): Promise<unknown> {
   for await (const chunk of request) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > MAX_JSON_BODY_BYTES) {
-      throw new HttpRequestError(413, '请求体超过允许大小限制（64 KB）');
+    if (total > maxBytes) {
+      throw new HttpRequestError(413, `请求体超过允许大小限制（${Math.round(maxBytes / 1024)} KB）`);
     }
     chunks.push(buf);
   }
@@ -343,6 +368,7 @@ export async function startDashboard(options: DashboardServerOptions) {
       businessTasks: overview.businessTasks,
       projectConfigs,
       issueLabelsByKey,
+      workerSlots: options.getWorkerSlotStatus?.(),
       nowMs,
     });
     const stats = buildDashboardStats({
@@ -373,9 +399,12 @@ export async function startDashboard(options: DashboardServerOptions) {
     };
     const hasPendingDelivery = deliveryQueues.some(queue => queue.totalPendingCount > 0);
     const projectsJson = JSON.stringify(overview.projects);
+    const btaSummary = options.bugToAutotest?.summary() ?? null;
     const snapshotTail = Buffer.from(
       ',"intakeRulesConfigured":' + (options.intakeRules ? 'true' : 'false')
       + ',"remoteNodesConfigured":' + (options.remoteNodes ? 'true' : 'false')
+      + ',"bugToAutotestConfigured":' + (btaSummary?.configured ? 'true' : 'false')
+      + ',"bugToAutotestSummary":' + JSON.stringify(btaSummary)
       + ',"tasks":' + JSON.stringify(overview.tasks)
       + ',"projects":' + projectsJson
       + ',"businessTasks":' + JSON.stringify(overview.businessTasks)
@@ -591,6 +620,184 @@ export async function startDashboard(options: DashboardServerOptions) {
           json(response, error.status, { error: error.message });
         } else {
           json(response, 400, { error: errorMessage(error) });
+        }
+      }
+      return;
+    }
+
+    if (url.pathname === '/api/remote-nodes/skills/check') {
+      if (method !== 'POST') {
+        response.setHeader('allow', 'POST');
+        json(response, 405, { error: '仅支持 POST 技能漂移检测' });
+        return;
+      }
+      if (!requireAuthorizedWrite()) return;
+      if (!options.remoteNodes?.checkSkills) {
+        json(response, 503, { error: '当前运行环境未启用远端节点技能漂移检测' });
+        return;
+      }
+      try {
+        const body = await readJsonBody(request);
+        const result = await options.remoteNodes.checkSkills(body);
+        json(response, 200, result);
+      } catch (error) {
+        if (error instanceof HttpRequestError) {
+          json(response, error.status, { error: error.message });
+        } else {
+          json(response, 400, { error: errorMessage(error) });
+        }
+      }
+      return;
+    }
+
+    if (url.pathname === '/api/remote-nodes/skills/sync') {
+      if (method !== 'POST') {
+        response.setHeader('allow', 'POST');
+        json(response, 405, { error: '仅支持 POST 技能同步' });
+        return;
+      }
+      if (!requireAuthorizedWrite()) return;
+      if (!options.remoteNodes?.syncSkills) {
+        json(response, 503, { error: '当前运行环境未启用远端节点技能同步' });
+        return;
+      }
+      try {
+        const body = await readJsonBody(request);
+        const result = await options.remoteNodes.syncSkills(body);
+        json(response, 200, result);
+      } catch (error) {
+        if (error instanceof HttpRequestError) {
+          json(response, error.status, { error: error.message });
+        } else {
+          json(response, 400, { error: errorMessage(error) });
+        }
+      }
+      return;
+    }
+
+    if (url.pathname === '/api/v1/bug-to-autotest') {
+      if (method !== 'GET') {
+        response.setHeader('allow', 'GET');
+        json(response, 405, { error: '不支持的请求方法' });
+        return;
+      }
+      try {
+        if (!options.bugToAutotest) {
+          json(response, 200, {
+            configured: false,
+            editable: false,
+            readonlyReason: '当前以独立只读模式运行，未绑定缺陷转自动化用例扫描控制器。',
+            selectedProjectId: null,
+            projects: [],
+          });
+          return;
+        }
+        const editable = authGuard.isWritableClient(authCtx);
+        const readonlyReason = editable
+          ? null
+          : '当前通过非本机地址访问，仅支持查看补测候选队列与台账概览；请在本机 http://127.0.0.1:' + port + ' 打开看板发起扫描或派单。';
+        const rawProjectId = url.searchParams.get('projectId')?.trim() || undefined;
+        const result = await options.bugToAutotest.snapshot({
+          ...(rawProjectId ? { projectId: rawProjectId } : {}),
+          editable,
+          readonlyReason,
+          store: readStore(),
+        });
+        readModelCache = null;
+        json(response, 200, result);
+      } catch (error) {
+        json(response, 500, { error: errorMessage(error) });
+      }
+      return;
+    }
+
+    if (url.pathname === '/api/v1/bug-to-autotest/scan') {
+      if (method !== 'POST') {
+        response.setHeader('allow', 'POST');
+        json(response, 405, { error: '仅支持 POST 触发扫描' });
+        return;
+      }
+      if (!requireAuthorizedWrite()) return;
+      if (!options.bugToAutotest) {
+        json(response, 503, { error: '当前环境未启用缺陷转自动化用例扫描服务' });
+        return;
+      }
+      try {
+        const body = await readOptionalJsonBody(request);
+        const result = await options.bugToAutotest.scan(body, { editable: true, readonlyReason: null, store: readStore() });
+        readModelCache = null;
+        execution.publishControlEvent({ kind: 'policy_updated', projectId: result.selectedProjectId ?? '' });
+        json(response, 200, result);
+      } catch (error) {
+        if (error instanceof HttpRequestError) {
+          json(response, error.status, { error: error.message });
+        } else {
+          const msg = errorMessage(error);
+          json(response, /正在执行扫描/.test(msg) ? 409 : 400, { error: msg });
+        }
+      }
+      return;
+    }
+
+    const btaDispatchMatch = /^\/api\/v1\/projects\/([^/]+)\/bug-to-autotest\/dispatch$/.exec(url.pathname);
+    if (btaDispatchMatch?.[1]) {
+      if (method !== 'POST') {
+        response.setHeader('allow', 'POST');
+        json(response, 405, { error: '不支持的请求方法' });
+        return;
+      }
+      const auth = requireAuthorizedWrite();
+      if (!auth) return;
+      if (!options.commands?.triggerBugToAutotest) {
+        json(response, 503, { error: '当前看板以只读观测模式运行，未连接控制平面命令通道' });
+        return;
+      }
+      let rawProjectId: string;
+      try {
+        rawProjectId = decodeURIComponent(btaDispatchMatch[1]);
+      } catch {
+        json(response, 400, { error: '无效的项目标识' });
+        return;
+      }
+      const parsedProjectId = idSchema.safeParse(rawProjectId);
+      if (!parsedProjectId.success) {
+        json(response, 400, { error: '无效的项目标识' });
+        return;
+      }
+      try {
+        const body = await readJsonBody(request, 1024 * 1024);
+        const parsedBody = bugToAutotestDispatchBodySchema.safeParse(body);
+        if (!parsedBody.success) {
+          json(response, 400, { error: formatZodError(parsedBody.error) });
+          return;
+        }
+        const receipt = await options.commands.triggerBugToAutotest({
+          projectId: parsedProjectId.data,
+          issueNumbers: parsedBody.data.issueNumbers,
+          ...(parsedBody.data.issueSummaries ? { issueSummaries: parsedBody.data.issueSummaries } : {}),
+          stageGoal: parsedBody.data.stageGoal,
+          ...(parsedBody.data.waveSize !== undefined ? { waveSize: parsedBody.data.waveSize } : {}),
+          ...(parsedBody.data.maxParallelWaves !== undefined ? { maxParallelWaves: parsedBody.data.maxParallelWaves } : {}),
+          ...(parsedBody.data.syncStaleLedger !== undefined ? { syncStaleLedger: parsedBody.data.syncStaleLedger } : {}),
+          ...(parsedBody.data.staleCaseIds ? { staleCaseIds: parsedBody.data.staleCaseIds } : {}),
+          ...(parsedBody.data.syncLabels !== undefined ? { syncLabels: parsedBody.data.syncLabels } : {}),
+          ...(parsedBody.data.preferredNode ? { preferredNode: parsedBody.data.preferredNode } : {}),
+          ...(parsedBody.data.note !== undefined ? { note: parsedBody.data.note } : {}),
+          channel: auth.channel,
+          actorIdentity: auth.actorIdentity,
+          ...(parsedBody.data.idempotencyKey ? { idempotencyKey: parsedBody.data.idempotencyKey } : {}),
+        });
+        readModelCache = null;
+        dashboardReader?.invalidate();
+        json(response, 202, receipt);
+      } catch (error) {
+        if (error instanceof HttpRequestError) {
+          json(response, error.status, { error: error.message });
+        } else {
+          const msg = errorMessage(error);
+          if (/Unknown project|Coordinator unavailable/i.test(msg)) json(response, 404, { error: msg });
+          else if (/closing/i.test(msg)) json(response, 503, { error: msg });
+          else json(response, 400, { error: msg });
         }
       }
       return;
@@ -1474,6 +1681,8 @@ export async function startDashboard(options: DashboardServerOptions) {
             json(response, 200, imageMeta);
             return;
           }
+          json(response, imageMeta.status, { error: imageMeta.error });
+          return;
         }
         json(response, textResult.status, { error: textResult.error });
         return;

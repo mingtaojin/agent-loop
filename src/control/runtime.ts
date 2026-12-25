@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isQuietStatusChat, type Config } from '../config.js';
 import {
@@ -9,6 +11,8 @@ import {
   errorMessage,
   evaluateBusinessDeliveryEligibility,
   formatDeliveryPolicyGuidance,
+  resolveBusinessTargetRepositories,
+  resolveRepoPrQuotaRule,
   SteerDeferredError,
   TurnChangedError,
   type ApprovalAction,
@@ -932,9 +936,35 @@ export class ControlPlaneRuntime {
           summary = `已向协调者发送单条拆分指令：${issueLabel}`;
         } else {
           const repoFilter = input.repository?.trim();
+          const targetReposForTask = (task: BusinessTask): string[] => {
+            const cycleIds = currentCycleWorkerIds(task);
+            const refs: string[] = [];
+            for (const workerId of task.workerTaskIds) {
+              const worker = this.store.actors.findTask(workerId);
+              if (!worker) continue;
+              const completion = this.store.actors.readCompletion(worker.id);
+              if (
+                completion.lifecycle.kind !== 'completed'
+                || completion.lifecycle.outcome !== 'delivered'
+                || !completion.lifecycle.deliveryReady
+              ) {
+                continue;
+              }
+              if (!cycleIds.has(worker.id) && completion.lifecycle.at < task.lifecycle.at) continue;
+              refs.push(...completion.lifecycle.deliveryReferences);
+            }
+            return resolveBusinessTargetRepositories({
+              deliveryReferences: refs,
+              issueRepository: task.source.kind === 'issue' ? task.source.repository : null,
+              fallbackRepository: '未归属仓库',
+              splitCrossRepoIssues: policy.pr.splitCrossRepoIssues,
+            });
+          };
           const matchesRepo = (task: BusinessTask): boolean => {
             if (!repoFilter) return true;
-            if (repoFilter === '未归属仓库') return task.source.kind !== 'issue';
+            const targets = targetReposForTask(task);
+            if (targets.some(repo => repo.toLowerCase() === repoFilter.toLowerCase())) return true;
+            if (repoFilter === '未归属仓库') return task.source.kind !== 'issue' && targets.length === 0;
             return task.source.kind === 'issue' && task.source.repository.toLowerCase() === repoFilter.toLowerCase();
           };
           let selectedTasks: BusinessTask[];
@@ -968,7 +998,11 @@ export class ControlPlaneRuntime {
           }
           dispatchedTaskIds = selectedTasks.map(task => task.id);
           const repoLabel = repoFilter
-            ?? (selectedTasks[0]?.source.kind === 'issue' ? selectedTasks[0].source.repository : '当前项目');
+            ?? (selectedTasks[0] ? (targetReposForTask(selectedTasks[0])[0] ?? (selectedTasks[0].source.kind === 'issue' ? selectedTasks[0].source.repository : '当前项目')) : '当前项目');
+          const quotaRule = resolveRepoPrQuotaRule(policy, repoLabel);
+          const quotaDirective = quotaRule
+            ? `- PR 配额口径（${quotaRule.repository} ≤ ${quotaRule.maxOpenPrs}）：${quotaRule.scope === 'authors' ? `仅统计作者 ${quotaRule.authors.join(', ')}` : '统计全仓作者'}，${quotaRule.excludeDraftPrs ? '排除草稿 PR（严禁计入他人 PR 或 Draft PR）' : '包含草稿 PR'}；`
+            : '- 该目标代码仓未设置开放 PR 配额上限（不受其他仓库 PR 配额影响）；';
           directiveText = [
             '【人工调度指令：立即触发批量真机验证与批量 PR 合入】',
             `projectId: ${input.projectId}`,
@@ -979,6 +1013,7 @@ export class ControlPlaneRuntime {
             '请立即按项目交付策略合并验证并推进 PR 收口：',
             `- 真机验证节点偏好：${policy.verification.targetPreference}；`,
             `- PR 合入模式：${policy.pr.mode}，单 PR 上限 maxIssuesPerPr=${policy.pr.maxIssuesPerPr}、maxFilesPerPr=${policy.pr.maxFilesPerPr}、maxLinesPerPr=${policy.pr.maxLinesPerPr}、splitCrossRepoIssues=${policy.pr.splitCrossRepoIssues}；`,
+            quotaDirective,
             '- 若个别项 cherry-pick/rebase/实测冲突或失败，仅踢出该异常项单独处理，不得阻塞其余健康项合入；',
             '- 所有 commit/PR 描述严格使用 Refs #N（禁止 Fixes/Closes），并在推送/合并后按 Issue 逐条发布脱敏回执、流转标签及归档业务任务。',
             `策略配置数据：${JSON.stringify(policy)}`,
@@ -1014,6 +1049,222 @@ export class ControlPlaneRuntime {
           }).catch(error => this.problem(coordinator.id, error));
         }
         this.scheduleStatusSurfaceForTask(coordinator.id, true);
+        return {
+          ok: true as const,
+          inputId: messageId,
+          coordinatorTaskId: coordinator.id,
+          accepted,
+          queuedAt,
+          summary,
+        };
+      },
+      triggerBugToAutotest: async input => {
+        if (this.stopping || this.isDraining()) throw new Error('Agent Loop is closing');
+        const routing = this.store.projects.routing(input.projectId);
+        if (!routing) throw new Error(`Unknown project: ${input.projectId}`);
+        const coordinator = this.store.actors.findTask(routing.coordinatorTaskId);
+        if (!coordinator) throw new Error(`Coordinator unavailable for project: ${input.projectId}`);
+
+        const uniqueIssues = [...new Set(
+          input.issueNumbers
+            .map(n => Math.trunc(Number(n)))
+            .filter(n => Number.isFinite(n) && n > 0),
+        )];
+        const syncStaleLedger = Boolean(input.syncStaleLedger);
+        if (uniqueIssues.length === 0 && !syncStaleLedger) {
+          throw new Error('请至少选择 1 条已关闭缺陷，或勾选同步旧台账已实现状态');
+        }
+        const waveSize = Math.max(3, Math.min(30, Math.trunc(Number(input.waveSize ?? 8)) || 8));
+        const maxParallelWaves = Math.max(1, Math.min(8, Math.trunc(Number(input.maxParallelWaves ?? 3)) || 3));
+
+        const queuedAt = Date.now();
+        const messageId = input.idempotencyKey
+          ? `bug-to-autotest:${input.projectId}:${input.idempotencyKey}`
+          : `bug-to-autotest:${input.projectId}:${randomUUID()}`;
+        if (input.idempotencyKey) {
+          const existingInput = this.store.mailbox.input(coordinator.id, messageId);
+          if (existingInput) {
+            return {
+              ok: true as const,
+              inputId: messageId,
+              coordinatorTaskId: coordinator.id,
+              accepted: false,
+              queuedAt: existingInput.message.createdAt,
+              summary: '该缺陷转自动化用例指令已受理（幂等重放）',
+            };
+          }
+        }
+
+        const summaryMap = new Map(
+          (input.issueSummaries ?? []).map(item => [item.issueNumber, item]),
+        );
+
+        // Cluster issues into waves: wakeups first, then grouped by business module to avoid cross-wave ID collisions.
+        interface PlannedWave {
+          waveIndex: number;
+          label: string;
+          module: string;
+          issueNumbers: number[];
+        }
+        const waves: PlannedWave[] = [];
+        if (uniqueIssues.length > 0) {
+          const wakeupNums: number[] = [];
+          const byModule = new Map<string, number[]>();
+          for (const num of uniqueIssues) {
+            const info = summaryMap.get(num);
+            if (info?.action === 'REAUDIT_VDEV_RESOLVED') {
+              wakeupNums.push(num);
+            } else {
+              const mod = info?.module?.trim() || '常规模块';
+              const list = byModule.get(mod) ?? [];
+              list.push(num);
+              byModule.set(mod, list);
+            }
+          }
+          const pushChunks = (labelPrefix: string, modName: string, nums: number[]) => {
+            const sorted = [...nums].sort((a, b) => b - a);
+            const totalParts = Math.ceil(sorted.length / waveSize);
+            for (let i = 0; i < sorted.length; i += waveSize) {
+              const slice = sorted.slice(i, i + waveSize);
+              const part = totalParts > 1 ? ` (第${Math.floor(i / waveSize) + 1}/${totalParts}批)` : '';
+              waves.push({
+                waveIndex: waves.length + 1,
+                label: `${labelPrefix}${part}`,
+                module: modName,
+                issueNumbers: slice,
+              });
+            }
+          };
+          if (wakeupNums.length > 0) pushChunks('唤醒回流波', '虚拟设备唤醒', wakeupNums);
+          const sortedModules = [...byModule.entries()].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0], 'zh-CN'));
+          for (const [mod, nums] of sortedModules) {
+            pushChunks(mod, mod, nums);
+          }
+        }
+
+        // Persist full wave plan as a managed coordinator artifact whenever multiple waves or >12 issues are selected.
+        let planArtifactPath: string | null = null;
+        if (waves.length > 1 || uniqueIssues.length > 12) {
+          const artifactDir = join(this.config.dataDir, 'tasks', coordinator.id, 'artifacts');
+          await mkdir(artifactDir, { recursive: true });
+          planArtifactPath = join(artifactDir, `bta-wave-plan-${queuedAt}.json`);
+          await writeFile(
+            planArtifactPath,
+            JSON.stringify({
+              createdAt: new Date(queuedAt).toISOString(),
+              projectId: input.projectId,
+              totalIssues: uniqueIssues.length,
+              waveSize,
+              maxParallelWaves,
+              stageGoal: input.stageGoal,
+              syncStaleLedger,
+              staleCaseIds: input.staleCaseIds ?? [],
+              syncLabels: input.syncLabels !== false,
+              preferredNode: input.preferredNode ?? 'auto',
+              note: input.note?.trim() || null,
+              waves: waves.map(w => ({
+                ...w,
+                items: w.issueNumbers.map(num => ({
+                  issueNumber: num,
+                  title: summaryMap.get(num)?.title ?? null,
+                  lane: summaryMap.get(num)?.lane ?? null,
+                  action: summaryMap.get(num)?.action ?? null,
+                  vdevGapIssue: summaryMap.get(num)?.vdevGapIssue ?? null,
+                })),
+              })),
+            }, null, 2) + '\n',
+            'utf8',
+          );
+        }
+
+        const stageGoalLabel = input.stageGoal === 'spec_and_implement'
+          ? '阶段 1 预览确认落盘并提 PR 后，自动交接轨道 B（autotest-ydk）继续脚本固化、双平台真机验收与飞书同步'
+          : input.stageGoal === 'local_branch'
+            ? '阶段 1 预览确认后仅落盘至 OpenTest-AutoTest 本地特性分支供检视（暂不推 PR）'
+            : '阶段 1 预览确认后落盘 input.md 原文、同步索引与台账并提交 OpenTest-AutoTest PR（阶段 1 收口）';
+        const nodePref = input.preferredNode && input.preferredNode !== 'auto'
+          ? `优先调度至节点 ${input.preferredNode}`
+          : '按项目节点甜点区双机均衡并行（优先 mac-ydk 与本机空闲槽位）';
+
+        const staleList = (input.staleCaseIds ?? []).filter(Boolean);
+        const bodyDetailLines: string[] = [];
+        if (waves.length <= 1 && uniqueIssues.length > 0) {
+          bodyDetailLines.push(`本波目标缺陷（共 ${uniqueIssues.length} 条）：`);
+          uniqueIssues.forEach((num, idx) => {
+            const info = summaryMap.get(num);
+            const tags: string[] = [];
+            if (info?.action === 'REAUDIT_VDEV_RESOLVED') {
+              tags.push(info.vdevGapIssue ? `虚拟设备缺口 #${info.vdevGapIssue} 已闭环唤醒` : '虚拟设备唤醒回流');
+            } else if (info?.lane === 'LIGHT_CHECK') {
+              tags.push('轻量核对');
+            } else if (info?.lane === 'DEEP_AUDIT') {
+              tags.push('深度审计');
+            }
+            const tagSuffix = tags.length > 0 ? ` [${tags.join(' / ')}]` : '';
+            bodyDetailLines.push(`${idx + 1}. #${num}${info?.title ? ` ${info.title}` : ''}${tagSuffix}`);
+          });
+        } else if (waves.length > 1) {
+          bodyDetailLines.push(`全量多波次并行计划（共 ${uniqueIssues.length} 条缺陷，按模块自动拆分为 ${waves.length} 波，每波最多 ${waveSize} 条，最大并行波数 ${maxParallelWaves}）：`);
+          if (planArtifactPath) {
+            bodyDetailLines.push(`完整托管分波清单文件：${planArtifactPath}`);
+          }
+          for (const w of waves.slice(0, 12)) {
+            bodyDetailLines.push(`- 第 ${w.waveIndex} 波 [${w.label}]（${w.issueNumbers.length} 条）：${w.issueNumbers.map(n => `#${n}`).join(' ')}`);
+          }
+          if (waves.length > 12) {
+            bodyDetailLines.push(`- … 其余 ${waves.length - 12} 波见托管清单文件`);
+          }
+        } else {
+          bodyDetailLines.push('本波仅执行旧台账已实现状态刷新（无新增审计缺陷）。');
+        }
+
+        const directiveLines = [
+          '【人工调度指令：轨道 D · 已修复缺陷转自动化用例（bug-to-autotest）】',
+          `projectId: ${input.projectId}`,
+          `channel: ${input.channel} | actor: ${input.actorIdentity}`,
+          `目标终点：${stageGoalLabel}`,
+          `并行策略：最大并行波数=${maxParallelWaves}，单波粒度=${waveSize} 条`,
+          `同步旧台账已实现状态：${syncStaleLedger ? `是${staleList.length > 0 ? `（待刷新 ${staleList.length} 项：${staleList.slice(0, 16).join(', ')}${staleList.length > 16 ? '…' : ''}）` : ''}` : '否'}`,
+          `定案后投影互斥 autotest:* 标签：${input.syncLabels !== false ? '是（确认落盘/合入后执行 sync-labels）' : '否'}`,
+          `节点偏好：${nodePref}`,
+          ...bodyDetailLines,
+          ...(input.note?.trim() ? [`操作员补充说明：${input.note.trim()}`] : []),
+          '',
+          '请按项目「轨道 D（缺陷转自动化用例 / bug-to-autotest）」规约执行多波并行调度（每波 1 个独立 Worker，首行标注「【缺陷转自动化用例 / bug-to-autotest】」，trustLevel 固定 supervised，严格测修解耦不改产品代码）：',
+          `1. 多波并行发车：按托管分波清单优先同时并发派出最多 ${maxParallelWaves} 个【不同业务模块】的波次（阶段 1 三层只读审计与预览编排全程可并行，优先填满 mac-ydk 与本机甜点区槽位）；每完成并收口 1 波即自动补派下一波直至全量清零；`,
+          '2. 阶段 1 预览门禁：每波 Worker 基于远端最新 origin/main（使用 --ledger-ref origin/main）与在途 PR 完成三层只读取证审计、同批合并、无冲突预起号与缺口归并，将完整「阶段 1 预览交付包」写入托管产物并通过 project_action(request_decision) 发起双端确认待办；未经用户确认严禁落盘、改台账、改标签或提虚拟设备缺口单；',
+          '3. 防撞号与并发合入保护：同模块内若有多个波次，后一波等前一波 PR 合入 origin/main 后再进入落盘；不同模块波次获批后各自基于最新 origin/main 建独立工作树落盘（严禁改既有 input.md），必跑 lint-inputs --require-ready 零 Error → sync-index → commit-ledger → npm run check:guardrails & npm run case:validate，按 pr-merge-to-main 依次合并主干并在合并冲突时自动基于最新 origin/main 重跑 allocate-ids / sync-index / commit-ledger 防撞号；本轨结项固定传 deliveryReady: false（若获批阶段 2 则导出 export-handoff 后按轨道 B 另派干净 autotest-ydk Worker 接棒）。',
+        ];
+
+        const message: IncomingMessage = {
+          id: messageId,
+          chatId: coordinator.chatId ?? '',
+          senderId: input.actorIdentity,
+          chatType: 'group',
+          text: directiveLines.join('\n'),
+          attachments: [],
+          createdAt: queuedAt,
+        };
+        const accepted = this.store.transaction(() =>
+          this.store.mailbox.receive(
+            coordinator.id,
+            message,
+            'user',
+            { kind: 'user', message },
+          ),
+        );
+        if (accepted && (this.running || !this.started)) {
+          void this.lanes.run(coordinator.id, async () => {
+            if (this.stopping) return;
+            await this.reconciler.advance(coordinator.id);
+          }).catch(error => this.problem(coordinator.id, error));
+        }
+        this.scheduleStatusSurfaceForTask(coordinator.id, true);
+        const summary = uniqueIssues.length === 0
+          ? '已向协调者发起轨道 D 旧台账状态同步指令'
+          : waves.length > 1
+            ? `已向协调者发起全量并行转用例计划（共 ${uniqueIssues.length} 条 → ${waves.length} 波 · 最大 ${maxParallelWaves} 路并行）`
+            : `已向协调者发起轨道 D 转用例批次（${uniqueIssues.length} 条缺陷：${uniqueIssues.slice(0, 5).map(n => `#${n}`).join(' ')}${uniqueIssues.length > 5 ? '…' : ''}）`;
         return {
           ok: true as const,
           inputId: messageId,

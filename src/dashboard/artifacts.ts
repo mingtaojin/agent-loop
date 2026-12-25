@@ -170,7 +170,7 @@ export function classifyArtifactReference(dataDir: string | null | undefined, ra
 
   const roots = allowedRoots(dataDir);
   const matchedRoot = roots.find(root => isWithinRoot(root, candidate));
-  if (!matchedRoot || !isReadableExtension(candidate)) {
+  if (!matchedRoot || (!isReadableExtension(candidate) && !isReadableImageExtension(candidate))) {
     return {
       name: fallbackName,
       rawPath: trimmed,

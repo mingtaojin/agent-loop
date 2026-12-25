@@ -1,8 +1,15 @@
+import type { WorkerRouteSlotSnapshot } from '../control/worker-slots.js';
 import {
   DEFAULT_DELIVERY_POLICY,
   evaluateBusinessDeliveryEligibility,
+  extractMentionedRepositoriesFromText,
+  extractTargetRepositoriesFromDeliveryReferences,
+  isBatchDeliveryTaskText,
+  resolveBusinessTargetRepositories,
+  resolveRepoPrQuotaRule,
   type BusinessTask,
   type DeliveryPolicy,
+  type EffectiveRepoPrQuotaRule,
   type ProjectConfig,
   type TrustLevel,
 } from '../domain.js';
@@ -15,10 +22,28 @@ export type DeliveryQueueTriggerStatus =
   | 'manual_only'
   | 'per_issue';
 
+export interface InFlightDeliveryBatch {
+  businessTaskId: BusinessTask['id'];
+  title: string;
+  runningWorkerCount: number;
+  nodes: string[];
+  phase: 'in_flight' | 'post_merge_cleanup';
+}
+
+export interface DeliveryDispatchBlocker {
+  kind: 'in_flight_batch' | 'slots_saturated';
+  label: string;
+  detail: string;
+}
+
 export interface PendingDeliveryItem {
   businessTaskId: BusinessTask['id'];
   projectId: string;
   repository: string;
+  issueRepository: string;
+  targetRepositories: string[];
+  isCrossRepo: boolean;
+  companionRepositories: string[];
   issueNumber: number | null;
   title: string;
   trustLevel: TrustLevel;
@@ -37,12 +62,15 @@ export interface RepoDeliveryBatchGroup {
   coordinatorTaskId: string;
   repository: string;
   maxOpenPrs: number | null;
+  quotaRule: EffectiveRepoPrQuotaRule | null;
   triggerStatus: DeliveryQueueTriggerStatus;
   triggerReason: string;
   batchSize: number;
   maxWaitMinutes: number;
   maxIssuesPerPr: number;
   oldestWaitMinutes: number;
+  inFlightBatches: InFlightDeliveryBatch[];
+  dispatchBlockers: DeliveryDispatchBlocker[];
   items: PendingDeliveryItem[];
 }
 
@@ -61,6 +89,7 @@ export interface BuildDeliveryQueuesInput {
   businessTasks: readonly BusinessTaskCard[];
   projectConfigs: readonly ProjectConfig[];
   issueLabelsByKey?: ReadonlyMap<string, readonly string[]>;
+  workerSlots?: readonly WorkerRouteSlotSnapshot[];
   nowMs?: number;
 }
 
@@ -130,6 +159,88 @@ function resolveIssueLabels(
   );
 }
 
+const POST_MERGE_CLEANUP_PATTERN = /(?:已合入\s*main|PR\s*#\d+\s*已合入|\bMERGED\b.*(?:回执|评论|清场|标签)|仅剩(?:评论|回执|清场|标签))/i;
+
+function detectInFlightBatchesByRepo(
+  businessTasks: readonly BusinessTaskCard[],
+  projectId: string,
+  knownRepositories: readonly string[],
+): Map<string, InFlightDeliveryBatch[]> {
+  const byRepo = new Map<string, InFlightDeliveryBatch[]>();
+  for (const business of businessTasks) {
+    if (business.projectId !== projectId || business.lifecycle.kind !== 'active') continue;
+    const runningWorkers = business.workers.filter(
+      worker => worker.status === 'running' || worker.executionStatus === 'running',
+    );
+    if (runningWorkers.length === 0) continue;
+
+    const batchTitleHit =
+      isBatchDeliveryTaskText(business.title)
+      || runningWorkers.some(worker => isBatchDeliveryTaskText(worker.displayTitle) || isBatchDeliveryTaskText(worker.title));
+    if (!batchTitleHit) continue;
+
+    const refRepos = extractTargetRepositoriesFromDeliveryReferences(
+      business.workers.flatMap(worker => worker.deliveryReferences ?? []),
+    );
+    const titleText = [
+      business.title,
+      ...runningWorkers.map(worker => worker.displayTitle || worker.title),
+    ].join(' ');
+    const mentionedRepos = extractMentionedRepositoriesFromText(titleText, knownRepositories);
+    const matchedRepos = mentionedRepos.length > 0 ? mentionedRepos : refRepos;
+    if (matchedRepos.length === 0) continue;
+
+    const nodes = [...new Set(
+      runningWorkers
+        .map(worker => worker.execution?.node || worker.threadNode || 'local')
+        .filter(Boolean),
+    )];
+    const summaryText = runningWorkers.map(worker => worker.summary?.text || '').join(' ');
+    const phase: InFlightDeliveryBatch['phase'] = POST_MERGE_CLEANUP_PATTERN.test(summaryText)
+      ? 'post_merge_cleanup'
+      : 'in_flight';
+
+    const entry: InFlightDeliveryBatch = {
+      businessTaskId: business.id,
+      title: business.title,
+      runningWorkerCount: runningWorkers.length,
+      nodes,
+      phase,
+    };
+
+    for (const repo of matchedRepos) {
+      const repoKey = repo.toLowerCase();
+      const list = byRepo.get(repoKey) ?? [];
+      list.push(entry);
+      byRepo.set(repoKey, list);
+    }
+  }
+  return byRepo;
+}
+
+function buildSlotBlocker(workerSlots: readonly WorkerRouteSlotSnapshot[] | undefined): DeliveryDispatchBlocker | null {
+  if (!workerSlots || workerSlots.length === 0) return null;
+  const limitedRoutes = workerSlots.filter(route => route.limit !== null && route.limit > 0);
+  if (limitedRoutes.length === 0) return null;
+  const saturated = limitedRoutes.filter(route => {
+    const activeCount = new Set([...route.runningTaskIds, ...route.reservedTaskIds]).size;
+    return activeCount >= (route.limit ?? 0) && route.queued.length > 0;
+  });
+  if (saturated.length === 0) return null;
+  const hasUnlimitedRoute = workerSlots.some(route => route.limit === null);
+  const details = saturated.map(route => {
+    const activeCount = new Set([...route.runningTaskIds, ...route.reservedTaskIds]).size;
+    return `${route.routeKey} ${activeCount}/${route.limit}（排队 ${route.queued.length}）`;
+  });
+  return {
+    kind: 'slots_saturated',
+    label: hasUnlimitedRoute ? '部分节点槽位排队' : '节点槽位已满',
+    detail: hasUnlimitedRoute
+      ? `受限节点正在排队：${details.join('；')}（若任务不依赖受限节点，可优先分流至其他空闲节点）`
+      : `当前执行槽位已满：${details.join('；')}，合批任务将按高优先级插队等待首个空位`,
+  };
+}
+
 function computeGroupTrigger(
   policy: DeliveryPolicy,
   items: readonly PendingDeliveryItem[],
@@ -196,6 +307,8 @@ export function buildDeliveryQueues(input: BuildDeliveryQueuesInput): ProjectDel
   const configById = new Map(input.projectConfigs.map(cfg => [cfg.id, cfg]));
 
   const itemsByProject = new Map<string, PendingDeliveryItem[]>();
+  const uniquePendingIdsByProject = new Map<string, Set<string>>();
+
   for (const business of input.businessTasks) {
     const eligibility = evaluateCandidate(business);
     if (!eligibility.eligible) continue;
@@ -226,33 +339,55 @@ export function buildDeliveryQueues(input: BuildDeliveryQueuesInput): ProjectDel
       ?? null;
     const waitingSince = eligibility.readyAt > 0 ? eligibility.readyAt : business.updatedAt;
     const waitingMinutes = Math.max(0, Math.floor((nowMs - waitingSince) / 60_000));
-    const { repository, issueNumber } = resolveRepoAndIssue(business);
+    const { repository: issueRepository, issueNumber } = resolveRepoAndIssue(business);
     const deliveryReferences = [...new Set(readyWorkers.flatMap(worker => worker.deliveryReferences ?? []))];
+    const targetRepositories = resolveBusinessTargetRepositories({
+      deliveryReferences,
+      issueRepository,
+      fallbackRepository: '未归属仓库',
+      splitCrossRepoIssues: policy.pr.splitCrossRepoIssues,
+    });
+    const effectiveTargets = targetRepositories.length > 0 ? targetRepositories : [issueRepository];
+    const isCrossRepo = effectiveTargets.length > 1;
     const completionSummary =
       latestWorker?.completionSummary
       ?? readyWorkers.find(worker => worker.completionSummary)?.completionSummary
       ?? null;
     const latestWorkerSummary = latestWorker?.summary.text?.trim() ? latestWorker.summary.text : null;
 
-    const item: PendingDeliveryItem = {
-      businessTaskId: business.id,
-      projectId: business.projectId,
-      repository,
-      issueNumber,
-      title: business.title,
-      trustLevel: business.trustLevel ?? 'supervised',
-      waitingSince,
-      waitingMinutes,
-      isUrgentException: matchedUrgentLabels.length > 0,
-      matchedUrgentLabels,
-      latestWorkerId: latestWorker?.id ?? null,
-      latestWorkerSummary,
-      completionSummary,
-      deliveryReferences,
-    };
+    let idSet = uniquePendingIdsByProject.get(business.projectId);
+    if (!idSet) {
+      idSet = new Set<string>();
+      uniquePendingIdsByProject.set(business.projectId, idSet);
+    }
+    idSet.add(business.id);
 
     const list = itemsByProject.get(business.projectId) ?? [];
-    list.push(item);
+    for (const targetRepo of effectiveTargets) {
+      const companionRepositories = effectiveTargets.filter(
+        other => other.toLowerCase() !== targetRepo.toLowerCase(),
+      );
+      list.push({
+        businessTaskId: business.id,
+        projectId: business.projectId,
+        repository: targetRepo,
+        issueRepository,
+        targetRepositories: effectiveTargets,
+        isCrossRepo,
+        companionRepositories,
+        issueNumber,
+        title: business.title,
+        trustLevel: business.trustLevel ?? 'supervised',
+        waitingSince,
+        waitingMinutes,
+        isUrgentException: matchedUrgentLabels.length > 0,
+        matchedUrgentLabels,
+        latestWorkerId: latestWorker?.id ?? null,
+        latestWorkerSummary,
+        completionSummary,
+        deliveryReferences,
+      });
+    }
     itemsByProject.set(business.projectId, list);
   }
 
@@ -271,6 +406,8 @@ export function buildDeliveryQueues(input: BuildDeliveryQueuesInput): ProjectDel
     }
   }
 
+  const slotBlocker = buildSlotBlocker(input.workerSlots);
+
   return orderedProjectIds.map((projectId): ProjectDeliveryQueueSnapshot => {
     const cfg = configById.get(projectId);
     const dash = projectDashById.get(projectId);
@@ -278,6 +415,7 @@ export function buildDeliveryQueues(input: BuildDeliveryQueuesInput): ProjectDel
     const coordinatorTaskId = dash?.coordinatorTaskId ?? '';
     const projectName = dash?.name ?? cfg?.name ?? projectId;
     const items = itemsByProject.get(projectId) ?? [];
+    const totalPendingCount = uniquePendingIdsByProject.get(projectId)?.size ?? 0;
 
     const byRepoKey = new Map<string, { repository: string; items: PendingDeliveryItem[] }>();
     for (const item of items) {
@@ -290,6 +428,13 @@ export function buildDeliveryQueues(input: BuildDeliveryQueuesInput): ProjectDel
       bucket.items.push(item);
     }
 
+    const knownRepos = [
+      ...(cfg?.repositories.map(repo => repo.name) ?? []),
+      ...policy.pr.repoOpenPrLimits.map(entry => entry.repository),
+      ...[...byRepoKey.values()].map(bucket => bucket.repository),
+    ];
+    const inFlightByRepo = detectInFlightBatchesByRepo(input.businessTasks, projectId, knownRepos);
+
     const groups: RepoDeliveryBatchGroup[] = [...byRepoKey.values()]
       .sort((a, b) => a.repository.localeCompare(b.repository))
       .map(bucket => {
@@ -300,19 +445,39 @@ export function buildDeliveryQueues(input: BuildDeliveryQueuesInput): ProjectDel
             || a.businessTaskId.localeCompare(b.businessTaskId),
         );
         const repoKey = bucket.repository.toLowerCase();
-        const quota = policy.pr.repoOpenPrLimits.find(entry => entry.repository.toLowerCase() === repoKey);
+        const quotaRule = resolveRepoPrQuotaRule(policy, bucket.repository);
         const { triggerStatus, triggerReason, oldestWaitMinutes } = computeGroupTrigger(policy, sortedItems);
+        const inFlightBatches = inFlightByRepo.get(repoKey) ?? [];
+        const activeBlockingBatches = inFlightBatches.filter(batch => batch.phase === 'in_flight');
+        const dispatchBlockers: DeliveryDispatchBlocker[] = [];
+        if (activeBlockingBatches.length > 0) {
+          const sample = activeBlockingBatches[0]!;
+          const nodeDesc = sample.nodes.length > 0 ? ` [${sample.nodes.join(', ')}]` : '';
+          dispatchBlockers.push({
+            kind: 'in_flight_batch',
+            label: activeBlockingBatches.length > 1
+              ? `前序合批在途 (${activeBlockingBatches.length})`
+              : '前序合批在途',
+            detail: `同仓库已有在途合批任务${nodeDesc}：${sample.title}`,
+          });
+        }
+        if (slotBlocker && (triggerStatus === 'ready_by_count' || triggerStatus === 'ready_by_wait')) {
+          dispatchBlockers.push(slotBlocker);
+        }
         return {
           projectId,
           coordinatorTaskId,
           repository: bucket.repository,
-          maxOpenPrs: quota ? quota.maxOpenPrs : null,
+          maxOpenPrs: quotaRule ? quotaRule.maxOpenPrs : null,
+          quotaRule,
           triggerStatus,
           triggerReason,
           batchSize: policy.verification.batchSize,
           maxWaitMinutes: policy.verification.maxWaitMinutes,
           maxIssuesPerPr: policy.pr.maxIssuesPerPr,
           oldestWaitMinutes,
+          inFlightBatches,
+          dispatchBlockers,
           items: sortedItems,
         };
       });
@@ -326,7 +491,7 @@ export function buildDeliveryQueues(input: BuildDeliveryQueuesInput): ProjectDel
       projectName,
       coordinatorTaskId,
       policy,
-      totalPendingCount: items.length,
+      totalPendingCount,
       readyGroupCount,
       groups,
     };

@@ -40,6 +40,11 @@ export const dashboardHtml = String.raw`<!doctype html>
         <span class="mono">⌘K</span>
       </button>
       <button type="button" class="icon-btn icon-btn-text new-task-btn" id="new-coord-task-btn" title="给项目协调者发新任务" aria-label="给项目协调者发新任务">＋ 新任务</button>
+      <button type="button" class="rules-trigger-btn bta-trigger-btn" id="bta-trigger-btn" hidden title="0-Token 扫描已修复关闭缺陷并分波转自动化回归用例（轨道 D）">
+        <span class="rules-trigger-icon" aria-hidden="true">⇄</span>
+        <span class="rules-trigger-label">转用例</span>
+        <span class="rules-trigger-count tnum" id="bta-trigger-badge" hidden></span>
+      </button>
       <button type="button" class="cp-top-pill cp-delivery-pill" id="delivery-quick-btn" hidden title="定位并展开待合批验收 / PR 发车队列">
         <span class="cp-top-pill-dot" aria-hidden="true"></span>
         <span>合批发车</span>
@@ -340,7 +345,7 @@ export const dashboardHtml = String.raw`<!doctype html>
         <span class="intake-tab-dot" id="intake-tab-dot-delivery" hidden></span>
       </button>
       <button type="button" class="intake-modal-tab" id="intake-tab-nodes" data-intake-tab="nodes" role="tab" aria-selected="false" hidden>
-        <span>远端节点与网络</span>
+        <span>执行节点与并发</span>
         <span class="intake-tab-dot" id="intake-tab-dot-nodes" hidden></span>
       </button>
     </div>
@@ -371,8 +376,8 @@ export const dashboardHtml = String.raw`<!doctype html>
         <div class="intake-tab-pane" id="intake-editor-nodes" hidden>
           <div class="intake-pane-bar">
             <div class="intake-pane-heading">
-              <strong>本机回调 IP 与远端执行节点</strong>
-              <span class="intake-pane-hint">修改局域网 IP 或远端节点地址后立即热生效，无需重启服务或修改本机 SSH 配置</span>
+              <strong>本机与远端执行节点 · 并发与网络</strong>
+              <span class="intake-pane-hint">修改各节点并发上限或网络地址后立即热生效，无需重启；超出上限的新任务自动排队，人工追问仍走优先通道</span>
             </div>
             <div class="remote-nodes-bar-actions">
               <button type="button" class="tool-btn" id="remote-nodes-refresh-btn" title="重新检测本机局域网网卡 IP">↻ 检测本机 IP</button>
@@ -416,10 +421,10 @@ export const dashboardHtml = String.raw`<!doctype html>
           <div class="intake-pane-bar">
             <div class="intake-pane-heading">
               <div class="intake-pane-title-row">
-                <strong>网络变更摘要与连通性体检</strong>
+                <strong>变更摘要、并发槽位与连通性体检</strong>
                 <span class="intake-sync-pill" id="remote-nodes-status-pill" hidden></span>
               </div>
-              <span class="intake-pane-hint">支持保存前直测 SSH、远端 AGY 与局域网 MCP 反向回调</span>
+              <span class="intake-pane-hint">实时查看各节点并发占用与排队状态，支持保存前直测 SSH、远端 AGY 与回调</span>
             </div>
           </div>
           <div class="intake-preview-body" id="remote-nodes-preview-body"></div>
@@ -518,6 +523,180 @@ export const dashboardHtml = String.raw`<!doctype html>
         <button type="button" class="tool-btn" id="reassign-modal-cancel">取消</button>
         <button type="button" class="intake-save-btn" id="reassign-modal-confirm">确认改派并移交现场</button>
       </div>
+    </footer>
+  </section>
+</div>
+
+<div class="modal-backdrop" id="bta-modal-backdrop" hidden>
+  <section class="intake-modal bta-modal" id="bta-modal" role="dialog" aria-modal="true" aria-label="已修复缺陷转自动化回归用例">
+    <!-- 1. Compact Single-Row Header -->
+    <header class="bta-head">
+      <div class="bta-head-left">
+        <span class="bta-logo-mark" aria-hidden="true">⇄</span>
+        <h2 class="bta-head-title">已修复缺陷转自动化用例</h2>
+        <span class="bta-tag">轨道 D</span>
+        <span class="intake-access-pill" id="bta-access-pill">读取中</span>
+        <select class="select-compact" id="bta-project-select" aria-label="选择目标项目" hidden></select>
+        <div class="bta-coverage-bar" id="bta-coverage-bar" hidden>
+          <span>总闭环进度</span>
+          <span class="bta-progress-track"><span class="bta-progress-fill" id="bta-coverage-fill"></span></span>
+          <strong class="mono tnum" id="bta-coverage-ratio">0/0</strong>
+          <span id="bta-coverage-impl"></span>
+        </div>
+      </div>
+      <div class="bta-head-right">
+        <div class="bta-seg-group" id="bta-scope-group" role="tablist" aria-label="扫描范围">
+          <button type="button" class="bta-seg-btn active" data-bta-scope="recent">近 30 天</button>
+          <button type="button" class="bta-seg-btn" data-bta-scope="all">全量增量</button>
+          <button type="button" class="bta-seg-btn" data-bta-scope="issues">指定单号</button>
+        </div>
+        <input class="delivery-num-input mono bta-issues-inline" id="bta-scan-issues" type="text" placeholder="如 86, 142, 544" aria-label="指定单号" hidden>
+        <button type="button" class="tool-btn bta-scan-btn" id="bta-scan-btn" title="同步 origin/main 并执行 0-Token 扫描">
+          <span id="bta-scan-btn-label">↻ 刷新扫描</span>
+          <span class="mono tnum bta-scan-time" id="bta-last-scan-pill"></span>
+        </button>
+        <button type="button" class="icon-btn icon-btn-close" id="bta-modal-close" title="关闭窗口 (Esc)" aria-label="关闭窗口">✕</button>
+      </div>
+    </header>
+
+    <div id="bta-modal-banner" class="intake-banner" role="alert" hidden></div>
+
+    <!-- 2. Three-Stage Lifecycle Switcher -->
+    <div class="bta-stage-strip" role="tablist" aria-label="处理状态主视图">
+      <button type="button" class="bta-stage-card stage-pending active" id="bta-stage-pending" data-bta-stage="pending" role="tab" aria-selected="true">
+        <div class="bta-stage-info">
+          <div class="bta-stage-title-row">
+            <span class="bta-dot warn"></span>
+            <span class="bta-stage-name">待处理</span>
+            <span class="bta-stage-chip warn" id="bta-pending-wakeup-chip" hidden></span>
+          </div>
+          <div class="bta-stage-sub" id="bta-pending-sub">需挑选分波审计 · 支持无上限一键全选</div>
+        </div>
+        <div class="bta-stage-num-box">
+          <div class="bta-stage-num mono tnum" id="bta-pending-num">0</div>
+          <div class="bta-stage-unit">条未审计</div>
+        </div>
+      </button>
+
+      <button type="button" class="bta-stage-card stage-inprogress" id="bta-stage-inprogress" data-bta-stage="inprogress" role="tab" aria-selected="false">
+        <div class="bta-stage-info">
+          <div class="bta-stage-title-row">
+            <span class="bta-dot info"></span>
+            <span class="bta-stage-name">处理中</span>
+            <span class="bta-stage-chip info" id="bta-inprog-chip" hidden></span>
+          </div>
+          <div class="bta-stage-sub" id="bta-inprog-sub">已派发运行或待预览审批（自动防重选）</div>
+        </div>
+        <div class="bta-stage-num-box">
+          <div class="bta-stage-num mono tnum" id="bta-inprog-num">0</div>
+          <div class="bta-stage-unit">条在途</div>
+        </div>
+      </button>
+
+      <button type="button" class="bta-stage-card stage-processed" id="bta-stage-processed" data-bta-stage="processed" role="tab" aria-selected="false">
+        <div class="bta-stage-info">
+          <div class="bta-stage-title-row">
+            <span class="bta-dot ok"></span>
+            <span class="bta-stage-name">已处理</span>
+            <span class="bta-stage-chip ok" id="bta-processed-chip" hidden></span>
+          </div>
+          <div class="bta-stage-sub" id="bta-processed-sub">共享台账已定案记录（全量可查）</div>
+        </div>
+        <div class="bta-stage-num-box">
+          <div class="bta-stage-num mono tnum" id="bta-processed-num">0</div>
+          <div class="bta-stage-unit">条已入账</div>
+        </div>
+      </button>
+    </div>
+
+    <!-- Contextual Stale Ledger Banner -->
+    <div class="bta-stale-strip" id="bta-stale-strip" hidden>
+      <div class="bta-stale-left">
+        <span class="bta-stale-badge">台账同步提示</span>
+        <span id="bta-stale-text"></span>
+      </div>
+      <div class="bta-stale-actions">
+        <button type="button" class="bta-link-btn" id="bta-jump-stale-btn">查看明细 →</button>
+        <button type="button" class="tool-btn" id="bta-quick-sync-stale-btn">一键发起台账刷新</button>
+      </div>
+    </div>
+
+    <!-- 3. Master Split Body: Left Facet Tree + Right High-Density Table -->
+    <div class="bta-body-grid">
+      <aside class="bta-left-tree" id="bta-left-tree" aria-label="分类与模块导航"></aside>
+      <div class="bta-right-pane">
+        <div class="bta-toolbar">
+          <div class="bta-search-wrap">
+            <input class="bta-search-input" id="bta-search-input" type="search" placeholder="搜单号、标题、模块或关联用例号…">
+            <span class="bta-muted mono tnum" id="bta-view-count"></span>
+          </div>
+          <div class="bta-quick-btns" id="bta-quick-btns">
+            <button type="button" class="tool-btn bta-select-all-btn" id="bta-select-all-btn" title="无上限一键全选当前视图全部待处理缺陷，发车后由协调者自动按模块并行分波推进">一键全选全部</button>
+            <button type="button" class="tool-btn" id="bta-pick-top8-btn">快选前 8 条</button>
+            <button type="button" class="tool-btn" id="bta-clear-sel-btn">清空</button>
+          </div>
+        </div>
+        <div class="bta-tbl-head" id="bta-tbl-head"></div>
+        <div class="bta-tbl-body" id="bta-tbl-body"></div>
+      </div>
+    </div>
+
+    <!-- 4. Contextual Bottom Dispatch Bar -->
+    <footer class="bta-bottom-bar" id="bta-bottom-active" hidden>
+      <div class="bta-bar-row">
+        <div class="bta-sel-left">
+          <span class="bta-sel-badge tnum" id="bta-sel-badge">已选 0 条</span>
+          <div class="bta-sel-chips" id="bta-sel-chips"></div>
+          <span class="bta-sel-plan-hint" id="bta-sel-plan-hint"></span>
+        </div>
+        <div class="bta-sel-right">
+          <select class="bta-dark-select" id="bta-stage-goal" aria-label="交付终点">
+            <option value="spec_pr">终点：落盘原文 + 自动化仓 PR（推荐）</option>
+            <option value="spec_and_implement">终点：落盘后连跑轨道 B 固化验收</option>
+            <option value="local_branch">终点：仅落盘至本地分支检视</option>
+          </select>
+          <select class="bta-dark-select" id="bta-parallel-waves" aria-label="并行波数">
+            <option value="1">并行：1 路（串行）</option>
+            <option value="2">并行：2 路并行</option>
+            <option value="3" selected>并行：3 路并行（推荐）</option>
+            <option value="4">并行：4 路并行</option>
+            <option value="6">并行：6 路满载并行</option>
+          </select>
+          <select class="bta-dark-select" id="bta-preferred-node" aria-label="执行节点"></select>
+          <button type="button" class="bta-dark-ghost-btn" id="bta-toggle-adv-btn">高级选项 ▾</button>
+          <button type="button" class="bta-cta-light-btn" id="bta-dispatch-btn" disabled>发起转用例批次</button>
+        </div>
+      </div>
+      <div class="bta-adv-drawer" id="bta-adv-drawer" hidden>
+        <div class="bta-adv-col">
+          <div class="bta-adv-inline-row">
+            <label for="bta-wave-size">单波拆分粒度：</label>
+            <select class="bta-dark-select" id="bta-wave-size">
+              <option value="5">每波 5 条（精审）</option>
+              <option value="8" selected>每波 8 条（推荐平衡）</option>
+              <option value="10">每波 10 条</option>
+              <option value="12">每波 12 条（高吞吐）</option>
+            </select>
+          </div>
+          <label class="bta-dark-check">
+            <input type="checkbox" id="bta-sync-labels-cb" checked>
+            <span>落盘确认后幂等投影互斥 autotest:* 标签</span>
+          </label>
+          <label class="bta-dark-check">
+            <input type="checkbox" id="bta-sync-stale-cb">
+            <span id="bta-sync-stale-label">随波顺手刷新主干已固化旧台账状态</span>
+          </label>
+        </div>
+        <div class="bta-adv-col">
+          <input class="bta-adv-input" id="bta-operator-note" type="text" placeholder="补充要求（可选）：如 B07 优先简易法 4 路；某模块优先拆分无设备用例…">
+          <div class="bta-adv-tip">多波并行时协调者优先并发不同业务模块，阶段 1 必经双端预览决策卡（8787 + 飞书）确认后才落盘。</div>
+        </div>
+      </div>
+    </footer>
+
+    <footer class="bta-bottom-bar idle" id="bta-bottom-idle">
+      <span id="bta-foot-note">读取中…</span>
+      <span class="mono tnum" id="bta-ledger-source-meta"></span>
     </footer>
   </section>
 </div>

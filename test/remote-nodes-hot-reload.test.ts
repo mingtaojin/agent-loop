@@ -295,3 +295,181 @@ test('dashboard /api/remote-nodes hot-updates LAN IP, remote node host override,
   assert.equal(router.hasBackend('agy', 'mac-spare'), false);
   assert.equal(remoteFiles.endpointFor('mac-spare'), undefined);
 });
+
+test('dashboard /api/remote-nodes reads and hot-updates local and remote maxConcurrentWorkers without resetting SSH connections', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-loop-node-concurrency-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const configPath = join(root, 'config.json');
+  const seeded = baseConfig(root);
+  (seeded.execution as Record<string, unknown>).maxConcurrentWorkers = { local: 1 };
+  await writeFile(configPath, JSON.stringify(seeded, null, 2));
+
+  const config = await loadConfig(configPath);
+  const remote = createRemoteExecution(config);
+  const localAgy = new AgyAppServer({ anchorCwd: join(root, 'agy-cwd'), requestTimeoutMs: 5_000 });
+  const router = new ExecutionRouter({
+    backends: { agy: localAgy },
+    routes: remote.routes,
+    resolveRoute: () => ({ backend: 'agy', node: 'local' }),
+  });
+  t.after(() => router.close());
+
+  let slotReloadCalls = 0;
+  let syncCalls = 0;
+  const token = 'test-concurrency-token';
+  const authGuard = new LoopbackCsrfGuard(token);
+  const controller = createRemoteNodesController({
+    config,
+    configPath,
+    executionRouter: router,
+    remoteFiles: remote.remoteFiles,
+    getWorkerSlotStatus: () => [
+      {
+        routeKey: 'agy',
+        limit: 1,
+        runningTaskIds: ['w-local-1'],
+        reservedTaskIds: [],
+        queued: [
+          {
+            taskId: 'w-local-2',
+            routeKey: 'agy',
+            priority: 'normal',
+            queuedAt: 100,
+            activeCount: 1,
+            limit: 1,
+          },
+        ],
+      },
+      {
+        routeKey: 'agy@mac-ydk',
+        limit: 3,
+        runningTaskIds: ['w-mac-1', 'w-mac-2'],
+        reservedTaskIds: [],
+        queued: [],
+      },
+    ],
+    onSynced: () => { syncCalls++; },
+    onWorkerSlotsChanged: () => { slotReloadCalls++; },
+  });
+
+  const dashboard = await startDashboard({
+    dataDir: root,
+    host: '127.0.0.1',
+    port: 0,
+    authGuard,
+    config,
+    remoteNodes: controller,
+  });
+  t.after(() => dashboard.close());
+
+  // 1. GET snapshot exposes localNode & remote node concurrency limits and live slot counts
+  const getRes = await fetch(`${dashboard.url}/api/remote-nodes`);
+  assert.equal(getRes.status, 200);
+  const snap = await getRes.json() as {
+    localNode: { maxConcurrentWorkers: number | null; runningCount: number; queuedCount: number };
+    nodes: Array<{ name: string; maxConcurrentWorkers: number | null; activeWorkCount: number; queuedCount: number }>;
+  };
+  assert.deepEqual(snap.localNode, { maxConcurrentWorkers: 1, runningCount: 1, queuedCount: 1 });
+  assert.equal(snap.nodes[0]?.name, 'mac-ydk');
+  assert.equal(snap.nodes[0]?.maxConcurrentWorkers, null);
+  assert.equal(snap.nodes[0]?.activeWorkCount, 2);
+  assert.equal(snap.nodes[0]?.queuedCount, 0);
+
+  // 2. PUT concurrency-only update persists to config.json, hot-reloads slots, and skips SSH transport reset
+  const putRes = await fetch(`${dashboard.url}/api/remote-nodes`, {
+    method: 'PUT',
+    headers: {
+      'content-type': 'application/json',
+      'x-agentloop-token': token,
+      origin: dashboard.url,
+    },
+    body: JSON.stringify({
+      mcpPublicHost: '192.168.5.159',
+      localMaxConcurrentWorkers: 2,
+      nodes: {
+        'mac-ydk': {
+          sshTarget: 'mac-ydk',
+          host: '192.168.5.107',
+          remoteHome: '/Users/mac-ydk',
+          projectDirectories: { opentest: '/Users/mac-ydk/workspace/opentest-github' },
+          agyExecutable: '/Users/mac-ydk/.local/bin/agy',
+          maxConcurrentWorkers: 3,
+        },
+      },
+    }),
+  });
+  assert.equal(putRes.status, 200);
+  const putJson = await putRes.json() as {
+    ok: boolean;
+    snapshot: {
+      localNode: { maxConcurrentWorkers: number | null };
+      nodes: Array<{ name: string; maxConcurrentWorkers: number | null }>;
+    };
+  };
+  assert.equal(putJson.ok, true);
+  assert.equal(putJson.snapshot.localNode.maxConcurrentWorkers, 2);
+  assert.equal(putJson.snapshot.nodes[0]?.maxConcurrentWorkers, 3);
+  assert.equal(slotReloadCalls, 1);
+  assert.equal(syncCalls, 0);
+
+  const saved1 = JSON.parse(await readFile(configPath, 'utf8')) as {
+    execution: {
+      maxConcurrentWorkers?: Record<string, number>;
+      nodes?: Record<string, { maxConcurrentWorkers?: number }>;
+    };
+  };
+  assert.deepEqual(saved1.execution.maxConcurrentWorkers, { local: 2 });
+  assert.equal(saved1.execution.nodes?.['mac-ydk']?.maxConcurrentWorkers, 3);
+
+  // 3. Clearing limits with null restores unlimited concurrency cleanly
+  const clearRes = await fetch(`${dashboard.url}/api/remote-nodes`, {
+    method: 'PUT',
+    headers: {
+      'content-type': 'application/json',
+      'x-agentloop-token': token,
+      origin: dashboard.url,
+    },
+    body: JSON.stringify({
+      mcpPublicHost: '192.168.5.159',
+      localMaxConcurrentWorkers: null,
+      nodes: {
+        'mac-ydk': {
+          sshTarget: 'mac-ydk',
+          host: '192.168.5.107',
+          remoteHome: '/Users/mac-ydk',
+          projectDirectories: { opentest: '/Users/mac-ydk/workspace/opentest-github' },
+          agyExecutable: '/Users/mac-ydk/.local/bin/agy',
+          maxConcurrentWorkers: null,
+        },
+      },
+    }),
+  });
+  assert.equal(clearRes.status, 200);
+  const clearJson = await clearRes.json() as {
+    snapshot: {
+      localNode: { maxConcurrentWorkers: number | null };
+      nodes: Array<{ maxConcurrentWorkers: number | null }>;
+    };
+  };
+  assert.equal(clearJson.snapshot.localNode.maxConcurrentWorkers, null);
+  assert.equal(clearJson.snapshot.nodes[0]?.maxConcurrentWorkers, null);
+  assert.equal(slotReloadCalls, 2);
+
+  // 4. Invalid limit (0) is rejected with 400
+  const badRes = await fetch(`${dashboard.url}/api/remote-nodes`, {
+    method: 'PUT',
+    headers: {
+      'content-type': 'application/json',
+      'x-agentloop-token': token,
+      origin: dashboard.url,
+    },
+    body: JSON.stringify({
+      mcpPublicHost: '192.168.5.159',
+      localMaxConcurrentWorkers: 0,
+      nodes: {
+        'mac-ydk': { sshTarget: 'mac-ydk', host: '192.168.5.107' },
+      },
+    }),
+  });
+  assert.equal(badRes.status, 400);
+});

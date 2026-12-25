@@ -270,6 +270,84 @@ export interface TriggerDeliveryActionReceipt {
   summary: string;
 }
 
+export type BugToAutotestStageGoal = 'spec_pr' | 'spec_and_implement' | 'local_branch';
+
+export interface TriggerBugToAutotestInput {
+  projectId: string;
+  issueNumbers: number[];
+  issueSummaries?: Array<{
+    issueNumber: number;
+    title: string;
+    lane?: string;
+    action?: string;
+    module?: string;
+    vdevGapIssue?: number | null;
+  }>;
+  stageGoal: BugToAutotestStageGoal;
+  waveSize?: number;
+  maxParallelWaves?: number;
+  syncStaleLedger?: boolean;
+  staleCaseIds?: string[];
+  syncLabels?: boolean;
+  preferredNode?: 'auto' | 'local' | string;
+  note?: string;
+  channel: string;
+  actorIdentity: string;
+  idempotencyKey?: string;
+}
+
+export interface TriggerBugToAutotestReceipt {
+  ok: true;
+  inputId: string;
+  coordinatorTaskId: string;
+  accepted: boolean;
+  queuedAt: number;
+  summary: string;
+}
+
+export type RemoteSkillSyncStatus = 'synced' | 'drifted' | 'missing_remote' | 'missing_local';
+
+export interface RemoteSkillStatusItem {
+  skill: string;
+  status: RemoteSkillSyncStatus;
+  localHash: string | null;
+  remoteHash: string | null;
+  localFileCount: number;
+  remoteFileCount: number;
+  localLatestMtimeMs: number | null;
+  remoteLatestMtimeMs: number | null;
+}
+
+export interface RemoteSkillsCheckResult {
+  ok: boolean;
+  nodeName: string;
+  sshTarget: string;
+  checkedAt: number;
+  latencyMs: number;
+  summary: {
+    total: number;
+    synced: number;
+    drifted: number;
+    missingRemote: number;
+    missingLocal: number;
+  };
+  skills: RemoteSkillStatusItem[];
+  error?: string;
+}
+
+export interface RemoteSkillsSyncResult {
+  ok: boolean;
+  nodeName: string;
+  sshTarget: string;
+  syncedAt: number;
+  latencyMs: number;
+  syncedSkills: string[];
+  skippedSkills: string[];
+  failedSkills: Array<{ skill: string; error: string }>;
+  check: RemoteSkillsCheckResult;
+  note: string;
+}
+
 export interface UpdateActorReasoningEffortInput {
   taskId: string;
   reasoningEffort: ReasoningEffort;
@@ -368,6 +446,7 @@ export interface CommandPort {
   listGitHubAssignees?(input: ListGitHubAssigneesInput): Promise<ListGitHubAssigneesResult>;
   reassignDecisionIssue?(input: ReassignDecisionIssueInput): Promise<ReassignDecisionIssueReceipt>;
   triggerDeliveryAction?(input: TriggerDeliveryActionInput): Promise<TriggerDeliveryActionReceipt>;
+  triggerBugToAutotest?(input: TriggerBugToAutotestInput): Promise<TriggerBugToAutotestReceipt>;
   listSideThreads?(scopeKey?: string): SideThreadSnapshot[];
   createSideThread?(input: CreateSideThreadInput): Promise<SideThreadSnapshot>;
   sendSideThreadMessage?(input: SendSideThreadMessageInput): Promise<SideThreadSnapshot>;

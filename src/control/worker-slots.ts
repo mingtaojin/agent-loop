@@ -6,7 +6,13 @@ import {
   type ExecutionRoute,
 } from '../execution.js';
 
-export type WorkerSlotPriority = 'user_followup' | 'normal';
+export type WorkerSlotPriority = 'user_followup' | 'delivery_batch' | 'normal';
+
+export function workerSlotPriorityRank(priority: WorkerSlotPriority): number {
+  if (priority === 'user_followup') return 0;
+  if (priority === 'delivery_batch') return 1;
+  return 2;
+}
 
 export interface WorkerSlotQueuedEntry {
   readonly taskId: string;
@@ -34,11 +40,13 @@ export type WorkerSlotAcquireResult =
       readonly limit: number;
       readonly priority: WorkerSlotPriority;
       readonly preemptedByUserFollowUp: boolean;
+      readonly preemptedByDeliveryBatch?: boolean;
     };
 
 export interface WorkerSlotCheckContext {
   readonly runningTaskIds: ReadonlySet<string>;
   readonly pendingUserFollowUpTaskIds: ReadonlySet<string>;
+  readonly pendingDeliveryBatchTaskIds?: ReadonlySet<string>;
   readonly now: number;
 }
 
@@ -96,8 +104,8 @@ export class WorkerSlotScheduler {
       }
     }
     entries.sort((left, right) => {
-      const leftRank = left.priority === 'user_followup' ? 0 : 1;
-      const rightRank = right.priority === 'user_followup' ? 0 : 1;
+      const leftRank = workerSlotPriorityRank(left.priority);
+      const rightRank = workerSlotPriorityRank(right.priority);
       if (leftRank !== rightRank) return leftRank - rightRank;
       if (left.queuedAt !== right.queuedAt) return left.queuedAt - right.queuedAt;
       return left.taskId.localeCompare(right.taskId);
@@ -133,8 +141,9 @@ export class WorkerSlotScheduler {
 
     const effectiveLimit = priority === 'user_followup' ? limit + 1 : limit;
     let preemptedByUserFollowUp = false;
+    let preemptedByDeliveryBatch = false;
 
-    if (priority === 'normal' && activeCount < limit) {
+    if (priority !== 'user_followup' && activeCount < limit) {
       let pendingUserFollowUps = 0;
       for (const candidateId of context.pendingUserFollowUpTaskIds) {
         if (candidateId === taskId || active.has(candidateId)) continue;
@@ -142,10 +151,25 @@ export class WorkerSlotScheduler {
       }
       if (activeCount + pendingUserFollowUps >= limit) {
         preemptedByUserFollowUp = true;
+      } else if (priority === 'normal' && context.pendingDeliveryBatchTaskIds) {
+        let pendingDeliveryBatches = 0;
+        for (const candidateId of context.pendingDeliveryBatchTaskIds) {
+          if (
+            candidateId === taskId
+            || active.has(candidateId)
+            || context.pendingUserFollowUpTaskIds.has(candidateId)
+          ) {
+            continue;
+          }
+          pendingDeliveryBatches += 1;
+        }
+        if (activeCount + pendingUserFollowUps + pendingDeliveryBatches >= limit) {
+          preemptedByDeliveryBatch = true;
+        }
       }
     }
 
-    if (preemptedByUserFollowUp || activeCount >= effectiveLimit) {
+    if (preemptedByUserFollowUp || preemptedByDeliveryBatch || activeCount >= effectiveLimit) {
       const existing = this.queuedByTaskId.get(taskId);
       const entry: WorkerSlotQueuedEntry = {
         taskId,
@@ -172,6 +196,7 @@ export class WorkerSlotScheduler {
         limit,
         priority,
         preemptedByUserFollowUp,
+        ...(preemptedByDeliveryBatch ? { preemptedByDeliveryBatch: true } : {}),
       };
     }
 

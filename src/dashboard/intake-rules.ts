@@ -923,6 +923,15 @@ function formatZodValidationError(error: z.ZodError): string {
   if (first.message.includes('Duplicate repository PR quota')) {
     return '同一项目内仓库开放 PR 上限不能重复配置相同仓库';
   }
+  if (first.message.includes('Duplicate open PR author')) {
+    return 'PR 统计作者列表中存在重复账号（不区分大小写）';
+  }
+  if (first.message.includes('openPrAuthors must include at least one author') || first.message.includes('requires at least one author when scope is "authors"')) {
+    return 'PR 上限统计口径选择「仅指定作者」时，必须至少填写 1 个 GitHub 作者账号';
+  }
+  if (first.message.includes('Open PR author handle must not contain whitespace')) {
+    return 'PR 统计作者账号不能包含空格';
+  }
   if (first.message.includes('Duplicate urgent label')) {
     return '紧急直通标签列表中存在重复标签（不区分大小写）';
   }

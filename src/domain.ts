@@ -150,11 +150,32 @@ export type VerificationTarget = z.infer<typeof verificationTargetSchema>;
 export const prMergeModeSchema = z.enum(['per_issue', 'batch', 'hybrid_on_quota']);
 export type PrMergeMode = z.infer<typeof prMergeModeSchema>;
 
+export const openPrCountScopeSchema = z.enum(['all', 'authors']);
+export type OpenPrCountScope = z.infer<typeof openPrCountScopeSchema>;
+
+const openPrAuthorSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .refine(value => !/\s/.test(value), 'Open PR author handle must not contain whitespace');
+
 export const repoPrQuotaSchema = z.strictObject({
   repository: z.string().trim().max(512).regex(/^[\w.-]+\/[\w.-]+$/),
   maxOpenPrs: z.number().int().min(1).max(20),
+  scope: openPrCountScopeSchema.optional(),
+  authors: z.array(openPrAuthorSchema).max(32).optional(),
+  excludeDraftPrs: z.boolean().optional(),
 });
 export type RepoPrQuota = z.infer<typeof repoPrQuotaSchema>;
+
+export interface EffectiveRepoPrQuotaRule {
+  repository: string;
+  maxOpenPrs: number;
+  scope: OpenPrCountScope;
+  authors: string[];
+  excludeDraftPrs: boolean;
+}
 
 export const deliveryVerificationPolicySchema = z.strictObject({
   mode: verificationModeSchema.default('batch'),
@@ -171,6 +192,9 @@ export const deliveryPrPolicySchema = z.strictObject({
   maxFilesPerPr: z.number().int().min(1).max(200).default(25),
   maxLinesPerPr: z.number().int().min(50).max(10_000).default(1200),
   splitCrossRepoIssues: z.boolean().default(true),
+  openPrScope: openPrCountScopeSchema.default('all'),
+  openPrAuthors: z.array(openPrAuthorSchema).max(32).default([]),
+  excludeDraftPrs: z.boolean().default(true),
   repoOpenPrLimits: z.array(repoPrQuotaSchema).max(100).default([]),
 });
 
@@ -178,6 +202,25 @@ export const deliveryPolicySchema = z.strictObject({
   verification: deliveryVerificationPolicySchema.prefault({}),
   pr: deliveryPrPolicySchema.prefault({}),
 }).superRefine((policy, context) => {
+  const seenDefaultAuthors = new Set<string>();
+  for (const [index, author] of policy.pr.openPrAuthors.entries()) {
+    const key = author.toLowerCase();
+    if (seenDefaultAuthors.has(key)) {
+      context.addIssue({
+        code: 'custom',
+        path: ['pr', 'openPrAuthors', index],
+        message: `Duplicate open PR author: ${author}`,
+      });
+    }
+    seenDefaultAuthors.add(key);
+  }
+  if (policy.pr.openPrScope === 'authors' && policy.pr.openPrAuthors.length === 0) {
+    context.addIssue({
+      code: 'custom',
+      path: ['pr', 'openPrAuthors'],
+      message: 'openPrAuthors must include at least one author when openPrScope is "authors"',
+    });
+  }
   const seenRepos = new Set<string>();
   for (const [index, entry] of policy.pr.repoOpenPrLimits.entries()) {
     const key = entry.repository.toLowerCase();
@@ -189,6 +232,29 @@ export const deliveryPolicySchema = z.strictObject({
       });
     }
     seenRepos.add(key);
+    if (entry.authors) {
+      const seenEntryAuthors = new Set<string>();
+      for (const [aIdx, author] of entry.authors.entries()) {
+        const authorKey = author.toLowerCase();
+        if (seenEntryAuthors.has(authorKey)) {
+          context.addIssue({
+            code: 'custom',
+            path: ['pr', 'repoOpenPrLimits', index, 'authors', aIdx],
+            message: `Duplicate open PR author: ${author}`,
+          });
+        }
+        seenEntryAuthors.add(authorKey);
+      }
+    }
+    const effectiveScope = entry.scope ?? policy.pr.openPrScope;
+    const effectiveAuthors = entry.authors ?? policy.pr.openPrAuthors;
+    if (effectiveScope === 'authors' && effectiveAuthors.length === 0) {
+      context.addIssue({
+        code: 'custom',
+        path: ['pr', 'repoOpenPrLimits', index, 'authors'],
+        message: `Repository PR quota "${entry.repository}" requires at least one author when scope is "authors"`,
+      });
+    }
   }
   const seenLabels = new Set<string>();
   for (const [index, label] of policy.verification.urgentLabels.entries()) {
@@ -205,6 +271,167 @@ export const deliveryPolicySchema = z.strictObject({
 });
 export type DeliveryPolicy = z.infer<typeof deliveryPolicySchema>;
 export const DEFAULT_DELIVERY_POLICY: DeliveryPolicy = deliveryPolicySchema.parse({});
+
+export function resolveRepoPrQuotaRule(
+  policy: DeliveryPolicy,
+  repository: string,
+): EffectiveRepoPrQuotaRule | null {
+  const repoKey = repository.trim().toLowerCase();
+  if (!repoKey) return null;
+  const entry = policy.pr.repoOpenPrLimits.find(item => item.repository.toLowerCase() === repoKey);
+  if (!entry) return null;
+  const scope = entry.scope ?? policy.pr.openPrScope;
+  const authors = scope === 'authors'
+    ? [...(entry.authors ?? policy.pr.openPrAuthors)]
+    : [];
+  const excludeDraftPrs = entry.excludeDraftPrs ?? policy.pr.excludeDraftPrs;
+  return {
+    repository: entry.repository,
+    maxOpenPrs: entry.maxOpenPrs,
+    scope,
+    authors,
+    excludeDraftPrs,
+  };
+}
+
+const NON_GITHUB_OWNER_PREFIXES = new Set([
+  'origin', 'upstream', 'refs', 'heads', 'tags', 'remotes',
+  'fix', 'feat', 'feature', 'hotfix', 'bugfix', 'release', 'chore', 'docs', 'test', 'ci',
+  'main', 'master', 'dev', 'develop', 'branch', 'sha', 'commit', 'qa', 'http', 'https', 'file',
+]);
+
+function isPlausibleGitHubRepoSlug(candidate: string): boolean {
+  const parts = candidate.split('/');
+  if (parts.length !== 2) return false;
+  const [owner, repo] = parts;
+  if (!owner || !repo) return false;
+  if (NON_GITHUB_OWNER_PREFIXES.has(owner.toLowerCase())) return false;
+  if (owner.startsWith('.') || repo.startsWith('.')) return false;
+  return /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(owner) && /^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(repo);
+}
+
+export function extractTargetRepositoriesFromDeliveryReferences(
+  references: readonly string[] | undefined,
+): string[] {
+  if (!references || references.length === 0) return [];
+  const results: string[] = [];
+  const seen = new Set<string>();
+  const add = (candidate: string | undefined) => {
+    const trimmed = candidate?.trim();
+    if (!trimmed || !isPlausibleGitHubRepoSlug(trimmed)) return;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    results.push(trimmed);
+  };
+
+  for (const raw of references) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    // Skip local/remote filesystem paths
+    if (/^(?:[A-Za-z]:[\\/]|[\\/]|~[\\/]|\.{1,2}[\\/])/.test(trimmed)) continue;
+
+    // 1. owner/repo@branch#sha (e.g. crysound/OpenTest-Plugins-Internal@origin/fix/1878#47f922a)
+    const atMatch = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)@/.exec(trimmed);
+    if (atMatch) {
+      add(atMatch[1]);
+      continue;
+    }
+
+    // 2. repo:owner/repo
+    const repoPrefixMatch = /^repo\s*:\s*([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)(?:$|\s|@|#)/i.exec(trimmed);
+    if (repoPrefixMatch) {
+      add(repoPrefixMatch[1]);
+      continue;
+    }
+
+    // 3. GitHub PR/commit/tree/compare URL (explicitly exclude /issues/ URLs)
+    const ghUrlMatch = /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/(?:pull|commit|tree|compare)\b/i.exec(trimmed);
+    if (ghUrlMatch) {
+      add(ghUrlMatch[1]);
+      continue;
+    }
+
+    // 4. owner/repo#<7-40 hex commit sha> (explicitly exclude numeric issue refs like owner/repo#1870)
+    const shaMatch = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#([0-9a-f]{7,40})(?:$|\s)/i.exec(trimmed);
+    if (shaMatch && /[a-f]/i.test(shaMatch[2]!)) {
+      add(shaMatch[1]);
+      continue;
+    }
+  }
+  return results;
+}
+
+export function resolveBusinessTargetRepositories(input: {
+  deliveryReferences?: readonly string[];
+  issueRepository?: string | null;
+  fallbackRepository?: string | null;
+  splitCrossRepoIssues?: boolean;
+}): string[] {
+  const extracted = extractTargetRepositoriesFromDeliveryReferences(input.deliveryReferences);
+  if (extracted.length > 0) {
+    if (input.splitCrossRepoIssues === false) {
+      const issueRepoKey = input.issueRepository?.trim().toLowerCase();
+      if (issueRepoKey) {
+        const matchedIssueRepo = extracted.find(repo => repo.toLowerCase() === issueRepoKey);
+        if (matchedIssueRepo) return [matchedIssueRepo];
+      }
+      return [extracted[0]!];
+    }
+    return extracted;
+  }
+  const fallback = input.issueRepository?.trim() || input.fallbackRepository?.trim() || '';
+  return fallback ? [fallback] : [];
+}
+
+const BATCH_DELIVERY_TEXT_PATTERN = /(?:批量真机验收|批量\s*PR|合批发车|合批验收|批量验证与合入|满批\s*\d+\/\d+|batch\s+(?:pr|verification|delivery)|【[^】]*(?:批量|合批)[^】]*发车】)/i;
+
+export function isBatchDeliveryTaskText(text: string | null | undefined): boolean {
+  if (!text) return false;
+  return BATCH_DELIVERY_TEXT_PATTERN.test(text);
+}
+
+export function extractMentionedRepositoriesFromText(
+  text: string | null | undefined,
+  knownRepositories: readonly string[] = [],
+): string[] {
+  if (!text) return [];
+  const results: string[] = [];
+  const seen = new Set<string>();
+  const add = (repo: string) => {
+    const key = repo.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    results.push(repo);
+  };
+
+  // 1. Exact owner/repo slugs with boundary check so crysound/OpenTest does not match crysound/OpenTest-Plugins-Internal
+  const slugPattern = /(?:^|[^A-Za-z0-9_.-])([A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*)(?![A-Za-z0-9_.-])/g;
+  for (const match of text.matchAll(slugPattern)) {
+    const candidate = match[1]!;
+    if (!isPlausibleGitHubRepoSlug(candidate)) continue;
+    // Skip owner/repo#issueNum when preceded by "Refs " unless no other repo matches later
+    add(candidate);
+  }
+
+  // 2. Match known repo short names or Chinese aliases if explicit slugs did not identify them
+  const normalizedKnown = [...new Set(knownRepositories.map(r => r.trim()).filter(Boolean))];
+  if (results.length === 0 && normalizedKnown.length > 0) {
+    if (/内部插件仓/.test(text)) {
+      const hit = normalizedKnown.find(repo => /plugins-internal$/i.test(repo));
+      if (hit) add(hit);
+    }
+    if (/公开插件仓/.test(text)) {
+      const hit = normalizedKnown.find(repo => /plugins$/i.test(repo));
+      if (hit) add(hit);
+    }
+    if (/主仓/.test(text)) {
+      const hit = normalizedKnown.find(repo => !/plugins|autotest|driver/i.test(repo));
+      if (hit) add(hit);
+    }
+  }
+  return results;
+}
 
 export function formatDeliveryPolicyGuidance(policy: DeliveryPolicy): string {
   const { verification, pr } = policy;
@@ -229,8 +456,17 @@ export function formatDeliveryPolicyGuidance(policy: DeliveryPolicy): string {
     : pr.mode === 'per_issue'
       ? 'per_issue (create an independent PR for each issue)'
       : 'hybrid_on_quota (prefer per-issue PRs below repoOpenPrLimits quota; switch to batch bundling at/above quota)';
+  const draftDesc = pr.excludeDraftPrs ? 'excluding draft PRs' : 'including draft PRs';
+  const defaultScopeDesc = pr.openPrScope === 'authors'
+    ? `authors only [${pr.openPrAuthors.join(', ')}], ${draftDesc} (NEVER count PRs authored by other users${pr.excludeDraftPrs ? ' or draft PRs' : ''} toward repoOpenPrLimits)`
+    : `all repository authors, ${draftDesc}${pr.excludeDraftPrs ? ' (exclude draft PRs from repoOpenPrLimits)' : ''}`;
   const limitsDesc = pr.repoOpenPrLimits.length > 0
-    ? pr.repoOpenPrLimits.map(item => `${item.repository}:${item.maxOpenPrs}`).join(', ')
+    ? pr.repoOpenPrLimits.map(item => {
+        const eff = resolveRepoPrQuotaRule(policy, item.repository)!;
+        const scopeTag = eff.scope === 'authors' ? `authors=${eff.authors.join(',')}` : 'all-authors';
+        const draftTag = eff.excludeDraftPrs ? 'excludeDraft=true' : 'includeDraft=true';
+        return `${eff.repository}:${eff.maxOpenPrs} (${scopeTag}, ${draftTag})`;
+      }).join(', ')
     : 'none configured';
   const crossRepoDesc = pr.splitCrossRepoIssues
     ? 'true (split multi-repo issues into separate per-repo PRs with cross-references)'
@@ -240,8 +476,9 @@ export function formatDeliveryPolicyGuidance(policy: DeliveryPolicy): string {
     'Follow the project delivery policy (verification & batch PR rules):',
     `- Verification mode: ${verModeDesc}. Target preference: ${targetDesc}.`,
     `- Exceptions: urgentLabels=[${urgentDesc}]; allowInvestigationRealDevice=${investigationDesc}.`,
-    `- PR delivery mode: ${prModeDesc}. Repo open PR limits: ${limitsDesc}.`,
+    `- PR delivery mode: ${prModeDesc}. Open PR quota counting scope: ${defaultScopeDesc}. Repo open PR limits: ${limitsDesc}.`,
     `- PR guardrails: maxIssuesPerPr=${pr.maxIssuesPerPr}, maxFilesPerPr=${pr.maxFilesPerPr}, maxLinesPerPr=${pr.maxLinesPerPr}, splitCrossRepoIssues=${crossRepoDesc}.`,
+    '- Target-repo isolation & serialization: group queued fixes by actual modified target repository (from deliveryReferences), NOT solely by issue source repository. Different target repositories are independent (a PR quota or in-flight batch on one repo MUST NOT block unrelated repos). Within the same target repo, only serialize while a prior batch PR is still unmerged; once merged into main and only posting comments/cleanup, release same-repo serialization and advance the next ready batch immediately.',
     '- Queue qualification: mark `complete_task(outcome: "delivered", deliveryReady: true)` ONLY when actual code fixes & required verification are ready for batch verification or PR merge; keep `deliveryReady: false` (default) for read-only investigation, handoff, memory release, or non-PR closures. Use `set_business_task_lifecycle(kind: "active", deliveryState: "dispatched")` when bundling ready items into an in-flight batch PR, or `"queued"` if ejecting a ready item back to the queue.',
     '- Batch resilience & linkage: on cherry-pick/rebase/verification failure or conflict inside a batch, eject only the failing item and continue healthy items; always link issues with `Refs #N` (never auto-closing keywords like Fixes/Closes); post individual sanitized verification evidence & label updates per issue after PR creation/merge.',
   ].join('\n');

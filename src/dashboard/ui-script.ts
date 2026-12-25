@@ -1,4 +1,5 @@
 import { dashboardControlPlaneScript } from './ui-control-plane-script.js';
+import { dashboardBugToAutotestScript } from './ui-bug-to-autotest-script.js';
 
 const baseDashboardScript = String.raw`
 'use strict';
@@ -168,8 +169,13 @@ const sideThreadsByScope = new Map();
 const activeSideThreadByScope = new Map();
 const sideDraftById = new Map();
 const sideThreadsLoadedScopes = new Set();
+const sideScopeFingerprint = new Map();
+const sideLoadSeqByScope = new Map();
+const sideLoadingScopes = new Set();
 let sideRefreshTimer = null;
 let sideSending = false;
+let lastRenderedSideScope = '';
+let lastSidePollAt = 0;
 
 function resetTimelineCache() {
   timelineCacheScope = '';
@@ -375,22 +381,86 @@ function baseFileName(pathLike) {
   return idx >= 0 ? normalized.slice(idx + 1) : normalized;
 }
 
+function normalizeArtifactPathSlash(pathLike) {
+  return String(pathLike || '').trim().replace(/\\/g, '/');
+}
+
+function toManagedRelCandidate(localPath) {
+  const norm = normalizeArtifactPathSlash(localPath);
+  if (!norm) return '';
+  const normLower = norm.toLowerCase();
+  const dataDir = normalizeArtifactPathSlash(snapshot?.dataDir || '').replace(/\/+$/, '');
+  const dataDirLower = dataDir.toLowerCase();
+  if (dataDirLower && (normLower.startsWith(dataDirLower + '/tasks/') || normLower.startsWith(dataDirLower + '/attachments/'))) {
+    return norm.slice(dataDir.length + 1);
+  }
+  const trimmedLeading = norm.replace(/^\.\//, '').replace(/^\/+/, '');
+  const trimmedLower = trimmedLeading.toLowerCase();
+  if (/^tasks\/[^/]+/.test(trimmedLower) || /^attachments\/[^/]+/.test(trimmedLower)) {
+    return trimmedLeading;
+  }
+  return '';
+}
+
+function normalizeArtifactDedupeKey(rawPath) {
+  const local = stripFileUrl(rawPath);
+  const rel = toManagedRelCandidate(local);
+  return (rel || normalizeArtifactPathSlash(local)).toLowerCase();
+}
+
+function parentArtifactDir(pathLike) {
+  const norm = normalizeArtifactPathSlash(pathLike).replace(/\/+$/, '');
+  const idx = norm.lastIndexOf('/');
+  return idx > 0 ? norm.slice(0, idx) : '';
+}
+
+function resolveRelativeArtifactPath(rawHref, baseArtifactDir) {
+  const trimmed = String(rawHref || '').trim();
+  if (!trimmed) return '';
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^file:/i.test(trimmed) && !/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    return '';
+  }
+  const local = stripFileUrl(trimmed);
+  if (!local) return '';
+  if (/^[A-Za-z]:[\\/]/.test(local) || local.startsWith('/')) return local;
+  const relDirect = toManagedRelCandidate(local);
+  if (relDirect) return relDirect;
+  if (!baseArtifactDir) return local;
+  const parts = (normalizeArtifactPathSlash(baseArtifactDir) + '/' + normalizeArtifactPathSlash(local)).split('/');
+  const stack = [];
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (!stack.length) return '';
+      stack.pop();
+    } else {
+      stack.push(part);
+    }
+  }
+  return stack.join('/');
+}
+
 function isLikelyManagedArtifactPath(localPath) {
   if (!READABLE_ARTIFACT_EXT_RE.test(localPath) && !READABLE_IMAGE_EXT_RE.test(localPath)) return false;
-  const norm = localPath.replace(/\\/g, '/').toLowerCase();
-  const dataDir = (snapshot?.dataDir || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-  if (dataDir && (norm.startsWith(dataDir + '/tasks/') || norm.startsWith(dataDir + '/attachments/'))) {
-    return true;
-  }
-  return /^tasks\/[^/]+/.test(norm) || /^attachments\/[^/]+/.test(norm);
+  return Boolean(toManagedRelCandidate(localPath));
+}
+
+function lookupArtifactInIndex(localPath, name, artifactIndex) {
+  if (!artifactIndex) return null;
+  const normLower = normalizeArtifactPathSlash(localPath).toLowerCase();
+  const relLower = toManagedRelCandidate(localPath).toLowerCase();
+  if (relLower && artifactIndex.has(relLower)) return artifactIndex.get(relLower);
+  if (normLower && artifactIndex.has(normLower)) return artifactIndex.get(normLower);
+  if (!/[\\/]/.test(localPath) && name && artifactIndex.has(name)) return artifactIndex.get(name);
+  return null;
 }
 
 function makeArtifactChip(rawPath, displayName, artifactIndex) {
   const localPath = stripFileUrl(rawPath);
   const name = (displayName && !/^file:\/\//i.test(displayName) ? displayName : baseFileName(localPath)) || localPath;
-  const known = artifactIndex?.get(name) || artifactIndex?.get(localPath.toLowerCase()) || null;
+  const known = lookupArtifactInIndex(localPath, name, artifactIndex);
   const readable = known ? Boolean(known.readable) : isLikelyManagedArtifactPath(localPath);
-  const targetPath = known?.relativePath || known?.rawPath || localPath;
+  const targetPath = known?.relativePath || known?.rawPath || toManagedRelCandidate(localPath) || localPath;
 
   if (readable) {
     const icon = READABLE_IMAGE_EXT_RE.test(targetPath) ? '🖼 ' : '📄 ';
@@ -447,6 +517,7 @@ async function openArtifactPreview(targetPath, displayName) {
   }
   if (titleEl) titleEl.textContent = displayName || baseFileName(targetPath);
   if (pathEl) pathEl.textContent = targetPath;
+  bodyEl.scrollTop = 0;
   bodyEl.replaceChildren(node('div', 'empty-box', '正在只读加载产物内容…'));
 
   try {
@@ -484,12 +555,26 @@ async function openArtifactPreview(targetPath, displayName) {
       openLink.rel = 'noopener noreferrer';
       openLink.textContent = '新标签打开原图';
       bar.append(meta, openLink);
+      img.addEventListener('error', () => {
+        if (reqId !== artifactRequestSeq) return;
+        const errWrap = node('div', 'kv-card');
+        errWrap.append(
+          node('div', 'kv-card-title', '原图渲染失败'),
+          node('div', 'kv-source-body', '图片未能完成加载，请点击上方「新标签打开原图」或「复制路径」查看。'),
+        );
+        wrap.replaceChildren(bar, errWrap);
+      });
       wrap.append(bar, img);
+      bodyEl.scrollTop = 0;
       bodyEl.replaceChildren(wrap);
       return;
     }
     const mdWrap = node('div', 'md-body');
-    mdWrap.append(renderSafeMarkdown(payload.content || '', { streaming: false }));
+    mdWrap.append(renderSafeMarkdown(payload.content || '', {
+      streaming: false,
+      baseArtifactDir: parentArtifactDir(payload.relativePath || targetPath),
+    }));
+    bodyEl.scrollTop = 0;
     bodyEl.replaceChildren(mdWrap);
   } catch (error) {
     if (reqId !== artifactRequestSeq) return;
@@ -546,10 +631,11 @@ function sanitizeStreamingInline(text) {
 function appendInlineMarkdown(parent, rawText, options) {
   const streaming = Boolean(options?.streaming);
   const artifactIndex = options?.artifactIndex || null;
+  const baseArtifactDir = options?.baseArtifactDir || '';
   const text = streaming ? sanitizeStreamingInline(rawText) : rawText;
 
-  // Whitelisted inline token regex: bold, inline code, markdown links, bare GitHub/HTTP URLs, bare file:/// URLs, 40-char git SHAs
-  const tokenRe = /(\*\*[^*\n]+?\*\*)|(\x60[^\x60\n]+?\x60)|(\[([^\]\n]+)\]\(([^)\s]+)\))|(https?:\/\/[^\s<>()）"'\x60]+)|(file:\/\/\/[^\s<>()）"'\x60]+)|(\b[0-9a-f]{40}\b)/gi;
+  // Whitelisted inline token regex: bold, inline code, markdown links/images, bare GitHub/HTTP URLs, bare file:/// URLs, bare Windows artifact paths, 40-char git SHAs
+  const tokenRe = /(\*\*[^*\n]+?\*\*)|(\x60[^\x60\n]+?\x60)|(!?\[([^\]\n]+)\]\(([^)\s]+)\))|(https?:\/\/[^\s<>()）"'\x60]+)|(file:\/\/\/[^\s<>()）"'\x60]+)|(\b[A-Za-z]:\\[^\s<>()）"'\x60]+\.(?:md|markdown|txt|log|json|yaml|yml|diff|patch|csv|tsv|png|jpe?g|gif|webp|image))|(\b[0-9a-f]{40}\b)/gi;
   let last = 0;
   let match;
 
@@ -565,6 +651,13 @@ function appendInlineMarkdown(parent, rawText, options) {
       const inner = match[2].slice(1, -1);
       if (/^[0-9a-f]{40}$/i.test(inner)) {
         parent.append(makeShaChip(inner));
+      } else if (/[\\/]/.test(inner) && !/^https?:\/\//i.test(inner)) {
+        const resolvedCodePath = resolveRelativeArtifactPath(inner, baseArtifactDir);
+        if (resolvedCodePath && isLikelyManagedArtifactPath(resolvedCodePath)) {
+          parent.append(makeArtifactChip(resolvedCodePath, null, artifactIndex));
+        } else {
+          parent.append(node('code', '', inner));
+        }
       } else {
         parent.append(node('code', '', inner));
       }
@@ -576,8 +669,14 @@ function appendInlineMarkdown(parent, rawText, options) {
       } else if (/^https?:\/\//i.test(href)) {
         parent.append(makeExternalRefChip(href, label));
       } else {
-        // Strip unsafe schemes such as javascript: or data:
-        parent.append(textNode(label));
+        const resolvedHref = resolveRelativeArtifactPath(href, baseArtifactDir);
+        const knownHref = resolvedHref ? lookupArtifactInIndex(resolvedHref, baseFileName(resolvedHref), artifactIndex) : null;
+        if (resolvedHref && (knownHref?.readable || isLikelyManagedArtifactPath(resolvedHref))) {
+          parent.append(makeArtifactChip(resolvedHref, label, artifactIndex));
+        } else {
+          // Strip unsafe schemes such as javascript: or data:
+          parent.append(textNode(label));
+        }
       }
     } else if (match[6]) {
       let url = match[6];
@@ -598,7 +697,14 @@ function appendInlineMarkdown(parent, rawText, options) {
       parent.append(makeArtifactChip(fileUrl, null, artifactIndex));
       if (trailing) parent.append(textNode(trailing));
     } else if (match[8]) {
-      parent.append(makeShaChip(match[8]));
+      const winPath = match[8];
+      if (isLikelyManagedArtifactPath(winPath)) {
+        parent.append(makeArtifactChip(winPath, null, artifactIndex));
+      } else {
+        parent.append(textNode(winPath));
+      }
+    } else if (match[9]) {
+      parent.append(makeShaChip(match[9]));
     }
     last = tokenRe.lastIndex;
   }
@@ -725,9 +831,16 @@ function buildArtifactIndex(artifacts) {
   const index = new Map();
   for (const art of artifacts || []) {
     if (!art) continue;
-    if (art.name) index.set(art.name, art);
-    if (art.rawPath) index.set(String(art.rawPath).toLowerCase(), art);
-    if (art.relativePath) index.set(String(art.relativePath).toLowerCase(), art);
+    if (art.name && !index.has(art.name)) index.set(art.name, art);
+    if (art.rawPath) {
+      const normRaw = normalizeArtifactPathSlash(art.rawPath).toLowerCase();
+      index.set(normRaw, art);
+      const relFromRaw = toManagedRelCandidate(art.rawPath).toLowerCase();
+      if (relFromRaw) index.set(relFromRaw, art);
+    }
+    if (art.relativePath) {
+      index.set(normalizeArtifactPathSlash(art.relativePath).toLowerCase(), art);
+    }
   }
   return index;
 }
@@ -2410,7 +2523,19 @@ function renderDeliveryQueueStrip() {
       gMeta.append(repoEl);
 
       if (group.maxOpenPrs !== null && group.maxOpenPrs !== undefined) {
-        gMeta.append(node('span', 'delivery-quota-pill tnum', 'PR上限 ' + group.maxOpenPrs));
+        const qr = group.quotaRule || null;
+        const quotaPrefix = qr && qr.scope === 'authors'
+          ? (Array.isArray(qr.authors) && qr.authors.length === 1 ? '本人PR上限 ' : '指定作者PR上限 ')
+          : 'PR上限 ';
+        const quotaEl = node('span', 'delivery-quota-pill tnum', quotaPrefix + group.maxOpenPrs);
+        if (qr) {
+          const scopeDesc = qr.scope === 'authors'
+            ? ('仅统计作者：' + (qr.authors || []).join(', '))
+            : '统计全仓作者';
+          const draftDesc = qr.excludeDraftPrs ? '排除草稿 PR' : '包含草稿 PR';
+          quotaEl.title = '仓库 PR 上限 ≤ ' + qr.maxOpenPrs + '（' + scopeDesc + ' · ' + draftDesc + '）';
+        }
+        gMeta.append(quotaEl);
       }
 
       const trig = formatGroupTriggerBadge(group);
@@ -2435,6 +2560,18 @@ function renderDeliveryQueueStrip() {
       gHead.append(gMeta, batchBtn);
       card.append(gHead);
 
+      const blockers = Array.isArray(group.dispatchBlockers) ? group.dispatchBlockers : [];
+      if (blockers.length > 0) {
+        const blockersRow = node('div', 'delivery-blockers-row');
+        for (const blocker of blockers) {
+          const pill = node('span', 'delivery-blocker-pill', '⏸ ' + blocker.label);
+          pill.dataset.deliveryBlocker = blocker.kind || 'unknown';
+          pill.title = blocker.detail || blocker.label;
+          blockersRow.append(pill);
+        }
+        card.append(blockersRow);
+      }
+
       const itemsWrap = node('div', 'delivery-group-items');
       for (const item of (group.items || [])) {
         const row = node('div', 'delivery-queue-item');
@@ -2450,13 +2587,24 @@ function renderDeliveryQueueStrip() {
           node('span', 'id-chip', refLabel),
           node('span', 'delivery-item-title', item.title || refLabel),
         );
-        linkBtn.title = refLabel + ' ' + (item.title || '') + '（点击在右侧工作台查看详情）';
+        const repoNote = item.issueRepository && item.issueRepository.toLowerCase() !== String(group.repository || '').toLowerCase()
+          ? (' · Issue 归属 ' + item.issueRepository + '，实际改动 ' + group.repository)
+          : '';
+        linkBtn.title = refLabel + ' ' + (item.title || '') + repoNote + '（点击在右侧工作台查看详情）';
         linkBtn.addEventListener('click', () => {
           if (viewMode !== 'panorama') setViewMode('panorama');
           selectEntity('business', item.businessTaskId);
         });
 
         const right = node('div', 'delivery-item-right');
+        if (item.isCrossRepo) {
+          const crossEl = node('span', 'delivery-cross-pill', '跨仓');
+          const companionList = Array.isArray(item.companionRepositories) && item.companionRepositories.length
+            ? item.companionRepositories.map(repoShortName).join(', ')
+            : '';
+          crossEl.title = '跨仓联动单：除 ' + repoShortName(group.repository) + ' 外还涉及 ' + (companionList || '其他代码仓');
+          right.append(crossEl);
+        }
         const waitEl = node('span', 'delivery-wait-pill tnum', '已等 ' + Number(item.waitingMinutes || 0) + 'm');
         waitEl.title = '等待验收开始：' + formatExactTime(item.waitingSince);
         right.append(waitEl);
@@ -3977,7 +4125,7 @@ function buildDecisionArtifactsBlock(decision, biz) {
   const pushArtifactPath = rawPath => {
     const clean = String(rawPath || '').trim();
     if (!clean) return;
-    const key = stripFileUrl(clean).replace(/\\/g, '/').toLowerCase();
+    const key = normalizeArtifactDedupeKey(clean);
     if (seenArtKeys.has(key)) return;
     seenArtKeys.add(key);
     artifactPaths.push(clean);
@@ -4468,8 +4616,12 @@ function renderFocusInbox(force = false) {
   if (!pane || viewMode !== 'focus') return;
 
   const queue = computeAttentionQueue();
+  const prevSelectedKey = focusSelectedKey;
   if (!queue.some(item => item.key === focusSelectedKey)) {
     focusSelectedKey = queue[0]?.key || null;
+  }
+  if (prevSelectedKey && focusSelectedKey !== prevSelectedKey) {
+    closeArtifactSheet();
   }
   const selectedItem = queue.find(item => item.key === focusSelectedKey) || null;
   const selectedBusy = selectedItem
@@ -4498,9 +4650,9 @@ function renderFocusInbox(force = false) {
     isLocalWritable,
     selectedBusy,
     selectedTrustBusy,
-    runningCount,
-    deliveryCount,
-    onlineCoords,
+    queue.length === 0 ? runningCount : 0,
+    queue.length === 0 ? deliveryCount : 0,
+    queue.length === 0 ? onlineCoords : 0,
   ]);
   if (!force && nextKey === focusInboxKey) {
     reconcileWorkbenchShell();
@@ -4509,6 +4661,7 @@ function renderFocusInbox(force = false) {
   focusInboxKey = nextKey;
 
   if (!queue.length) {
+    closeArtifactSheet();
     if (railFocusBody) railFocusBody.replaceChildren();
     const emptyWrap = node('div', 'focus-detail-col');
     const zero = node('div', 'focus-empty-zero');
@@ -4726,36 +4879,42 @@ function renderFocusInbox(force = false) {
     detailScroll.append(card);
   }
 
-  // Dedicated read-only artifact preview sheet overlay inside Focus detail column
-  const focusSheet = node('div', 'artifact-sheet');
-  focusSheet.id = 'focus-artifact-sheet';
-  focusSheet.hidden = true;
-  focusSheet.setAttribute('role', 'dialog');
-  focusSheet.setAttribute('aria-label', '只读产物预览');
-  const fHead = node('header', 'artifact-sheet-head');
-  const fTitleWrap = node('div', 'artifact-sheet-title-wrap');
-  fTitleWrap.append(node('span', 'artifact-sheet-kicker', '只读产物预览'));
-  const fTitle = node('strong', 'artifact-sheet-title mono');
-  fTitle.id = 'focus-artifact-title';
-  fTitleWrap.append(fTitle);
-  const fActions = node('div', 'artifact-sheet-actions');
-  const fCopy = node('button', 'icon-btn', '复制路径');
-  fCopy.type = 'button';
-  fCopy.id = 'focus-artifact-copy-path';
-  fCopy.addEventListener('click', () => {
-    if (activeArtifactPath) copyText(activeArtifactPath, '已复制产物路径');
-  });
-  const fClose = node('button', 'icon-btn icon-btn-primary', '返回');
-  fClose.type = 'button';
-  fClose.id = 'focus-artifact-close';
-  fClose.addEventListener('click', closeArtifactSheet);
-  fActions.append(fCopy, fClose);
-  fHead.append(fTitleWrap, fActions);
-  const fPath = node('div', 'artifact-sheet-path mono');
-  fPath.id = 'focus-artifact-path';
-  const fBody = node('div', 'drawer-scroll artifact-sheet-body');
-  fBody.id = 'focus-artifact-body';
-  focusSheet.append(fHead, fPath, fBody);
+  // Dedicated read-only artifact preview sheet overlay inside Focus detail column.
+  // Reuse the existing sheet node across Focus re-renders so an open preview (or in-flight fetch) survives background refreshes.
+  let focusSheet = $('focus-artifact-sheet');
+  if (focusSheet) {
+    setClass(focusSheet, 'is-overlay', true);
+  } else {
+    focusSheet = node('div', 'artifact-sheet is-overlay');
+    focusSheet.id = 'focus-artifact-sheet';
+    focusSheet.hidden = true;
+    focusSheet.setAttribute('role', 'dialog');
+    focusSheet.setAttribute('aria-label', '只读产物预览');
+    const fHead = node('header', 'artifact-sheet-head');
+    const fTitleWrap = node('div', 'artifact-sheet-title-wrap');
+    fTitleWrap.append(node('span', 'artifact-sheet-kicker', '只读产物预览'));
+    const fTitle = node('strong', 'artifact-sheet-title mono');
+    fTitle.id = 'focus-artifact-title';
+    fTitleWrap.append(fTitle);
+    const fActions = node('div', 'artifact-sheet-actions');
+    const fCopy = node('button', 'icon-btn', '复制路径');
+    fCopy.type = 'button';
+    fCopy.id = 'focus-artifact-copy-path';
+    fCopy.addEventListener('click', () => {
+      if (activeArtifactPath) copyText(activeArtifactPath, '已复制产物路径');
+    });
+    const fClose = node('button', 'icon-btn icon-btn-primary', '返回');
+    fClose.type = 'button';
+    fClose.id = 'focus-artifact-close';
+    fClose.addEventListener('click', closeArtifactSheet);
+    fActions.append(fCopy, fClose);
+    fHead.append(fTitleWrap, fActions);
+    const fPath = node('div', 'artifact-sheet-path mono');
+    fPath.id = 'focus-artifact-path';
+    const fBody = node('div', 'drawer-scroll artifact-sheet-body');
+    fBody.id = 'focus-artifact-body';
+    focusSheet.append(fHead, fPath, fBody);
+  }
 
   detailCol.append(detailScroll, focusSheet);
   pane.replaceChildren(detailCol);
@@ -5084,8 +5243,15 @@ function buildWorkerArticleCard(worker, options) {
   const foot = node('div', 'biz-worker-foot');
   const footLeft = node('div', 'biz-worker-foot-left');
 
-  if (hasOverflow) {
-    const toggleBtn = node('button', 'worker-expand-btn', isExpanded ? '收起分项 ↑' : '展开全部 ' + blocks.length + ' 项 ↓');
+  const workerArtifacts = (wd?.artifacts?.length ? wd.artifacts : (singleWorker ? bizArtifacts : [])) || [];
+  const hasArtOverflow = workerArtifacts.length > 8;
+  const anyOverflow = hasOverflow || hasArtOverflow;
+
+  if (anyOverflow) {
+    const expandLabel = hasOverflow
+      ? (isExpanded ? '收起分项 ↑' : '展开全部 ' + blocks.length + ' 项 ↓')
+      : (isExpanded ? '收起产物 ↑' : '展开全部 ' + workerArtifacts.length + ' 个产物 ↓');
+    const toggleBtn = node('button', 'worker-expand-btn', expandLabel);
     toggleBtn.type = 'button';
     toggleBtn.addEventListener('click', event => {
       stopProp(event);
@@ -5096,8 +5262,8 @@ function buildWorkerArticleCard(worker, options) {
     footLeft.append(toggleBtn);
   }
 
-  const workerArtifacts = (wd?.artifacts?.length ? wd.artifacts : (singleWorker ? bizArtifacts : [])) || [];
-  for (const art of workerArtifacts.slice(0, 3)) {
+  const visibleArtifacts = (hasArtOverflow && !isExpanded) ? workerArtifacts.slice(0, 8) : workerArtifacts;
+  for (const art of visibleArtifacts) {
     footLeft.append(makeArtifactChip(art.relativePath || art.rawPath, art.name, artifactIndex));
   }
 
@@ -6515,7 +6681,8 @@ function renderDrawer() {
     renderMetadataView(target.actor);
   }
   if (typeof renderComposer === 'function') renderComposer(target);
-  if (typeof updateSideBadges === 'function') updateSideBadges(target);
+  if (typeof syncSideThreadPaneForTarget === 'function') syncSideThreadPaneForTarget(target);
+  else if (typeof updateSideBadges === 'function') updateSideBadges(target);
   if (typeof cpSyncDrawerHeaderControls === 'function') cpSyncDrawerHeaderControls(target);
   if (typeof cpRenderRightStepsPanel === 'function') cpRenderRightStepsPanel(target);
   if (typeof cpRenderStartupSnapshot === 'function') cpRenderStartupSnapshot(target);
@@ -6830,6 +6997,18 @@ function startControlStream() {
   try {
     const nextControl = new EventSource('/api/events');
     controlStream = nextControl;
+    let controlOpenedOnce = false;
+    nextControl.addEventListener('open', () => {
+      if (controlStream !== nextControl) return;
+      if (controlOpenedOnce) {
+        sideThreadsLoadedScopes.clear();
+        const activeScope = typeof currentScopeKey === 'function' ? currentScopeKey() : '';
+        if (activeScope && ((rightInspectorOpen && rightInspectorTab === 'side') || (typeof sideScopeHasRunning === 'function' && sideScopeHasRunning(activeScope)))) {
+          if (typeof scheduleSideThreadRefresh === 'function') scheduleSideThreadRefresh(activeScope);
+        }
+      }
+      controlOpenedOnce = true;
+    });
     nextControl.addEventListener('control', message => {
       if (controlStream !== nextControl) return;
       try {
@@ -6994,6 +7173,11 @@ const PR_MODE_LABELS = {
   per_issue: '单单独立 PR',
 };
 
+const PR_OPEN_SCOPE_LABELS = {
+  all: '全仓所有人',
+  authors: '仅指定作者',
+};
+
 function defaultDeliveryPolicy() {
   return {
     verification: {
@@ -7010,9 +7194,29 @@ function defaultDeliveryPolicy() {
       maxFilesPerPr: 25,
       maxLinesPerPr: 1200,
       splitCrossRepoIssues: true,
+      openPrScope: 'all',
+      openPrAuthors: [],
+      excludeDraftPrs: true,
       repoOpenPrLimits: [],
     },
   };
+}
+
+function normalizeRepoPrQuotaEntry(entry) {
+  const out = {
+    repository: String(entry?.repository || '').trim(),
+    maxOpenPrs: Number.isFinite(Number(entry?.maxOpenPrs)) ? Number(entry.maxOpenPrs) : 2,
+  };
+  if (entry?.scope === 'all' || entry?.scope === 'authors') {
+    out.scope = entry.scope;
+  }
+  if (Array.isArray(entry?.authors)) {
+    out.authors = entry.authors.map(item => String(item || '').trim()).filter(Boolean);
+  }
+  if (typeof entry?.excludeDraftPrs === 'boolean') {
+    out.excludeDraftPrs = entry.excludeDraftPrs;
+  }
+  return out;
 }
 
 function normalizeDeliveryPolicy(raw) {
@@ -7043,11 +7247,15 @@ function normalizeDeliveryPolicy(raw) {
       splitCrossRepoIssues: typeof p.splitCrossRepoIssues === 'boolean'
         ? p.splitCrossRepoIssues
         : d.pr.splitCrossRepoIssues,
+      openPrScope: p.openPrScope === 'authors' || p.openPrScope === 'all' ? p.openPrScope : d.pr.openPrScope,
+      openPrAuthors: Array.isArray(p.openPrAuthors)
+        ? p.openPrAuthors.map(item => String(item || '').trim()).filter(Boolean)
+        : [...d.pr.openPrAuthors],
+      excludeDraftPrs: typeof p.excludeDraftPrs === 'boolean'
+        ? p.excludeDraftPrs
+        : d.pr.excludeDraftPrs,
       repoOpenPrLimits: Array.isArray(p.repoOpenPrLimits)
-        ? p.repoOpenPrLimits.map(entry => ({
-            repository: String(entry?.repository || '').trim(),
-            maxOpenPrs: Number.isFinite(Number(entry?.maxOpenPrs)) ? Number(entry.maxOpenPrs) : 2,
-          }))
+        ? p.repoOpenPrLimits.map(normalizeRepoPrQuotaEntry)
         : [],
     },
   };
@@ -7071,11 +7279,26 @@ function normalizeDeliveryForSave(draft) {
       maxFilesPerPr: Math.trunc(Number(p.maxFilesPerPr)),
       maxLinesPerPr: Math.trunc(Number(p.maxLinesPerPr)),
       splitCrossRepoIssues: Boolean(p.splitCrossRepoIssues),
+      openPrScope: p.openPrScope === 'authors' ? 'authors' : 'all',
+      openPrAuthors: Array.isArray(p.openPrAuthors) ? p.openPrAuthors.map(x => String(x || '').trim()).filter(Boolean) : [],
+      excludeDraftPrs: p.excludeDraftPrs !== false,
       repoOpenPrLimits: Array.isArray(p.repoOpenPrLimits)
-        ? p.repoOpenPrLimits.map(entry => ({
-            repository: String(entry?.repository || '').trim(),
-            maxOpenPrs: Math.trunc(Number(entry?.maxOpenPrs)),
-          }))
+        ? p.repoOpenPrLimits.map(entry => {
+            const out = {
+              repository: String(entry?.repository || '').trim(),
+              maxOpenPrs: Math.trunc(Number(entry?.maxOpenPrs)),
+            };
+            if (entry?.scope === 'all' || entry?.scope === 'authors') {
+              out.scope = entry.scope;
+            }
+            if (Array.isArray(entry?.authors)) {
+              out.authors = entry.authors.map(x => String(x || '').trim()).filter(Boolean);
+            }
+            if (typeof entry?.excludeDraftPrs === 'boolean') {
+              out.excludeDraftPrs = entry.excludeDraftPrs;
+            }
+            return out;
+          })
         : [],
     },
   };
@@ -7113,11 +7336,13 @@ let intakeRepoUiState = new Map();
 let remoteNodesLoaded = false;
 let remoteNodesLoading = false;
 let remoteNodesConfigData = null;
-let remoteNodesDraft = { mcpPublicHost: '', nodes: [] };
-let remoteNodesSavedJson = JSON.stringify({ mcpPublicHost: '', nodes: [] });
+let remoteNodesDraft = { mcpPublicHost: '', localMaxConcurrentWorkers: '', nodes: [] };
+let remoteNodesSavedJson = JSON.stringify({ mcpPublicHost: '', localMaxConcurrentWorkers: null, nodes: [] });
 let remoteNodeUiState = new Map();
 let remoteNodeProbeResults = new Map();
 let remoteNodeProbingKey = '';
+let remoteNodeSkillResults = new Map();
+let remoteNodeSkillBusyKey = '';
 let remoteNodeUidSeq = 0;
 
 function cloneJson(value) {
@@ -7184,6 +7409,25 @@ function isRemoteNodesEditable() {
   return Boolean(remoteNodesConfigData?.configured && remoteNodesConfigData?.editable);
 }
 
+function normalizeConcurrencyInputText(value) {
+  if (value === null || value === undefined || value === '') return '';
+  return String(value).trim();
+}
+
+function parseConcurrencyLimitValue(rawText) {
+  const trimmed = String(rawText ?? '').trim();
+  if (!trimmed) return { ok: true, value: null };
+  if (!/^\d+$/.test(trimmed)) return { ok: false, value: trimmed };
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 64) return { ok: false, value: trimmed };
+  return { ok: true, value: parsed };
+}
+
+function formatConcurrencyLabel(value) {
+  if (value === null || value === undefined || value === '') return '不限';
+  return String(value);
+}
+
 function normalizeRemoteNodeDraftItem(item, fallbackUid) {
   const projectDirectories = {};
   if (item && item.projectDirectories && typeof item.projectDirectories === 'object') {
@@ -7206,8 +7450,10 @@ function normalizeRemoteNodeDraftItem(item, fallbackUid) {
     remoteDataDir: String(item?.remoteDataDir || '').trim(),
     remoteSkillPath: String(item?.remoteSkillPath || '').trim(),
     agyExecutable: String(item?.agyExecutable || '').trim(),
+    maxConcurrentWorkers: normalizeConcurrencyInputText(item?.maxConcurrentWorkers),
     projectDirectories,
     activeWorkCount: Number(item?.activeWorkCount || 0),
+    queuedCount: Number(item?.queuedCount || 0),
     workerProfilesEnabled: Boolean(item?.workerProfilesEnabled),
     mcpListeningPort: item?.mcpListeningPort ?? null,
   };
@@ -7215,14 +7461,17 @@ function normalizeRemoteNodeDraftItem(item, fallbackUid) {
 
 function canonicalRemoteNodesDraft(draft) {
   const nodes = Array.isArray(draft?.nodes) ? draft.nodes : [];
+  const localLimit = parseConcurrencyLimitValue(draft?.localMaxConcurrentWorkers);
   return {
     mcpPublicHost: String(draft?.mcpPublicHost || '').trim(),
+    localMaxConcurrentWorkers: localLimit.value,
     nodes: nodes.map(item => {
       const dirs = {};
       for (const key of Object.keys(item.projectDirectories || {}).sort()) {
         const val = String(item.projectDirectories[key] || '').trim();
         if (val) dirs[key] = val;
       }
+      const nodeLimit = parseConcurrencyLimitValue(item?.maxConcurrentWorkers);
       return {
         name: String(item.name || '').trim(),
         sshTarget: String(item.sshTarget || '').trim(),
@@ -7232,6 +7481,7 @@ function canonicalRemoteNodesDraft(draft) {
         remoteDataDir: String(item.remoteDataDir || '').trim(),
         remoteSkillPath: String(item.remoteSkillPath || '').trim(),
         agyExecutable: String(item.agyExecutable || '').trim(),
+        maxConcurrentWorkers: nodeLimit.value,
         projectDirectories: dirs,
       };
     }),
@@ -7330,6 +7580,7 @@ function applyRemoteNodesSnapshot(payload, preserveDirty) {
       : [];
     remoteNodesDraft = {
       mcpPublicHost: String(payload?.mcpCallback?.publicHost || '').trim(),
+      localMaxConcurrentWorkers: normalizeConcurrencyInputText(payload?.localNode?.maxConcurrentWorkers),
       nodes: nextNodes,
     };
     remoteNodesSavedJson = JSON.stringify(canonicalRemoteNodesDraft(remoteNodesDraft));
@@ -8916,6 +9167,29 @@ function collectDeliveryValidationIssues(draft) {
     seenUrgent.add(lower);
   }
 
+  const openPrScope = p.openPrScope === 'authors' ? 'authors' : 'all';
+  const openPrAuthors = Array.isArray(p.openPrAuthors) ? p.openPrAuthors : [];
+  if (openPrAuthors.length > 32) {
+    issues.push({ severity: 'error', field: 'openPrAuthors', message: 'PR 统计作者账号最多配置 32 个' });
+  }
+  const seenOpenAuthors = new Set();
+  for (const rawAuthor of openPrAuthors) {
+    const trimmed = String(rawAuthor || '').trim();
+    if (!trimmed || trimmed.length > 128 || /\s/.test(trimmed)) {
+      issues.push({ severity: 'error', field: 'openPrAuthors', message: 'PR 统计作者账号不能为空、不能包含空格且长度不超过 128 字符' });
+      break;
+    }
+    const lower = trimmed.toLowerCase();
+    if (seenOpenAuthors.has(lower)) {
+      issues.push({ severity: 'error', field: 'openPrAuthors', message: 'PR 统计作者账号「' + trimmed + '」存在重复（不区分大小写）' });
+      break;
+    }
+    seenOpenAuthors.add(lower);
+  }
+  if (openPrScope === 'authors' && openPrAuthors.length === 0) {
+    issues.push({ severity: 'error', field: 'openPrAuthors', message: 'PR 上限统计口径选择「仅指定作者」时，请至少添加 1 个 GitHub 作者账号' });
+  }
+
   const limits = Array.isArray(p.repoOpenPrLimits) ? p.repoOpenPrLimits : [];
   if (limits.length > 100) {
     issues.push({ severity: 'error', field: 'repoOpenPrLimits', message: '仓库 PR 并行配额上限最多配置 100 条' });
@@ -8961,6 +9235,10 @@ function validateDeliveryDraftLocally() {
 
 function validateRemoteNodesDraftLocally() {
   if (!remoteNodesConfigData?.configured) return null;
+  const localLimit = parseConcurrencyLimitValue(remoteNodesDraft.localMaxConcurrentWorkers);
+  if (!localLimit.ok) {
+    return '本机最大并发 Worker 数必须为 1–64 之间的整数（留空表示不限）';
+  }
   const host = String(remoteNodesDraft.mcpPublicHost || '').trim();
   const nodes = Array.isArray(remoteNodesDraft.nodes) ? remoteNodesDraft.nodes : [];
   if (nodes.length > 0 && !host) {
@@ -8980,6 +9258,10 @@ function validateRemoteNodesDraftLocally() {
     }
     if (seenNames.has(name)) return '远端节点名称「' + name + '」重复';
     seenNames.add(name);
+    const nodeLimit = parseConcurrencyLimitValue(item.maxConcurrentWorkers);
+    if (!nodeLimit.ok) {
+      return '节点「' + name + '」的最大并发 Worker 数必须为 1–64 之间的整数（留空表示不限）';
+    }
     const sshTarget = String(item.sshTarget || '').trim();
     if (!sshTarget) return '节点「' + name + '」的 SSH 目标不能为空';
     if (sshTarget.startsWith('-')) return '节点「' + name + '」的 SSH 目标不能以 - 开头';
@@ -9377,6 +9659,125 @@ function renderDeliveryPolicyEditor() {
   crossSwitch.append(crossCheck, crossText);
   prCard.append(crossSwitch);
 
+  // Open PR Quota Counting Scope & Draft Filter
+  const scopeField = node('div', 'delivery-field');
+  scopeField.append(
+    node('span', 'delivery-field-label', 'PR 上限统计口径'),
+    node('span', 'delivery-field-hint', '控制「仓库 PR 并行配额上限」统计哪些人的 Open PR，避免同事 PR 误拦自己发车'),
+  );
+  scopeField.append(createDeliverySegmented(
+    [
+      { value: 'authors', label: '仅指定作者' },
+      { value: 'all', label: '全仓所有人' },
+    ],
+    p.openPrScope === 'authors' ? 'authors' : 'all',
+    !editable,
+    'deliveryOpenPrScope',
+    nextScope => {
+      p.openPrScope = nextScope;
+      onDeliveryDraftMutated({ rerenderEditor: true });
+    },
+  ));
+  prCard.append(scopeField);
+
+  if (p.openPrScope === 'authors') {
+    const authorsField = node('div', 'delivery-field');
+    authorsField.append(
+      node('span', 'delivery-field-label', '计入配额的 GitHub 作者账号'),
+      node('span', 'delivery-field-hint', '仅统计以下作者提交的开放 PR（不区分大小写），其他同事提交的 PR 不占用配额'),
+    );
+    const authorChipsWrap = node('div', 'intake-chips-box' + (validationErrors.has('openPrAuthors') ? ' invalid' : ''));
+    if (!Array.isArray(p.openPrAuthors)) p.openPrAuthors = [];
+    if (!p.openPrAuthors.length) {
+      authorChipsWrap.append(node('span', 'intake-chip-empty', '请至少添加 1 个 GitHub 作者账号（如 yangdekun2026）'));
+    } else {
+      for (const author of p.openPrAuthors) {
+        const chip = node('span', 'intake-chip mono');
+        chip.append(node('span', '', author));
+        if (editable) {
+          const rmBtn = node('button', 'intake-chip-x', '×');
+          rmBtn.type = 'button';
+          rmBtn.title = '移除作者 ' + author;
+          rmBtn.dataset.deliveryRemoveOpenAuthor = author;
+          rmBtn.addEventListener('click', () => {
+            p.openPrAuthors = p.openPrAuthors.filter(item => item !== author);
+            onDeliveryDraftMutated({ rerenderEditor: true });
+          });
+          chip.append(rmBtn);
+        }
+        authorChipsWrap.append(chip);
+      }
+    }
+    authorsField.append(authorChipsWrap);
+
+    if (editable) {
+      const authorAddRow = node('div', 'intake-chip-input-row');
+      const authorInput = node('input', 'intake-text-input mono');
+      authorInput.type = 'text';
+      authorInput.placeholder = '输入 GitHub 用户名（如 yangdekun2026）后按回车添加…';
+      authorInput.dataset.deliveryFocus = 'openPrAuthorInput';
+      const commitOpenAuthors = () => {
+        const tokens = splitInputTokens(authorInput.value);
+        if (!tokens.length) return false;
+        const lowerSet = new Set(p.openPrAuthors.map(item => item.toLowerCase()));
+        let added = false;
+        let skippedDup = false;
+        for (const token of tokens) {
+          if (p.openPrAuthors.length >= 32) break;
+          if (lowerSet.has(token.toLowerCase())) {
+            skippedDup = true;
+            continue;
+          }
+          p.openPrAuthors.push(token);
+          lowerSet.add(token.toLowerCase());
+          added = true;
+        }
+        authorInput.value = '';
+        if (added) {
+          onDeliveryDraftMutated({ rerenderEditor: true });
+          return true;
+        }
+        if (skippedDup) showToast('该作者账号已存在（忽略大小写去重）');
+        return false;
+      };
+      deliveryPendingCommitters.push(commitOpenAuthors);
+      authorInput.addEventListener('keydown', event => {
+        if (event && event.key === 'Enter') {
+          if (typeof event.preventDefault === 'function') event.preventDefault();
+          commitOpenAuthors();
+        }
+      });
+      const addAuthorBtn = node('button', 'tool-btn', '添加');
+      addAuthorBtn.type = 'button';
+      addAuthorBtn.dataset.deliveryAddOpenAuthor = '1';
+      addAuthorBtn.addEventListener('mousedown', event => {
+        if (event && typeof event.preventDefault === 'function') event.preventDefault();
+      });
+      addAuthorBtn.addEventListener('click', () => { commitOpenAuthors(); });
+      authorAddRow.append(authorInput, addAuthorBtn);
+      authorsField.append(authorAddRow);
+    }
+    prCard.append(authorsField);
+  }
+
+  const draftSwitch = node('label', 'delivery-switch-row');
+  const draftCheck = node('input', '');
+  draftCheck.type = 'checkbox';
+  draftCheck.checked = p.excludeDraftPrs !== false;
+  draftCheck.disabled = !editable;
+  draftCheck.dataset.deliveryField = 'excludeDraftPrs';
+  draftCheck.addEventListener('change', () => {
+    p.excludeDraftPrs = Boolean(draftCheck.checked);
+    onDeliveryDraftMutated({ rerenderEditor: false });
+  });
+  const draftText = node('div', 'delivery-switch-text');
+  draftText.append(
+    node('span', 'delivery-field-label', '排除草稿（Draft）PR'),
+    node('span', 'delivery-field-hint', '开启后草稿状态的 PR 不计入仓库并发 PR 配额上限'),
+  );
+  draftSwitch.append(draftCheck, draftText);
+  prCard.append(draftSwitch);
+
   // Repo Open PR Limits
   const quotaField = node('div', 'delivery-field');
   const quotaBar = node('div', 'intake-pane-bar');
@@ -9510,6 +9911,17 @@ function collectDeliveryDiffs(saved, draft) {
   if (Boolean(sp.splitCrossRepoIssues) !== Boolean(dp.splitCrossRepoIssues)) {
     diffs.push({ label: '跨仓自动拆 PR', before: sp.splitCrossRepoIssues ? '开启' : '关闭', after: dp.splitCrossRepoIssues ? '开启' : '关闭' });
   }
+  const spScope = sp.openPrScope === 'authors' ? 'authors' : 'all';
+  const dpScope = dp.openPrScope === 'authors' ? 'authors' : 'all';
+  if (spScope !== dpScope) {
+    diffs.push({ label: 'PR 上限统计口径', before: PR_OPEN_SCOPE_LABELS[spScope] || spScope, after: PR_OPEN_SCOPE_LABELS[dpScope] || dpScope });
+  }
+  if (JSON.stringify(sp.openPrAuthors || []) !== JSON.stringify(dp.openPrAuthors || [])) {
+    diffs.push({ label: 'PR 配额计入作者', before: (sp.openPrAuthors || []).join(', ') || '无', after: (dp.openPrAuthors || []).join(', ') || '无' });
+  }
+  if (Boolean(sp.excludeDraftPrs !== false) !== Boolean(dp.excludeDraftPrs !== false)) {
+    diffs.push({ label: '排除草稿 PR', before: sp.excludeDraftPrs !== false ? '排除' : '计入', after: dp.excludeDraftPrs !== false ? '排除' : '计入' });
+  }
   if (JSON.stringify(sp.repoOpenPrLimits) !== JSON.stringify(dp.repoOpenPrLimits)) {
     const fmt = list => (list || []).map(x => (x.repository || '?') + '≤' + (x.maxOpenPrs ?? '?')).join(', ') || '无';
     diffs.push({ label: '仓库 PR 配额上限', before: fmt(sp.repoOpenPrLimits), after: fmt(dp.repoOpenPrLimits) });
@@ -9620,8 +10032,12 @@ function renderDeliveryPolicyPreview() {
     verTriggerRule = '仅手动触发真机验收（紧急标签除外）';
   }
 
+  const scopeSummary = p.openPrScope === 'authors'
+    ? ('仅统计作者 [' + ((p.openPrAuthors || []).join(', ') || '未填') + ']')
+    : '全仓所有人';
+  const draftSummary = p.excludeDraftPrs !== false ? '排除草稿 PR' : '包含草稿 PR';
   const verSummaryRow = node('div', 'intake-pipeline-note', '真机验收：' + verTriggerRule + ' · 节点偏好：' + (VERIFICATION_TARGET_LABELS[v.targetPreference] || v.targetPreference) + ' · 排查期起实机：' + (v.allowInvestigationRealDevice ? '允许' : '关闭'));
-  const prSummaryRow = node('div', 'intake-pipeline-note', 'PR 交付：' + (PR_MODE_LABELS[p.mode] || p.mode) + ' · 上限 ' + (p.maxIssuesPerPr ?? '?') + ' 单 / ' + (p.maxFilesPerPr ?? '?') + ' 文件 / ' + (p.maxLinesPerPr ?? '?') + ' 行 · 跨仓拆单：' + (p.splitCrossRepoIssues ? '开启' : '关闭'));
+  const prSummaryRow = node('div', 'intake-pipeline-note', 'PR 交付：' + (PR_MODE_LABELS[p.mode] || p.mode) + ' · 上限 ' + (p.maxIssuesPerPr ?? '?') + ' 单 / ' + (p.maxFilesPerPr ?? '?') + ' 文件 / ' + (p.maxLinesPerPr ?? '?') + ' 行 · 跨仓拆单：' + (p.splitCrossRepoIssues ? '开启' : '关闭') + ' · 配额口径：' + scopeSummary + '（' + draftSummary + '）');
   summaryCard.append(verSummaryRow, prSummaryRow);
 
   const quotaTags = node('div', 'intake-chips-box');
@@ -9746,10 +10162,12 @@ function buildRemoteNodesSavePayload() {
       ...(item.remoteSkillPath ? { remoteSkillPath: item.remoteSkillPath } : { remoteSkillPath: '' }),
       projectDirectories: item.projectDirectories,
       ...(item.agyExecutable ? { agyExecutable: item.agyExecutable } : { agyExecutable: '' }),
+      maxConcurrentWorkers: item.maxConcurrentWorkers,
     };
   }
   return {
     mcpPublicHost: canonical.mcpPublicHost,
+    localMaxConcurrentWorkers: canonical.localMaxConcurrentWorkers,
     nodes: nodesRecord,
   };
 }
@@ -9762,6 +10180,90 @@ function onRemoteNodesDraftMutated(options) {
     const savedFocus = captureRemoteNodesFocusState();
     renderRemoteNodesEditor();
     restoreRemoteNodesFocusState(savedFocus);
+  }
+}
+
+async function runRemoteNodeSkillsCheck(item) {
+  if (!isRemoteNodesEditable() || remoteNodeSkillBusyKey) return;
+  const name = String(item.name || '').trim();
+  const sshTarget = String(item.sshTarget || '').trim();
+  if (!name || !sshTarget) {
+    setIntakeBanner('err', '请先填写节点标识和 SSH 目标后再检查技能状态');
+    return;
+  }
+  remoteNodeSkillBusyKey = 'check:' + item.uid;
+  setIntakeBanner(null, '');
+  renderRemoteNodesEditor();
+  renderRemoteNodesPreview();
+  try {
+    const canonical = canonicalRemoteNodesDraft(remoteNodesDraft);
+    const matched = canonical.nodes.find(entry => entry.name === name);
+    const response = await commandFetch('/api/remote-nodes/skills/check', {
+      method: 'POST',
+      body: JSON.stringify({
+        nodeName: name,
+        sshTarget,
+        ...(String(item.host || '').trim() ? { host: String(item.host || '').trim() } : {}),
+        ...(matched?.sshArgs?.length ? { sshArgs: matched.sshArgs } : {}),
+      }),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(payload?.error || ('检查远端技能失败 · HTTP ' + response.status));
+    }
+    remoteNodeSkillResults.set(item.uid, payload);
+    const s = payload.summary || { synced: 0, total: 0, drifted: 0, missingRemote: 0 };
+    const needSync = Number(s.drifted || 0) + Number(s.missingRemote || 0);
+    showToast(payload.ok
+      ? ('节点 ' + name + ' 技能全部一致（' + s.synced + '/' + s.total + '）')
+      : ('节点 ' + name + ' 检测到 ' + needSync + ' 项技能漂移/缺失，可一键同步'));
+  } catch (error) {
+    setIntakeBanner('err', error?.message || String(error));
+  } finally {
+    remoteNodeSkillBusyKey = '';
+    renderRemoteNodesEditor();
+    renderRemoteNodesPreview();
+  }
+}
+
+async function runRemoteNodeSkillsSync(item, targetSkills) {
+  if (!isRemoteNodesEditable() || remoteNodeSkillBusyKey) return;
+  const name = String(item.name || '').trim();
+  const sshTarget = String(item.sshTarget || '').trim();
+  if (!name || !sshTarget) {
+    setIntakeBanner('err', '请先填写节点标识和 SSH 目标后再同步技能');
+    return;
+  }
+  remoteNodeSkillBusyKey = 'sync:' + item.uid;
+  setIntakeBanner('ok', '正在将本机技能同步至节点 ' + name + ' 并做摘要回检…');
+  renderRemoteNodesEditor();
+  renderRemoteNodesPreview();
+  try {
+    const canonical = canonicalRemoteNodesDraft(remoteNodesDraft);
+    const matched = canonical.nodes.find(entry => entry.name === name);
+    const response = await commandFetch('/api/remote-nodes/skills/sync', {
+      method: 'POST',
+      body: JSON.stringify({
+        nodeName: name,
+        sshTarget,
+        ...(String(item.host || '').trim() ? { host: String(item.host || '').trim() } : {}),
+        ...(matched?.sshArgs?.length ? { sshArgs: matched.sshArgs } : {}),
+        ...(Array.isArray(targetSkills) && targetSkills.length > 0 ? { skills: targetSkills, forceAll: true } : {}),
+      }),
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error(payload?.error || ('同步远端技能失败 · HTTP ' + response.status));
+    }
+    if (payload.check) remoteNodeSkillResults.set(item.uid, payload.check);
+    setIntakeBanner(payload.ok ? 'ok' : 'warn', payload.note || '远端技能同步完成');
+    showToast(payload.note || ('节点 ' + name + ' 技能同步完成'));
+  } catch (error) {
+    setIntakeBanner('err', error?.message || String(error));
+  } finally {
+    remoteNodeSkillBusyKey = '';
+    renderRemoteNodesEditor();
+    renderRemoteNodesPreview();
   }
 }
 
@@ -9836,16 +10338,73 @@ function renderRemoteNodesEditor() {
     return;
   }
 
-  // 1. Local LAN callback card
+  // 1. Local execution node & LAN callback card
+  const localInfo = remoteNodesConfigData.localNode || { maxConcurrentWorkers: null, runningCount: 0, queuedCount: 0 };
+  const localLimitParsed = parseConcurrencyLimitValue(remoteNodesDraft.localMaxConcurrentWorkers);
   const localCard = node('div', 'remote-node-card');
   const localHead = node('div', 'remote-node-head');
   const localTitle = node('div', 'remote-node-title-row');
   localTitle.append(
-    node('span', 'delivery-card-title', '本机局域网回调地址（MCP Bridge）'),
-    node('span', 'intake-repo-badge', '监听 ' + (remoteNodesConfigData.mcpCallback?.listenHost || '0.0.0.0') + ' · 动态端口'),
+    node('span', 'delivery-card-title', '本机执行节点（local）与局域网回调'),
+    node(
+      'span',
+      'intake-repo-badge' + (localInfo.runningCount > 0 ? '' : ' paused'),
+      localInfo.runningCount > 0 ? ('运行中 ' + localInfo.runningCount) : '空闲',
+    ),
+  );
+  if (localInfo.queuedCount > 0) {
+    localTitle.append(node('span', 'intake-repo-badge', '排队中 ' + localInfo.queuedCount));
+  }
+  localTitle.append(
+    node(
+      'span',
+      'intake-repo-badge',
+      localLimitParsed.ok && localLimitParsed.value !== null ? ('并发上限 ' + localLimitParsed.value) : '不限并发',
+    ),
+    node('span', 'intake-repo-badge', 'MCP ' + (remoteNodesConfigData.mcpCallback?.listenHost || '0.0.0.0') + ' · 动态端口'),
   );
   localHead.append(localTitle);
   localCard.append(localHead);
+
+  const localConcField = node('div', 'delivery-field');
+  localConcField.append(
+    node('label', 'delivery-field-label', '本机最大并发 Worker 数'),
+    node('div', 'delivery-field-hint', '控制本机同时运行的子代理数量（不含协调者）；留空为不限，设为 1 可避免多路编译/测试抢核导致电脑卡顿，保存即热生效。'),
+  );
+  const localConcRow = node('div', 'remote-concurrency-row');
+  const localConcInput = node('input', 'delivery-num-input mono remote-concurrency-input');
+  localConcInput.type = 'number';
+  localConcInput.min = '1';
+  localConcInput.max = '64';
+  localConcInput.step = '1';
+  localConcInput.value = remoteNodesDraft.localMaxConcurrentWorkers || '';
+  localConcInput.placeholder = '不限';
+  localConcInput.disabled = !editable;
+  localConcInput.dataset.rnodeFocus = 'localMaxConcurrentWorkers';
+  localConcInput.addEventListener('input', () => {
+    remoteNodesDraft.localMaxConcurrentWorkers = localConcInput.value;
+    onRemoteNodesDraftMutated({ rerenderEditor: false });
+  });
+  localConcRow.append(localConcInput);
+  for (const preset of [
+    { val: '1', label: '1（防卡顿）' },
+    { val: '2', label: '2' },
+    { val: '3', label: '3' },
+    { val: '', label: '不限' },
+  ]) {
+    const active = String(remoteNodesDraft.localMaxConcurrentWorkers || '').trim() === preset.val;
+    const chip = node('button', 'remote-ip-chip' + (active ? ' active' : ''), preset.label);
+    chip.type = 'button';
+    chip.disabled = !editable;
+    chip.addEventListener('click', () => {
+      if (!editable) return;
+      remoteNodesDraft.localMaxConcurrentWorkers = preset.val;
+      onRemoteNodesDraftMutated({ rerenderEditor: true });
+    });
+    localConcRow.append(chip);
+  }
+  localConcField.append(localConcRow);
+  localCard.append(localConcField);
 
   const hostField = node('div', 'delivery-field');
   hostField.append(
@@ -9920,15 +10479,39 @@ function renderRemoteNodesEditor() {
         'intake-repo-badge' + (item.activeWorkCount > 0 ? '' : ' paused'),
         item.activeWorkCount > 0 ? ('运行中 ' + item.activeWorkCount) : '空闲',
       ));
+      if (item.queuedCount > 0) {
+        left.append(node('span', 'intake-repo-badge', '排队中 ' + item.queuedCount));
+      }
+      const itemLimitParsed = parseConcurrencyLimitValue(item.maxConcurrentWorkers);
+      left.append(node(
+        'span',
+        'intake-repo-badge',
+        itemLimitParsed.ok && itemLimitParsed.value !== null ? ('并发上限 ' + itemLimitParsed.value) : '不限并发',
+      ));
       if (item.workerProfilesEnabled) {
         left.append(node('span', 'intake-repo-badge', '已启用派单'));
       }
     }
 
     const actions = node('div', 'remote-node-actions');
+    const skillBusy = Boolean(remoteNodeSkillBusyKey);
+    const checkSkillsBtn = node('button', 'tool-btn', remoteNodeSkillBusyKey === ('check:' + item.uid) ? '检测中…' : '检查技能');
+    checkSkillsBtn.type = 'button';
+    checkSkillsBtn.disabled = !editable || Boolean(remoteNodeProbingKey) || skillBusy;
+    checkSkillsBtn.title = '比对本机与该节点关键技能的摘要指纹';
+    checkSkillsBtn.addEventListener('click', () => { void runRemoteNodeSkillsCheck(item); });
+    actions.append(checkSkillsBtn);
+
+    const syncSkillsBtn = node('button', 'tool-btn', remoteNodeSkillBusyKey === ('sync:' + item.uid) ? '同步中…' : '同步技能');
+    syncSkillsBtn.type = 'button';
+    syncSkillsBtn.disabled = !editable || Boolean(remoteNodeProbingKey) || skillBusy;
+    syncSkillsBtn.title = '幂等推送本机发生漂移或远端缺失的技能并回检一致';
+    syncSkillsBtn.addEventListener('click', () => { void runRemoteNodeSkillsSync(item); });
+    actions.append(syncSkillsBtn);
+
     const probeBtn = node('button', 'tool-btn', remoteNodeProbingKey === item.uid ? '测试中…' : '测试连通性');
     probeBtn.type = 'button';
-    probeBtn.disabled = !editable || Boolean(remoteNodeProbingKey);
+    probeBtn.disabled = !editable || Boolean(remoteNodeProbingKey) || skillBusy;
     probeBtn.addEventListener('click', () => { void runRemoteNodeProbe(item); });
     actions.append(probeBtn);
 
@@ -9984,6 +10567,47 @@ function renderRemoteNodesEditor() {
 
     primaryGrid.append(hostCol, targetCol);
     card.append(primaryGrid);
+
+    const nodeConcField = node('div', 'delivery-field');
+    nodeConcField.append(
+      node('label', 'delivery-field-label', '最大并发 Worker 数'),
+      node('div', 'delivery-field-hint', '限制该远端节点同时执行的子代理数量（留空表示不限），修改保存后立即热生效。'),
+    );
+    const nodeConcRow = node('div', 'remote-concurrency-row');
+    const nodeConcInput = node('input', 'delivery-num-input mono remote-concurrency-input');
+    nodeConcInput.type = 'number';
+    nodeConcInput.min = '1';
+    nodeConcInput.max = '64';
+    nodeConcInput.step = '1';
+    nodeConcInput.value = item.maxConcurrentWorkers || '';
+    nodeConcInput.placeholder = '不限';
+    nodeConcInput.disabled = !editable;
+    nodeConcInput.dataset.rnodeFocus = 'conc:' + item.uid;
+    nodeConcInput.addEventListener('input', () => {
+      item.maxConcurrentWorkers = nodeConcInput.value;
+      onRemoteNodesDraftMutated({ rerenderEditor: false });
+    });
+    nodeConcRow.append(nodeConcInput);
+    for (const preset of [
+      { val: '1', label: '1' },
+      { val: '2', label: '2' },
+      { val: '3', label: '3' },
+      { val: '4', label: '4' },
+      { val: '', label: '不限' },
+    ]) {
+      const active = String(item.maxConcurrentWorkers || '').trim() === preset.val;
+      const chip = node('button', 'remote-ip-chip' + (active ? ' active' : ''), preset.label);
+      chip.type = 'button';
+      chip.disabled = !editable;
+      chip.addEventListener('click', () => {
+        if (!editable) return;
+        item.maxConcurrentWorkers = preset.val;
+        onRemoteNodesDraftMutated({ rerenderEditor: true });
+      });
+      nodeConcRow.append(chip);
+    }
+    nodeConcField.append(nodeConcRow);
+    card.append(nodeConcField);
 
     const advOpen = Boolean(remoteNodeUiState.get(item.uid)?.advOpen);
     const advToggle = node('button', 'remote-node-adv-toggle', (advOpen ? '▾ 收起' : '▸ 展开') + '高级路径与 SSH 参数');
@@ -10085,9 +10709,15 @@ function renderRemoteNodesPreview() {
   // 1. Diff summary
   const diffSec = node('div', 'delivery-policy-card');
   diffSec.append(node('div', 'delivery-card-title', '热生效变更摘要'));
-  const savedObj = JSON.parse(remoteNodesSavedJson || '{"mcpPublicHost":"","nodes":[]}');
+  const savedObj = JSON.parse(remoteNodesSavedJson || '{"mcpPublicHost":"","localMaxConcurrentWorkers":null,"nodes":[]}');
   const draftObj = canonicalRemoteNodesDraft(remoteNodesDraft);
   const diffLines = [];
+  if (savedObj.localMaxConcurrentWorkers !== draftObj.localMaxConcurrentWorkers) {
+    diffLines.push([
+      '本机并发上限',
+      formatConcurrencyLabel(savedObj.localMaxConcurrentWorkers) + ' → ' + formatConcurrencyLabel(draftObj.localMaxConcurrentWorkers),
+    ]);
+  }
   if (savedObj.mcpPublicHost !== draftObj.mcpPublicHost) {
     diffLines.push(['本机回调 IP', (savedObj.mcpPublicHost || '未设置') + ' → ' + (draftObj.mcpPublicHost || '未设置')]);
   }
@@ -10096,8 +10726,14 @@ function renderRemoteNodesPreview() {
   for (const [name, cur] of draftByName.entries()) {
     const prev = savedByName.get(name);
     if (!prev) {
-      diffLines.push(['新增节点 ' + name, cur.sshTarget + (cur.host ? (' (' + cur.host + ')') : '')]);
+      diffLines.push(['新增节点 ' + name, cur.sshTarget + (cur.host ? (' (' + cur.host + ')') : '') + (cur.maxConcurrentWorkers !== null ? (' · 并发≤' + cur.maxConcurrentWorkers) : '')]);
       continue;
+    }
+    if (prev.maxConcurrentWorkers !== cur.maxConcurrentWorkers) {
+      diffLines.push([
+        name + ' · 并发上限',
+        formatConcurrencyLabel(prev.maxConcurrentWorkers) + ' → ' + formatConcurrencyLabel(cur.maxConcurrentWorkers),
+      ]);
     }
     if (prev.host !== cur.host) {
       diffLines.push([name + ' · 远端 IP', (prev.host || '沿用 SSH 配置') + ' → ' + (cur.host || '沿用 SSH 配置')]);
@@ -10115,7 +10751,7 @@ function renderRemoteNodesPreview() {
     }
   }
   if (diffLines.length === 0) {
-    diffSec.append(node('div', 'delivery-field-hint', '当前无未保存变更。修改本机回调 IP 或远端节点 IP 后，保存即原子写入配置并实时热刷新，无需重启 Agent Loop。'));
+    diffSec.append(node('div', 'delivery-field-hint', '当前无未保存变更。修改节点并发上限或网络地址后，保存即原子写入配置并实时热刷新，无需重启 Agent Loop。'));
   } else {
     const list = node('div', 'delivery-diff-list');
     for (const [k, v] of diffLines) {
@@ -10126,6 +10762,41 @@ function renderRemoteNodesPreview() {
     diffSec.append(list);
   }
   frag.append(diffSec);
+
+  // 1.5 Live concurrency slots overview
+  if (remoteNodesConfigData) {
+    const slotSec = node('div', 'delivery-policy-card');
+    slotSec.append(node('div', 'delivery-card-title', '当前各节点实时并发槽位'));
+    const slotList = node('div', 'delivery-diff-list');
+    const localInfo = remoteNodesConfigData.localNode || { maxConcurrentWorkers: null, runningCount: 0, queuedCount: 0 };
+    const localRow = node('div', 'delivery-diff-row');
+    localRow.append(
+      node('span', '', '本机 (local)'),
+      node(
+        'span',
+        'mono',
+        '运行中 ' + localInfo.runningCount + ' / ' + formatConcurrencyLabel(localInfo.maxConcurrentWorkers)
+          + (localInfo.queuedCount > 0 ? (' · 排队 ' + localInfo.queuedCount) : ''),
+      ),
+    );
+    slotList.append(localRow);
+    const savedNodes = Array.isArray(remoteNodesConfigData.nodes) ? remoteNodesConfigData.nodes : [];
+    for (const n of savedNodes) {
+      const r = node('div', 'delivery-diff-row');
+      r.append(
+        node('span', 'mono', n.name),
+        node(
+          'span',
+          'mono',
+          '运行中 ' + Number(n.activeWorkCount || 0) + ' / ' + formatConcurrencyLabel(n.maxConcurrentWorkers)
+            + (Number(n.queuedCount || 0) > 0 ? (' · 排队 ' + n.queuedCount) : ''),
+        ),
+      );
+      slotList.append(r);
+    }
+    slotSec.append(slotList);
+    frag.append(slotSec);
+  }
 
   // 2. Connectivity probe reports
   const probeSec = node('div', 'delivery-policy-card');
@@ -10165,6 +10836,59 @@ function renderRemoteNodesPreview() {
     probeSec.append(node('div', 'delivery-field-hint', '点击任意远端节点卡片右上角的「测试连通性」，即可在不消耗模型额度的前提下验证新 IP 的 SSH 连通、远端 AGY 与局域网 MCP 回调双向可达。'));
   }
   frag.append(probeSec);
+
+  // 3. Remote skills drift & one-click sync reports
+  const skillsSec = node('div', 'delivery-policy-card');
+  skillsSec.append(node('div', 'delivery-card-title', '远端节点技能同步状态'));
+  if (remoteNodeSkillBusyKey) {
+    skillsSec.append(node('div', 'delivery-field-hint', remoteNodeSkillBusyKey.startsWith('sync:')
+      ? '正在通过 SSH 原子同步技能并做摘要回检，请稍候…'
+      : '正在计算本机与远端节点的技能 SHA-256 摘要…'));
+  }
+  let hasAnySkillsReport = false;
+  const editableSkills = isRemoteNodesEditable() && !intakeSaving && !remoteNodeSkillBusyKey;
+  for (const item of nodes) {
+    const report = remoteNodeSkillResults.get(item.uid);
+    if (!report) continue;
+    hasAnySkillsReport = true;
+    const sCard = node('div', 'remote-probe-card ' + (report.ok ? 'ok' : 'err'));
+    const sHead = node('div', 'remote-node-title-row');
+    const sum = report.summary || { synced: 0, total: 0, drifted: 0, missingRemote: 0 };
+    const driftCount = Number(sum.drifted || 0) + Number(sum.missingRemote || 0);
+    sHead.append(
+      node('strong', 'mono', report.nodeName || item.name || '未命名节点'),
+      node('span', 'intake-access-pill ' + (report.ok ? 'ok' : 'warn'), report.ok ? ('全部一致 ' + sum.synced + '/' + sum.total) : ('待同步 ' + driftCount + ' 项')),
+    );
+    if (!report.ok && editableSkills) {
+      const quickSync = node('button', 'tool-btn', '一键对齐漂移项');
+      quickSync.type = 'button';
+      quickSync.addEventListener('click', () => { void runRemoteNodeSkillsSync(item); });
+      sHead.append(quickSync);
+    }
+    sCard.append(sHead);
+    if (report.error) {
+      sCard.append(node('div', 'remote-probe-row err', report.error));
+    } else {
+      for (const sk of report.skills || []) {
+        const isOk = sk.status === 'synced';
+        const statusText = sk.status === 'synced'
+          ? ('✓ 已同步 · ' + sk.localFileCount + ' 文件 · ' + (sk.localHash || ''))
+          : sk.status === 'missing_remote'
+            ? ('✕ 远端缺失 · 本机 ' + sk.localFileCount + ' 文件')
+            : sk.status === 'missing_local'
+              ? '— 本机未安装'
+              : ('! 已漂移 · 本机 ' + (sk.localHash || '') + ' (' + sk.localFileCount + ') vs 远端 ' + (sk.remoteHash || '') + ' (' + sk.remoteFileCount + ')');
+        const r = node('div', 'remote-probe-row ' + (isOk ? 'ok' : 'err'));
+        r.append(node('span', 'mono', sk.skill), node('span', 'remote-probe-detail mono', statusText));
+        sCard.append(r);
+      }
+    }
+    skillsSec.append(sCard);
+  }
+  if (!hasAnySkillsReport && !remoteNodeSkillBusyKey) {
+    skillsSec.append(node('div', 'delivery-field-hint', '点击节点卡片上的「检查技能」可对比本机与远端 8 项核心技能（含 bug-to-autotest、autotest-ydk、opentest-deploy 等）的摘要，发现漂移时点「同步技能」即可一键对齐。'));
+  }
+  frag.append(skillsSec);
 
   container.replaceChildren(frag);
 }
@@ -11479,7 +12203,7 @@ function setRightInspector(tab, open) {
   }
   if (rightInspectorOpen && rightInspectorTab === 'side') {
     const scope = currentScopeKey();
-    if (scope && !sideThreadsLoadedScopes.has(scope)) {
+    if (scope && (!sideThreadsLoadedScopes.has(scope) || sideScopeHasRunning(scope))) {
       void loadSideThreads(scope);
     }
     renderSideThreadPane();
@@ -12104,10 +12828,65 @@ function updateSideBadges(target) {
   }
 }
 
+function sideThreadsFingerprint(list) {
+  try {
+    return JSON.stringify(list || []);
+  } catch {
+    return String(Date.now());
+  }
+}
+
+function sideScopeHasRunning(scopeKey) {
+  if (!scopeKey) return false;
+  const list = sideThreadsByScope.get(scopeKey) || [];
+  return list.some(item => item && item.status === 'running');
+}
+
+function findScopeKeyForSideThread(sideThreadId) {
+  for (const [scopeKey, list] of sideThreadsByScope.entries()) {
+    if (Array.isArray(list) && list.some(item => item && item.id === sideThreadId)) return scopeKey;
+  }
+  return currentScopeKey();
+}
+
+function syncSideThreadPaneForTarget(target) {
+  updateSideBadges(target);
+  if (!rightInspectorOpen || rightInspectorTab !== 'side') return;
+  const scope = currentScopeKey(target);
+  if (!scope) {
+    if (lastRenderedSideScope !== '') renderSideThreadPane(false);
+    return;
+  }
+  const needsLoad = !sideThreadsLoadedScopes.has(scope);
+  if (lastRenderedSideScope !== scope) {
+    renderSideThreadPane(true);
+  }
+  if (needsLoad || sideScopeHasRunning(scope)) {
+    void loadSideThreads(scope);
+  }
+}
+
+function maybePollRunningSideThreads(force) {
+  const scope = currentScopeKey();
+  if (!scope) return;
+  const shouldSync = sideScopeHasRunning(scope) || (force && rightInspectorOpen && rightInspectorTab === 'side');
+  if (!shouldSync) return;
+  const now = Date.now();
+  if (!force && now - lastSidePollAt < 3000) return;
+  if (sideLoadingScopes.has(scope)) return;
+  lastSidePollAt = now;
+  void loadSideThreads(scope);
+}
+
 function scheduleSideThreadRefresh(scopeKey) {
   const activeScope = currentScopeKey();
-  if (!activeScope || (scopeKey && scopeKey !== activeScope)) return;
-  if (!rightInspectorOpen && !sideThreadsLoadedScopes.has(activeScope)) return;
+  if (scopeKey && scopeKey !== activeScope) {
+    sideThreadsLoadedScopes.delete(scopeKey);
+    return;
+  }
+  if (!activeScope) return;
+  sideThreadsLoadedScopes.delete(activeScope);
+  if (!rightInspectorOpen && !sideThreadsByScope.has(activeScope)) return;
   if (sideRefreshTimer && typeof window.clearTimeout === 'function') {
     window.clearTimeout(sideRefreshTimer);
   }
@@ -12123,18 +12902,34 @@ function scheduleSideThreadRefresh(scopeKey) {
 
 async function loadSideThreads(scopeKey) {
   if (!scopeKey || typeof fetch !== 'function') return;
+  const seq = (sideLoadSeqByScope.get(scopeKey) || 0) + 1;
+  sideLoadSeqByScope.set(scopeKey, seq);
+  sideLoadingScopes.add(scopeKey);
   try {
     const response = await fetch('/api/v1/side-threads?scope=' + encodeURIComponent(scopeKey));
     if (!response.ok) return;
     const payload = await response.json().catch(() => null);
     if (!payload || !Array.isArray(payload.sideThreads)) return;
+    if (sideLoadSeqByScope.get(scopeKey) !== seq) return;
+    const nextFp = sideThreadsFingerprint(payload.sideThreads);
+    const prevFp = sideScopeFingerprint.get(scopeKey);
+    const changed = nextFp !== prevFp;
     sideThreadsByScope.set(scopeKey, payload.sideThreads);
+    sideScopeFingerprint.set(scopeKey, nextFp);
     sideThreadsLoadedScopes.add(scopeKey);
+    lastSidePollAt = Date.now();
     if (currentScopeKey() === scopeKey) {
       updateSideBadges();
-      if (rightInspectorOpen && rightInspectorTab === 'side') renderSideThreadPane(true);
+      if (rightInspectorOpen && rightInspectorTab === 'side' && (changed || lastRenderedSideScope !== scopeKey)) {
+        renderSideThreadPane(changed);
+      }
     }
   } catch {}
+  finally {
+    if (sideLoadSeqByScope.get(scopeKey) === seq) {
+      sideLoadingScopes.delete(scopeKey);
+    }
+  }
 }
 
 function openSideFromEntry(label, excerpt) {
@@ -12178,6 +12973,7 @@ async function openNewSideThread(anchorLabel, anchorExcerpt, initialMessage) {
     const existing = (sideThreadsByScope.get(scopeKey) || []).filter(item => item.id !== payload.sideThread.id);
     existing.push(payload.sideThread);
     sideThreadsByScope.set(scopeKey, existing);
+    sideScopeFingerprint.set(scopeKey, sideThreadsFingerprint(existing));
     sideThreadsLoadedScopes.add(scopeKey);
     activeSideThreadByScope.set(scopeKey, payload.sideThread.id);
     updateSideBadges();
@@ -12188,6 +12984,8 @@ async function openNewSideThread(anchorLabel, anchorExcerpt, initialMessage) {
     }
   } catch (error) {
     showToast(error?.message || String(error));
+    sideThreadsLoadedScopes.delete(scopeKey);
+    void loadSideThreads(scopeKey);
   } finally {
     sideSending = false;
     renderSideThreadPane(false);
@@ -12198,6 +12996,7 @@ async function sendSideMessage(sideThreadId, rawText) {
   if (!isLocalWritable || sideSending) return;
   const text = String(rawText || '').trim();
   if (!text) return;
+  const fallbackScopeKey = findScopeKeyForSideThread(sideThreadId);
   sideSending = true;
   renderSideThreadPane(false);
   try {
@@ -12213,9 +13012,15 @@ async function sendSideMessage(sideThreadId, rawText) {
     const scopeKey = payload.sideThread.scopeKey;
     const list = (sideThreadsByScope.get(scopeKey) || []).map(item => item.id === sideThreadId ? payload.sideThread : item);
     sideThreadsByScope.set(scopeKey, list);
+    sideScopeFingerprint.set(scopeKey, sideThreadsFingerprint(list));
+    sideThreadsLoadedScopes.add(scopeKey);
     renderSideThreadPane(true);
   } catch (error) {
     showToast(error?.message || String(error));
+    if (fallbackScopeKey) {
+      sideThreadsLoadedScopes.delete(fallbackScopeKey);
+      void loadSideThreads(fallbackScopeKey);
+    }
   } finally {
     sideSending = false;
     renderSideThreadPane(false);
@@ -12233,6 +13038,7 @@ async function dropSideThread(sideThreadId) {
     }
     const next = (sideThreadsByScope.get(scopeKey) || []).filter(item => item.id !== sideThreadId);
     sideThreadsByScope.set(scopeKey, next);
+    sideScopeFingerprint.set(scopeKey, sideThreadsFingerprint(next));
     activeSideThreadByScope.set(scopeKey, next[next.length - 1]?.id || '');
     sideDraftById.delete(sideThreadId);
     updateSideBadges();
@@ -12250,6 +13056,7 @@ function renderSideThreadPane(scrollBottom) {
   if (!anchorBar || !msgBox || !compWrap) return;
 
   const scopeKey = currentScopeKey();
+  lastRenderedSideScope = scopeKey || '';
   const list = scopeKey ? (sideThreadsByScope.get(scopeKey) || []) : [];
   let activeId = activeSideThreadByScope.get(scopeKey) || '';
   if (!list.some(item => item.id === activeId)) {
@@ -12437,7 +13244,10 @@ function renderCommandPalette(query) {
     items.push({ title: '打开 · 验收与 PR 交付策略', hint: '策略', run: () => openIntakeModal('delivery') });
   }
   if (snapshot?.remoteNodesConfigured) {
-    items.push({ title: '打开 · 远端节点与局域网 IP', hint: '网络', run: () => openIntakeModal('nodes') });
+    items.push({ title: '打开 · 远端节点与局域网 IP / 技能同步', hint: '网络', run: () => openIntakeModal('nodes') });
+  }
+  if (snapshot?.bugToAutotestConfigured && typeof btaOpenModal === 'function') {
+    items.push({ title: '打开 · 已修复缺陷转自动化用例（轨道 D）', hint: '转用例', run: () => btaOpenModal() });
   }
   for (const biz of businessTasksList()) {
     const ref = displayRefKey(biz);
@@ -12580,6 +13390,7 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
     if (!document.hidden) {
       renderRuntime();
       void refresh();
+      if (typeof maybePollRunningSideThreads === 'function') maybePollRunningSideThreads(true);
     }
   });
 }
@@ -12587,7 +13398,8 @@ window.setInterval(() => {
   if (typeof document !== 'undefined' && document.hidden) return;
   renderRuntime();
   refresh();
+  if (typeof maybePollRunningSideThreads === 'function') maybePollRunningSideThreads(false);
 }, 1000);
 `;
 
-export const dashboardScript = baseDashboardScript + '\n' + dashboardControlPlaneScript;
+export const dashboardScript = baseDashboardScript + '\n' + dashboardControlPlaneScript + '\n' + dashboardBugToAutotestScript;

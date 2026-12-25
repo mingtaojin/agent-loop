@@ -623,3 +623,92 @@ test('pause failure during interrupt still releases worker slot, and completing 
   await fx.waitUntil(() => fx.loop.store.actors.task(w2).status === 'running', 'W2 wakes even when pause interrupt threw');
 });
 
+test('delivery_batch worker outranks earlier normal queued workers on slot release while staying below user_followup', async t => {
+  const fx = await createSlotsFixture(t, { maxConcurrentWorkers: { agy: 1 } });
+
+  const wHolder = await fx.dispatch('w-batch-prio-holder', 'Initial running task', fx.agyLocalProfile);
+  await fx.loop.tick();
+  assert.equal(fx.loop.store.actors.task(wHolder).status, 'running');
+
+  // Dispatch a normal worker FIRST, then a delivery_batch worker SECOND while slot is full
+  const wNormal = await fx.dispatch('w-batch-prio-normal', 'Normal bug fix investigation', fx.agyLocalProfile);
+  await delay(15);
+  const wBatchReceipt = await fx.loop.projectAction(fx.coordinatorId, {
+    action: 'dispatch',
+    requestId: 'w-batch-prio-batch',
+    role: 'worker',
+    title: '【内部插件仓批量真机验收与批量 PR 发车】crysound/OpenTest-Plugins-Internal（#1878 + #1872）',
+    prompt: '执行批量真机验收与批量 PR 发车',
+    execution: fx.agyLocalProfile,
+  }) as { taskId: string };
+  const wBatch = wBatchReceipt.taskId;
+  await fx.loop.tick();
+
+  assert.equal(fx.loop.store.actors.task(wNormal).status, 'pending');
+  assert.equal(fx.loop.store.actors.task(wBatch).status, 'pending');
+  assert.match(fx.loop.store.actors.task(wBatch).reason ?? '', /合批发车优先排队中/);
+
+  // Inspect slot snapshot queue ordering: delivery_batch must precede earlier normal worker
+  const snapBefore = fx.loop.workerSlotStatus().find(s => s.routeKey === 'agy')!;
+  assert.deepEqual(snapBefore.queued.map(q => q.taskId), [wBatch, wNormal]);
+  assert.equal(snapBefore.queued[0]?.priority, 'delivery_batch');
+  assert.equal(snapBefore.queued[1]?.priority, 'normal');
+
+  // Complete holder -> wBatch MUST take the freed slot ahead of earlier wNormal!
+  const holderThread = fx.loop.store.actors.task(wHolder).threadId!;
+  fx.emitTurnEnd(fx.agyLocal, holderThread, 'Holder done.');
+  await fx.waitUntil(() => fx.loop.store.actors.task(wBatch).status === 'running', 'delivery_batch worker wakes first');
+  assert.equal(fx.loop.store.actors.task(wNormal).status, 'pending');
+
+  // Complete wBatch -> wNormal finally runs
+  const batchThread = fx.loop.store.actors.task(wBatch).threadId!;
+  fx.emitTurnEnd(fx.agyLocal, batchThread, 'Batch done.');
+  await fx.waitUntil(() => fx.loop.store.actors.task(wNormal).status === 'running', 'normal worker runs after batch finishes');
+});
+
+test('tick and slot context resolve dispatched delivery_batch priority without scanning listBusinessTasks', async t => {
+  const fx = await createSlotsFixture(t, { maxConcurrentWorkers: { agy: 1 } });
+
+  const wHolder = await fx.dispatch('w-perf-holder', 'Initial running task', fx.agyLocalProfile);
+  await fx.loop.tick();
+  assert.equal(fx.loop.store.actors.task(wHolder).status, 'running');
+
+  const biz = fx.loop.store.projects.createBusinessTask('slot-proj', fx.coordinatorId, {
+    kind: 'manual',
+    messageId: 'msg-perf-dispatched',
+    chatId: 'chat-perf-dispatched',
+    senderId: 'owner',
+    text: '普通缺陷工单',
+    createdAt: Date.now(),
+  });
+  const wNormal = await fx.dispatch('w-perf-normal', 'Normal queued task', fx.agyLocalProfile);
+  await delay(15);
+  const wDispatched = await fx.dispatch('w-perf-dispatched', 'Linked dispatched worker without batch keywords', fx.agyLocalProfile);
+  fx.loop.store.projects.assignBusinessTask('slot-proj', biz.id, wDispatched, fx.coordinatorId);
+  fx.loop.store.projects.markBusinessTasksDeliveryDispatched('slot-proj', [biz.id]);
+
+  let reconcilerListBusinessTasksCalls = 0;
+  const origListBusinessTasks = fx.loop.store.projects.listBusinessTasks.bind(fx.loop.store.projects);
+  fx.loop.store.projects.listBusinessTasks = projectId => {
+    const callerFrame = (new Error().stack ?? '').split('\n')[2] ?? '';
+    if (callerFrame.includes('reconciler')) {
+      reconcilerListBusinessTasksCalls += 1;
+    }
+    return origListBusinessTasks(projectId);
+  };
+
+  await fx.loop.tick();
+  assert.equal(reconcilerListBusinessTasksCalls, 0, 'tick/buildSlotContext must not call listBusinessTasks()');
+
+  const snap = fx.loop.workerSlotStatus().find(s => s.routeKey === 'agy')!;
+  assert.deepEqual(snap.queued.map(q => q.taskId), [wDispatched, wNormal]);
+  assert.equal(snap.queued[0]?.priority, 'delivery_batch');
+
+  const holderThread = fx.loop.store.actors.task(wHolder).threadId!;
+  fx.emitTurnEnd(fx.agyLocal, holderThread, 'Holder finished.');
+  await fx.waitUntil(() => fx.loop.store.actors.task(wDispatched).status === 'running', 'dispatched worker wakes first');
+  assert.equal(reconcilerListBusinessTasksCalls, 0, 'scheduleQueuedWorkers must not call listBusinessTasks()');
+});
+
+
+

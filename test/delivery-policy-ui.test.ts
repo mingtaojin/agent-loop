@@ -854,3 +854,177 @@ test('delivery queue strip renders empty bar, batch/split actions against real s
   assert.equal(restoredBtn.disabled, false);
   assert.equal(restoredBtn.textContent, '立即合批发车');
 });
+
+test('delivery policy modal edits PR author quota scope & draft filter, and queue strip renders author quota, blockers, and cross-repo badges', async () => {
+  let savedPayload: unknown = null;
+  const mockDelivery = structuredClone(DEFAULT_DELIVERY_POLICY);
+  mockDelivery.pr.openPrScope = 'authors';
+  mockDelivery.pr.openPrAuthors = ['yangdekun2026'];
+  mockDelivery.pr.excludeDraftPrs = true;
+  mockDelivery.pr.repoOpenPrLimits = [{ repository: 'crysound/OpenTest', maxOpenPrs: 2 }];
+
+  const harness = createHarness({
+    csrfToken: 'local-csrf',
+    fetchHandler: async (url, init) => {
+      if (url === '/api/snapshot') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            now: Date.now(),
+            intakeRulesConfigured: true,
+            remoteNodesConfigured: false,
+            tasks: [],
+            projects: [{ id: 'opentest', name: 'OpenTest', directory: '/repo', coordinatorTaskId: 'coord-1', repositories: ['crysound/OpenTest'] }],
+            businessTasks: [],
+            unassociatedWorkers: [],
+            openDecisions: [],
+            recentDecisions: [],
+            pendingNativeApprovals: [],
+            deliveryQueues: [{
+              projectId: 'opentest',
+              projectName: 'OpenTest',
+              coordinatorTaskId: 'coord-1',
+              policy: mockDelivery,
+              totalPendingCount: 2,
+              readyGroupCount: 1,
+              groups: [{
+                projectId: 'opentest',
+                coordinatorTaskId: 'coord-1',
+                repository: 'crysound/OpenTest',
+                maxOpenPrs: 2,
+                quotaRule: {
+                  repository: 'crysound/OpenTest',
+                  maxOpenPrs: 2,
+                  scope: 'authors',
+                  authors: ['yangdekun2026'],
+                  excludeDraftPrs: true,
+                },
+                triggerStatus: 'ready_by_count',
+                triggerReason: '已达批量阈值（2/2 项）',
+                batchSize: 2,
+                maxWaitMinutes: 20,
+                maxIssuesPerPr: 3,
+                oldestWaitMinutes: 45,
+                inFlightBatches: [{
+                  businessTaskId: 'business:in-flight',
+                  title: '主仓前序批验',
+                  runningWorkerCount: 1,
+                  nodes: ['local'],
+                  phase: 'in_flight',
+                }],
+                dispatchBlockers: [
+                  { kind: 'in_flight_batch', label: '前序合批在途', detail: '同仓库已有在途合批任务 [local]：主仓前序批验' },
+                  { kind: 'slots_saturated', label: '节点槽位已满', detail: '当前执行槽位已满：agy@local 2/2（排队 2）' },
+                ],
+                items: [
+                  {
+                    businessTaskId: 'business:1871',
+                    projectId: 'opentest',
+                    repository: 'crysound/OpenTest',
+                    issueRepository: 'crysound/OpenTest',
+                    targetRepositories: ['crysound/OpenTest', 'crysound/OpenTest-Plugins-Internal'],
+                    isCrossRepo: true,
+                    companionRepositories: ['crysound/OpenTest-Plugins-Internal'],
+                    issueNumber: 1871,
+                    title: 'Cross-repo bug #1871',
+                    trustLevel: 'auto',
+                    waitingSince: Date.now() - 45 * 60_000,
+                    waitingMinutes: 45,
+                    isUrgentException: false,
+                    matchedUrgentLabels: [],
+                    latestWorkerId: 'w-1871',
+                    latestWorkerSummary: 'completed',
+                    completionSummary: 'done',
+                    deliveryReferences: [],
+                  },
+                ],
+              }],
+            }],
+          }),
+        };
+      }
+      if (url === '/api/intake-rules' && (!init?.method || init.method === 'GET')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            configured: true,
+            editable: true,
+            readonlyReason: null,
+            pollIntervalMs: 30_000,
+            hasGitHubToken: true,
+            projects: [{
+              id: 'opentest',
+              name: 'OpenTest',
+              repositories: [{ name: 'crysound/OpenTest', criteria: {} }],
+              delivery: structuredClone(DEFAULT_DELIVERY_POLICY),
+              suggestions: { repositories: ['crysound/OpenTest'] },
+            }],
+          }),
+        };
+      }
+      if (url === '/api/intake-rules' && init?.method === 'PUT') {
+        savedPayload = JSON.parse(init.body || '{}');
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            notifiedCoordinator: true,
+            project: {
+              id: 'opentest',
+              name: 'OpenTest',
+              repositories: [{ name: 'crysound/OpenTest', criteria: {} }],
+              delivery: (savedPayload as { delivery: DeliveryPolicy }).delivery,
+            },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+
+  await delay(50);
+
+  // 1. Queue strip displays author-scoped quota badge, dispatch blockers, and cross-repo badge
+  const strip = harness.getEl('delivery-queue-strip');
+  assert.match(strip.textContent, /本人PR上限 2/);
+  assert.match(strip.textContent, /前序合批在途/);
+  assert.match(strip.textContent, /节点槽位已满/);
+  assert.match(strip.textContent, /跨仓/);
+
+  // 2. Open delivery policy modal, switch to "仅指定作者", verify empty author validation error, add author, and save
+  const policyBtn = strip.descendants().find(d => d.dataset.deliveryOpenPolicy === 'opentest');
+  assert.ok(policyBtn);
+  policyBtn.click();
+  await delay(50);
+
+  const editor = harness.getEl('intake-delivery-editor');
+  const authorsScopeBtn = editor.descendants().find(
+    d => d.dataset.deliveryOpenPrScope === 'authors',
+  );
+  assert.ok(authorsScopeBtn, 'Expected PR scope segmented button for authors');
+  authorsScopeBtn.click();
+
+  // Empty authors list shows validation error in preview
+  const preview = harness.getEl('intake-delivery-preview-body');
+  assert.match(preview.textContent, /请至少添加 1 个 GitHub 作者账号/);
+
+  const authorInput = editor.descendants().find(d => d.dataset.deliveryFocus === 'openPrAuthorInput')!;
+  const addAuthorBtn = editor.descendants().find(d => d.dataset.deliveryAddOpenAuthor === '1')!;
+  authorInput.value = 'yangdekun2026';
+  addAuthorBtn.click();
+
+  assert.match(preview.textContent, /仅统计作者 \[yangdekun2026\]/);
+  assert.match(preview.textContent, /排除草稿 PR/);
+
+  const saveBtn = harness.getEl('intake-save-btn');
+  saveBtn.click();
+  await delay(40);
+  assert.ok(savedPayload, 'Expected delivery policy save payload');
+  const savedDelivery = (savedPayload as { delivery: DeliveryPolicy }).delivery;
+  assert.equal(savedDelivery.pr.openPrScope, 'authors');
+  assert.deepEqual(savedDelivery.pr.openPrAuthors, ['yangdekun2026']);
+  assert.equal(savedDelivery.pr.excludeDraftPrs, true);
+});

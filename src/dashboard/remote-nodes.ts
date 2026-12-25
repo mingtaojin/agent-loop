@@ -5,7 +5,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { applyReloadableConfig, configSchema, loadConfig, remoteNodeAgySettings, type Config } from '../config.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
-import type { SshRemoteFiles } from '../adapters/ssh.js';
+import type { SshEndpoint, SshRemoteFiles } from '../adapters/ssh.js';
+import type { RemoteSkillsCheckResult, RemoteSkillsSyncResult } from '../ports.js';
 import {
   collectRemoteNodeRuntimeStatus,
   listLocalLanIpv4Addresses,
@@ -18,12 +19,22 @@ import {
   DEFAULT_EXECUTION_NODE,
   executionNodeHostSchema,
   executionNodeNameSchema,
+  isSupportedExecutionBackend,
   isWildcardHost,
   normalizeExecutionNode,
+  parseExecutionRouteKey,
+  resolveWorkerSlotLimit,
+  type ExecutionBackend,
   type ExecutionNodeConfig,
 } from '../execution.js';
+import type { WorkerRouteSlotSnapshot } from '../control/worker-slots.js';
 
 const optionalTrimmedString = z.string().trim().optional().transform(value => (value && value.length > 0 ? value : undefined));
+
+const optionalConcurrencyLimit = z.union([
+  z.number().int('并发上限必须为整数').min(1, '并发上限至少为 1').max(64, '并发上限不能超过 64'),
+  z.null(),
+]).optional();
 
 const absolutePosixPathOptional = optionalTrimmedString.refine(
   value => value === undefined || posix.isAbsolute(value),
@@ -44,10 +55,12 @@ const updateNodeEntrySchema = z.strictObject({
   remoteSkillPath: absolutePosixPathOptional,
   projectDirectories: z.record(z.string().trim().min(1), z.string().trim()).optional(),
   agyExecutable: optionalTrimmedString,
+  maxConcurrentWorkers: optionalConcurrencyLimit,
 });
 
 const updateRemoteNodesPayloadSchema = z.strictObject({
   mcpPublicHost: optionalTrimmedString,
+  localMaxConcurrentWorkers: optionalConcurrencyLimit,
   nodes: z.record(z.string(), updateNodeEntrySchema),
 });
 
@@ -61,6 +74,21 @@ const probeRemoteNodePayloadSchema = z.strictObject({
   projectDirectories: z.record(z.string().trim().min(1), z.string().trim()).optional(),
 });
 
+const remoteSkillsPayloadSchema = z.strictObject({
+  nodeName: z.string().trim().min(1, '请指定目标远端节点名称').max(128),
+  sshTarget: optionalTrimmedString.refine(value => value === undefined || !value.startsWith('-'), 'SSH 目标不能以 - 开头'),
+  host: nodeHostOptional,
+  sshArgs: z.array(z.string().trim().min(1)).max(32).optional(),
+  skills: z.array(z.string().trim().min(1).max(128)).max(64).optional(),
+  forceAll: z.boolean().optional(),
+});
+
+export interface LocalNodeView {
+  maxConcurrentWorkers: number | null;
+  runningCount: number;
+  queuedCount: number;
+}
+
 export interface RemoteNodeView {
   name: string;
   transport: 'ssh';
@@ -72,8 +100,10 @@ export interface RemoteNodeView {
   remoteSkillPath: string;
   projectDirectories: Record<string, string>;
   agyExecutable: string;
+  maxConcurrentWorkers: number | null;
   workerProfilesEnabled: boolean;
   activeWorkCount: number;
+  queuedCount: number;
   mcpListeningPort: number | null;
 }
 
@@ -82,6 +112,7 @@ export interface RemoteNodesSnapshot {
   editable: boolean;
   readonlyReason: string | null;
   localLanIps: string[];
+  localNode: LocalNodeView;
   mcpCallback: {
     listenHost: string;
     listenPort: number;
@@ -102,6 +133,8 @@ export interface RemoteNodesController {
   snapshot(options: { editable: boolean; readonlyReason: string | null }): RemoteNodesSnapshot;
   save(rawPayload: unknown, access: { editable: boolean; readonlyReason: string | null }): Promise<SaveRemoteNodesResult>;
   probe(rawPayload: unknown): Promise<RemoteNodeProbeResult>;
+  checkSkills?(rawPayload: unknown): Promise<RemoteSkillsCheckResult>;
+  syncSkills?(rawPayload: unknown): Promise<RemoteSkillsSyncResult>;
 }
 
 function formatZodError(error: z.ZodError): string {
@@ -173,7 +206,41 @@ function buildNodeRawConfig(
     if (Object.keys(existingAgy).length > 0) next.agy = existingAgy;
     else delete next.agy;
   }
+
+  if (input.maxConcurrentWorkers !== undefined) {
+    if (input.maxConcurrentWorkers === null) {
+      delete next.maxConcurrentWorkers;
+    } else {
+      next.maxConcurrentWorkers = input.maxConcurrentWorkers;
+    }
+  }
   return next;
+}
+
+function summarizeSlotsByNode(slots: readonly WorkerRouteSlotSnapshot[]): Map<string, { runningCount: number; queuedCount: number }> {
+  const byNode = new Map<string, { runningCount: number; queuedCount: number }>();
+  for (const slot of slots) {
+    let nodeName = DEFAULT_EXECUTION_NODE;
+    try {
+      nodeName = normalizeExecutionNode(parseExecutionRouteKey(slot.routeKey).node);
+    } catch {
+      nodeName = DEFAULT_EXECUTION_NODE;
+    }
+    const acc = byNode.get(nodeName) ?? { runningCount: 0, queuedCount: 0 };
+    acc.runningCount += slot.runningTaskIds.length;
+    acc.queuedCount += slot.queued.length;
+    byNode.set(nodeName, acc);
+  }
+  return byNode;
+}
+
+function resolveEffectiveNodeLimit(config: Config, nodeName: string): number | null {
+  const normalized = normalizeExecutionNode(nodeName);
+  const matchingBackends: ExecutionBackend[] = config.execution.worker
+    .filter(profile => normalizeExecutionNode(profile.node) === normalized && isSupportedExecutionBackend(profile.backend))
+    .map(profile => profile.backend as ExecutionBackend);
+  const primaryBackend: ExecutionBackend = matchingBackends[0] ?? 'agy';
+  return resolveWorkerSlotLimit(config.execution, { backend: primaryBackend, node: normalized });
 }
 
 export function createRemoteNodesController(options: {
@@ -181,9 +248,13 @@ export function createRemoteNodesController(options: {
   configPath: string;
   executionRouter?: ExecutionRouter;
   remoteFiles?: SshRemoteFiles;
+  getWorkerSlotStatus?: () => WorkerRouteSlotSnapshot[];
   listLocalIps?: () => string[];
   probeNode?: typeof probeRemoteNode;
+  checkSkillsImpl?: (input: { nodeName: string; endpoint: SshEndpoint; skills?: readonly string[] }) => Promise<RemoteSkillsCheckResult>;
+  syncSkillsImpl?: (input: { nodeName: string; endpoint: SshEndpoint; skills?: readonly string[]; forceAll?: boolean }) => Promise<RemoteSkillsSyncResult>;
   onSynced?: (report: RemoteExecutionSyncReport) => void | Promise<void>;
+  onWorkerSlotsChanged?: () => void | Promise<void>;
 }): RemoteNodesController {
   let writeChain = Promise.resolve();
   const serializeWrite = <T>(work: () => Promise<T>): Promise<T> => {
@@ -196,6 +267,8 @@ export function createRemoteNodesController(options: {
 
   const buildSnapshot = (access: { editable: boolean; readonlyReason: string | null }): RemoteNodesSnapshot => {
     const runtimeStatus = options.executionRouter ? collectRemoteNodeRuntimeStatus(options.executionRouter) : {};
+    const slotSummary = summarizeSlotsByNode(options.getWorkerSlotStatus?.() ?? []);
+    const localSlot = slotSummary.get(DEFAULT_EXECUTION_NODE) ?? { runningCount: 0, queuedCount: 0 };
     const enabledWorkerNodes = new Set(
       options.config.execution.worker
         .map(profile => normalizeExecutionNode(profile.node))
@@ -204,6 +277,7 @@ export function createRemoteNodesController(options: {
     const nodes: RemoteNodeView[] = Object.entries(options.config.execution.nodes ?? {}).map(([name, node]) => {
       const agy = remoteNodeAgySettings(options.config.execution, node);
       const status = runtimeStatus[name] ?? { activeWorkCount: 0, mcpListeningPort: null };
+      const nodeSlot = slotSummary.get(name) ?? { runningCount: 0, queuedCount: 0 };
       return {
         name,
         transport: node.transport,
@@ -215,8 +289,10 @@ export function createRemoteNodesController(options: {
         remoteSkillPath: node.remoteSkillPath ?? '',
         projectDirectories: { ...node.projectDirectories },
         agyExecutable: node.agy?.executable ?? agy.executable,
+        maxConcurrentWorkers: resolveEffectiveNodeLimit(options.config, name),
         workerProfilesEnabled: enabledWorkerNodes.has(name),
-        activeWorkCount: status.activeWorkCount,
+        activeWorkCount: Math.max(status.activeWorkCount, nodeSlot.runningCount),
+        queuedCount: nodeSlot.queuedCount,
         mcpListeningPort: status.mcpListeningPort,
       };
     });
@@ -225,6 +301,11 @@ export function createRemoteNodesController(options: {
       editable: access.editable,
       readonlyReason: access.readonlyReason,
       localLanIps: getLocalIps(),
+      localNode: {
+        maxConcurrentWorkers: resolveEffectiveNodeLimit(options.config, DEFAULT_EXECUTION_NODE),
+        runningCount: localSlot.runningCount,
+        queuedCount: localSlot.queuedCount,
+      },
       mcpCallback: {
         listenHost: options.config.execution.backends.agy.mcpHost,
         listenPort: options.config.execution.backends.agy.mcpPort,
@@ -239,10 +320,58 @@ export function createRemoteNodesController(options: {
     };
   };
 
+  const resolveSkillEndpoint = (rawPayload: unknown) => {
+    const parsed = remoteSkillsPayloadSchema.safeParse(rawPayload);
+    if (!parsed.success) {
+      throw new Error(formatZodError(parsed.error));
+    }
+    const data = parsed.data;
+    const configured = options.config.execution.nodes?.[data.nodeName];
+    const sshTarget = data.sshTarget ?? configured?.sshTarget;
+    if (!sshTarget) {
+      throw new Error(`未找到远端节点「${data.nodeName}」的 SSH 目标，请先填写或保存节点配置`);
+    }
+    const host = data.host ?? configured?.host;
+    const sshArgs = data.sshArgs ?? configured?.sshArgs;
+    const endpoint: SshEndpoint = {
+      target: sshTarget,
+      ...(host ? { host } : {}),
+      ...(sshArgs && sshArgs.length > 0 ? { args: [...sshArgs] } : {}),
+    };
+    return { data, endpoint };
+  };
+
   return {
     snapshot(access) {
       return buildSnapshot(access);
     },
+
+    ...(options.checkSkillsImpl
+      ? {
+          async checkSkills(rawPayload: unknown) {
+            const { data, endpoint } = resolveSkillEndpoint(rawPayload);
+            return options.checkSkillsImpl!({
+              nodeName: data.nodeName,
+              endpoint,
+              ...(data.skills ? { skills: data.skills } : {}),
+            });
+          },
+        }
+      : {}),
+
+    ...(options.syncSkillsImpl
+      ? {
+          async syncSkills(rawPayload: unknown) {
+            const { data, endpoint } = resolveSkillEndpoint(rawPayload);
+            return options.syncSkillsImpl!({
+              nodeName: data.nodeName,
+              endpoint,
+              ...(data.skills ? { skills: data.skills } : {}),
+              ...(data.forceAll !== undefined ? { forceAll: data.forceAll } : {}),
+            });
+          },
+        }
+      : {}),
 
     async probe(rawPayload) {
       const parsed = probeRemoteNodePayloadSchema.safeParse(rawPayload);
@@ -275,7 +404,7 @@ export function createRemoteNodesController(options: {
       if (!parsed.success) {
         throw new Error(formatZodError(parsed.error));
       }
-      const { mcpPublicHost, nodes: incomingNodes } = parsed.data;
+      const { mcpPublicHost, localMaxConcurrentWorkers, nodes: incomingNodes } = parsed.data;
 
       return serializeWrite(async () => {
         const normalizedNodes: Record<string, z.infer<typeof updateNodeEntrySchema>> = {};
@@ -342,6 +471,58 @@ export function createRemoteNodesController(options: {
           delete execution.nodes;
         }
 
+        // Update node-level worker concurrency limits without clobbering unrelated config when omitted.
+        const anyRemoteLimitSpecified = Object.values(normalizedNodes).some(entry => entry.maxConcurrentWorkers !== undefined);
+        const rawMaxWorkers = execution.maxConcurrentWorkers;
+        const removedNodeNames = Object.keys(rawNodes).filter(name => !incomingNames.has(name));
+        if (localMaxConcurrentWorkers !== undefined || anyRemoteLimitSpecified || removedNodeNames.length > 0) {
+          let limitMap: Record<string, number> | null = null;
+          if (typeof rawMaxWorkers === 'number') {
+            limitMap = { [DEFAULT_EXECUTION_NODE]: rawMaxWorkers };
+            for (const name of Object.keys(nextRawNodes)) {
+              if (nextRawNodes[name]!.maxConcurrentWorkers === undefined) {
+                nextRawNodes[name]!.maxConcurrentWorkers = rawMaxWorkers;
+              }
+            }
+          } else if (rawMaxWorkers && typeof rawMaxWorkers === 'object' && !Array.isArray(rawMaxWorkers)) {
+            limitMap = {};
+            for (const [k, v] of Object.entries(rawMaxWorkers as Record<string, unknown>)) {
+              if (typeof v === 'number') limitMap[k] = v;
+            }
+          } else if (localMaxConcurrentWorkers !== undefined) {
+            limitMap = {};
+          }
+
+          if (limitMap) {
+            for (const removedName of removedNodeNames) {
+              delete limitMap[removedName];
+              delete limitMap[`agy@${removedName}`];
+            }
+            for (const [name, entry] of Object.entries(normalizedNodes)) {
+              if (entry.maxConcurrentWorkers !== undefined) {
+                delete limitMap[name];
+                delete limitMap[`agy@${name}`];
+              }
+            }
+            if (localMaxConcurrentWorkers !== undefined) {
+              delete limitMap['agy@local'];
+              delete limitMap['codex@local'];
+              if (!incomingNames.has('agy')) delete limitMap.agy;
+              if (!incomingNames.has('codex')) delete limitMap.codex;
+              if (localMaxConcurrentWorkers === null) {
+                delete limitMap[DEFAULT_EXECUTION_NODE];
+              } else {
+                limitMap[DEFAULT_EXECUTION_NODE] = localMaxConcurrentWorkers;
+              }
+            }
+            if (Object.keys(limitMap).length > 0) {
+              execution.maxConcurrentWorkers = limitMap;
+            } else {
+              delete execution.maxConcurrentWorkers;
+            }
+          }
+        }
+
         // Remove worker profiles referencing deleted nodes; auto-clone local agy profiles for newly added nodes.
         const prevNames = new Set(Object.keys(options.config.execution.nodes ?? {}));
         if (Array.isArray(execution.worker)) {
@@ -399,15 +580,17 @@ export function createRemoteNodesController(options: {
 
         const prevNodesSnapshot: Record<string, ExecutionNodeConfig> = options.config.execution.nodes ?? {};
         const prevPublicHost = options.config.execution.backends.agy.mcpPublicHost ?? '';
+        const prevMaxWorkers = options.config.execution.maxConcurrentWorkers;
         const nothingChanged = isDeepStrictEqual(prevNodesSnapshot, validated.data.execution.nodes ?? {})
-          && prevPublicHost === (validated.data.execution.backends.agy.mcpPublicHost ?? '');
+          && prevPublicHost === (validated.data.execution.backends.agy.mcpPublicHost ?? '')
+          && isDeepStrictEqual(prevMaxWorkers, validated.data.execution.maxConcurrentWorkers);
 
         if (nothingChanged) {
           return {
             ok: true,
             snapshot: buildSnapshot(access),
             sync: { addedNodes: [], updatedNodes: [], removedNodes: [], resetNodes: [], deferredNodes: [] },
-            note: '远端节点与网络配置未发生变化，保持当前生效配置。',
+            note: '节点并发与网络配置未发生变化，保持当前生效配置。',
           };
         }
 
@@ -415,7 +598,7 @@ export function createRemoteNodesController(options: {
         await atomicWriteJsonFile(options.configPath, formatted);
 
         const reloaded = await loadConfig(options.configPath);
-        applyReloadableConfig(options.config, reloaded);
+        const reloadChanges = applyReloadableConfig(options.config, reloaded);
 
         let sync: RemoteExecutionSyncReport = {
           addedNodes: [],
@@ -424,12 +607,16 @@ export function createRemoteNodesController(options: {
           resetNodes: [],
           deferredNodes: [],
         };
-        if (options.executionRouter) {
+        if (options.executionRouter && reloadChanges.remoteExecutionChanged) {
           sync = await syncRemoteExecutionRuntime(options.config, options.executionRouter, options.remoteFiles);
           await options.onSynced?.(sync);
         }
+        if (reloadChanges.workerSlotsChanged) {
+          await options.onWorkerSlotsChanged?.();
+        }
 
         const details: string[] = [];
+        if (reloadChanges.workerSlotsChanged) details.push('已热更新节点并发上限');
         if (sync.addedNodes.length) details.push(`新增节点 ${sync.addedNodes.join('、')}`);
         if (sync.resetNodes.length) details.push(`已刷新空闲连接 ${sync.resetNodes.join('、')}`);
         if (sync.removedNodes.length) details.push(`已移除节点 ${sync.removedNodes.join('、')}`);
@@ -439,8 +626,8 @@ export function createRemoteNodesController(options: {
           );
         }
         const note = details.length > 0
-          ? `远端节点与局域网配置已保存并立即热生效（无需重启）：${details.join('；')}。`
-          : '远端节点与局域网配置已保存并立即热生效（无需重启，新派发任务将直接使用最新地址）。';
+          ? `执行节点与并发配置已保存并立即热生效（无需重启）：${details.join('；')}。`
+          : '执行节点与并发配置已保存并立即热生效（无需重启）。';
 
         return {
           ok: true,

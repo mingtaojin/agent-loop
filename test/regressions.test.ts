@@ -606,3 +606,41 @@ test('delivery ignores sent and dropped historical replies while sending new out
   await f.loop.tick();
   assert.equal(f.loop.store.outbox.outputs(f.task().id).find(output => output.id === outputId)?.status, 'sent');
 });
+
+test('history backfill skips completed idle worker groups while continuing active groups', async t => {
+  const f = await fixture(t);
+  await f.launch();
+  await f.loop.start();
+  const worker = f.task();
+  const coordinatorId = f.loop.store.projects.routing('example')!.coordinatorTaskId;
+  const coordinatorChatId = f.loop.store.actors.task(coordinatorId).chatId;
+  assert.ok(worker.chatId && coordinatorChatId);
+
+  f.codex.complete(f.thread(), 'All done.');
+  await tickWithDirectGroups(f.loop);
+  await f.loop.projectAction(coordinatorId, {
+    action: 'complete_task',
+    requestId: 'complete-worker-skip-backfill',
+    taskId: worker.id,
+    outcome: 'delivered',
+    summary: 'Delivered.',
+    deliveryReferences: [],
+  });
+  await f.loop.tick();
+  assert.equal(f.loop.store.actors.isCompleted(worker.id), true);
+
+  const polledChats: string[] = [];
+  f.feishu.history = async input => {
+    polledChats.push(input.chatId);
+    throw new Error('temporary feishu timeout');
+  };
+  const notices = (chatId: string) => f.feishu.sent.filter(m => m.chatId === chatId && m.text.startsWith('飞书历史消息'));
+
+  await f.loop.collect();
+  await f.loop.collect();
+
+  assert.ok(!polledChats.includes(worker.chatId), 'completed idle worker group must not be polled by history backfill');
+  assert.equal(notices(worker.chatId).length, 0, 'completed idle worker group must not receive history outage notices');
+  assert.ok(polledChats.includes(coordinatorChatId), 'active coordinator group still polls history');
+  assert.equal(notices(coordinatorChatId).length, 1, 'active coordinator group still receives history outage notice');
+});
