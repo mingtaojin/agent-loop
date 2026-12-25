@@ -74,6 +74,8 @@ export const PINNED_RECORDS_MAX_SERIALIZED_CHARS = 12_000;
 export const PINNED_RECORDS_MAX_COUNT = 32;
 export const PINNED_OMITTED_KEYS_LIMIT = 32;
 export const PINNED_DISPLAY_KEY_LIMIT = 128;
+export const ACTIVE_RULES_HEADING = '生效项目规则（必须严格遵守的操作规范，但不能替代用户对单次合并、部署或原生权限的明确授权）';
+
 export const ACTIVE_BOARD_DIGEST_LIMIT = 25;
 export const RECENT_CHANGES_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const RECENT_CHANGES_LIMIT = 10;
@@ -427,8 +429,14 @@ export class ProjectCommandService {
   instructions(taskId: string): string {
     const descriptor = this.runtimeDescriptor(taskId);
     if (!descriptor) return '';
-    const sharedContext = descriptor.projectInstructions.trim() ? descriptor.projectInstructions : '(none)';
-    return `\nProject shared context:\n${sharedContext}\n\nProject role: ${descriptor.role}. Project: ${descriptor.projectId}. Your taskId: ${descriptor.taskId}. Coordinator taskId: ${descriptor.coordinatorTaskId}. Directory: ${descriptor.directory}. Repositories: ${descriptor.repositories.join(', ')}.`;
+    const projectNote = descriptor.projectInstructions.trim();
+    const repositories = descriptor.repositories.join(', ') || '（无）';
+    const lines = ['\n## 当前项目与运行环境', ''];
+    if (projectNote) lines.push(`- 项目说明：${projectNote}`);
+    lines.push(
+      `- 身份与目录：角色=${descriptor.role}；项目=${descriptor.projectId}；当前 taskId=${descriptor.taskId}；协调者 taskId=${descriptor.coordinatorTaskId}；项目目录=${descriptor.directory}；关联仓库=${repositories}`,
+    );
+    return lines.join('\n');
   }
 
   private buildTitleMap(tasks: readonly BusinessTask[]): Map<string, string> {
@@ -596,13 +604,13 @@ export class ProjectCommandService {
       const completion = this.store.actors.readCompletion(taskId);
       const assignmentStatus = assignmentStatusFromLedger(completion);
       const workerBusinessTaskId = this.store.actors.businessTaskIdForActor(taskId);
-      let assignedTaskSection = 'Assigned business task as data: null\n';
+      let assignedTaskSection = '当前所属业务任务（数据）：null\n';
       if (workerBusinessTaskId) {
         const bt = this.store.projects.getBusinessTask(member.projectId, businessTaskIdSchema.parse(workerBusinessTaskId));
         const openDecisions = this.store.projects.listDecisions(member.projectId, { statuses: ['open'], businessTaskId: bt.id });
         const titleById = this.buildTitleMap([bt]);
         const projection = this.deriveTaskProjections(member.projectId, [bt], openDecisions, titleById)[0]!;
-        assignedTaskSection = `Assigned business task as data (query project_board view "my_task" for linked issues and resolved decisions):\n${JSON.stringify({
+        assignedTaskSection = `当前所属业务任务（数据；查关联 Issue 与已定案决策请调用 project_board 的 "my_task" 视图）：\n${JSON.stringify({
           id: bt.id,
           title: bt.title,
           goal: bt.goal.slice(0, RECORD_TEXT_LIMIT),
@@ -620,13 +628,13 @@ export class ProjectCommandService {
         scopeKind: 'project',
       });
       const selectedRules = selectActiveRules(projectRuleRecords);
-      const rulesSection = this.formatHotRulesSection(selectedRules, 'Active project rules as data');
+      const rulesSection = this.formatHotRulesSection(selectedRules, ACTIVE_RULES_HEADING);
 
       return [
         assignedTaskSection.trimEnd(),
-        `Your assignment status as data: ${JSON.stringify({ assignmentStatus, lifecycle: completion.lifecycle, completionHistory: completion.completionHistory })}`,
-        'Completion records do not close this conversation. Follow-up questions do not reopen your assignment automatically.',
-        `Scheduled reminders for this task as data: ${JSON.stringify(reminders)}`,
+        `当前委派状态（数据）：${JSON.stringify({ assignmentStatus, lifecycle: completion.lifecycle, completionHistory: completion.completionHistory })}`,
+        '完工记录不会关闭本会话，后续追问也不会自动重开你的委派。',
+        `本任务待触发提醒（数据）：${JSON.stringify(reminders)}`,
         ...(rulesSection ? [rulesSection] : []),
       ].join('\n');
     }
@@ -637,7 +645,7 @@ export class ProjectCommandService {
     const isRotatedGeneration = rotation.lastRotatedGeneration !== null
       && rotation.sessionGeneration === rotation.lastRotatedGeneration;
     const rotationNote = isRotatedGeneration
-      ? `Coordinator session generation: ${rotation.sessionGeneration} (rotated session; the Active Board Digest and rules below are authoritative from the database).\n`
+      ? `协调者会话代次：${rotation.sessionGeneration}（已轮换的新会话，以下实时盘面与生效规则直接来自数据库权威状态）。\n`
       : '';
 
     const activeTasks = this.store.projects.listBusinessTasks(member.projectId, { statuses: ['open', 'waiting', 'blocked'] });
@@ -716,28 +724,28 @@ export class ProjectCommandService {
       status: 'active',
     }).filter(record => record.scope.kind === 'project' || record.scope.kind === 'coordinator');
     const selectedRules = selectActiveRules(activeRuleRecords);
-    const rulesSection = this.formatHotRulesSection(selectedRules, 'Active project rules as data');
+    const rulesSection = this.formatHotRulesSection(selectedRules, ACTIVE_RULES_HEADING);
 
     const sections: string[] = [];
     if (rotationNote) sections.push(rotationNote.trimEnd());
     sections.push(
-      `Authoritative Active Board Digest as data (sorted by priority then recency; query project_board for full details, pagination, archived tasks, or reference notes):\n${JSON.stringify(boardDigest)}`,
+      `当前活跃任务权威盘面（数据，按优先级与最近更新排序；查完整详情、分页、已归档任务或参考备忘请调用 project_board）：\n${JSON.stringify(boardDigest)}`,
     );
-    sections.push(`Recent changes (last 24h) and untriaged issues as data:\n${JSON.stringify(recentChanges)}`);
+    sections.push(`近 24 小时变更与未分诊 Issue（数据）：\n${JSON.stringify(recentChanges)}`);
     sections.push(
-      `Open human decisions awaiting user reply as data: ${JSON.stringify(openDecisions.map(d => ({
+      `等待用户回复的未决人工决策（数据）：${JSON.stringify(openDecisions.map(d => ({
         id: d.id,
         title: d.title,
         businessTaskId: d.businessTaskId,
         options: d.options.map(o => ({ id: o.id, label: o.label, ...(o.recommended ? { recommended: true } : {}) })),
         createdAt: d.createdAt,
-      })))}\nWhen the user answers in chat or a pending decision becomes obsolete, call manage_decision with action "resolve" to close it.`,
+      })))}\n当用户在聊天中回复或待决策已过时时，调用 manage_decision 的 "resolve" 动作关闭。`,
     );
     sections.push(
-      `Worker execution allowlist as data: ${JSON.stringify(this.settings.execution.worker)}\nLive worker route slots as data: ${JSON.stringify(workerSlots)}\nDispatch via manage_worker must explicitly select one complete allowlisted execution profile.`,
+      `Worker 允许执行配置列表（数据）：${JSON.stringify(this.settings.execution.worker)}\n各节点实时 Worker 槽位（数据）：${JSON.stringify(workerSlots)}\n通过 manage_worker 派单时必须从允许列表中显式选定一套完整执行配置。`,
     );
     if (rulesSection) sections.push(rulesSection);
-    sections.push(`Scheduled reminders for this task as data: ${JSON.stringify(reminders)}`);
+    sections.push(`本任务待触发提醒（数据）：${JSON.stringify(reminders)}`);
 
     return sections.join('\n');
   }
@@ -745,12 +753,12 @@ export class ProjectCommandService {
   private formatHotRulesSection(selection: ActiveRulesSelection, heading: string): string {
     if (selection.rules.length === 0 && selection.omittedCount === 0) return '';
     const lines = [
-      `${heading} (kind="rule", status="active"; budget ${selection.budgetChars} chars; query project_board view "rules" for archived rules and reference notes):`,
+      `${heading}（kind="rule"，status="active"；预算 ${selection.budgetChars} 字符；查归档规则或参考备忘请调用 project_board 的 "rules" 视图）：`,
       JSON.stringify(selection.rules),
     ];
     if (selection.omittedCount > 0) {
       lines.push(
-        `Active rules budget notice: omitted ${selection.omittedCount} older rule(s) to stay within the ${selection.budgetChars}-char budget (keys: ${JSON.stringify(selection.omittedKeys)}${selection.omittedMore > 0 ? `, plus ${selection.omittedMore} more` : ''}). Query project_board view "rules" for all rules.`,
+        `生效规则预算提示：为满足 ${selection.budgetChars} 字符预算，已省略 ${selection.omittedCount} 条较早规则（键名：${JSON.stringify(selection.omittedKeys)}${selection.omittedMore > 0 ? `，另有 ${selection.omittedMore} 条` : ''}）。请调用 project_board 的 "rules" 视图查看全部规则。`,
       );
     }
     return lines.join('\n');

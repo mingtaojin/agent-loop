@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { configSchema } from '../src/config.js';
 import {
   ACTIVE_BOARD_DIGEST_LIMIT,
+  ACTIVE_RULES_HEADING,
   HANDOFF_TITLE_LIMIT,
   PINNED_OMITTED_KEYS_LIMIT,
   PINNED_RECORDS_MAX_COUNT,
@@ -77,9 +78,9 @@ function extractJsonAfterMarker<T>(context: string, marker: string): T {
   return JSON.parse(line) as T;
 }
 
-const BOARD_DIGEST_HEADER = 'Authoritative Active Board Digest as data (sorted by priority then recency; query project_board for full details, pagination, archived tasks, or reference notes):\n';
-const RECENT_CHANGES_HEADER = 'Recent changes (last 24h) and untriaged issues as data:\n';
-const RULES_HEADER = `Active project rules as data (kind="rule", status="active"; budget ${PINNED_RECORDS_TOTAL_BUDGET} chars; query project_board view "rules" for archived rules and reference notes):\n`;
+const BOARD_DIGEST_HEADER = '当前活跃任务权威盘面（数据，按优先级与最近更新排序；查完整详情、分页、已归档任务或参考备忘请调用 project_board）：\n';
+const RECENT_CHANGES_HEADER = '近 24 小时变更与未分诊 Issue（数据）：\n';
+const RULES_HEADER = `${ACTIVE_RULES_HEADING}（kind="rule"，status="active"；预算 ${PINNED_RECORDS_TOTAL_BUDGET} 字符；查归档规则或参考备忘请调用 project_board 的 "rules" 视图）：\n`;
 
 async function fixture(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'agent-record-memory-handoff-')));
@@ -210,6 +211,7 @@ test('active kind="rule" entries survive note floods, exclude kind="note" and ar
   const f = await fixture(t);
   const coord = await f.initialize();
 
+  assert.ok(!f.loop.projects.context(coord.id).includes(ACTIVE_RULES_HEADING));
   assert.ok(!f.loop.projects.context(coord.id).includes('Active project rules as data'));
 
   // Rules work with arbitrary keys (no key-prefix convention required)
@@ -294,7 +296,7 @@ test('active rules budget enforces per-rule cap, 8000-char text budget, serializ
   assert.equal(rules[1]!.truncated, false);
   assert.ok(
     ctx.includes(
-      'Active rules budget notice: omitted 2 older rule(s) to stay within the 8000-char budget (keys: ["oldest-small","overflow-trigger"]). Query project_board view "rules" for all rules.',
+      '生效规则预算提示：为满足 8000 字符预算，已省略 2 条较早规则（键名：["oldest-small","overflow-trigger"]）。请调用 project_board 的 "rules" 视图查看全部规则。',
     ),
   );
 
@@ -318,7 +320,7 @@ test('active rules budget enforces per-rule cap, 8000-char text budget, serializ
   assert.equal(rules2.at(-1)!.key, 'item-35');
   assert.ok(
     ctx2.includes(
-      'Active rules budget notice: omitted 3 older rule(s) to stay within the 8000-char budget (keys: ["item-01","item-02","item-03"]). Query project_board view "rules" for all rules.',
+      '生效规则预算提示：为满足 8000 字符预算，已省略 3 条较早规则（键名：["item-01","item-02","item-03"]）。请调用 project_board 的 "rules" 视图查看全部规则。',
     ),
   );
 
@@ -472,7 +474,7 @@ test('coordinator session rotation injects authoritative Active Board Digest, 24
   const turn0Start = f.codex.starts.at(-1);
   assert.equal(turn0Start?.deliveryId, 'gen1-turn0');
   const turn0Context = turn0Start?.additionalContext ?? '';
-  assert.ok(turn0Context.includes('Coordinator session generation: 1'));
+  assert.ok(turn0Context.includes('协调者会话代次：1'));
 
   const board = extractJsonAfterMarker<ActiveBoardDigest>(turn0Context, BOARD_DIGEST_HEADER);
   assert.equal(board.totalActiveTasks, 2);
@@ -506,7 +508,7 @@ test('coordinator session rotation injects authoritative Active Board Digest, 24
   await f.loop.receive(f.message('gen1-turn1', 'Second turn after rotation.', coord.chatId!));
   const turn1Start = f.codex.starts.at(-1);
   assert.equal(turn1Start?.deliveryId, 'gen1-turn1');
-  assert.ok((turn1Start?.additionalContext ?? '').includes('Coordinator session generation: 1'));
+  assert.ok((turn1Start?.additionalContext ?? '').includes('协调者会话代次：1'));
   assert.ok((turn1Start?.additionalContext ?? '').includes('no-force-push'));
   assert.ok((turn1Start?.additionalContext ?? '').includes(BOARD_DIGEST_HEADER));
 });
@@ -580,7 +582,7 @@ test('coordinatorRotationState throws on unknown task and execution migration cl
   });
 
   const beforeRotateCtx = f.loop.projects.context(coord.id);
-  assert.ok(!beforeRotateCtx.includes('Coordinator session generation:'));
+  assert.ok(!beforeRotateCtx.includes('协调者会话代次：'));
 
   const f2 = await fixture(t);
   f2.loop.projects.coordinatorTurnLimit = 1;
@@ -607,5 +609,5 @@ test('coordinatorRotationState throws on unknown task and execution migration cl
   assert.equal(postMigrateState.sessionGeneration, 2);
   assert.equal(postMigrateState.lastRotatedGeneration, 1);
   const postMigrateCtx = f2.loop.projects.context(coord2.id);
-  assert.ok(!postMigrateCtx.includes('Coordinator session generation: 1'));
+  assert.ok(!postMigrateCtx.includes('协调者会话代次：1'));
 });

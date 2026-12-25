@@ -10,7 +10,7 @@ export class SurfaceCodex extends CodexFake {
   private readonly coordinators = new Set<string>();
   override async createThread(input: Parameters<ExecutionPort['createThread']>[0]) {
     const id = await super.createThread(input);
-    if (input.instructions.includes('\nProject role: coordinator.')) this.coordinators.add(id);
+    if (input.instructions.includes('角色=coordinator；')) this.coordinators.add(id);
     return id;
   }
   override async startTurn(input: Parameters<ExecutionPort['startTurn']>[0]) {

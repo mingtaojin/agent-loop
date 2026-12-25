@@ -829,7 +829,7 @@ test('project_board sorting, filtering, newest-first pagination, worker my_task 
 
   // 5. Coordinator hot context injects Active Board Digest, 24h closures, triageIssueCount, and active rules (excluding note and archived)
   const ctx = f.loop.projects.context(f.coordinatorId);
-  assert.ok(ctx.includes('Authoritative Active Board Digest as data'));
+  assert.ok(ctx.includes('当前活跃任务权威盘面（数据'));
   assert.ok(ctx.includes('Feature #201 delivery'));
   assert.ok(ctx.includes('Newer delivered task'));
   assert.ok(ctx.includes('"triageIssueCount":1'));

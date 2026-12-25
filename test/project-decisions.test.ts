@@ -270,7 +270,7 @@ test('coordinator manage_decision request persists, mirrors to Feishu immediatel
   assert.deepEqual(activeBoard.projectLevelOpenDecisions.map(d => d.id), [first.decision.id, noMirror.decision.id]);
 
   const context = f.loop.projects.context(coordId);
-  assert.match(context, /Open human decisions awaiting user reply as data:/);
+  assert.match(context, /等待用户回复的未决人工决策（数据）：/);
   assert.ok(context.includes(first.decision.id));
   assert.ok(context.includes('确认发布窗口'));
   assert.match(context, /manage_decision/);
@@ -399,7 +399,7 @@ test('coordinator manage_decision resolve closes decisions as resolved or dismis
   const context = f.loop.projects.context(coordId);
   assert.equal(context.includes(createdA.decision.id), false);
   assert.equal(context.includes(createdB.decision.id), false);
-  assert.match(context, /Open human decisions awaiting user reply as data: \[\]/);
+  assert.match(context, /等待用户回复的未决人工决策（数据）：\[\]/);
 
   const activeBoard = activeBoardDecisionsSchema.parse(await f.call({
     tool: 'project_board',

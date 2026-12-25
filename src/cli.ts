@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { access, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { ExecutionConfigWatcher, loadConfig, loadConfigWithoutPromptFileValidation, remoteNodeAgySettings, type Config } from './config.js';
+import { ExecutionConfigWatcher, loadConfig, loadConfigWithoutFileValidation, remoteNodeAgySettings, type Config } from './config.js';
 import { inspectCoordinatorPrompts } from './control/coordinator-prompts.js';
 import { ControlPlaneRuntime } from './control/runtime.js';
 import { GitHubAdapter } from './adapters/github.js';
@@ -123,18 +123,20 @@ async function doctor(config: Config): Promise<void> {
     store?.close();
   }
   const userConfigured = !config.feishu.userOpenId.startsWith('REPLACE_');
-  const promptsReady = promptSummary.baseError === null && promptSummary.coordinators.every(item => item.errors.length === 0);
+  const promptsReady = promptSummary.rolePromptError === null
+    && promptSummary.workerRolePromptError === null
+    && promptSummary.coordinators.every(item => item.errors.length === 0);
   const ready = credentials.every(item => item.present) && projects.every(item => item.exists) && userConfigured && promptsReady;
   output({
     ready,
     node: process.version,
     dataDir: config.dataDir,
-    coordinatorPromptPath: config.engineering?.coordinatorPromptPath ?? null,
     coordinatorPrompt: {
-      mode: promptSummary.mode,
       layerOrder: promptSummary.layerOrder,
-      base: promptSummary.base,
-      ...(promptSummary.baseError ? { baseError: promptSummary.baseError } : {}),
+      rolePrompt: promptSummary.rolePrompt,
+      workerRolePrompt: promptSummary.workerRolePrompt,
+      ...(promptSummary.rolePromptError ? { rolePromptError: promptSummary.rolePromptError } : {}),
+      ...(promptSummary.workerRolePromptError ? { workerRolePromptError: promptSummary.workerRolePromptError } : {}),
     },
     coordinators: promptSummary.coordinators,
     projects,
@@ -185,16 +187,17 @@ async function main(): Promise<void> {
   }
   const configPath = resolve(args.values.config);
   if (command === 'status') {
-    const config = await loadConfigWithoutPromptFileValidation(configPath);
+    const config = await loadConfigWithoutFileValidation(configPath);
     try { await stat(join(config.dataDir, 'tasks.sqlite')); } catch {
       const promptSummary = await inspectCoordinatorPrompts(config, null);
       output({
         tasks: [],
         coordinatorPrompt: {
-          mode: promptSummary.mode,
           layerOrder: promptSummary.layerOrder,
-          base: promptSummary.base,
-          ...(promptSummary.baseError ? { baseError: promptSummary.baseError } : {}),
+          rolePrompt: promptSummary.rolePrompt,
+          workerRolePrompt: promptSummary.workerRolePrompt,
+          ...(promptSummary.rolePromptError ? { rolePromptError: promptSummary.rolePromptError } : {}),
+          ...(promptSummary.workerRolePromptError ? { workerRolePromptError: promptSummary.workerRolePromptError } : {}),
         },
         coordinators: promptSummary.coordinators,
         diagnostics: [],
@@ -214,10 +217,11 @@ async function main(): Promise<void> {
           approvals: store.outbox.approvals(task.id).map(item => ({ id: item.id, requestId: item.action.requestId, decision: item.action.decision, status: item.status, error: item.error })),
         })),
         coordinatorPrompt: {
-          mode: promptSummary.mode,
           layerOrder: promptSummary.layerOrder,
-          base: promptSummary.base,
-          ...(promptSummary.baseError ? { baseError: promptSummary.baseError } : {}),
+          rolePrompt: promptSummary.rolePrompt,
+          workerRolePrompt: promptSummary.workerRolePrompt,
+          ...(promptSummary.rolePromptError ? { rolePromptError: promptSummary.rolePromptError } : {}),
+          ...(promptSummary.workerRolePromptError ? { workerRolePromptError: promptSummary.workerRolePromptError } : {}),
         },
         coordinators: promptSummary.coordinators,
         diagnostics: store.diagnostics(),
