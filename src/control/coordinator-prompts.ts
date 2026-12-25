@@ -31,8 +31,18 @@ export function builtInRolePromptPath(role: 'coordinator' | 'worker'): string {
   return fileURLToPath(new URL(`${prefix}prompts/${role === 'coordinator' ? 'coordinator' : 'worker'}.md`, import.meta.url));
 }
 
+export function resolveRolePromptSource(
+  config: Config,
+  role: 'coordinator' | 'worker',
+): { kind: 'built-in' | 'configured'; path: string } {
+  const configured = role === 'coordinator' ? config.prompts?.coordinator : config.prompts?.worker;
+  return configured
+    ? { kind: 'configured', path: configured }
+    : { kind: 'built-in', path: builtInRolePromptPath(role) };
+}
+
 export interface PromptSourceInfo {
-  readonly kind: 'built-in';
+  readonly kind: 'built-in' | 'configured';
   readonly path: string;
   readonly sha256: string;
 }
@@ -138,6 +148,8 @@ export interface CoordinatorPromptDiagnosticsSummary {
   readonly layerOrder: readonly CoordinatorPromptLayerName[];
   readonly rolePrompt: PromptSourceInfo | null;
   readonly rolePromptError: string | null;
+  readonly workerRolePrompt: PromptSourceInfo | null;
+  readonly workerRolePromptError: string | null;
   readonly coordinators: CoordinatorPromptDiagnostic[];
 }
 
@@ -170,18 +182,30 @@ export async function inspectCoordinatorPrompts(
   config: Config,
   store?: ControlPlaneStore | null,
 ): Promise<CoordinatorPromptDiagnosticsSummary> {
-  const rolePromptPath = builtInRolePromptPath('coordinator');
+  const coordSourceSpec = resolveRolePromptSource(config, 'coordinator');
   let roleSnapshot: { path: string; content: string; sha256: string } | null = null;
   let rolePromptError: string | null = null;
   try {
-    roleSnapshot = await readValidatedPromptFile(rolePromptPath, 'Coordinator role prompt');
+    roleSnapshot = await readValidatedPromptFile(coordSourceSpec.path, 'Coordinator role prompt');
   } catch (error) {
     rolePromptError = errorMessage(error);
   }
-
   const roleSource: PromptSourceInfo | null = roleSnapshot
-    ? { kind: 'built-in', path: roleSnapshot.path, sha256: roleSnapshot.sha256 }
+    ? { kind: coordSourceSpec.kind, path: roleSnapshot.path, sha256: roleSnapshot.sha256 }
     : null;
+
+  const workerSourceSpec = resolveRolePromptSource(config, 'worker');
+  let workerSnapshot: { path: string; content: string; sha256: string } | null = null;
+  let workerRolePromptError: string | null = null;
+  try {
+    workerSnapshot = await readValidatedPromptFile(workerSourceSpec.path, 'Worker role prompt');
+  } catch (error) {
+    workerRolePromptError = errorMessage(error);
+  }
+  const workerRolePrompt: PromptSourceInfo | null = workerSnapshot
+    ? { kind: workerSourceSpec.kind, path: workerSnapshot.path, sha256: workerSnapshot.sha256 }
+    : null;
+
   const route = executionProfileRoute(config.execution.coordinator);
   const backendGuidance = executionBackendPromptGuidance(route.backend, 'coordinator');
   const coordinators: CoordinatorPromptDiagnostic[] = [];
@@ -248,6 +272,8 @@ export async function inspectCoordinatorPrompts(
     layerOrder: COORDINATOR_PROMPT_LAYER_ORDER,
     rolePrompt: roleSource,
     rolePromptError,
+    workerRolePrompt,
+    workerRolePromptError,
     coordinators,
   };
 }

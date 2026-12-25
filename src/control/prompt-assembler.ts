@@ -18,10 +18,10 @@ import {
 import type { ExecutionRouter } from '../adapters/execution-router.js';
 import type { ControlPlaneStore } from '../storage/index.js';
 import {
-  builtInRolePromptPath,
   composeCoordinatorInstructions,
   composeWorkerInstructions,
   readValidatedPromptFile,
+  resolveRolePromptSource,
   sha256Hex,
 } from './coordinator-prompts.js';
 
@@ -53,7 +53,8 @@ export class PromptAssembler {
   async prime(): Promise<void> {
     for (const role of ['coordinator', 'worker'] as const) {
       try {
-        await readValidatedPromptFile(builtInRolePromptPath(role), `${role} role prompt`);
+        const source = resolveRolePromptSource(this.config, role);
+        await readValidatedPromptFile(source.path, `${role} role prompt`);
       } catch (error) {
         this.reportProblem(`prompt:${role}`, error);
       }
@@ -179,8 +180,9 @@ export class PromptAssembler {
       taskDataDirectory: this.executionContextDirectory(task),
       skillPath: this.executionSkillPath(task),
     };
+    const roleSource = resolveRolePromptSource(this.config, membership.role);
     const rolePrompt = await readValidatedPromptFile(
-      builtInRolePromptPath(membership.role),
+      roleSource.path,
       `${membership.role} role prompt`,
     );
     if (membership.role === 'coordinator') {

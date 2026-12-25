@@ -355,6 +355,7 @@ async function fixture(t: TestContext, options: {
   secondProject?: boolean;
   appInstructions?: string;
   docsInstructions?: string;
+  prompts?: { coordinator?: string; worker?: string };
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'agent-project-runtime-'));
   const directory = await realpath(root);
@@ -380,6 +381,7 @@ async function fixture(t: TestContext, options: {
     }] : []),
   ] }).projects;
   const config = configSchema.parse({ execution: testExecution, dataDir: root, feishu: { userOpenId: 'owner' },
+    ...(options.prompts ? { prompts: options.prompts } : {}),
     recovery: { maxAttempts: 2, retryDelayMs: 1 },
     projects: projectConfigs,
   });
@@ -510,7 +512,7 @@ test('dispatch is idempotent under concurrent requests and restart, rejects conf
   assert.equal(worker.source.kind, 'dispatch');
   if (worker.source.kind === 'dispatch') assert.equal(worker.source.prompt, call.arguments.prompt);
   const creation = f.codex.created.find(input => input.instructions.includes(call.arguments.prompt)); assert.ok(creation);
-  assert.match(creation.instructions, /poteto-mode/);
+  assert.match(creation.instructions, /AGENTS\.md.*按已配置的工程技能流程/);
   assert.ok(creation.instructions.includes(call.arguments.prompt));
   await assert.rejects(f.loop.projectCall(coordinator.id, {
     tool: 'manage_worker',
@@ -1496,7 +1498,7 @@ test('role prompts and runtime instructions discourage routine progress chatter 
   const coordCreation = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId=${coordinator.id}；`));
   const workerCreation = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId=${workerId}；`));
   assert.ok(coordCreation && workerCreation);
-  assert.match(workerCreation.instructions, /不发“收到”或常规过程播报/);
+  assert.match(workerCreation.instructions, /不发“收到”或过程播报/);
   assert.match(coordCreation.instructions, /不发纯“收到”或无阻塞催问/);
   assert.match(workerCreation.instructions, /生效项目规则必须严格遵守/);
   assert.match(coordCreation.instructions, /生效项目规则必须严格遵守/);
@@ -1573,6 +1575,46 @@ test('three-layer prompt composition keeps built-in role prompt prefix identical
   assert.equal(inputText(docsTurn.input).includes('运行环境：'), false);
   assert.notEqual(hashOf(appCoord.id), appHash1);
   assert.equal(hashOf(docsCoord.id), docsHash1);
+});
+
+test('configured prompts.coordinator and prompts.worker replace built-in role files cleanly without stacking layers', async t => {
+  const promptDir = await mkdtemp(join(tmpdir(), 'agent-loop-custom-roles-'));
+  t.after(() => rm(promptDir, { recursive: true, force: true }));
+  const customCoordPath = join(promptDir, 'coordinator.md');
+  const customWorkerPath = join(promptDir, 'worker.md');
+  await writeFile(customCoordPath, 'CUSTOM_COORD_ROLE_V1');
+  await writeFile(customWorkerPath, 'CUSTOM_WORKER_ROLE_V1');
+
+  const f = await fixture(t, { prompts: { coordinator: customCoordPath, worker: customWorkerPath } });
+  const coordinator = await f.initialize();
+  const worker = await f.dispatch('custom-role-worker', 'Execute task with custom worker role.');
+
+  const builtInCoordinator = (await readFile(new URL('../prompts/coordinator.md', import.meta.url), 'utf8')).trimEnd();
+  const builtInWorker = (await readFile(new URL('../prompts/worker.md', import.meta.url), 'utf8')).trimEnd();
+  const coordCreated = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId=${coordinator.id}；`));
+  const workerCreated = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId=${worker.id}；`));
+  assert.ok(coordCreated && workerCreated);
+
+  assert.ok(coordCreated.instructions.startsWith('CUSTOM_COORD_ROLE_V1'));
+  assert.equal(coordCreated.instructions.includes(builtInCoordinator), false);
+  assert.equal(coordCreated.instructions.includes('CUSTOM_WORKER_ROLE_V1'), false);
+
+  assert.ok(workerCreated.instructions.startsWith('CUSTOM_WORKER_ROLE_V1'));
+  assert.equal(workerCreated.instructions.includes(builtInWorker), false);
+  assert.equal(workerCreated.instructions.includes('CUSTOM_COORD_ROLE_V1'), false);
+  assert.ok(workerCreated.instructions.includes('## 本次派单说明'));
+
+  const diag = await inspectCoordinatorPrompts(f.config, f.loop.store);
+  assert.equal(diag.rolePrompt?.kind, 'configured');
+  assert.equal(diag.rolePrompt?.path, customCoordPath);
+  assert.equal(diag.workerRolePrompt?.kind, 'configured');
+  assert.equal(diag.workerRolePrompt?.path, customWorkerPath);
+
+  // In-place edit of custom worker file takes effect on next dispatch without restart
+  await writeFile(customWorkerPath, 'CUSTOM_WORKER_ROLE_V2');
+  const worker2 = await f.dispatch('custom-role-worker-2', 'Execute second task.');
+  const worker2Created = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId=${worker2.id}；`));
+  assert.ok(worker2Created?.instructions.startsWith('CUSTOM_WORKER_ROLE_V2'));
 });
 
 test('coordinator automatically unbinds and archives its session when idle at turn threshold without waking until a real event arrives', async t => {

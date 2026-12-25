@@ -102,3 +102,53 @@ test('configSchema rejects retired coordinatorPromptPath fields and hot-reloads 
   assert.ok(reloadCount >= 1);
   assert.deepEqual(diagnostics, []);
 });
+
+test('loadConfig and watcher symmetrically resolve, validate, and hot-reload prompts.coordinator and prompts.worker', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-loop-role-prompts-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const configPath = join(root, 'config.json');
+  const coordFile = join(root, 'coord.md');
+  const workerFileA = join(root, 'worker-a.md');
+  const workerFileB = join(root, 'worker-b.md');
+  const emptyFile = join(root, 'empty.md');
+  await writeFile(coordFile, 'Custom coordinator role.');
+  await writeFile(workerFileA, 'Custom worker role A.');
+  await writeFile(workerFileB, 'Custom worker role B.');
+  await writeFile(emptyFile, '  \n\t ');
+
+  const writeConfig = (prompts?: { coordinator?: string; worker?: string }) => writeFile(configPath, JSON.stringify({
+    execution,
+    feishu: { userOpenId: 'owner' },
+    ...(prompts ? { prompts } : {}),
+  }));
+
+  await writeConfig({ coordinator: './coord.md', worker: './worker-a.md' });
+  const loaded = await loadConfig(configPath);
+  assert.equal(loaded.prompts?.coordinator, coordFile);
+  assert.equal(loaded.prompts?.worker, workerFileA);
+
+  const diagnostics: unknown[] = [];
+  const watcher = new ExecutionConfigWatcher(configPath, loaded, error => diagnostics.push(error));
+  watcher.start(); t.after(() => watcher.close());
+
+  await writeConfig({ coordinator: './coord.md', worker: './worker-b.md' });
+  await waitFor(() => loaded.prompts?.worker === workerFileB);
+  assert.equal(loaded.prompts?.coordinator, coordFile);
+
+  // Reject empty or missing prompt files while preserving last valid paths
+  await writeConfig({ coordinator: './coord.md', worker: './empty.md' });
+  await waitFor(() => diagnostics.length === 1);
+  assert.equal(loaded.prompts?.worker, workerFileB);
+
+  await writeConfig({ coordinator: './missing.md', worker: './worker-b.md' });
+  await waitFor(() => diagnostics.length === 2);
+  assert.equal(loaded.prompts?.coordinator, coordFile);
+
+  // Removing prompts reverts cleanly to undefined (built-in defaults)
+  await writeConfig(undefined);
+  await waitFor(() => loaded.prompts === undefined);
+  assert.equal(diagnostics.length, 2);
+
+  await writeConfig({ worker: './missing.md' });
+  await assert.rejects(loadConfig(configPath));
+});

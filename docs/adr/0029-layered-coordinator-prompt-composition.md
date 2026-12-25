@@ -2,7 +2,7 @@
 status: superseded
 ---
 
-> **演进说明**：外置全局基座覆写（`engineering.coordinatorPromptPath`）、项目协调者叠加层文件（`projects[].coordinatorPromptPath`）与代码内置重复平台底线已退役。提示词体系已收拢为三层极简结构：内置角色说明（`prompts/coordinator.md`、`prompts/worker.md`）→ 当前项目与运行环境（极简项目说明 + 运行环境与 MCP 引导）→ 每轮动态注入的实时盘面与数据库生效规则（原生区分项目全员与协调者私有范围，支持随时热改）。
+> **演进说明**：外置全局基座覆写（`engineering.coordinatorPromptPath`）、项目协调者叠加层文件（`projects[].coordinatorPromptPath`）与代码内置重复平台底线已退役。提示词体系已收拢为三层极简结构：角色说明（默认内置 `prompts/coordinator.md`、`prompts/worker.md`，并对称支持在 `config.json` 中通过 `prompts.coordinator` / `prompts.worker` 指定本地 Markdown 文件单文件替换、热读生效）→ 当前项目与运行环境（极简项目说明 + 运行环境与 MCP 引导）→ 每轮动态注入的实时盘面与数据库生效规则（原生区分项目全员与协调者私有范围，支持随时热改）。
 
 # 协调者分层提示词组合（Base and Overlays）
 

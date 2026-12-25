@@ -84,7 +84,9 @@ test('doctor and status expose built-in role prompt metadata, effective hashes, 
     'dynamic_board_and_rules',
   ]);
   assert.equal(docOut.coordinatorPrompt.rolePrompt.kind, 'built-in');
+  assert.equal(docOut.coordinatorPrompt.workerRolePrompt.kind, 'built-in');
   assert.match(docOut.coordinatorPrompt.rolePrompt.sha256, /^[a-f0-9]{64}$/);
+  assert.match(docOut.coordinatorPrompt.workerRolePrompt.sha256, /^[a-f0-9]{64}$/);
   assert.equal(docOut.coordinators.length, 2);
 
   const docA = docOut.coordinators.find((item: { projectId: string }) => item.projectId === 'proj-a');

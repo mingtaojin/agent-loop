@@ -4,6 +4,7 @@ import { basename, dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { projectConfigSchema } from './domain.js';
+import { readValidatedPromptFile } from './control/coordinator-prompts.js';
 import {
   agyAppDataDirSchema,
   agyPermissionModeSchema,
@@ -54,6 +55,10 @@ export const configSchema = z.strictObject({
   }).default({ host: '0.0.0.0', port: 8787 }),
   engineering: z.strictObject({
     skillPath: z.string().min(1).optional(),
+  }).optional(),
+  prompts: z.strictObject({
+    coordinator: z.string().trim().min(1).optional(),
+    worker: z.string().trim().min(1).optional(),
   }).optional(),
   projects: z.array(projectConfigSchema).default([]).superRefine((projects, context) => {
     const ids = new Set<string>(), repositories = new Set<string>();
@@ -169,6 +174,8 @@ export async function loadConfigWithoutFileValidation(path: string): Promise<Con
   }
   const guidance = config.engineering;
   if (guidance?.skillPath) guidance.skillPath = resolve(directory, guidance.skillPath);
+  if (config.prompts?.coordinator) config.prompts.coordinator = resolve(directory, config.prompts.coordinator);
+  if (config.prompts?.worker) config.prompts.worker = resolve(directory, config.prompts.worker);
   return config;
 }
 
@@ -181,7 +188,24 @@ export async function loadConfig(path: string): Promise<Config> {
       throw new Error(`Engineering guidance must be a readable, nonempty file: ${skillPath}`);
     }
   }
+  if (config.prompts?.coordinator) {
+    await readValidatedPromptFile(config.prompts.coordinator, 'Coordinator role prompt');
+  }
+  if (config.prompts?.worker) {
+    await readValidatedPromptFile(config.prompts.worker, 'Worker role prompt');
+  }
   return config;
+}
+
+function applyPromptsConfig(target: Config, nextPrompts: Config['prompts']): void {
+  if (nextPrompts && (nextPrompts.coordinator !== undefined || nextPrompts.worker !== undefined)) {
+    target.prompts = {
+      ...(nextPrompts.coordinator !== undefined ? { coordinator: nextPrompts.coordinator } : {}),
+      ...(nextPrompts.worker !== undefined ? { worker: nextPrompts.worker } : {}),
+    };
+  } else {
+    delete target.prompts;
+  }
 }
 
 function applyProjectGitHubFilter(
@@ -205,6 +229,7 @@ export function applyReloadableConfig(target: Config, next: Config): void {
   target.execution = next.execution;
   target.mailbox = next.mailbox;
   target.watchdog = next.watchdog;
+  applyPromptsConfig(target, next.prompts);
   const nextProjects = new Map(next.projects.map(project => [project.id, project]));
   for (const project of target.projects) {
     const updated = nextProjects.get(project.id);
@@ -251,6 +276,12 @@ export class ExecutionConfigWatcher {
     this.loading = true;
     try {
       const next = await loadConfigWithoutFileValidation(this.path);
+      if (next.prompts?.coordinator) {
+        await readValidatedPromptFile(next.prompts.coordinator, 'Coordinator role prompt');
+      }
+      if (next.prompts?.worker) {
+        await readValidatedPromptFile(next.prompts.worker, 'Worker role prompt');
+      }
       applyReloadableConfig(this.target, next);
 
       if (this.onReload) {

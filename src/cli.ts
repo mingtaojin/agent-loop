@@ -123,7 +123,9 @@ async function doctor(config: Config): Promise<void> {
     store?.close();
   }
   const userConfigured = !config.feishu.userOpenId.startsWith('REPLACE_');
-  const promptsReady = promptSummary.rolePromptError === null && promptSummary.coordinators.every(item => item.errors.length === 0);
+  const promptsReady = promptSummary.rolePromptError === null
+    && promptSummary.workerRolePromptError === null
+    && promptSummary.coordinators.every(item => item.errors.length === 0);
   const ready = credentials.every(item => item.present) && projects.every(item => item.exists) && userConfigured && promptsReady;
   output({
     ready,
@@ -132,7 +134,9 @@ async function doctor(config: Config): Promise<void> {
     coordinatorPrompt: {
       layerOrder: promptSummary.layerOrder,
       rolePrompt: promptSummary.rolePrompt,
+      workerRolePrompt: promptSummary.workerRolePrompt,
       ...(promptSummary.rolePromptError ? { rolePromptError: promptSummary.rolePromptError } : {}),
+      ...(promptSummary.workerRolePromptError ? { workerRolePromptError: promptSummary.workerRolePromptError } : {}),
     },
     coordinators: promptSummary.coordinators,
     projects,
@@ -191,7 +195,9 @@ async function main(): Promise<void> {
         coordinatorPrompt: {
           layerOrder: promptSummary.layerOrder,
           rolePrompt: promptSummary.rolePrompt,
+          workerRolePrompt: promptSummary.workerRolePrompt,
           ...(promptSummary.rolePromptError ? { rolePromptError: promptSummary.rolePromptError } : {}),
+          ...(promptSummary.workerRolePromptError ? { workerRolePromptError: promptSummary.workerRolePromptError } : {}),
         },
         coordinators: promptSummary.coordinators,
         diagnostics: [],
@@ -213,7 +219,9 @@ async function main(): Promise<void> {
         coordinatorPrompt: {
           layerOrder: promptSummary.layerOrder,
           rolePrompt: promptSummary.rolePrompt,
+          workerRolePrompt: promptSummary.workerRolePrompt,
           ...(promptSummary.rolePromptError ? { rolePromptError: promptSummary.rolePromptError } : {}),
+          ...(promptSummary.workerRolePromptError ? { workerRolePromptError: promptSummary.workerRolePromptError } : {}),
         },
         coordinators: promptSummary.coordinators,
         diagnostics: store.diagnostics(),
