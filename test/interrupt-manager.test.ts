@@ -366,16 +366,16 @@ for (const requestKind of ['approval', 'permissions'] as const) {
     const coord = fx.coordinator();
     assert.ok(coord.chatId);
 
-    const biz = fx.loop.store.projects.createBusinessTask('intr', coord.id, {
-      kind: 'coordinator-goal',
+    const biz = fx.loop.store.projects.createBusinessTask({
+      projectId: 'intr',
       coordinatorTaskId: coord.id,
-      version: 1,
-      key: `biz-${requestKind}`,
-      text: `执行 ${requestKind} 审批任务`,
-      createdAt: Date.now(),
+      title: `执行 ${requestKind} 审批任务`,
+      source: { kind: 'manual', createdAt: Date.now() },
+    }).businessTask;
+    const worker = await dispatchWorker(fx.loop, `Run worker needing ${requestKind}`, {
+      requestId: `wb-${requestKind}-1`,
+      businessTaskId: biz.id,
     });
-    const worker = await dispatchWorker(fx.loop, `Run worker needing ${requestKind}`, { requestId: `wb-${requestKind}-1` });
-    fx.loop.store.projects.assignBusinessTask('intr', biz.id, worker.id, coord.id);
     assert.ok(worker.threadId);
     assert.equal(worker.chatId, null);
     const turnId = fx.codex.snapshot(worker.threadId).turnId!;

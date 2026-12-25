@@ -94,19 +94,16 @@ async function directWorkerFixture(
   };
 }
 
-test('group-less worker direct follow-up (idle, completed reopen, pending) creates zero Feishu groups, injects guardrail, and renders replies in worker & business timelines', async t => {
+test('group-less worker direct follow-up (idle, completed Q&A without flipping formalCompletion, pending) creates zero Feishu groups, injects guardrail, and renders replies in worker & business timelines', async t => {
   const fx = await directWorkerFixture(t);
-  const biz = fx.loop.store.projects.createBusinessTask(fx.projectId, fx.coordinatorTaskId, {
-    kind: 'coordinator-goal',
+  const { businessTask: biz } = fx.loop.store.projects.createBusinessTask({
+    projectId: fx.projectId,
     coordinatorTaskId: fx.coordinatorTaskId,
-    version: 1,
-    key: 'direct-chat-biz',
-    text: '排查缓存击穿根因',
-    createdAt: Date.now(),
+    title: '排查缓存击穿根因',
+    source: { kind: 'manual', createdAt: Date.now() },
   });
 
-  const worker = await dispatchWorker(fx.loop, '分析 Redis 缓存击穿链路', { requestId: 'dw-1' });
-  fx.loop.store.projects.assignBusinessTask(fx.projectId, biz.id, worker.id, fx.coordinatorTaskId);
+  const worker = await dispatchWorker(fx.loop, '分析 Redis 缓存击穿链路', { requestId: 'dw-1', businessTaskId: biz.id });
   assert.ok(worker.threadId);
   assert.equal(worker.chatId, null);
 
@@ -187,32 +184,45 @@ test('group-less worker direct follow-up (idle, completed reopen, pending) creat
     'business timeline includes idle group-less worker canonical reply (not dropped when no execution_events exist)',
   );
 
-  await fx.loop.projectAction(fx.coordinatorTaskId, {
-    action: 'complete_task',
-    requestId: 'dw-complete-1',
-    taskId: worker.id,
-    outcome: 'delivered',
-    summary: '缓存排查交付完成',
-    deliveryReferences: [],
+  await fx.loop.projectCall(fx.coordinatorTaskId, {
+    tool: 'manage_worker',
+    arguments: {
+      action: 'finish',
+      requestId: 'dw-complete-1',
+      workerTaskId: worker.id,
+      outcome: 'delivered',
+      summary: '缓存排查交付完成',
+      deliverables: [],
+    },
   });
   await fx.loop.tick();
   assert.equal(fx.loop.store.actors.isCompleted(worker.id), true);
 
-  const reopenRes = await postJson(
+  const followupCompletedRes = await postJson(
     `${fx.dashboard.url}/api/tasks/${worker.id}/messages`,
     { text: '再确认一下冷启动预热脚本的路径', mirrorToFeishu: false, interruptCurrentTurn: false },
     { 'Idempotency-Key': 'dw-reopen-1' },
   );
-  assert.equal(reopenRes.status, 200);
-  assert.equal(reopenRes.body.accepted, true);
+  assert.equal(followupCompletedRes.status, 200);
+  assert.equal(followupCompletedRes.body.accepted, true);
 
   await waitFor(
     () => fx.loop.store.mailbox.input(worker.id, 'dashboard:dw-reopen-1')?.status === 'delivered',
     3_000,
-    'delivery after reopening formally completed worker',
+    'delivery of follow-up Q&A to formally completed worker',
   );
   await fx.loop.lanes.drain();
-  assert.equal(fx.loop.store.actors.isCompleted(worker.id), false, 'user direct follow-up reopens formal completion');
+  assert.equal(fx.loop.store.actors.isCompleted(worker.id), true, 'direct follow-up Q&A on completed worker must NOT flip formalCompletion back to active');
+
+  const snapAfterFollowup = await (await fetch(`${fx.dashboard.url}/api/snapshot`)).json() as {
+    tasks: Array<{ id: string; lifecycle: { kind: string; outcome?: string } }>;
+    businessTasks: Array<{ id: string; workers: Array<{ id: string; formalCompletion: string }> }>;
+  };
+  const workerSnapAfter = snapAfterFollowup.tasks.find(item => item.id === worker.id);
+  assert.equal(workerSnapAfter?.lifecycle.kind, 'completed');
+  assert.equal(workerSnapAfter?.lifecycle.outcome, 'delivered');
+  const bizWorkerAfter = snapAfterFollowup.businessTasks.find(item => item.id === biz.id)?.workers.find(w => w.id === worker.id);
+  assert.equal(bizWorkerAfter?.formalCompletion, 'delivered');
 
   const reopenTurnId = fx.codex.snapshot(worker.threadId).turnId!;
   assert.notEqual(reopenTurnId, followUpTurnId);
@@ -345,52 +355,66 @@ test('direct worker follow-up keeps open decisions untouched, warns worker of re
   fx.codex.complete(coord.threadId, 'ready');
   await fx.loop.tick();
 
-  const bizA = fx.loop.store.projects.createBusinessTask(fx.projectId, fx.coordinatorTaskId, {
-    kind: 'coordinator-goal', coordinatorTaskId: fx.coordinatorTaskId, version: 1, key: 'biz-a', text: '数据库索引改造', createdAt: Date.now(),
+  const { businessTask: bizA } = fx.loop.store.projects.createBusinessTask({
+    projectId: fx.projectId,
+    coordinatorTaskId: fx.coordinatorTaskId,
+    title: '数据库索引改造',
+    source: { kind: 'manual', createdAt: Date.now() },
   });
-  const bizB = fx.loop.store.projects.createBusinessTask(fx.projectId, fx.coordinatorTaskId, {
-    kind: 'coordinator-goal', coordinatorTaskId: fx.coordinatorTaskId, version: 2, key: 'biz-b', text: '前端埋点重构', createdAt: Date.now(),
+  const { businessTask: bizB } = fx.loop.store.projects.createBusinessTask({
+    projectId: fx.projectId,
+    coordinatorTaskId: fx.coordinatorTaskId,
+    title: '前端埋点重构',
+    source: { kind: 'manual', createdAt: Date.now() },
   });
   assert.notEqual(bizA.id, bizB.id);
-  const worker = await dispatchWorker(fx.loop, '执行索引评估', { requestId: 'dw-dec-worker' });
-  fx.loop.store.projects.assignBusinessTask(fx.projectId, bizA.id, worker.id, fx.coordinatorTaskId);
+  const worker = await dispatchWorker(fx.loop, '执行索引评估', { requestId: 'dw-dec-worker', businessTaskId: bizA.id });
   assert.ok(worker.threadId);
   fx.codex.complete(worker.threadId, '评估完成，列出两种索引方案。');
   await fx.loop.tick();
 
   const bizDecision = z.object({ accepted: z.literal(true), decision: z.object({ id: z.string() }) }).parse(
-    await fx.loop.projectAction(fx.coordinatorTaskId, {
-      action: 'request_decision',
-      requestId: 'req-dec-biza',
-      title: '选择联合索引还是部分索引',
-      summary: '请在方案 A 与方案 B 之间拍板。',
-      businessTaskId: bizA.id,
-      options: [
-        { id: 'composite', label: '联合索引', recommended: true },
-        { id: 'partial', label: '部分索引' },
-      ],
-      mirrorToFeishu: false,
+    await fx.loop.projectCall(fx.coordinatorTaskId, {
+      tool: 'manage_decision',
+      arguments: {
+        action: 'request',
+        requestId: 'req-dec-biza',
+        title: '选择联合索引还是部分索引',
+        summary: '请在方案 A 与方案 B 之间拍板。',
+        businessTaskId: bizA.id,
+        options: [
+          { id: 'composite', label: '联合索引', recommended: true },
+          { id: 'partial', label: '部分索引' },
+        ],
+        mirrorToFeishu: false,
+      },
     }),
   );
   const projectDecision = z.object({ accepted: z.literal(true), decision: z.object({ id: z.string() }) }).parse(
-    await fx.loop.projectAction(fx.coordinatorTaskId, {
-      action: 'request_decision',
-      requestId: 'req-dec-proj',
-      title: '确认本周变更冻结窗口',
-      summary: '项目级变更窗口确认。',
-      options: [{ id: 'freeze-fri', label: '周五封网' }],
-      mirrorToFeishu: false,
+    await fx.loop.projectCall(fx.coordinatorTaskId, {
+      tool: 'manage_decision',
+      arguments: {
+        action: 'request',
+        requestId: 'req-dec-proj',
+        title: '确认本周变更冻结窗口',
+        summary: '项目级变更窗口确认。',
+        options: [{ id: 'freeze-fri', label: '周五封网' }],
+        mirrorToFeishu: false,
+      },
     }),
   );
   const unrelatedDecision = z.object({ accepted: z.literal(true), decision: z.object({ id: z.string() }) }).parse(
-    await fx.loop.projectAction(fx.coordinatorTaskId, {
-      action: 'request_decision',
-      requestId: 'req-dec-bizb',
-      title: '埋点 SDK 选型',
-      summary: '其他业务任务的决策。',
-      businessTaskId: bizB.id,
-      options: [{ id: 'sdk-v2', label: 'SDK v2' }],
-      mirrorToFeishu: false,
+    await fx.loop.projectCall(fx.coordinatorTaskId, {
+      tool: 'manage_decision',
+      arguments: {
+        action: 'request',
+        requestId: 'req-dec-bizb',
+        title: '埋点 SDK 选型',
+        summary: '其他业务任务的决策。',
+        businessTaskId: bizB.id,
+        options: [{ id: 'sdk-v2', label: 'SDK v2' }],
+        mirrorToFeishu: false,
+      },
     }),
   );
 
@@ -459,13 +483,16 @@ test('idempotent replay returns duplicate=true even when open decisions change b
   );
   await fx.loop.lanes.drain();
 
-  await fx.loop.projectAction(fx.coordinatorTaskId, {
-    action: 'request_decision',
-    requestId: 'req-dec-between-retries',
-    title: '重试期间新增的待拍板',
-    summary: '不应影响原 Idempotency-Key 的内容一致性判断。',
-    options: [{ id: 'keep', label: '保持现状' }],
-    mirrorToFeishu: false,
+  await fx.loop.projectCall(fx.coordinatorTaskId, {
+    tool: 'manage_decision',
+    arguments: {
+      action: 'request',
+      requestId: 'req-dec-between-retries',
+      title: '重试期间新增的待拍板',
+      summary: '不应影响原 Idempotency-Key 的内容一致性判断。',
+      options: [{ id: 'keep', label: '保持现状' }],
+      mirrorToFeishu: false,
+    },
   });
 
   const mailboxCountBefore = fx.loop.store.mailbox.inputs(worker.id).length;

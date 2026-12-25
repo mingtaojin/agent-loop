@@ -74,9 +74,6 @@
   "pollIntervalMs": 30000,
   "executionPollMs": 2000,
   "maxAttachmentBytes": 20971520,
-  "engineering": {
-    "coordinatorPromptPath": "./prompts/coordinator.md"
-  },
   "recovery": {
     "maxAttempts": 3,
     "retryDelayMs": 1000

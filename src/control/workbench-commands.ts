@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { Config } from '../config.js';
 import {
   businessTaskSchema,
+  closureOutcomeLabel,
   errorMessage,
   TurnChangedError,
   type ApprovalAction,
@@ -40,6 +41,7 @@ import {
 } from '../dashboard/commands.js';
 import type { InterruptManager } from './interrupt-manager.js';
 import type { ActorWakeup, KeyedLaneQueue, RuntimeLifecycle } from './lanes.js';
+import { ProjectCommandConflictError, type ProjectCallOptions } from './project-commands.js';
 import type { ActorReconciler } from './reconciler.js';
 
 const MAX_MESSAGE_TEXT_LENGTH = 131_072;
@@ -50,11 +52,11 @@ const lifecycleResultSchema = z.object({
 });
 
 function lifecycleMirrorText(businessTask: BusinessTask, lifecycle: WorkbenchBusinessLifecycleChange): string {
-  if (lifecycle.kind === 'historical') {
-    const label = lifecycle.outcome === 'delivered' ? '已交付' : '已终止';
+  if (lifecycle.kind === 'close') {
+    const label = closureOutcomeLabel(lifecycle.outcome);
     return `[工作台] 业务任务「${businessTask.title}」已标记为${label}\n${lifecycle.summary}`;
   }
-  return `[工作台] 业务任务「${businessTask.title}」已重新激活\n${lifecycle.summary}`;
+  return `[工作台] 业务任务「${businessTask.title}」已重新打开\n${lifecycle.summary}`;
 }
 
 function decisionMailboxText(decision: ProjectDecision): string {
@@ -129,7 +131,7 @@ export class WorkbenchCommandService implements WorkbenchCommands {
     private readonly lanes: KeyedLaneQueue,
     private readonly lifecycle: RuntimeLifecycle,
     private readonly wakeup: ActorWakeup,
-    private readonly projectCall: (taskId: string, call: ProjectToolCall) => Promise<unknown>,
+    private readonly projectCall: (taskId: string, call: ProjectToolCall, options?: ProjectCallOptions) => Promise<unknown>,
     private readonly reportProblem: (scope: string, error: unknown) => void,
   ) {}
 
@@ -245,25 +247,59 @@ export class WorkbenchCommandService implements WorkbenchCommands {
 
     let rawResult: unknown;
     try {
-      rawResult = await this.projectCall(coordinatorTaskId, {
-        tool: 'project_action',
-        arguments: {
-          action: 'set_business_task_lifecycle',
-          requestId: input.requestId,
-          businessTaskId: existing.id,
-          expectedVersion: input.expectedVersion,
-          lifecycle: input.lifecycle,
-        },
+      const toolCall: ProjectToolCall = input.lifecycle.kind === 'close'
+        ? {
+            tool: 'manage_business_task',
+            arguments: {
+              action: 'close',
+              requestId: input.requestId,
+              businessTaskId: existing.id,
+              outcome: input.lifecycle.outcome,
+              summary: input.lifecycle.summary,
+              ...(input.lifecycle.deliverables !== undefined ? { deliverables: input.lifecycle.deliverables } : {}),
+              ...(input.lifecycle.addDeliverables !== undefined ? { addDeliverables: input.lifecycle.addDeliverables } : {}),
+              autoFinishWorkers: input.lifecycle.autoFinishWorkers ?? false,
+              ...(input.lifecycle.dismissOpenDecisionsReason !== undefined
+                ? { dismissOpenDecisionsReason: input.lifecycle.dismissOpenDecisionsReason }
+                : {}),
+            },
+          }
+        : {
+            tool: 'manage_business_task',
+            arguments: {
+              action: 'reopen',
+              requestId: input.requestId,
+              businessTaskId: existing.id,
+              status: input.lifecycle.status ?? 'open',
+              summary: input.lifecycle.summary,
+              ...(input.lifecycle.statusNote !== undefined ? { statusNote: input.lifecycle.statusNote } : {}),
+            },
+          };
+
+      rawResult = await this.projectCall(coordinatorTaskId, toolCall, {
+        expectedBusinessTaskVersion: input.expectedVersion,
       });
     } catch (error) {
       if (error instanceof z.ZodError) {
         throw new WorkbenchCommandError(400, error.issues[0]?.message ?? '生命周期参数无效');
       }
+      if (error instanceof ProjectCommandConflictError) {
+        const latest = this.store.projects.findBusinessTask(input.businessTaskId);
+        const details: Record<string, unknown> = {
+          ...(error.details ?? {}),
+          ...(latest ? { businessTask: latest } : {}),
+        };
+        throw new WorkbenchCommandError(409, error.message, Object.keys(details).length > 0 ? details : undefined);
+      }
       const message = errorMessage(error);
       if (message === 'Runtime is stopping' || message === 'Project runtime is stopping') {
         throw new WorkbenchCommandError(503, '控制平面正在停止');
       }
-      if (message === 'Business task version conflict') {
+      if (
+        message === 'Business task version conflict'
+        || message === 'Business task is already closed'
+        || message === 'Business task is not closed'
+      ) {
         const latest = this.store.projects.findBusinessTask(input.businessTaskId);
         throw new WorkbenchCommandError(409, message, latest ? { businessTask: latest } : undefined);
       }

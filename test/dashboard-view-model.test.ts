@@ -6,22 +6,26 @@ import { test } from 'node:test';
 import {
   OPERATIONAL_STATUS_META,
   deriveActorOperational,
+  deriveActorSupervisory,
   deriveBusinessRollup,
+  deriveBusinessSupervisoryState,
+  deriveDecisionSummary,
   type ActorOperationalInput,
+  type BusinessRollupTaskInput,
 } from '../src/dashboard/view-model.js';
 import { allowedReasoningEfforts } from '../src/execution.js';
 import { ProjectDashboardReader } from '../src/dashboard/reader.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import { ExecutionFixture } from './execution-fixture.js';
 import { testExecution } from './test-config.js';
-import type { BusinessTask, PendingRequest, Task } from '../src/domain.js';
+import { businessTaskIdSchema, type PendingRequest, type Task, type WorkerSignalSnapshot } from '../src/domain.js';
 
 function actorInput(patch: Partial<ActorOperationalInput> = {}): ActorOperationalInput {
   return {
     role: 'worker',
     status: 'idle',
     executionStatus: 'idle',
-    formalCompletion: 'open',
+    formalCompletion: 'active',
     reason: null,
     requests: [],
     recovery: { attempts: 0, lastError: null },
@@ -30,6 +34,27 @@ function actorInput(patch: Partial<ActorOperationalInput> = {}): ActorOperationa
     sourceUrl: null,
     interruptCards: [],
     nextReminder: null,
+    ...patch,
+  };
+}
+
+function workerSignal(patch: Partial<WorkerSignalSnapshot> = {}): WorkerSignalSnapshot {
+  return {
+    taskId: 'w-1',
+    assignmentStatus: 'active',
+    runtimeStatus: 'idle',
+    executionStatus: 'idle',
+    pendingRequest: null,
+    uncertainBarrierCount: 0,
+    oldestUncertainBarrierAt: null,
+    watchdog: null,
+    slotQueued: null,
+    nextReminder: null,
+    reason: null,
+    recoveryAttempts: 0,
+    recoveryLastError: null,
+    updatedAt: 100,
+    completedAt: null,
     ...patch,
   };
 }
@@ -249,12 +274,15 @@ test('deriveActorOperational maps failed, running, completed, and idle states ac
   assert.equal(waiting.subLabel, '运行等待');
 });
 
-test('deriveBusinessRollup enforces active urgency precedence, zero-worker idle, awaiting-archive invariant, and historical tally', () => {
-  const active: BusinessTask['lifecycle'] = { kind: 'active', summary: 'In progress', at: 100, authorTaskId: 'coord' };
-  const historicalDelivered: BusinessTask['lifecycle'] = { kind: 'historical', outcome: 'delivered', summary: 'Accepted', at: 200, authorTaskId: 'coord' };
-  const historicalTerminated: BusinessTask['lifecycle'] = { kind: 'historical', outcome: 'terminated', summary: 'Cancelled', at: 200, authorTaskId: 'coord' };
+test('deriveBusinessRollup enforces active urgency precedence, zero-worker idle, awaiting-coordinator invariant, and all 4 closure outcomes', () => {
+  const openTask: BusinessRollupTaskInput = {
+    declaredStatus: 'open',
+    closureOutcome: null,
+    statusNote: '',
+    summary: 'In progress',
+  };
 
-  const noWorkers = deriveBusinessRollup(active, []);
+  const noWorkers = deriveBusinessRollup(openTask, []);
   assert.equal(noWorkers.status, 'idle');
   assert.equal(noWorkers.subLabel, '待派发');
   assert.equal(noWorkers.note, '尚未委派 Worker');
@@ -264,31 +292,68 @@ test('deriveBusinessRollup enforces active urgency precedence, zero-worker idle,
   const run = deriveActorOperational(actorInput({ status: 'running' }));
   const done = deriveActorOperational(actorInput({ formalCompletion: 'delivered' }));
 
-  const mixed = deriveBusinessRollup(active, [done, run, fail, attn]);
+  const mixed = deriveBusinessRollup(openTask, [done, run, fail, attn]);
   assert.equal(mixed.status, 'attention');
   assert.equal(mixed.subLabel, '等待审批');
   assert.deepEqual(mixed.counts, { attention: 1, failed: 1, running: 1, idle: 0, completed: 1 });
 
-  const allCompletedWhileActive = deriveBusinessRollup(active, [done, done]);
+  const allCompletedWhileActive = deriveBusinessRollup(openTask, [done, done]);
   assert.equal(allCompletedWhileActive.status, 'idle');
-  assert.equal(allCompletedWhileActive.subLabel, '等待协调者收口');
-  assert.equal(allCompletedWhileActive.note, '子 Worker 已完工，待协调者确认归档');
+  assert.equal(allCompletedWhileActive.subLabel, '待协调者推进');
+  assert.equal(allCompletedWhileActive.note, '子 Worker 已收口，待协调者确认推进或关闭');
   assert.deepEqual(allCompletedWhileActive.counts, { attention: 0, failed: 0, running: 0, idle: 0, completed: 2 });
 
-  const archived = deriveBusinessRollup(historicalDelivered, [run, done]);
-  assert.equal(archived.status, 'completed');
-  assert.equal(archived.subLabel, '已交付');
-  assert.equal(archived.note, 'Accepted');
-  assert.deepEqual(archived.counts, { attention: 0, failed: 0, running: 1, idle: 0, completed: 1 });
+  const outcomes = [
+    ['delivered', '已交付', 'Accepted'],
+    ['handed_off', '已转交', 'Handed off to infra team'],
+    ['not_needed', '无需处理', 'Duplicate issue'],
+    ['abandoned', '已放弃', 'Requirements cancelled'],
+  ] as const;
+  for (const [closureOutcome, expectedLabel, summary] of outcomes) {
+    const rollup = deriveBusinessRollup(
+      { declaredStatus: 'closed', closureOutcome, statusNote: '', summary },
+      [run, done],
+    );
+    assert.equal(rollup.status, 'completed');
+    assert.equal(rollup.subLabel, expectedLabel);
+    assert.equal(rollup.note, summary);
+    assert.deepEqual(rollup.counts, { attention: 0, failed: 0, running: 1, idle: 0, completed: 1 });
 
-  const terminated = deriveBusinessRollup(historicalTerminated, []);
-  assert.equal(terminated.status, 'completed');
-  assert.equal(terminated.subLabel, '已终止');
-  assert.equal(terminated.note, 'Cancelled');
+    const { derived, supervisory } = deriveBusinessSupervisoryState({
+      declaredStatus: 'closed',
+      statusNote: '',
+      closureOutcome,
+      summary,
+      statusUpdatedAt: 200,
+      createdAt: 100,
+      updatedAt: 200,
+      activeDependencies: [],
+      workers: [],
+      openDecisions: [],
+    });
+    assert.equal(derived.declaredStatus, 'closed');
+    assert.equal(derived.derivedSubStatus, null);
+    assert.equal(supervisory.status, 'archived');
+    assert.equal(supervisory.subStatus, closureOutcome);
+    assert.equal(supervisory.subLabel, expectedLabel);
+    const decSummary = deriveDecisionSummary({
+      supervisory,
+      declaredStatus: 'closed',
+      closureOutcome,
+      businessSummary: summary,
+      statusUpdatedAt: 200,
+    });
+    assert.equal(decSummary.text, `${expectedLabel}：${summary}`);
+  }
 });
 
-test('deriveActorOperational and deriveBusinessRollup treat formally terminated failed Workers as completed instead of blocking handoff rollups', () => {
-  const active: BusinessTask['lifecycle'] = { kind: 'active', summary: 'In progress', at: 100, authorTaskId: 'coord' };
+test('deriveActorOperational, deriveActorSupervisory, and business state mute superseded failed Workers and keep them from blocking business tasks', () => {
+  const openTask: BusinessRollupTaskInput = {
+    declaredStatus: 'open',
+    closureOutcome: null,
+    statusNote: '',
+    summary: 'In progress',
+  };
 
   const terminatedFailed = deriveActorOperational(actorInput({
     status: 'failed',
@@ -301,6 +366,36 @@ test('deriveActorOperational and deriveBusinessRollup treat formally terminated 
   assert.equal(terminatedFailed.subLabel, '已终止');
   assert.equal(terminatedFailed.rank, 1);
   assert.equal(terminatedFailed.guidance, null);
+
+  const supersededFailedOp = deriveActorOperational(actorInput({
+    status: 'failed',
+    executionStatus: 'failed',
+    formalCompletion: 'superseded',
+    reason: 'Crash before replacement',
+    requests: [{ kind: 'approval', prompt: 'Stale approval' }],
+    uncertainBarrierCount: 2,
+    recovery: { attempts: 3, lastError: 'Fatal crash' },
+  }));
+  assert.equal(supersededFailedOp.status, 'completed');
+  assert.equal(supersededFailedOp.subLabel, '已被替代');
+  assert.equal(supersededFailedOp.rank, 1);
+  assert.equal(supersededFailedOp.guidance, null);
+
+  const supersededFailedSup = deriveActorSupervisory({
+    status: 'failed',
+    executionStatus: 'failed',
+    formalCompletion: 'superseded',
+    reason: 'Crash before replacement',
+    requests: [{ id: 'req-stale', kind: 'approval', prompt: 'Stale approval', connectionEpoch: 'ep-1' }],
+    uncertainBarrierCount: 2,
+    recovery: { attempts: 3, lastError: 'Fatal crash' },
+    updatedAt: 200,
+    completedAt: 250,
+  });
+  assert.equal(supersededFailedSup.status, 'archived');
+  assert.equal(supersededFailedSup.subStatus, 'superseded');
+  assert.equal(supersededFailedSup.subLabel, '已被替代');
+  assert.equal(supersededFailedSup.requiresTriage, false);
 
   const terminatedPaused = deriveActorOperational(actorInput({
     status: 'paused',
@@ -322,21 +417,135 @@ test('deriveActorOperational and deriveBusinessRollup treat formally terminated 
 
   const runningSuccessor = deriveActorOperational(actorInput({ status: 'running', executionStatus: 'running' }));
   const deliveredSuccessor = deriveActorOperational(actorInput({ status: 'idle', executionStatus: 'completed', formalCompletion: 'delivered' }));
-  const openFailed = deriveActorOperational(actorInput({ status: 'failed', executionStatus: 'unknown', formalCompletion: 'open' }));
+  const openFailed = deriveActorOperational(actorInput({ status: 'failed', executionStatus: 'unknown', formalCompletion: 'active' }));
 
-  const handoffRunning = deriveBusinessRollup(active, [terminatedFailed, runningSuccessor]);
+  const handoffRunning = deriveBusinessRollup(openTask, [terminatedFailed, supersededFailedOp, runningSuccessor]);
   assert.equal(handoffRunning.status, 'running');
   assert.equal(handoffRunning.subLabel, '推进中');
-  assert.deepEqual(handoffRunning.counts, { attention: 0, failed: 0, running: 1, idle: 0, completed: 1 });
+  assert.deepEqual(handoffRunning.counts, { attention: 0, failed: 0, running: 1, idle: 0, completed: 2 });
 
-  const handoffDelivered = deriveBusinessRollup(active, [terminatedFailed, deliveredSuccessor]);
+  const handoffDelivered = deriveBusinessRollup(openTask, [terminatedFailed, deliveredSuccessor]);
   assert.equal(handoffDelivered.status, 'idle');
-  assert.equal(handoffDelivered.subLabel, '等待协调者收口');
+  assert.equal(handoffDelivered.subLabel, '待协调者推进');
   assert.deepEqual(handoffDelivered.counts, { attention: 0, failed: 0, running: 0, idle: 0, completed: 2 });
 
-  const unclosedFailureStillBlocks = deriveBusinessRollup(active, [openFailed, deliveredSuccessor]);
+  const unclosedFailureStillBlocks = deriveBusinessRollup(openTask, [openFailed, deliveredSuccessor]);
   assert.equal(unclosedFailureStillBlocks.status, 'failed');
   assert.deepEqual(unclosedFailureStillBlocks.counts, { attention: 0, failed: 1, running: 0, idle: 0, completed: 1 });
+
+  // Superseded failed worker does NOT trigger blocked/failed in deriveBusinessSupervisoryState
+  const supersededSignal = workerSignal({
+    taskId: 'w-old-failed',
+    assignmentStatus: 'superseded',
+    runtimeStatus: 'failed',
+    executionStatus: 'failed',
+    uncertainBarrierCount: 1,
+    recoveryAttempts: 3,
+    recoveryLastError: 'Previous attempt crashed',
+    updatedAt: 200,
+    completedAt: 220,
+  });
+  const activeSuccessorSignal = workerSignal({
+    taskId: 'w-new-running',
+    assignmentStatus: 'active',
+    runtimeStatus: 'running',
+    executionStatus: 'running',
+    updatedAt: 300,
+  });
+  const bizWithSupersededAndRunning = deriveBusinessSupervisoryState({
+    declaredStatus: 'open',
+    statusNote: '',
+    closureOutcome: null,
+    summary: 'Successor is running',
+    statusUpdatedAt: 100,
+    createdAt: 100,
+    updatedAt: 300,
+    activeDependencies: [],
+    workers: [supersededSignal, activeSuccessorSignal],
+    openDecisions: [],
+  });
+  assert.equal(bizWithSupersededAndRunning.derived.hasExecutionAnomaly, false);
+  assert.equal(bizWithSupersededAndRunning.derived.activeWorkerCount, 1);
+  assert.equal(bizWithSupersededAndRunning.supervisory.status, 'in_progress');
+  assert.equal(bizWithSupersededAndRunning.supervisory.subStatus, 'running');
+
+  const bizWithOnlySupersededFailed = deriveBusinessSupervisoryState({
+    declaredStatus: 'open',
+    statusNote: '',
+    closureOutcome: null,
+    summary: '',
+    statusUpdatedAt: 100,
+    createdAt: 100,
+    updatedAt: 250,
+    activeDependencies: [],
+    workers: [supersededSignal],
+    openDecisions: [],
+  });
+  assert.equal(bizWithOnlySupersededFailed.derived.hasExecutionAnomaly, false);
+  assert.equal(bizWithOnlySupersededFailed.derived.derivedSubStatus, 'awaiting_coordinator');
+  assert.equal(bizWithOnlySupersededFailed.supervisory.status, 'queued_waiting');
+  assert.equal(bizWithOnlySupersededFailed.supervisory.subStatus, 'awaiting_coordinator');
+});
+
+test('deriveBusinessSupervisoryState and deriveDecisionSummary surface waiting/blocked statusNote and dependencies', () => {
+  const depId = businessTaskIdSchema.parse('business:prereq-1');
+  const waitingState = deriveBusinessSupervisoryState({
+    declaredStatus: 'waiting',
+    statusNote: '等待前置鉴权重构合入后再继续压测',
+    closureOutcome: null,
+    summary: '',
+    statusUpdatedAt: 400,
+    createdAt: 100,
+    updatedAt: 400,
+    activeDependencies: [{ taskId: depId, title: '鉴权模块重构' }],
+    workers: [],
+    openDecisions: [],
+  });
+  assert.equal(waitingState.derived.declaredStatus, 'waiting');
+  assert.equal(waitingState.derived.derivedSubStatus, null);
+  assert.equal(waitingState.supervisory.status, 'queued_waiting');
+  assert.equal(waitingState.supervisory.subStatus, 'waiting');
+  assert.equal(waitingState.supervisory.subLabel, '等待中');
+  assert.equal(waitingState.supervisory.detail, '等待前置鉴权重构合入后再继续压测');
+
+  const waitingSummary = deriveDecisionSummary({
+    supervisory: waitingState.supervisory,
+    declaredStatus: 'waiting',
+    statusNote: '等待前置鉴权重构合入后再继续压测',
+    activeDependencyTitles: ['鉴权模块重构'],
+    statusUpdatedAt: 400,
+  });
+  assert.equal(waitingSummary.sourceKind, 'waiting_condition');
+  assert.equal(waitingSummary.text, '等待前置鉴权重构合入后再继续压测');
+
+  const blockedState = deriveBusinessSupervisoryState({
+    declaredStatus: 'blocked',
+    statusNote: '缺少预发环境数据库只读账号',
+    closureOutcome: null,
+    summary: '',
+    statusUpdatedAt: 500,
+    createdAt: 100,
+    updatedAt: 500,
+    activeDependencies: [],
+    workers: [],
+    openDecisions: [],
+  });
+  assert.equal(blockedState.derived.declaredStatus, 'blocked');
+  assert.equal(blockedState.derived.derivedSubStatus, null);
+  assert.equal(blockedState.supervisory.status, 'blocked');
+  assert.equal(blockedState.supervisory.subStatus, 'declared_blocked');
+  assert.equal(blockedState.supervisory.subLabel, '已阻塞');
+  assert.equal(blockedState.supervisory.requiresTriage, true);
+  assert.equal(blockedState.supervisory.detail, '缺少预发环境数据库只读账号');
+
+  const blockedSummary = deriveDecisionSummary({
+    supervisory: blockedState.supervisory,
+    declaredStatus: 'blocked',
+    statusNote: '缺少预发环境数据库只读账号',
+    statusUpdatedAt: 500,
+  });
+  assert.equal(blockedSummary.sourceKind, 'declared_blocked');
+  assert.equal(blockedSummary.text, '缺少预发环境数据库只读账号');
 });
 
 test('ProjectDashboardReader projects execution profile, interruptCards, nextReminder, operational view, and business rollup without reading execution history', async t => {
@@ -382,8 +591,22 @@ test('ProjectDashboardReader projects execution profile, interruptCards, nextRem
     dueAt, text: 'Verify nightly build', createdAt: 35, status: 'scheduled',
   });
 
-  const biz = store.projects.createBusinessTask('app', coord.id, {
-    kind: 'coordinator-goal', coordinatorTaskId: coord.id, version: 1, key: 'mig', text: 'Database migration rollout', createdAt: 15,
+  const { businessTask: biz } = store.projects.createBusinessTask({
+    projectId: 'app',
+    coordinatorTaskId: coord.id,
+    title: 'Database migration rollout',
+    source: { kind: 'manual', createdAt: 15 },
+    now: 15,
+  });
+  const { businessTask: waitingBiz } = store.projects.createBusinessTask({
+    projectId: 'app',
+    coordinatorTaskId: coord.id,
+    title: 'Post-migration benchmark',
+    status: 'waiting',
+    statusNote: '等待数据库迁移任务完成后开始基准测试',
+    waitForTaskIds: [biz.id],
+    source: { kind: 'manual', createdAt: 16 },
+    now: 16,
   });
   store.projects.assignBusinessTask('app', biz.id, workerA.id, coord.id);
   const assignedBiz = store.projects.assignBusinessTask('app', biz.id, workerB.id, coord.id);
@@ -417,6 +640,8 @@ test('ProjectDashboardReader projects execution profile, interruptCards, nextRem
   const bizCard = overview.businessTasks.find(item => item.id === biz.id);
   assert.ok(bizCard);
   assert.equal(bizCard.updatedAt, newerWorkerTs);
+  assert.equal(bizCard.declaredStatus, 'open');
+  assert.equal(bizCard.closureOutcome, null);
   assert.equal(bizCard.rollup.status, 'attention');
   assert.equal(bizCard.rollup.subLabel, '等待审批');
   assert.deepEqual(bizCard.rollup.counts, { attention: 1, failed: 0, running: 0, idle: 1, completed: 0 });
@@ -424,4 +649,15 @@ test('ProjectDashboardReader projects execution profile, interruptCards, nextRem
   assert.equal('percentage' in bizCard, false);
   assert.deepEqual(bizCard.workers[0]?.execution, expectedWorkerExecution);
   assert.deepEqual(bizCard.workers[0]?.operational, cardA.operational);
+
+  const waitingCard = overview.businessTasks.find(item => item.id === waitingBiz.id);
+  assert.ok(waitingCard);
+  assert.equal(waitingCard.declaredStatus, 'waiting');
+  assert.equal(waitingCard.derivedSubStatus, null);
+  assert.equal(waitingCard.statusNote, '等待数据库迁移任务完成后开始基准测试');
+  assert.deepEqual(waitingCard.dependencies, [
+    { taskId: biz.id, title: 'Database migration rollout', declaredStatus: 'open', satisfiedAt: null },
+  ]);
+  assert.equal(waitingCard.supervisory.status, 'queued_waiting');
+  assert.equal(waitingCard.supervisory.subStatus, 'waiting');
 });

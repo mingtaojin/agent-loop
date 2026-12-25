@@ -4,7 +4,7 @@ status: accepted
 
 # 按角色裁剪并提供最小 Codex 工具集
 
-> **部分取代说明**：本 ADR 中关于向 Worker 暴露 `open_group` 与 `send_group_message`（以及协调者暴露 `open_group`）的工具集约定已被 [ADR 0030](0030-retire-worker-task-groups.md) 取代；现已移除 `open_group`，协调者保留 3 个工具，Worker 收口为 `project_action`（4 个动作）与 `send_agent_message`。
+> **部分取代说明**：本 ADR 中关于向 Worker 暴露 `open_group` 与 `send_group_message`（以及协调者暴露 `open_group`）的约定已由 [ADR 0030](0030-retire-worker-task-groups.md) 取代；关于聚合顶层工具 `project_action`、旧三工具形态及向 Worker 暴露 `record` 的约定，现已由 [ADR 0032](0032-project-management-tools-and-state-model.md) 取代。工具集已按认知域拆分为协调者 8 个与执行者 3 个顶层工具；本 ADR 中关于移除细粒度工作树与产物管理工具、以及协调者空闲静默轮换的原则继续有效。
 
 2026-12-06，我们将 Agent Loop 向底层 Codex 会话暴露的动态工具按协调者与执行者角色拆分，并移除历史迁移、操作员控制和细粒度台账动作。
 

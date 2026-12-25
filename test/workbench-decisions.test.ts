@@ -120,7 +120,7 @@ test('view model escalates open decisions to attention for idle/completed actors
     role: 'coordinator',
     status: 'idle',
     executionStatus: 'idle',
-    formalCompletion: 'open',
+    formalCompletion: 'active',
     reason: null,
     requests: [],
     recovery: { attempts: 0, lastError: null },
@@ -132,8 +132,8 @@ test('view model escalates open decisions to attention for idle/completed actors
   assert.equal(multiDecisions.subLabel, '待拍板 (2)');
   assert.match(multiDecisions.guidance?.prompt ?? '', /2 项待拍板/);
 
-  const activeLifecycle = { kind: 'active' as const, summary: '发布方案确认', at: 100, authorTaskId: 'coord-1' };
-  const emptyBizRollup = deriveBusinessRollup(activeLifecycle, [], 1);
+  const openTask = { declaredStatus: 'open' as const, closureOutcome: null, statusNote: '', summary: '发布方案确认' };
+  const emptyBizRollup = deriveBusinessRollup(openTask, [], 1);
   assert.equal(emptyBizRollup.status, 'attention');
   assert.equal(emptyBizRollup.subLabel, '待你拍板');
   assert.equal(emptyBizRollup.note, '存在待人工拍板事项');
@@ -142,13 +142,13 @@ test('view model escalates open decisions to attention for idle/completed actors
     role: 'worker',
     status: 'running',
     executionStatus: 'running',
-    formalCompletion: 'open',
+    formalCompletion: 'active',
     reason: null,
     requests: [],
     recovery: { attempts: 0, lastError: null },
     chatId: null,
   });
-  const runningBizRollup = deriveBusinessRollup(activeLifecycle, [runningWorker], 2);
+  const runningBizRollup = deriveBusinessRollup(openTask, [runningWorker], 2);
   assert.equal(runningBizRollup.status, 'attention');
   assert.equal(runningBizRollup.subLabel, '待拍板 (2)');
 
@@ -156,54 +156,54 @@ test('view model escalates open decisions to attention for idle/completed actors
     role: 'worker',
     status: 'paused',
     executionStatus: 'interrupted',
-    formalCompletion: 'open',
+    formalCompletion: 'active',
     reason: null,
     requests: [{ kind: 'approval', prompt: 'Approve DDL' }],
     recovery: { attempts: 0, lastError: null },
     chatId: null,
   });
-  const preservedAttention = deriveBusinessRollup(activeLifecycle, [approvalWorker], 1);
+  const preservedAttention = deriveBusinessRollup(openTask, [approvalWorker], 1);
   assert.equal(preservedAttention.status, 'attention');
   assert.equal(preservedAttention.subLabel, '等待审批');
 
-  const historicalRollup = deriveBusinessRollup(
-    { kind: 'historical', outcome: 'delivered', summary: 'Done', at: 200, authorTaskId: 'coord-1' },
+  const closedRollup = deriveBusinessRollup(
+    { declaredStatus: 'closed', closureOutcome: 'delivered', statusNote: '', summary: 'Done' },
     [],
     1,
   );
-  assert.equal(historicalRollup.status, 'completed');
+  assert.equal(closedRollup.status, 'completed');
 });
 
-test('request_decision escalates coordinator and business task cards in snapshot and detail endpoints', async t => {
+test('manage_decision(request) escalates coordinator and business task cards in snapshot and detail endpoints', async t => {
   const fx = await decisionFixture(t);
   const coord = fx.loop.store.actors.task(fx.coordinatorTaskId);
   assert.ok(coord.threadId);
   fx.codex.complete(coord.threadId, 'ready');
   await fx.loop.tick();
 
-  const biz = fx.loop.store.projects.createBusinessTask(fx.projectId, fx.coordinatorTaskId, {
-    kind: 'coordinator-goal',
+  const { businessTask: biz } = fx.loop.store.projects.createBusinessTask({
+    projectId: fx.projectId,
     coordinatorTaskId: fx.coordinatorTaskId,
-    version: 1,
-    key: 'release-window',
-    text: '确认数据库迁移窗口',
-    createdAt: Date.now(),
+    title: '确认数据库迁移窗口',
+    source: { kind: 'manual', createdAt: Date.now() },
   });
-  const worker = await dispatchWorker(fx.loop, '执行迁移前检查', { requestId: 'dec-worker-1' });
-  fx.loop.store.projects.assignBusinessTask(fx.projectId, biz.id, worker.id, fx.coordinatorTaskId);
+  const worker = await dispatchWorker(fx.loop, '执行迁移前检查', { requestId: 'dec-worker-1', businessTaskId: biz.id });
 
   const created = z.object({ accepted: z.literal(true), decision: z.object({ id: z.string() }) }).parse(
-    await fx.loop.projectAction(fx.coordinatorTaskId, {
-      action: 'request_decision',
-      requestId: 'req-dec-biz-1',
-      title: '确认迁移时间窗口',
-      summary: '请在今晚灰度或周一全量之间选择。',
-      businessTaskId: biz.id,
-      options: [
-        { id: 'canary', label: '今晚灰度', recommended: true },
-        { id: 'monday', label: '周一全量' },
-      ],
-      mirrorToFeishu: false,
+    await fx.loop.projectCall(fx.coordinatorTaskId, {
+      tool: 'manage_decision',
+      arguments: {
+        action: 'request',
+        requestId: 'req-dec-biz-1',
+        title: '确认迁移时间窗口',
+        summary: '请在今晚灰度或周一全量之间选择。',
+        businessTaskId: biz.id,
+        options: [
+          { id: 'canary', label: '今晚灰度', recommended: true },
+          { id: 'monday', label: '周一全量' },
+        ],
+        mirrorToFeishu: false,
+      },
     }),
   );
 
@@ -266,13 +266,16 @@ test('send_group_message exposes outboxKind explicit_group distinct from system_
       text: '阶段汇报：已完成核心接口联调并通过回归测试。',
     },
   });
-  await fx.loop.projectAction(fx.coordinatorTaskId, {
-    action: 'request_decision',
-    requestId: 'req-dec-mirror-1',
-    title: '确认是否开启自动降级',
-    summary: '需要确认线上降级开关策略。',
-    options: [{ id: 'enable', label: '开启自动降级', recommended: true }],
-    mirrorToFeishu: true,
+  await fx.loop.projectCall(fx.coordinatorTaskId, {
+    tool: 'manage_decision',
+    arguments: {
+      action: 'request',
+      requestId: 'req-dec-mirror-1',
+      title: '确认是否开启自动降级',
+      summary: '需要确认线上降级开关策略。',
+      options: [{ id: 'enable', label: '开启自动降级', recommended: true }],
+      mirrorToFeishu: true,
+    },
   });
   await fx.loop.lanes.drain();
 
@@ -298,27 +301,28 @@ test('POST respond atomically resolves decision, clears attention, delivers to c
   fx.codex.complete(coord.threadId, 'ready');
   await fx.loop.tick();
 
-  const biz = fx.loop.store.projects.createBusinessTask(fx.projectId, fx.coordinatorTaskId, {
-    kind: 'coordinator-goal',
+  const { businessTask: biz } = fx.loop.store.projects.createBusinessTask({
+    projectId: fx.projectId,
     coordinatorTaskId: fx.coordinatorTaskId,
-    version: 1,
-    key: 'rollout-plan',
-    text: '灰度发布方案拍板',
-    createdAt: Date.now(),
+    title: '灰度发布方案拍板',
+    source: { kind: 'manual', createdAt: Date.now() },
   });
 
   const created = z.object({ decision: z.object({ id: z.string() }) }).parse(
-    await fx.loop.projectAction(fx.coordinatorTaskId, {
-      action: 'request_decision',
-      requestId: 'req-dec-respond-1',
-      title: '选择发布策略',
-      summary: '请在灰度发布和全量发布之间拍板。',
-      businessTaskId: biz.id,
-      options: [
-        { id: 'canary', label: '先灰度 10%', recommended: true },
-        { id: 'full', label: '直接全量' },
-      ],
-      mirrorToFeishu: false,
+    await fx.loop.projectCall(fx.coordinatorTaskId, {
+      tool: 'manage_decision',
+      arguments: {
+        action: 'request',
+        requestId: 'req-dec-respond-1',
+        title: '选择发布策略',
+        summary: '请在灰度发布和全量发布之间拍板。',
+        businessTaskId: biz.id,
+        options: [
+          { id: 'canary', label: '先灰度 10%', recommended: true },
+          { id: 'full', label: '直接全量' },
+        ],
+        mirrorToFeishu: false,
+      },
     }),
   );
   const decisionId = created.decision.id;
@@ -498,13 +502,16 @@ test('POST respond with outcome=dismissed closes decision cleanly and notifies c
   await fx.loop.tick();
 
   const created = z.object({ decision: z.object({ id: z.string() }) }).parse(
-    await fx.loop.projectAction(fx.coordinatorTaskId, {
-      action: 'request_decision',
-      requestId: 'req-dec-dismiss-1',
-      title: '是否迁移旧历史日志',
-      summary: '若不再需要旧日志可直接关闭。',
-      options: [{ id: 'migrate', label: '迁移' }],
-      mirrorToFeishu: false,
+    await fx.loop.projectCall(fx.coordinatorTaskId, {
+      tool: 'manage_decision',
+      arguments: {
+        action: 'request',
+        requestId: 'req-dec-dismiss-1',
+        title: '是否迁移旧历史日志',
+        summary: '若不再需要旧日志可直接关闭。',
+        options: [{ id: 'migrate', label: '迁移' }],
+        mirrorToFeishu: false,
+      },
     }),
   );
 
@@ -560,16 +567,19 @@ test('POST respond with interruptCurrentTurn=true interrupts running non-steer c
   const activeTurnId = fx.codex.snapshot(coord.threadId).turnId!;
 
   const created = z.object({ decision: z.object({ id: z.string() }) }).parse(
-    await fx.loop.projectAction(fx.coordinatorTaskId, {
-      action: 'request_decision',
-      requestId: 'req-dec-interrupt-1',
-      title: '紧急回滚方案确认',
-      summary: '线上告警，需立即确认是否回滚。',
-      options: [
-        { id: 'rollback', label: '立即回滚', recommended: true },
-        { id: 'hotfix', label: '等待热修' },
-      ],
-      mirrorToFeishu: false,
+    await fx.loop.projectCall(fx.coordinatorTaskId, {
+      tool: 'manage_decision',
+      arguments: {
+        action: 'request',
+        requestId: 'req-dec-interrupt-1',
+        title: '紧急回滚方案确认',
+        summary: '线上告警，需立即确认是否回滚。',
+        options: [
+          { id: 'rollback', label: '立即回滚', recommended: true },
+          { id: 'hotfix', label: '等待热修' },
+        ],
+        mirrorToFeishu: false,
+      },
     }),
   );
 
@@ -613,16 +623,19 @@ test('POST respond accepts custom note-only decision without selectedOptionId an
   fx.codex.complete(coord.threadId, 'ready');
   await fx.loop.tick();
 
-  const created = await fx.loop.projectAction(fx.coordinatorTaskId, {
-    action: 'request_decision',
-    requestId: 'req-dec-custom-only',
-    title: '选择发布窗口',
-    summary: '可选今晚或明早，或自行指定窗口。',
-    options: [
-      { id: 'tonight', label: '今晚发布', recommended: true },
-      { id: 'tomorrow', label: '明早发布' },
-    ],
-    mirrorToFeishu: false,
+  const created = await fx.loop.projectCall(fx.coordinatorTaskId, {
+    tool: 'manage_decision',
+    arguments: {
+      action: 'request',
+      requestId: 'req-dec-custom-only',
+      title: '选择发布窗口',
+      summary: '可选今晚或明早，或自行指定窗口。',
+      options: [
+        { id: 'tonight', label: '今晚发布', recommended: true },
+        { id: 'tomorrow', label: '明早发布' },
+      ],
+      mirrorToFeishu: false,
+    },
   }) as { decision: ProjectDecision };
 
   const res = await postJson(

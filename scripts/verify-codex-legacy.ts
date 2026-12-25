@@ -7,7 +7,7 @@ import { CodexAppServer } from '../src/adapters/codex.js';
 const workspace = await mkdtemp('/tmp/agent-loop-codex-legacy-');
 const evidence: Record<string, unknown> = { workspace, startedAt: new Date().toISOString(), protocol: 'codex-cli 0.166.0', purpose: 'Create a real Thread without dynamic tools, then try adding the tool during same-Thread resume.' };
 const servers: CodexAppServer[] = [];
-const instructions = 'Harmless protocol verification in a temporary empty directory. No shell, external network, credentials, or real repositories. Only call project_action with {"action":"status"} if that exact native tool is available. If unavailable, say NATIVE_PROJECT_TOOL_UNAVAILABLE. Remember user context.';
+const instructions = 'Harmless protocol verification in a temporary empty directory. No shell, external network, credentials, or real repositories. Only call project_board with {"view":"my_task"} if that exact native tool is available. If unavailable, say NATIVE_PROJECT_TOOL_UNAVAILABLE. Remember user context.';
 function server(tryResumeTools = false) {
   const instance = new CodexAppServer({ approvalPolicy: 'never', sandbox: 'read-only', requestTimeoutMs: 30000 }, observedCodexConnection({ legacy: true, tryResumeTools }).connector);
   servers.push(instance);
@@ -32,8 +32,8 @@ try {
   const resumed = server(true);
   const calls: unknown[] = [];
   resumed.setProjectHandler(async request => { calls.push(request); return { status: 'probe-ok' }; });
-  evidence.resumed = await resumed.inspect(threadId, `${instructions} Include NEW_RUNTIME_INSTRUCTION in every final reply. The current Runtime instructs you to call project_action with {"action":"status"}.`);
-  await resumed.startTurn({ threadId, deliveryId: 'legacy-after', input: [{ kind: 'text', text: 'Give the exact memory word and call the actual project_action tool with {"action":"status"} if it is available. Do not simulate the tool. If unavailable say NATIVE_PROJECT_TOOL_UNAVAILABLE.' }] });
+  evidence.resumed = await resumed.inspect(threadId, `${instructions} Include NEW_RUNTIME_INSTRUCTION in every final reply. The current Runtime instructs you to call project_board with {"view":"my_task"}.`);
+  await resumed.startTurn({ threadId, deliveryId: 'legacy-after', input: [{ kind: 'text', text: 'Give the exact memory word and call the actual project_board tool with {"view":"my_task"} if it is available. Do not simulate the tool. If unavailable say NATIVE_PROJECT_TOOL_UNAVAILABLE.' }] });
   const snapshot = await terminal(resumed, threadId);
   const text = snapshot.outputs.filter(item => item.turnId === snapshot.turnId).map(item => item.text).join('\n');
   assert.match(text, /LEGACY_VIOLET/);

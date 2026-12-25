@@ -7,9 +7,10 @@ import {
   deriveActorOperational,
   deriveActorSupervisory,
   deriveBusinessRollup,
-  deriveBusinessSupervisory,
+  deriveBusinessSupervisoryState,
   deriveDecisionSummary,
 } from '../src/dashboard/view-model.js';
+import type { WorkerSignalSnapshot } from '../src/domain.js';
 import { dashboardScript } from '../src/dashboard/page.js';
 import { MockNodeList } from './helpers/dom-node-list.js';
 
@@ -86,16 +87,16 @@ function makeTask(input: {
   title: string;
   status: ProjectTaskCard['status'];
   executionStatus?: ProjectTaskCard['executionStatus'];
-  formalCompletion?: 'open' | 'delivered' | 'terminated';
+  formalCompletion?: 'active' | 'delivered' | 'superseded' | 'terminated';
   requests?: { kind: string; prompt: string }[];
   threadNode?: string | null;
   updatedAt?: number;
 }): ProjectTaskCard {
-  const formalCompletion = input.formalCompletion ?? 'open';
+  const formalCompletion = input.formalCompletion ?? 'active';
   const executionStatus = input.executionStatus ?? (input.status === 'running' ? 'running' : 'idle');
   const requests = input.requests ?? [];
-  const lifecycle: ProjectTaskCard['lifecycle'] = formalCompletion === 'open'
-    ? { kind: 'open' }
+  const lifecycle: ProjectTaskCard['lifecycle'] = formalCompletion === 'active'
+    ? { kind: 'active' }
     : { kind: 'completed', outcome: formalCompletion, summary: 'Done', deliveryReferences: [], at: 100, operationId: 'op', inboxSequence: 0, pendingInputIds: [] };
   const operational = deriveActorOperational({
     role: input.role,
@@ -179,7 +180,7 @@ function workerRowFromCard(card: ProjectTaskCard): BusinessWorkerRow {
     role: 'worker',
     status: card.status,
     executionStatus: card.executionStatus,
-    formalCompletion: card.lifecycle.kind === 'completed' ? card.lifecycle.outcome : 'open',
+    formalCompletion: card.lifecycle.kind === 'completed' ? card.lifecycle.outcome : 'active',
     summary: { kind: 'no-record', source: '', text: '', at: null },
     updatedAt: card.updatedAt,
     threadNode: card.threadNode,
@@ -192,28 +193,80 @@ function workerRowFromCard(card: ProjectTaskCard): BusinessWorkerRow {
   };
 }
 
+function workerSignalFromCard(card: ProjectTaskCard): WorkerSignalSnapshot {
+  const firstReq = card.requests[0];
+  return {
+    taskId: card.id,
+    assignmentStatus: card.lifecycle.kind === 'completed' ? card.lifecycle.outcome : 'active',
+    runtimeStatus: card.status,
+    executionStatus: card.executionStatus,
+    pendingRequest: firstReq
+      ? {
+          kind: (firstReq.kind === 'approval' || firstReq.kind === 'permissions' || firstReq.kind === 'question' ? firstReq.kind : 'unsupported'),
+          prompt: firstReq.prompt,
+          observedAt: card.updatedAt,
+        }
+      : null,
+    uncertainBarrierCount: card.uncertainBarrierCount,
+    oldestUncertainBarrierAt: null,
+    watchdog: card.watchdog,
+    slotQueued: null,
+    nextReminder: card.nextReminder,
+    reason: card.reason,
+    recoveryAttempts: card.recovery.attempts,
+    recoveryLastError: card.recovery.lastError,
+    updatedAt: card.updatedAt,
+    completedAt: card.lifecycle.kind === 'completed' ? card.lifecycle.at : null,
+  };
+}
+
 function makeBusiness(
   id: string,
   title: string,
   project: { id: string; name: string },
   workers: ProjectTaskCard[],
-  lifecycle: BusinessTaskCard['lifecycle'] = { kind: 'active', summary: title, at: 100, authorTaskId: 'coord-' + project.id },
+  state: {
+    declaredStatus?: BusinessTaskCard['declaredStatus'];
+    closureOutcome?: BusinessTaskCard['closureOutcome'];
+    statusNote?: string;
+    summary?: string;
+  } = {},
 ): BusinessTaskCard {
+  const declaredStatus = state.declaredStatus ?? 'open';
+  const closureOutcome = state.closureOutcome ?? null;
+  const statusNote = state.statusNote ?? '';
+  const summary = state.summary ?? title;
   const rows = workers.map(workerRowFromCard);
-  const supervisory = deriveBusinessSupervisory({
-    lifecycle,
-    workerViews: rows.map(v => v.supervisory),
-    openDecisions: [],
+  const updatedAt = Math.max(100, ...rows.map(v => v.updatedAt));
+  const { derived, supervisory } = deriveBusinessSupervisoryState({
+    declaredStatus,
+    statusNote,
+    closureOutcome,
+    summary,
+    statusUpdatedAt: updatedAt,
     createdAt: 10,
-    updatedAt: Math.max(100, ...rows.map(v => v.updatedAt)),
+    updatedAt,
+    activeDependencies: [],
+    workers: workers.map(workerSignalFromCard),
+    openDecisions: [],
   });
   return {
     id: businessTaskIdSchema.parse(id),
     projectId: project.id,
     title,
+    goal: '',
     version: 1,
-    source: { kind: 'coordinator-goal', coordinatorTaskId: 'coord-' + project.id, version: 1, key: id, text: title, createdAt: 10 },
-    lifecycle,
+    source: { kind: 'manual', createdAt: 10 },
+    declaredStatus,
+    derivedSubStatus: derived.derivedSubStatus,
+    statusNote,
+    closureOutcome,
+    summary,
+    deliverables: [],
+    issueIds: [],
+    dependencies: [],
+    statusUpdatedAt: updatedAt,
+    statusAuthorTaskId: 'coord-' + project.id,
     owner: { taskId: 'coord-' + project.id, title: project.name + ' Coordinator' },
     project: { id: project.id, name: project.name, directory: '/' + project.id },
     workers: rows,
@@ -221,12 +274,12 @@ function makeBusiness(
     counts: {
       taskStatus: { pending: 0, running: 0, idle: 0, paused: 0, failed: 0 },
       executionStatus: { unbound: 0, idle: 0, running: 0, completed: 0, interrupted: 0, failed: 0, unknown: 0 },
-      formalCompletion: { open: 0, delivered: 0, terminated: 0 },
+      formalCompletion: { active: 0, delivered: 0, superseded: 0, terminated: 0 },
     },
-    rollup: deriveBusinessRollup(lifecycle, rows.map(v => v.operational)),
+    rollup: deriveBusinessRollup({ declaredStatus, closureOutcome, statusNote, summary }, rows.map(v => v.operational)),
     supervisory,
-    decisionSummary: deriveDecisionSummary({ supervisory }),
-    updatedAt: Math.max(100, ...rows.map(v => v.updatedAt)),
+    decisionSummary: deriveDecisionSummary({ supervisory, declaredStatus, closureOutcome, statusNote, businessSummary: summary }),
+    updatedAt,
   };
 }
 
@@ -249,7 +302,11 @@ test('v3 workbench filters by project, KPI status, unit kind, pending-only, keyw
 
   const bizRun = makeBusiness('biz-run', '接口延迟优化', orchid, [wRun]);
   const bizAppr = makeBusiness('biz-appr', '生产配置审批', orchid, [wAppr]);
-  const bizArch = makeBusiness('biz-arch', '历史已交付需求', pine, [wDone], { kind: 'historical', outcome: 'delivered', summary: '已上线验收', at: 200, authorTaskId: coordP.id });
+  const bizArch = makeBusiness('biz-arch', '历史已交付需求', pine, [wDone], {
+    declaredStatus: 'closed',
+    closureOutcome: 'delivered',
+    summary: '已上线验收',
+  });
 
   const projects: ProjectDashboard[] = [
     { id: orchid.id, name: orchid.name, directory: '/orchid', coordinatorTaskId: coordO.id, members: [], tasks: [coordO, wRun, wAppr] },

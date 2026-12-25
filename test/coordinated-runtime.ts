@@ -15,7 +15,7 @@ export function testProject(directory: string) {
 export async function dispatchWorker(
   loop: ControlPlaneRuntime,
   prompt: string,
-  options: { requestId?: string; issueId?: string; title?: string; execution?: ExecutionProfile } = {},
+  options: { requestId?: string; issueId?: string; title?: string; businessTaskId?: string; execution?: ExecutionProfile } = {},
 ): Promise<Task> {
   await loop.projects.ensure();
   await loop.tick();
@@ -24,14 +24,24 @@ export async function dispatchWorker(
   const state = loop.store.projects.project(project.id);
   assert.ok(state, 'Project state must be initialized');
   const requestId = options.requestId ?? `dispatch-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const receipt = z.object({ taskId: z.string() }).parse(await loop.projectAction(state.coordinatorTaskId, {
-    action: 'dispatch',
-    execution: options.execution ?? testExecution.worker,
-    requestId,
-    role: 'worker',
-    prompt,
-    ...(options.title ? { title: options.title } : {}),
-    ...(options.issueId ? { issueId: options.issueId } : {}),
+  const normalizedTitle = (options.title ?? prompt.replace(/\s+/g, ' ').trim()).slice(0, 120) || 'Worker task';
+  const receipt = z.object({ taskId: z.string() }).parse(await loop.projectCall(state.coordinatorTaskId, {
+    tool: 'manage_worker',
+    arguments: {
+      action: 'dispatch',
+      requestId,
+      title: normalizedTitle,
+      prompt,
+      execution: options.execution ?? testExecution.worker,
+      ...(options.businessTaskId
+        ? { businessTaskId: options.businessTaskId as never }
+        : {
+          newTask: {
+            title: normalizedTitle,
+            ...(options.issueId ? { issueIds: [options.issueId], source: { kind: 'issue' as const, issueId: options.issueId } } : { source: { kind: 'manual' as const } }),
+          },
+        }),
+    },
   }));
   await tickWithCoordinator(loop);
   return loop.store.actors.task(receipt.taskId);

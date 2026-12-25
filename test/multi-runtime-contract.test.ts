@@ -41,7 +41,14 @@ import type {
   FeishuPort,
   ProjectRequest,
 } from '../src/ports.js';
-import { projectActionSchema } from '../src/tools.js';
+import {
+  coordinatorHostToolNames,
+  coordinatorToolCallSchema,
+  workerHostToolNames,
+  workerToolCallSchema,
+} from '../src/tools.js';
+import { coordinatorProjectTools, workerProjectTools } from '../src/adapters/codex.js';
+import { agyCoordinatorHostTools, agyWorkerHostTools } from '../src/adapters/agy-mcp.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
 
@@ -495,17 +502,22 @@ async function setupSingleBackendFixture(t: TestContext, backend: ExecutionBacke
   assert.ok(project);
   const coordinatorTaskId = project.coordinatorTaskId;
 
-  const dispatchResult = await loop.projectAction(
+  const dispatchResult = await loop.projectCall(
     coordinatorTaskId,
-    projectActionSchema.parse({
-      action: 'dispatch',
-      requestId: `dispatch-${backend}`,
-      role: 'worker',
-      prompt: 'Execute contract task.',
-      execution: worker,
+    coordinatorToolCallSchema.parse({
+      tool: 'manage_worker',
+      arguments: {
+        action: 'dispatch',
+        requestId: `dispatch-${backend}`,
+        title: `Execute contract task (${backend})`,
+        prompt: 'Execute contract task.',
+        execution: worker,
+        newTask: { title: `Execute contract task (${backend})` },
+      },
     }),
   );
   const workerTaskId = z.object({ taskId: z.string() }).parse(dispatchResult).taskId;
+  await loop.lanes.drain();
   await loop.tick();
 
   if (backend === 'codex') {
@@ -993,19 +1005,27 @@ test('contract: disconnect/restart state reconciliation & backend fault isolatio
   await loop.tick();
   const coordId = loop.store.projects.project('app')!.coordinatorTaskId;
 
-  const agyWorkerId = z.object({ taskId: z.string() }).parse(await loop.projectAction(coordId, {
-    action: 'dispatch',
-    requestId: 'disp-agy',
-    role: 'worker',
-    prompt: 'Run on agy',
-    execution: agyWorkerProfile,
+  const agyWorkerId = z.object({ taskId: z.string() }).parse(await loop.projectCall(coordId, {
+    tool: 'manage_worker',
+    arguments: {
+      action: 'dispatch',
+      requestId: 'disp-agy',
+      title: 'Run on agy',
+      prompt: 'Run on agy',
+      execution: agyWorkerProfile,
+      newTask: { title: 'Run on agy', source: { kind: 'manual' } },
+    },
   })).taskId;
-  const codexWorkerId = z.object({ taskId: z.string() }).parse(await loop.projectAction(coordId, {
-    action: 'dispatch',
-    requestId: 'disp-codex',
-    role: 'worker',
-    prompt: 'Run on codex',
-    execution: codexWorkerProfile,
+  const codexWorkerId = z.object({ taskId: z.string() }).parse(await loop.projectCall(coordId, {
+    tool: 'manage_worker',
+    arguments: {
+      action: 'dispatch',
+      requestId: 'disp-codex',
+      title: 'Run on codex',
+      prompt: 'Run on codex',
+      execution: codexWorkerProfile,
+      newTask: { title: 'Run on codex', source: { kind: 'manual' } },
+    },
   })).taskId;
 
   await tickUntil(loop, () => loop.store.actors.task(agyWorkerId).status === 'idle');
@@ -1295,13 +1315,18 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
   const coordId = loop.store.projects.project('app')!.coordinatorTaskId;
   await tickUntil(loop, () => loop.store.actors.task(coordId).status === 'idle');
 
-  const legacyWorkerId = z.object({ taskId: z.string() }).parse(await loop.projectAction(coordId, {
-    action: 'dispatch',
-    requestId: 'disp-legacy-codex',
-    role: 'worker',
-    prompt: 'Historical codex worker task.',
-    execution: codexWorkerProfile,
+  const legacyWorkerId = z.object({ taskId: z.string() }).parse(await loop.projectCall(coordId, {
+    tool: 'manage_worker',
+    arguments: {
+      action: 'dispatch',
+      requestId: 'disp-legacy-codex',
+      title: 'Historical codex worker task',
+      prompt: 'Historical codex worker task.',
+      execution: codexWorkerProfile,
+      newTask: { title: 'Historical codex worker task', source: { kind: 'manual' } },
+    },
   })).taskId;
+  await loop.lanes.drain();
   await loop.tick();
   const legacyBefore = loop.store.actors.task(legacyWorkerId);
   assert.ok(legacyBefore.threadId && legacyBefore.turnId);
@@ -1329,12 +1354,16 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
   assert.equal(restoredLegacy.threadBackend, 'codex');
   assert.deepEqual(restoredLegacy.workerExecution?.profile, codexWorkerProfile);
 
-  const agyWorkerId = z.object({ taskId: z.string() }).parse(await loop.projectAction(coordId, {
-    action: 'dispatch',
-    requestId: 'disp-new-agy',
-    role: 'worker',
-    prompt: 'New agy worker task.',
-    execution: agyWorkerProfile,
+  const agyWorkerId = z.object({ taskId: z.string() }).parse(await loop.projectCall(coordId, {
+    tool: 'manage_worker',
+    arguments: {
+      action: 'dispatch',
+      requestId: 'disp-new-agy',
+      title: 'New agy worker task',
+      prompt: 'New agy worker task.',
+      execution: agyWorkerProfile,
+      newTask: { title: 'New agy worker task', source: { kind: 'manual' } },
+    },
   })).taskId;
 
   await loop.projectCall(coordId, {
@@ -1345,6 +1374,7 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
       text: 'Please coordinate API schema with the new agy worker.',
     },
   });
+  await loop.lanes.drain();
   await loop.tick();
 
   await tickUntil(loop, () => loop.store.actors.task(agyWorkerId).status === 'idle');
@@ -1486,13 +1516,18 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
   await loop.tick();
   const coordId = loop.store.projects.project('app')!.coordinatorTaskId;
 
-  const workerId = z.object({ taskId: z.string() }).parse(await loop.projectAction(coordId, {
-    action: 'dispatch',
-    requestId: 'disp-mig-codex',
-    role: 'worker',
-    prompt: 'Start on codex then migrate to agy.',
-    execution: codexWorkerProfile,
+  const workerId = z.object({ taskId: z.string() }).parse(await loop.projectCall(coordId, {
+    tool: 'manage_worker',
+    arguments: {
+      action: 'dispatch',
+      requestId: 'disp-mig-codex',
+      title: 'Start on codex then migrate to agy',
+      prompt: 'Start on codex then migrate to agy.',
+      execution: codexWorkerProfile,
+      newTask: { title: 'Start on codex then migrate to agy', source: { kind: 'manual' } },
+    },
   })).taskId;
+  await loop.lanes.drain();
   await loop.tick();
 
   const runningWorker = loop.store.actors.task(workerId);
@@ -1672,13 +1707,18 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
   assert.ok(detailAfterResume?.events.some(e => e.label === '执行底座迁移'));
   assert.ok(detailAfterResume?.events.some(e => e.threadId === resumed.threadId && e.kind === 'agent_message'));
 
-  const offlineWorkerId = z.object({ taskId: z.string() }).parse(await loop.projectAction(coordId, {
-    action: 'dispatch',
-    requestId: 'disp-offline-failed',
-    role: 'worker',
-    prompt: 'Worker whose codex backend dies.',
-    execution: codexWorkerProfile,
+  const offlineWorkerId = z.object({ taskId: z.string() }).parse(await loop.projectCall(coordId, {
+    tool: 'manage_worker',
+    arguments: {
+      action: 'dispatch',
+      requestId: 'disp-offline-failed',
+      title: 'Worker whose codex backend dies',
+      prompt: 'Worker whose codex backend dies.',
+      execution: codexWorkerProfile,
+      newTask: { title: 'Worker whose codex backend dies', source: { kind: 'manual' } },
+    },
   })).taskId;
+  await loop.lanes.drain();
   await loop.tick();
   const offlineWorker = loop.store.actors.task(offlineWorkerId);
   assert.ok(offlineWorker.threadId);
@@ -1765,4 +1805,30 @@ test('AGY restart recovery restores project cwd across fresh adapter instance an
 
   assert.equal(agyHarness.sessions.get(threadId)?.cwd, projectDir);
   assert.notEqual(agyHarness.sessions.get(threadId)?.cwd, anchorDir);
+});
+
+test('multi-runtime host tool surface parity: Codex and AGY expose the exact 8 coordinator + 3 worker tools and reject legacy project_action and worker rule/record tools', async t => {
+  assert.deepEqual(coordinatorProjectTools.map(tool => tool.name), [...coordinatorHostToolNames]);
+  assert.deepEqual(agyCoordinatorHostTools.map(tool => tool.name), [...coordinatorHostToolNames]);
+  assert.deepEqual(workerProjectTools.map(tool => tool.name), [...workerHostToolNames]);
+  assert.deepEqual(agyWorkerHostTools.map(tool => tool.name), [...workerHostToolNames]);
+  assert.equal(coordinatorHostToolNames.length, 8);
+  assert.equal(workerHostToolNames.length, 3);
+
+  assert.equal(coordinatorToolCallSchema.safeParse({ tool: 'project_action', arguments: { action: 'status' } }).success, false);
+  assert.equal(workerToolCallSchema.safeParse({ tool: 'project_action', arguments: { action: 'status' } }).success, false);
+  assert.equal(workerToolCallSchema.safeParse({
+    tool: 'manage_project_rule',
+    arguments: { action: 'upsert', requestId: 'w-rule', key: 'k', kind: 'rule', scope: { kind: 'project' }, text: 'Forbidden' },
+  }).success, false);
+  assert.equal(workerToolCallSchema.safeParse({ tool: 'record', arguments: { requestId: 'w-rec', key: 'k', text: 'Forbidden' } }).success, false);
+
+  const fx = await setupSingleBackendFixture(t, 'codex');
+  await assert.rejects(fx.loop.projectCall(fx.coordinatorTaskId, { tool: 'project_action', arguments: { action: 'status' } } as never));
+  await assert.rejects(fx.loop.projectCall(fx.workerTaskId, { tool: 'project_action', arguments: { action: 'status' } } as never));
+  await assert.rejects(fx.loop.projectCall(fx.workerTaskId, {
+    tool: 'manage_project_rule',
+    arguments: { action: 'upsert', requestId: 'w-rule-rt', key: 'k', kind: 'rule', scope: { kind: 'project' }, text: 'Forbidden' },
+  } as never));
+  await assert.rejects(fx.loop.projectCall(fx.workerTaskId, { tool: 'record', arguments: { requestId: 'w-rec-rt', key: 'k', text: 'Forbidden' } } as never));
 });

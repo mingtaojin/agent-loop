@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { agyCoordinatorHostTools, agyWorkerHostTools } from '../src/adapters/agy-mcp.js';
 import { coordinatorProjectTools, workerProjectTools } from '../src/adapters/codex.js';
-import { coordinatorActionSchema, workerActionSchema, projectActionSchema } from '../src/tools.js';
+import {
+  coordinatorHostToolNames,
+  coordinatorToolCallSchema,
+  projectToolCallSchema,
+  workerHostToolNames,
+  workerToolCallSchema,
+} from '../src/tools.js';
 
 const baseline = {
   tools: 4,
@@ -11,10 +18,13 @@ const baseline = {
   fullDynamicToolsChars: 12_333,
 };
 
-const deletedActions = [
+const deletedToolsAndActions = [
+  'project_action',
   'list_reminders',
   'create_business_task',
   'assign_business_task',
+  'set_business_task_lifecycle',
+  'complete_task',
   'allocate_artifacts',
   'register_artifact',
   'claim_intake',
@@ -28,58 +38,40 @@ const deletedActions = [
   'open_group',
 ] as const;
 
-const expectedCoordinatorActions = [
-  'cancel_reminder',
-  'complete_task',
-  'dispatch',
-  'record',
-  'request_decision',
-  'resolve_decision',
-  'schedule_reminder',
-  'set_business_task_lifecycle',
-  'status',
-];
+const coordinatorToolNames = coordinatorToolCallSchema.options.map(option => option.shape.tool.value);
+const workerToolNames = workerToolCallSchema.options.map(option => option.shape.tool.value);
+const allToolNames = projectToolCallSchema.options.map(option => option.shape.tool.value);
 
-const expectedWorkerActions = [
-  'cancel_reminder',
-  'record',
-  'schedule_reminder',
-  'status',
-];
+assert.deepEqual(coordinatorToolNames, [...coordinatorHostToolNames]);
+assert.deepEqual(workerToolNames, [...workerHostToolNames]);
+assert.deepEqual(allToolNames, [...coordinatorHostToolNames]);
+assert.equal(coordinatorToolNames.length, 8);
+assert.equal(workerToolNames.length, 3);
 
-const coordinatorActions = coordinatorActionSchema.options.map(option => option.shape.action.value).sort();
-const workerActions = workerActionSchema.options.map(option => option.shape.action.value).sort();
-const allActions = projectActionSchema.options.map(option => option.shape.action.value).sort();
-
-assert.deepEqual(coordinatorActions, expectedCoordinatorActions);
-assert.deepEqual(workerActions, expectedWorkerActions);
-assert.deepEqual(allActions, expectedCoordinatorActions);
-
-assert.deepEqual(coordinatorProjectTools.map(tool => tool.name), ['project_action', 'send_agent_message', 'send_group_message']);
-assert.deepEqual(workerProjectTools.map(tool => tool.name), ['project_action', 'send_agent_message']);
+assert.deepEqual(coordinatorProjectTools.map(tool => tool.name), [...coordinatorHostToolNames]);
+assert.deepEqual(workerProjectTools.map(tool => tool.name), [...workerHostToolNames]);
+assert.deepEqual(agyCoordinatorHostTools.map(tool => tool.name), [...coordinatorHostToolNames]);
+assert.deepEqual(agyWorkerHostTools.map(tool => tool.name), [...workerHostToolNames]);
 
 const coordinatorFullJson = JSON.stringify(coordinatorProjectTools);
 const workerFullJson = JSON.stringify(workerProjectTools);
 const coordinatorSchemasOnlyJson = JSON.stringify(coordinatorProjectTools.map(tool => tool.inputSchema));
 const workerSchemasOnlyJson = JSON.stringify(workerProjectTools.map(tool => tool.inputSchema));
-const coordinatorActionSchemaJson = JSON.stringify(coordinatorProjectTools[0]?.inputSchema);
-const workerActionSchemaJson = JSON.stringify(workerProjectTools[0]?.inputSchema);
 
-for (const deleted of [...deletedActions, 'ensure_workspace', 'unassigned_intakes']) {
+for (const deleted of [...deletedToolsAndActions, 'ensure_workspace', 'unassigned_intakes']) {
   assert.ok(!coordinatorFullJson.includes(`"${deleted}"`), `Coordinator schema still exposes ${deleted}`);
   assert.ok(!workerFullJson.includes(`"${deleted}"`), `Worker schema still exposes ${deleted}`);
 }
 
-for (const coordinatorOnly of ['dispatch', 'set_business_task_lifecycle', 'complete_task', 'request_decision', 'resolve_decision']) {
-  assert.ok(!workerActionSchemaJson.includes(`"${coordinatorOnly}"`), `Worker schema leaked coordinator action ${coordinatorOnly}`);
+for (const coordinatorOnly of ['send_group_message', 'manage_business_task', 'manage_worker', 'manage_decision', 'manage_project_rule']) {
+  assert.ok(!workerFullJson.includes(`"${coordinatorOnly}"`), `Worker tool list leaked coordinator tool ${coordinatorOnly}`);
 }
-assert.ok(!workerFullJson.includes('"send_group_message"'), 'Worker tool list leaked send_group_message');
 
-assert.ok(workerActionSchemaJson.length < 3_200, `Worker project_action schema too large: ${workerActionSchemaJson.length}`);
+assert.ok(workerSchemasOnlyJson.length < 3_500, `Worker tool schemas too large: ${workerSchemasOnlyJson.length}`);
 
 for (const promptPath of ['prompts/coordinator.md', 'prompts/worker.md']) {
   const content = await readFile(new URL(`../${promptPath}`, import.meta.url), 'utf8');
-  for (const deleted of [...deletedActions, 'ensure_workspace', 'workspace-client']) {
+  for (const deleted of [...deletedToolsAndActions, 'ensure_workspace', 'workspace-client']) {
     assert.ok(!content.includes(deleted), `${promptPath} still references deleted tool/action ${deleted}`);
   }
 }
@@ -90,21 +82,17 @@ process.stdout.write(JSON.stringify({
   baseline,
   coordinator: {
     tools: coordinatorProjectTools.length,
-    actions: coordinatorActions.length,
-    projectActionInputSchemaChars: coordinatorActionSchemaJson.length,
+    toolNames: coordinatorToolNames,
     inputSchemasOnlyChars: coordinatorSchemasOnlyJson.length,
     fullDynamicToolsChars: coordinatorFullJson.length,
-    projectActionReductionPct: reductionPct(coordinatorActionSchemaJson.length, baseline.projectActionInputSchemaChars),
     inputSchemasReductionPct: reductionPct(coordinatorSchemasOnlyJson.length, baseline.inputSchemasOnlyChars),
     fullDynamicToolsReductionPct: reductionPct(coordinatorFullJson.length, baseline.fullDynamicToolsChars),
   },
   worker: {
     tools: workerProjectTools.length,
-    actions: workerActions.length,
-    projectActionInputSchemaChars: workerActionSchemaJson.length,
+    toolNames: workerToolNames,
     inputSchemasOnlyChars: workerSchemasOnlyJson.length,
     fullDynamicToolsChars: workerFullJson.length,
-    projectActionReductionPct: reductionPct(workerActionSchemaJson.length, baseline.projectActionInputSchemaChars),
     inputSchemasReductionPct: reductionPct(workerSchemasOnlyJson.length, baseline.inputSchemasOnlyChars),
     fullDynamicToolsReductionPct: reductionPct(workerFullJson.length, baseline.fullDynamicToolsChars),
   },

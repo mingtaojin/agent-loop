@@ -321,13 +321,12 @@ test('appendCompletionMilestones deduplicates latest completion across completio
     execution: testExecution.worker,
     createdAt: 200,
   });
-  const biz = store.projects.createBusinessTask('p1', coord.id, {
-    kind: 'coordinator-goal',
+  const { businessTask: biz } = store.projects.createBusinessTask({
+    projectId: 'p1',
     coordinatorTaskId: coord.id,
-    version: 1,
-    key: 'audio-crash',
-    text: '修复音频导出崩溃',
-    createdAt: 150,
+    title: '修复音频导出崩溃',
+    source: { kind: 'manual', createdAt: 150 },
+    now: 150,
   });
   store.projects.assignBusinessTask('p1', biz.id, worker.id, coord.id);
 
@@ -410,13 +409,12 @@ test('directChats and directChat project chronological user follow-ups and assis
   });
   store.actors.saveTask({ ...worker, threadId: 'thr-w', threadBackend: 'codex', threadNode: 'local', status: 'idle', executionStatus: 'idle', updatedAt: 250 });
 
-  const biz = store.projects.createBusinessTask('p1', coord.id, {
-    kind: 'coordinator-goal',
+  const { businessTask: biz } = store.projects.createBusinessTask({
+    projectId: 'p1',
     coordinatorTaskId: coord.id,
-    version: 1,
-    key: 'chat-test',
-    text: '直接对话投影测试',
-    createdAt: 180,
+    title: '直接对话投影测试',
+    source: { kind: 'manual', createdAt: 180 },
+    now: 180,
   });
   store.projects.assignBusinessTask('p1', biz.id, worker.id, coord.id);
 
@@ -543,13 +541,12 @@ test('milestones filter internal decision packets and worker direct workbench fo
     execution: testExecution.worker,
     createdAt: 200,
   });
-  const biz = store.projects.createBusinessTask('p1', coord.id, {
-    kind: 'coordinator-goal',
+  const { businessTask: biz } = store.projects.createBusinessTask({
+    projectId: 'p1',
     coordinatorTaskId: coord.id,
-    version: 1,
-    key: 'noise-clean',
-    text: '时间线去噪测试任务',
-    createdAt: 150,
+    title: '时间线去噪测试任务',
+    source: { kind: 'manual', createdAt: 150 },
+    now: 150,
   });
   store.projects.assignBusinessTask('p1', biz.id, worker.id, coord.id);
 
@@ -693,13 +690,12 @@ test('completed workers under active business task classify as queued_waiting/aw
   });
   store.actors.saveTask({ ...coord, status: 'idle', executionStatus: 'idle', chatId: 'oc_p1', updatedAt: 100 });
 
-  const biz = store.projects.createBusinessTask('p1', coord.id, {
-    kind: 'coordinator-goal',
+  const { businessTask: biz } = store.projects.createBusinessTask({
+    projectId: 'p1',
     coordinatorTaskId: coord.id,
-    version: 1,
-    key: 'acc-clean-title',
-    text: '验收短标题测试',
-    createdAt: 100,
+    title: '验收短标题测试',
+    source: { kind: 'manual', createdAt: 100 },
+    now: 100,
   });
   const longRawPrompt = '你是 OpenTest Worker。请严格按照 200 字以上机器派发提示词执行：先检查分支，再运行完整单元测试，不要修改其他无关目录，最后整理详细报告并汇报结果。RAW_DELEGATION_PROMPT_DUMP_MARKER';
   const worker = store.actors.createWorker({
@@ -737,7 +733,7 @@ test('completed workers under active business task classify as queued_waiting/aw
   assert.ok(accItem);
   assert.equal(accItem.supervisory.status, 'queued_waiting');
   assert.equal(accItem.supervisory.subStatus, 'awaiting_coordinator');
-  assert.equal(accItem.supervisory.subLabel, '等待协调者收口');
+  assert.equal(accItem.supervisory.subLabel, '待协调者推进');
   assert.equal(accItem.supervisory.requiresTriage, false);
   assert.equal(accItem.inlineAction, null);
   assert.equal(accItem.decisionSummary.sourceKind, 'completion');

@@ -4,6 +4,8 @@
 
 Accepted (supersedes the read-only-only assumption in [ADR 0016](0016-project-dashboard-boundaries.md) when mounted with interactive workbench commands; preserves ADR 0028 layering and ADR 0030 Worker Feishu retirement).
 
+> **Partial supersession note**: The Schema v7 zero-migration heuristic status derivation in this ADR is superseded by [ADR 0032](0032-project-management-tools-and-state-model.md). Workbench cards now read the unified declared-plus-derived business task state model, support four closure outcomes, and enforce the same four system invariants as coordinator tools. The L1/L2/L3 progressive disclosure layout and on-demand SSE architecture remain in effect.
+
 ## Context
 
 Following [ADR 0030](0030-retire-worker-task-groups.md), all Worker native approvals/permissions and direct follow-ups moved exclusively to the Agent Loop workbench, while Watchdog stall detection and per-route Worker concurrency slot queueing became first-class runtime states.

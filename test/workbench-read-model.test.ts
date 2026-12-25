@@ -317,8 +317,12 @@ test('bidirectional messages, typed delivery audit, uncertain barrier attention,
     updatedAt: 510,
   });
 
-  const biz = store.projects.createBusinessTask('app', coord.id, {
-    kind: 'coordinator-goal', coordinatorTaskId: coord.id, version: 1, key: 'db-idx', text: '数据库索引优化', createdAt: 105,
+  const { businessTask: biz } = store.projects.createBusinessTask({
+    projectId: 'app',
+    coordinatorTaskId: coord.id,
+    title: '数据库索引优化',
+    source: { kind: 'manual', createdAt: 105 },
+    now: 105,
   });
   store.projects.assignBusinessTask('app', biz.id, worker.id, coord.id);
   store.projects.assignBusinessTask('app', biz.id, workerBarrierOnly.id, coord.id);
@@ -383,7 +387,7 @@ test('bidirectional messages, typed delivery audit, uncertain barrier attention,
   assert.equal(directAudit.failedCount, 1);
 
   const barrierOp = deriveActorOperational({
-    role: 'worker', status: 'idle', executionStatus: 'idle', formalCompletion: 'open',
+    role: 'worker', status: 'idle', executionStatus: 'idle', formalCompletion: 'active',
     reason: null, requests: [], recovery: { attempts: 0, lastError: null }, chatId: null,
     uncertainBarrierCount: 1,
   });
@@ -489,8 +493,12 @@ test('/api/events?businessTaskId multiplexes existing and newly assigned workers
     contextDirectory: root, skillPath: null, execution: testExecution.worker, createdAt: 4,
   });
 
-  const biz = store.projects.createBusinessTask('app', coord.id, {
-    kind: 'coordinator-goal', coordinatorTaskId: coord.id, version: 1, key: 'multi', text: '多 Worker 联调', createdAt: 5,
+  const { businessTask: biz } = store.projects.createBusinessTask({
+    projectId: 'app',
+    coordinatorTaskId: coord.id,
+    title: '多 Worker 联调',
+    source: { kind: 'manual', createdAt: 5 },
+    now: 5,
   });
   store.projects.assignBusinessTask('app', biz.id, w1.id, coord.id);
 

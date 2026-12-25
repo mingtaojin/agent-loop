@@ -1,10 +1,12 @@
+import { randomUUID } from 'node:crypto';
 import type { Config } from '../config.js';
 import { errorMessage, type ApprovalAction, type IncomingMessage, type Task, type WorkerSlotStatusSource } from '../domain.js';
-import type { ExecutionBackend } from '../execution.js';
+import { DEFAULT_EXECUTION_NODE, type ExecutionBackend, type ExecutionRoute } from '../execution.js';
+import { executionTextLimit, type ExecutionEvent } from '../execution-events.js';
 import type { ExecutionPort, FeishuPort, GitHubPort, RemoteFilesPort, TurnIdentity } from '../ports.js';
 import { ExecutionRouter } from '../adapters/execution-router.js';
 import { ControlPlaneStore } from '../storage/index.js';
-import type { ProjectAction, ProjectToolCall } from '../tools.js';
+import type { ProjectToolCall } from '../tools.js';
 import type { WorkbenchCommands } from '../dashboard/commands.js';
 import { LiveExecution } from '../dashboard/live-execution.js';
 import { FeishuIngress } from '../ingress/feishu-ingress.js';
@@ -15,12 +17,65 @@ import { InterruptManager } from './interrupt-manager.js';
 import { KeyedLaneQueue, type ActorWakeup, type RuntimeLifecycle } from './lanes.js';
 import { MailboxDriver } from './mailbox-driver.js';
 import { OutboxDispatcher } from './outbox-dispatcher.js';
-import { ProjectCommandService } from './project-commands.js';
+import { ProjectCommandService, type ProjectCallOptions } from './project-commands.js';
 import { PromptAssembler } from './prompt-assembler.js';
 import { ActorReconciler, type ControlAction } from './reconciler.js';
 import { ControlPlaneWatchdog } from './watchdog.js';
 import type { WorkerRouteSlotSnapshot } from './worker-slots.js';
 import { WorkbenchCommandService } from './workbench-commands.js';
+
+const HOST_TOOL_TRACE_MAX_CHARS = Math.min(executionTextLimit, 8_192);
+const HOST_TOOL_TRACE_STRING_LIMIT = 512;
+const HOST_TOOL_TRACE_ARRAY_LIMIT = 16;
+const HOST_TOOL_TRACE_KEYS_LIMIT = 24;
+const HOST_TOOL_TRACE_MAX_DEPTH = 4;
+
+function compactTraceValue(value: unknown, depth = 0): unknown {
+  if (value === null || value === undefined || typeof value === 'boolean' || typeof value === 'number') {
+    return value;
+  }
+  if (typeof value === 'string') {
+    if (value.length <= HOST_TOOL_TRACE_STRING_LIMIT) return value;
+    return `${value.slice(0, HOST_TOOL_TRACE_STRING_LIMIT - 1)}…`;
+  }
+  if (depth >= HOST_TOOL_TRACE_MAX_DEPTH) {
+    return Array.isArray(value) ? `[Array(${value.length})]` : '[Object]';
+  }
+  if (Array.isArray(value)) {
+    const items = value.slice(0, HOST_TOOL_TRACE_ARRAY_LIMIT).map(item => compactTraceValue(item, depth + 1));
+    if (value.length > HOST_TOOL_TRACE_ARRAY_LIMIT) {
+      items.push(`…(+${value.length - HOST_TOOL_TRACE_ARRAY_LIMIT})`);
+    }
+    return items;
+  }
+  if (typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>);
+    const out: Record<string, unknown> = {};
+    for (const [key, entryValue] of entries.slice(0, HOST_TOOL_TRACE_KEYS_LIMIT)) {
+      out[key] = compactTraceValue(entryValue, depth + 1);
+    }
+    if (entries.length > HOST_TOOL_TRACE_KEYS_LIMIT) {
+      out._omittedKeys = entries.length - HOST_TOOL_TRACE_KEYS_LIMIT;
+    }
+    return out;
+  }
+  return String(value);
+}
+
+function serializeHostToolTrace(payload: Record<string, unknown>): string {
+  const full = JSON.stringify(payload);
+  if (full.length <= HOST_TOOL_TRACE_MAX_CHARS) return full;
+  const reduced = JSON.stringify({
+    ok: payload.ok,
+    tool: payload.tool,
+    ...(payload.action !== undefined ? { action: payload.action } : {}),
+    ...(payload.error !== undefined ? { error: payload.error } : {}),
+    truncated: true,
+  });
+  return reduced.length <= HOST_TOOL_TRACE_MAX_CHARS
+    ? reduced
+    : reduced.slice(0, HOST_TOOL_TRACE_MAX_CHARS);
+}
 
 export interface ControlPlanePorts {
   github: GitHubPort;
@@ -140,6 +195,10 @@ export class ControlPlaneRuntime {
       queuedFor: taskId => this.reconciler.workerSlotQueuedFor(taskId),
       snapshot: () => this.reconciler.workerSlotStatus(),
     };
+    this.projects.bindRuntimeSignals({
+      watchdog: this.watchdog,
+      workerSlots: this.workerSlots,
+    });
     this.workbench = new WorkbenchCommandService(
       config,
       this.store,
@@ -149,7 +208,7 @@ export class ControlPlaneRuntime {
       this.lanes,
       lifecycle,
       wakeup,
-      (taskId, call) => this.projectCall(taskId, call),
+      (taskId, call, options) => this.projectCall(taskId, call, undefined, undefined, undefined, options),
       reportProblem,
     );
     this.githubIngress = new GitHubIngress(
@@ -191,7 +250,13 @@ export class ControlPlaneRuntime {
     this.executionRouter.setProjectHandler(async request => {
       const task = this.store.actors.taskForThread(request.threadId);
       if (!task) throw new Error('Project action requires an active task');
-      return this.projectCall(task.id, request.call, () => this.reconciler.assertActiveTask(task.id, request), request);
+      return this.projectCall(
+        task.id,
+        request.call,
+        () => this.reconciler.assertActiveTask(task.id, request),
+        request,
+        request.callId,
+      );
     });
   }
 
@@ -215,39 +280,166 @@ export class ControlPlaneRuntime {
     return this.reconciler.workerSlotStatus();
   }
 
-  async projectAction(taskId: string, action: ProjectAction, assertActive?: () => void, identity?: TurnIdentity): Promise<unknown> {
-    return this.projectCall(taskId, { tool: 'project_action', arguments: action }, assertActive, identity);
+  private resolveHostToolRoute(taskId: string, threadId: string): ExecutionRoute {
+    const task = this.store.actors.findTask(taskId);
+    if (task?.threadBackend) {
+      try {
+        return this.prompts.threadRoute(task);
+      } catch {}
+    }
+    try {
+      return this.prompts.resolveThreadRoute(threadId);
+    } catch {}
+    if (task) {
+      try {
+        return this.prompts.executionRoute(task);
+      } catch {}
+    }
+    return { backend: this.prompts.resolveDefaultBackend(), node: DEFAULT_EXECUTION_NODE };
   }
 
-  async projectCall(taskId: string, call: ProjectToolCall, assertActive?: () => void, identity?: TurnIdentity): Promise<unknown> {
-    if (this.stopping) throw new Error('Runtime is stopping');
-    const result = await this.projects.call(taskId, call, assertActive, identity);
-    if (call.tool === 'send_agent_message') {
-      void this.lanes.run(call.arguments.taskId, () => this.reconciler.advance(call.arguments.taskId))
-        .catch(error => this.problem(call.arguments.taskId, error));
-    } else if (call.tool === 'send_group_message') {
-      void this.lanes.run(taskId, () => this.outbox.flush(this.store.actors.task(taskId)))
-        .catch(error => this.problem(taskId, error));
-    } else if (call.tool === 'project_action' && call.arguments.action === 'request_decision') {
-      void this.lanes.run(taskId, () => this.outbox.flush(this.store.actors.task(taskId)))
-        .catch(error => this.problem(taskId, error));
-    } else if (call.tool === 'project_action' && call.arguments.action === 'complete_task') {
-      const targetId = call.arguments.taskId;
+  private recordHostToolEvent(
+    taskId: string,
+    identity: TurnIdentity,
+    call: ProjectToolCall,
+    callId: string | undefined,
+    outcome: { ok: true; result: unknown } | { ok: false; error: unknown },
+  ): void {
+    try {
+      const argsObj = call.arguments as Record<string, unknown>;
+      const action = typeof argsObj.action === 'string' ? argsObj.action : null;
+      const reqId = typeof argsObj.requestId === 'string' ? argsObj.requestId : undefined;
+      const label = `${call.tool}${action ? `.${action}` : ''} · ${outcome.ok ? 'completed' : 'failed'}`;
+      const text = serializeHostToolTrace(
+        outcome.ok
+          ? {
+              ok: true,
+              tool: call.tool,
+              ...(action ? { action } : {}),
+              args: compactTraceValue(call.arguments),
+              result: compactTraceValue(outcome.result),
+            }
+          : {
+              ok: false,
+              tool: call.tool,
+              ...(action ? { action } : {}),
+              args: compactTraceValue(call.arguments),
+              error: errorMessage(outcome.error).slice(0, 1_000),
+            },
+      );
+      const event: ExecutionEvent = {
+        threadId: identity.threadId,
+        turnId: identity.turnId ?? null,
+        itemId: `host-tool:${callId ?? reqId ?? randomUUID()}`,
+        kind: 'tool_end',
+        label,
+        text,
+        createdAt: Date.now(),
+      };
+      const route = this.resolveHostToolRoute(taskId, identity.threadId);
+      const effectiveEvent = this.store.actors.recordExecutionEvent(taskId, route, event);
+      this.execution.publish(taskId, effectiveEvent);
+    } catch (recordError) {
+      this.problem('host-tool-event:' + taskId, recordError);
+    }
+  }
+
+  private schedulePostCallWakeups(taskId: string, call: ProjectToolCall, result: unknown): void {
+    const advanceTargets = new Set<string>();
+    const flushTargets = new Set<string>();
+    const resultRecord = result && typeof result === 'object' ? (result as Record<string, unknown>) : null;
+
+    switch (call.tool) {
+      case 'send_agent_message': {
+        advanceTargets.add(call.arguments.taskId);
+        break;
+      }
+      case 'send_group_message': {
+        flushTargets.add(taskId);
+        break;
+      }
+      case 'manage_decision': {
+        if (call.arguments.action === 'request') {
+          flushTargets.add(taskId);
+        }
+        break;
+      }
+      case 'manage_worker': {
+        if (call.arguments.action === 'dispatch') {
+          if (typeof resultRecord?.taskId === 'string') {
+            advanceTargets.add(resultRecord.taskId);
+          }
+          if (typeof resultRecord?.supersededWorkerId === 'string') {
+            advanceTargets.add(resultRecord.supersededWorkerId);
+          }
+        } else if (call.arguments.action === 'finish') {
+          advanceTargets.add(call.arguments.workerTaskId);
+          if (call.arguments.closeTask) {
+            const bt = resultRecord?.businessTask as { workerTaskIds?: unknown } | undefined;
+            if (Array.isArray(bt?.workerTaskIds)) {
+              for (const workerId of bt.workerTaskIds) {
+                if (typeof workerId === 'string') advanceTargets.add(workerId);
+              }
+            }
+            if (Array.isArray(resultRecord?.unblockedTaskIds) && resultRecord.unblockedTaskIds.length > 0) {
+              advanceTargets.add(taskId);
+            }
+          }
+        } else if (call.arguments.action === 'reopen') {
+          advanceTargets.add(call.arguments.workerTaskId);
+        }
+        break;
+      }
+      case 'manage_business_task': {
+        if (call.arguments.action === 'close') {
+          const bt = resultRecord?.businessTask as { workerTaskIds?: unknown } | undefined;
+          if (Array.isArray(bt?.workerTaskIds)) {
+            for (const workerId of bt.workerTaskIds) {
+              if (typeof workerId === 'string') advanceTargets.add(workerId);
+            }
+          }
+          if (Array.isArray(resultRecord?.unblockedTaskIds) && resultRecord.unblockedTaskIds.length > 0) {
+            advanceTargets.add(taskId);
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+
+    for (const targetId of advanceTargets) {
       void this.lanes.run(targetId, () => this.reconciler.advance(targetId))
         .catch(error => this.problem(targetId, error));
-    } else if (call.tool === 'project_action'
-      && call.arguments.action === 'set_business_task_lifecycle'
-      && call.arguments.lifecycle.kind === 'historical') {
-      const member = this.store.actors.membership(taskId);
-      if (member) {
-        const businessTask = this.store.projects.getBusinessTask(member.projectId, call.arguments.businessTaskId);
-        for (const workerId of businessTask.workerTaskIds) {
-          void this.lanes.run(workerId, () => this.reconciler.advance(workerId))
-            .catch(error => this.problem(workerId, error));
-        }
-      }
     }
-    return result;
+    for (const targetId of flushTargets) {
+      void this.lanes.run(targetId, () => this.outbox.flush(this.store.actors.task(targetId)))
+        .catch(error => this.problem(targetId, error));
+    }
+  }
+
+  async projectCall(
+    taskId: string,
+    call: ProjectToolCall,
+    assertActive?: () => void,
+    identity?: TurnIdentity,
+    callId?: string,
+    options?: ProjectCallOptions,
+  ): Promise<unknown> {
+    if (this.stopping) throw new Error('Runtime is stopping');
+    try {
+      const result = await this.projects.call(taskId, call, assertActive, identity, options);
+      if (identity?.threadId) {
+        this.recordHostToolEvent(taskId, identity, call, callId, { ok: true, result });
+      }
+      this.schedulePostCallWakeups(taskId, call, result);
+      return result;
+    } catch (error) {
+      if (identity?.threadId) {
+        this.recordHostToolEvent(taskId, identity, call, callId, { ok: false, error });
+      }
+      throw error;
+    }
   }
 
   async collect(): Promise<void> {

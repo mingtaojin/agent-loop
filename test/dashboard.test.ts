@@ -175,7 +175,7 @@ test('Interactive workbench UI enforces CSP/DOM safety, guards stale switches, p
     role: 'worker',
     status: 'paused',
     executionStatus: 'interrupted',
-    formalCompletion: 'open',
+    formalCompletion: 'active',
     reason: null,
     requests: [{ kind: 'approval', prompt: 'Approve DDL staging migration' }],
     recovery: { attempts: 0, lastError: null },
@@ -187,7 +187,7 @@ test('Interactive workbench UI enforces CSP/DOM safety, guards stale switches, p
     role: 'worker',
     status: 'running',
     executionStatus: 'running',
-    formalCompletion: 'open',
+    formalCompletion: 'active',
     reason: null,
     requests: [],
     recovery: { attempts: 0, lastError: null },
@@ -363,7 +363,7 @@ test('dashboard titles normalize dispatch prompts while persisted dispatch promp
     assert.equal(task.chatId, null);
     assert.equal(groupTitles.has(task.id), false);
     const projected = snapshot.tasks.find((item: { id: string }) => item.id === task.id); assert.ok(projected);
-    assert.equal(projected.title, input.title.slice(0, 200));
+    assert.equal(projected.title, input.title.slice(0, 120));
   }
 });
 

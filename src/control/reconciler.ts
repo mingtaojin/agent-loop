@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import type { Config } from '../config.js';
-import { errorMessage, isContinuationProvenance, isRetryableCreationError, TurnChangedError, type ExecutionSnapshot, type Task } from '../domain.js';
+import { CURRENT_TOOL_CONTRACT_VERSION, errorMessage, isContinuationProvenance, isRetryableCreationError, TurnChangedError, type ExecutionSnapshot, type Task } from '../domain.js';
 import {
   executionProfileRoute,
   executionRouteKey,
@@ -46,7 +46,7 @@ export type ControlAction = 'pause' | 'resume' | 'status' | 'release_uncertain' 
 
 type ThreadReleaseDecision =
   | { kind: 'keep' }
-  | { kind: 'release'; reason: 'worker_completed' | 'business_task_historical'; threadId: string };
+  | { kind: 'release'; reason: 'worker_completed' | 'business_task_closed'; threadId: string };
 
 export class ActorReconciler {
   private readonly sweeps = new Map<string, Promise<void>>();
@@ -345,13 +345,11 @@ export class ActorReconciler {
     this.reportProblem(task.id, error);
   }
 
-  private reopenOnInput(taskId: string): boolean {
-    if (!this.store.actors.isCompleted(taskId) || this.store.actors.task(taskId).status === 'paused') return false;
-    const fresh = this.mailbox.pendingInputs(taskId)
-      .some(input => (input.status === 'pending' || input.status === 'held') && isContinuationProvenance(input.provenance));
-    if (!fresh) return false;
-    this.store.actors.reopenCompletion(taskId);
-    return true;
+  private hasContinuationInputs(task: Task): boolean {
+    return this.mailbox.pendingInputs(task.id).some(
+      input => (input.status === 'pending' || (task.status !== 'paused' && input.status === 'held'))
+        && isContinuationProvenance(input.provenance),
+    );
   }
 
   private threadReleaseDecision(task: Task): ThreadReleaseDecision {
@@ -365,18 +363,14 @@ export class ActorReconciler {
     }
     if (this.mailbox.hasUnknownInput(task)) return { kind: 'keep' };
     if (this.store.actors.isCompleted(task.id)) {
-      const hasContinuation = this.mailbox.pendingInputs(task.id).some(
-        input => (input.status === 'pending' || (task.status !== 'paused' && input.status === 'held'))
-          && isContinuationProvenance(input.provenance),
-      );
-      if (hasContinuation) return { kind: 'keep' };
+      if (this.hasContinuationInputs(task)) return { kind: 'keep' };
       return { kind: 'release', reason: 'worker_completed', threadId: task.threadId };
     }
-    if (this.store.actors.isBusinessTaskHistorical(task.id)) {
+    if (this.store.actors.isBusinessTaskClosed(task.id)) {
       if (this.store.mailbox.hasInputs(task.id, { statuses: ['pending', 'delivering', 'uncertain'] })) {
         return { kind: 'keep' };
       }
-      return { kind: 'release', reason: 'business_task_historical', threadId: task.threadId };
+      return { kind: 'release', reason: 'business_task_closed', threadId: task.threadId };
     }
     return { kind: 'keep' };
   }
@@ -404,12 +398,15 @@ export class ActorReconciler {
   }
 
   needsTurnEndAdvance(taskId: string): boolean {
-    if (this.store.actors.membership(taskId)?.role !== 'worker') return false;
-    return this.store.actors.isCompleted(taskId) || this.store.actors.isBusinessTaskHistorical(taskId);
+    const role = this.store.actors.membership(taskId)?.role;
+    if (role === 'coordinator') {
+      return this.store.actors.toolContractVersion(taskId) < CURRENT_TOOL_CONTRACT_VERSION;
+    }
+    if (role !== 'worker') return false;
+    return this.store.actors.isCompleted(taskId) || this.store.actors.isBusinessTaskClosed(taskId);
   }
 
   async advance(id: string, reconcile = false): Promise<void> {
-    this.reopenOnInput(id);
     let task = this.store.actors.task(id);
     const isWorker = this.store.actors.membership(id)?.role === 'worker';
     const initialRoute = isWorker ? this.resolveWorkerRoute(task) : null;
@@ -457,7 +454,8 @@ export class ActorReconciler {
       }
       this.pendingThreadReleases.delete(id);
       const completed = this.store.actors.isCompleted(id);
-      if (completed && task.executionStatus !== 'running') {
+      const hasContinuation = completed && this.hasContinuationInputs(task);
+      if (completed && !hasContinuation && task.executionStatus !== 'running') {
         this.slots.clearQueued(id);
         this.clearStaleQueuedReason(task);
         await this.outbox.flush(this.store.actors.task(id));
@@ -494,7 +492,7 @@ export class ActorReconciler {
           return;
         }
         const needsSetup = task.status === 'pending'
-          || (task.status === 'idle' && !task.threadId && this.mailbox.pendingInputs(task.id).some(input => input.status === 'pending'));
+          || (task.status === 'idle' && !task.threadId && this.mailbox.pendingInputs(task.id).some(input => input.status === 'pending' || input.status === 'held'));
         if (needsSetup && !task.threadId) {
           if (!acquireWorkerSlotIfNeeded(task)) {
             await this.outbox.flush(this.store.actors.task(id));
@@ -556,11 +554,12 @@ export class ActorReconciler {
           }
         }
         task = this.store.actors.task(id);
-        if (!completed && task.recovery.nextAttemptAt === null) {
+        const allowDrain = !completed || this.hasContinuationInputs(task) || this.mailbox.hasUnknownInput(task);
+        if (allowDrain && task.recovery.nextAttemptAt === null) {
           const needsStartTurnSlot = isWorker
             && task.executionStatus !== 'running'
             && !this.mailbox.hasUnknownInput(task)
-            && this.mailbox.pendingInputs(task.id).some(input => input.status === 'pending');
+            && this.mailbox.pendingInputs(task.id).some(input => input.status === 'pending' || (task.status !== 'paused' && input.status === 'held'));
           if (needsStartTurnSlot && !acquireWorkerSlotIfNeeded(task)) {
             await this.outbox.flush(this.store.actors.task(id));
             return;
@@ -668,7 +667,10 @@ export class ActorReconciler {
         && !this.store.mailbox.inputs(taskId, { statuses: ['pending'] }).some(input => isContinuationProvenance(input.provenance)
           && (task.recovery.lastUserInputSeq === null ? input.message.createdAt > task.updatedAt : input.seq > task.recovery.lastUserInputSeq))
         && !this.store.outbox.hasActionableOutputs(taskId, now)) return;
-      if (!retryRelease && task.status === 'idle' && task.executionStatus === 'completed'
+      const needsContractRotation = this.store.actors.membership(taskId)?.role === 'coordinator'
+        && task.threadId !== null
+        && this.store.actors.toolContractVersion(taskId) < CURRENT_TOOL_CONTRACT_VERSION;
+      if (!retryRelease && !needsContractRotation && task.status === 'idle' && task.executionStatus === 'completed'
         && !this.store.mailbox.hasInputs(taskId, { statuses: ['pending', 'delivering', 'uncertain', 'held'] })
         && !this.store.outbox.hasActionableOutputs(taskId, now)
         && !this.store.outbox.approvals(taskId).some(item => ['processing', 'uncertain', 'pending'].includes(item.status))) return;
@@ -771,9 +773,10 @@ export class ActorReconciler {
     const tasks = this.store.actors.tasks().sort((a, b) => priority(a) - priority(b));
     await Promise.all(tasks.map(task => this.lanes.run(task.id, async () => {
       try {
-        this.reopenOnInput(task.id);
         const current = this.store.actors.task(task.id);
-        if ((this.store.actors.isCompleted(task.id) && current.executionStatus !== 'running')
+        const completed = this.store.actors.isCompleted(task.id);
+        const hasContinuation = completed && this.hasContinuationInputs(current);
+        if ((completed && !hasContinuation && current.executionStatus !== 'running')
           || this.threadReleaseDecision(current).kind === 'release') {
           await this.outbox.flush(current);
           return;

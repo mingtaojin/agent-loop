@@ -76,22 +76,24 @@ test('drawer quick-command composer isolates drafts, options, and sends cleanly 
   let snapCount = 0;
 
   const biz1 = {
-    id: 'biz-1', projectId: 'proj-1', title: 'Alpha 任务', version: 1,
-    source: { kind: 'manual', messageId: 'm1', chatId: 'oc_1', senderId: 'owner', text: 'Alpha', createdAt: 100 },
-    lifecycle: { kind: 'active', summary: 'Alpha', at: 100, authorTaskId: 'coord-1' },
+    id: 'biz-1', projectId: 'proj-1', title: 'Alpha 任务', goal: '', version: 1,
+    source: { kind: 'manual', createdAt: 100 },
+    declaredStatus: 'open', derivedSubStatus: 'in_progress', closureOutcome: null, statusNote: '', summary: 'Alpha',
+    deliverables: [], issueIds: [], dependencies: [], statusUpdatedAt: 100, statusAuthorTaskId: 'coord-1',
     owner: { taskId: 'coord-1', title: 'Alpha 协调者' },
     project: { id: 'proj-1', name: 'Alpha', directory: '/a' },
-    workers: [{ id: 'w-1', title: '执行者 W1', role: 'worker', status: 'running', executionStatus: 'running', formalCompletion: 'open', updatedAt: 200 }],
+    workers: [{ id: 'w-1', title: '执行者 W1', role: 'worker', status: 'running', executionStatus: 'running', formalCompletion: 'active', updatedAt: 200 }],
     openDecisions: [],
     updatedAt: 200,
   };
   const biz2 = {
-    id: 'biz-2', projectId: 'proj-2', title: 'Beta 任务', version: 1,
-    source: { kind: 'manual', messageId: 'm2', chatId: 'oc_2', senderId: 'owner', text: 'Beta', createdAt: 100 },
-    lifecycle: { kind: 'active', summary: 'Beta', at: 100, authorTaskId: 'coord-2' },
+    id: 'biz-2', projectId: 'proj-2', title: 'Beta 任务', goal: '', version: 1,
+    source: { kind: 'manual', createdAt: 100 },
+    declaredStatus: 'open', derivedSubStatus: 'in_progress', closureOutcome: null, statusNote: '', summary: 'Beta',
+    deliverables: [], issueIds: [], dependencies: [], statusUpdatedAt: 100, statusAuthorTaskId: 'coord-2',
     owner: { taskId: 'coord-2', title: 'Beta 协调者' },
     project: { id: 'proj-2', name: 'Beta', directory: '/b' },
-    workers: [{ id: 'w-2', title: '执行者 W2', role: 'worker', status: 'running', executionStatus: 'running', formalCompletion: 'open', updatedAt: 200 }],
+    workers: [{ id: 'w-2', title: '执行者 W2', role: 'worker', status: 'running', executionStatus: 'running', formalCompletion: 'active', updatedAt: 200 }],
     openDecisions: [],
     updatedAt: 200,
   };

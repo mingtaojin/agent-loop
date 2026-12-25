@@ -48,12 +48,26 @@ const ACTIVE_BOARD_STATUSES = [
   'queued_waiting',
 ];
 
+const CLOSURE_OUTCOME_LABELS = {
+  delivered: '已交付',
+  handed_off: '已转交',
+  not_needed: '无需处理',
+  abandoned: '已放弃',
+};
+
+const CLOSURE_OUTCOME_OPTIONS = [
+  { value: 'delivered', label: '已交付' },
+  { value: 'handed_off', label: '已转交' },
+  { value: 'not_needed', label: '无需处理' },
+  { value: 'abandoned', label: '已放弃' },
+];
+
 const STATUS_META = {
   needs_decision: { key: 'needs_decision', rank: 5, label: '待拍板 / 需审批', short: '待拍板/审批', tone: 'warn', hint: '需要你确认方案、授权或审批执行' },
-  blocked:        { key: 'blocked',        rank: 4, label: '异常 / 卡顿阻塞', short: '异常/阻塞',   tone: 'err',  hint: '失败、投递屏障或看门狗卡顿' },
+  blocked:        { key: 'blocked',        rank: 4, label: '异常 / 卡顿阻塞', short: '异常/阻塞',   tone: 'err',  hint: '失败、投递屏障、看门狗卡顿或声明阻塞' },
   in_progress:    { key: 'in_progress',    rank: 3, label: '推进中',         short: '推进中',     tone: 'calm', hint: '正常自主推进' },
-  queued_waiting: { key: 'queued_waiting', rank: 2, label: '排队 / 等待条件', short: '排队/等待',   tone: 'calm', hint: '排队等槽位、待派发、定时唤醒或等待协调者收口' },
-  archived:       { key: 'archived',       rank: 1, label: '已归档',         short: '已归档',     tone: 'calm', hint: '已交付或已终止' },
+  queued_waiting: { key: 'queued_waiting', rank: 2, label: '排队 / 等待条件', short: '排队/等待',   tone: 'calm', hint: '等待前置任务、待派发、定时唤醒或等待协调者推进' },
+  archived:       { key: 'archived',       rank: 1, label: '已归档',         short: '已归档',     tone: 'calm', hint: '已交付、已转交、无需处理或已放弃' },
 };
 
 const DISPOSITION_LABELS = {
@@ -760,8 +774,24 @@ function effectiveActorPlan(actor) {
   return (live.updatedAt || 0) >= (persisted.updatedAt || 0) ? live : persisted;
 }
 
+function closureOutcomeLabelText(outcome) {
+  return CLOSURE_OUTCOME_LABELS[outcome] || '已交付';
+}
+
+function isWorkerSuperseded(w) {
+  if (!w) return false;
+  if (w.formalCompletion === 'superseded') return true;
+  if (w.completion?.kind === 'completed' && w.completion.outcome === 'superseded') return true;
+  if (w.lifecycle?.kind === 'completed' && w.lifecycle.outcome === 'superseded') return true;
+  return w.supervisory?.subStatus === 'superseded';
+}
+
 function fallbackActorSupervisory(actor) {
   if (actor && actor.supervisory) return actor.supervisory;
+  const comp = actor?.formalCompletion || (actor?.lifecycle?.kind === 'completed' ? actor.lifecycle.outcome : 'active');
+  if (comp === 'superseded') {
+    return { status: 'archived', subStatus: 'superseded', subLabel: '已被替代', rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: actor?.updatedAt || null, detail: null };
+  }
   const reqs = actor?.pendingRequests || actor?.requests || [];
   if (reqs.length > 0) {
     const r = reqs[0];
@@ -776,8 +806,7 @@ function fallbackActorSupervisory(actor) {
   if ((actor?.uncertainBarrierCount || 0) > 0) {
     return { status: 'blocked', subStatus: 'uncertain_barrier', subLabel: '投递屏障', rank: 4, tone: 'err', requiresTriage: true, agingSinceAt: actor?.updatedAt || null, detail: '存在未确认投递屏障' };
   }
-  const comp = actor?.formalCompletion || (actor?.lifecycle?.kind === 'completed' ? actor.lifecycle.outcome : 'open');
-  const isDone = comp === 'delivered' || comp === 'terminated';
+  const isDone = comp === 'delivered' || comp === 'terminated' || comp === 'superseded';
   if (!isDone && (actor?.status === 'failed' || actor?.executionStatus === 'failed')) {
     return { status: 'blocked', subStatus: 'failed', subLabel: '执行失败', rank: 4, tone: 'err', requiresTriage: true, agingSinceAt: actor?.updatedAt || null, detail: actor?.recovery?.lastError || actor?.reason || '执行异常' };
   }
@@ -798,7 +827,7 @@ function fallbackActorSupervisory(actor) {
     return { status: 'in_progress', subStatus: 'running', subLabel: '推进中', rank: 3, tone: 'calm', requiresTriage: false, agingSinceAt: null, detail: null };
   }
   if (isDone) {
-    return { status: 'archived', subStatus: comp, subLabel: comp === 'delivered' ? '已交付' : '已终止', rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: actor?.updatedAt || null, detail: null };
+    return { status: 'archived', subStatus: comp, subLabel: comp === 'delivered' ? '已交付' : comp === 'superseded' ? '已被替代' : '已终止', rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: actor?.updatedAt || null, detail: null };
   }
   return { status: 'queued_waiting', subStatus: actor?.status === 'pending' ? 'pending_dispatch' : 'waiting_input', subLabel: actor?.status === 'pending' ? '待启动' : '运行等待', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: null, detail: null };
 }
@@ -823,24 +852,30 @@ function buildFallbackSupervisory(snap) {
     const openDecs = (biz.openDecisions || []).filter(d => !d.status || d.status === 'open');
     let sup = biz.supervisory || null;
     if (!sup) {
-      if (biz.lifecycle?.kind === 'historical') {
-        sup = { status: 'archived', subStatus: biz.lifecycle.outcome, subLabel: biz.lifecycle.outcome === 'delivered' ? '已交付' : '已终止', rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: biz.lifecycle.at || biz.updatedAt, detail: biz.lifecycle.summary || '' };
+      if (biz.declaredStatus === 'closed') {
+        const outcome = biz.closureOutcome || 'delivered';
+        sup = { status: 'archived', subStatus: outcome, subLabel: closureOutcomeLabelText(outcome), rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: biz.statusUpdatedAt || biz.updatedAt, detail: biz.summary || '' };
       } else if (openDecs.length > 0) {
         sup = { status: 'needs_decision', subStatus: 'decision', subLabel: '待你拍板', rank: 5, tone: 'warn', requiresTriage: true, agingSinceAt: openDecs[0].createdAt || biz.updatedAt, detail: openDecs[0].title };
+      } else if (biz.declaredStatus === 'blocked') {
+        sup = { status: 'blocked', subStatus: 'declared_blocked', subLabel: '已阻塞', rank: 4, tone: 'err', requiresTriage: true, agingSinceAt: biz.statusUpdatedAt || biz.updatedAt, detail: biz.statusNote || '' };
+      } else if (biz.declaredStatus === 'waiting') {
+        sup = { status: 'queued_waiting', subStatus: 'waiting', subLabel: '等待中', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: biz.statusUpdatedAt || biz.updatedAt, detail: biz.statusNote || '' };
       } else {
         const views = workerCards.map(fallbackActorSupervisory);
         const top = views.slice().sort((a, b) => b.rank - a.rank)[0] || null;
         if (!top) {
           sup = { status: 'queued_waiting', subStatus: 'pending_dispatch', subLabel: '待派发', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: biz.updatedAt, detail: '尚未委派执行者' };
         } else if (views.every(v => v.status === 'archived')) {
-          sup = { status: 'queued_waiting', subStatus: 'awaiting_coordinator', subLabel: '等待协调者收口', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: biz.updatedAt, detail: '全部子执行者已完工，等待协调者汇总或收口' };
+          sup = { status: 'queued_waiting', subStatus: 'awaiting_coordinator', subLabel: '待协调者推进', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: biz.updatedAt, detail: '全部执行者已收口，等待协调者汇总、派发下一步或关闭任务' };
         } else {
           sup = top;
         }
       }
     }
-    const primary = workerCards[0] || null;
-    const reqWorker = workerCards.find(w => (w.pendingRequests || []).length > 0) || null;
+    const nonSuperseded = workerCards.filter(w => !isWorkerSuperseded(w));
+    const primary = nonSuperseded[0] || workerCards[0] || null;
+    const reqWorker = workerCards.find(w => !isWorkerSuperseded(w) && (w.pendingRequests || []).length > 0) || null;
     let inlineAction = null;
     if (sup.status === 'needs_decision' && openDecs[0]) {
       const d = openDecs[0];
@@ -850,10 +885,17 @@ function buildFallbackSupervisory(snap) {
       inlineAction = r.kind === 'question'
         ? { kind: 'native_question', actorId: reqWorker.id, actorTitle: reqWorker.title, requestId: r.id, prompt: r.prompt, threadId: r.threadId, turnId: r.turnId, connectionEpoch: r.connectionEpoch, observedAt: reqWorker.updatedAt || Date.now() }
         : { kind: 'native_approval', actorId: reqWorker.id, actorTitle: reqWorker.title, requestId: r.id, requestKind: r.kind, prompt: r.prompt, threadId: r.threadId, turnId: r.turnId, connectionEpoch: r.connectionEpoch, expiresAt: null, channelMode: 'workbench', chatId: null, observedAt: reqWorker.updatedAt || Date.now() };
-    } else if (sup.status === 'blocked' && primary) {
+    } else if (sup.status === 'blocked' && sup.subStatus !== 'declared_blocked' && primary) {
       inlineAction = { kind: 'incident', subKind: sup.subStatus || 'failed', actorId: primary.id, actorTitle: primary.title, coordinatorTaskId: biz.owner?.taskId || null, projectId: biz.projectId, businessTaskId: biz.id, status: primary.status, executionStatus: primary.executionStatus, barrierCount: primary.uncertainBarrierCount || 0, recoveryAttempts: primary.recovery?.attempts || 0, detail: sup.detail || '', stuckTool: primary.watchdog?.stuckTool || null, currentStepTitle: primary.currentPlan?.currentStepTitle || null, sinceAt: sup.agingSinceAt || biz.updatedAt };
     }
-    const summaryText = biz.decisionSummary?.text || sup.detail || biz.rollup?.note || '推进中';
+    const summaryText = biz.decisionSummary?.text || biz.summary || sup.detail || biz.rollup?.note || '推进中';
+    const sourceLabel = biz.source?.kind === 'issue'
+      ? 'GitHub #' + biz.source.number
+      : biz.source?.kind === 'user_input'
+        ? '用户输入'
+        : biz.source?.kind === 'worker_report'
+          ? '执行者回报'
+          : '手动建档';
     items.push({
       id: 'biz:' + biz.id,
       kind: 'business_task',
@@ -863,7 +905,7 @@ function buildFallbackSupervisory(snap) {
       actorId: primary?.id || biz.owner?.taskId || '',
       coordinatorTaskId: biz.owner?.taskId || null,
       title: biz.title,
-      sourceLabel: biz.source?.kind === 'issue' ? 'GitHub #' + biz.source.number : '业务任务',
+      sourceLabel,
       sourceUrl: biz.source?.kind === 'issue' ? biz.source.url : null,
       version: biz.version || 1,
       supervisory: sup,
@@ -1423,8 +1465,12 @@ function getManualArchiveDraft(biz, workers, feishuBound) {
   let draft = manualArchiveDrafts.get(biz.id);
   if (!draft) {
     const latest = latestCompletedWorkerSummary(workers);
+    const existingSummary = String(biz.summary || '').trim();
     draft = {
-      summary: latest ? latest.slice(0, 200) : '手动确认交付归档',
+      outcome: 'delivered',
+      summary: existingSummary ? existingSummary.slice(0, 200) : (latest ? latest.slice(0, 200) : '手动确认交付归档'),
+      autoFinishWorkers: false,
+      dismissOpenDecisionsReason: '',
       reopenSummary: '',
       mirrorToFeishu: Boolean(feishuBound),
       feedback: '',
@@ -1775,24 +1821,30 @@ async function submitIncidentHandoff(item, action) {
   }
 }
 
-async function submitManualBusinessLifecycle(biz, lifecycleKind, outcome, feishuBound) {
+async function submitManualBusinessLifecycle(biz, actionKind, feishuBound) {
   const actionKey = 'lifecycle:' + biz.id;
   if (inFlightActions.has(actionKey)) return;
   const workers = drawerTarget?.kind === 'business' && drawerDetail?.businessTask?.id === biz.id
     ? (drawerDetail.workers || [])
     : [];
   const draft = getManualArchiveDraft(biz, workers, feishuBound);
-  const isReopen = lifecycleKind === 'active';
+  const isReopen = actionKind === 'reopen';
+  const outcome = draft.outcome || 'delivered';
+  const outcomeLabel = closureOutcomeLabelText(outcome);
   const summary = isReopen
-    ? ((draft.reopenSummary || '').trim() || '工作台手动重新激活')
-    : ((draft.summary || '').trim() || (outcome === 'delivered' ? '手动确认交付归档' : '负责人确认终止归档'));
+    ? ((draft.reopenSummary || '').trim() || '工作台手动重新打开')
+    : (draft.summary || '').trim();
+  if (!isReopen && !summary) {
+    draft.feedback = '请填写结单说明后再提交。';
+    draft.feedbackTone = 'err';
+    renderAll();
+    return;
+  }
   inFlightActions.add(actionKey);
   draft.feedback = '';
   const idem = makeIdempotencyKey('life');
   const receiptId = 'local-life-' + idem;
-  const verb = isReopen
-    ? '重新激活'
-    : (outcome === 'delivered' ? '确认交付归档' : '终止归档');
+  const verb = isReopen ? '重新打开' : ('结单（' + outcomeLabel + '）');
   pushLocalReceipt({
     id: receiptId,
     matchId: 'dashboard-lifecycle:' + idem,
@@ -1804,9 +1856,16 @@ async function submitManualBusinessLifecycle(biz, lifecycleKind, outcome, feishu
   });
   renderAll();
   try {
+    const dismissReason = (draft.dismissOpenDecisionsReason || '').trim();
     const lifecycle = isReopen
-      ? { kind: 'active', summary }
-      : { kind: 'historical', outcome, summary };
+      ? { kind: 'reopen', status: 'open', summary }
+      : {
+        kind: 'close',
+        outcome,
+        summary,
+        autoFinishWorkers: Boolean(draft.autoFinishWorkers),
+        ...(dismissReason ? { dismissOpenDecisionsReason: dismissReason } : {}),
+      };
     const res = await postJson(
       '/api/business-tasks/' + encodeURIComponent(biz.id) + '/lifecycle',
       {
@@ -1831,9 +1890,9 @@ async function submitManualBusinessLifecycle(biz, lifecycleKind, outcome, feishu
       await refreshSnapshot(true);
       if (drawerTarget) void reloadDrawerDetail();
     } else if (res.status === 409) {
-      draft.feedback = '业务任务版本已更新（可能已在其他端修改），已刷新最新状态。';
-      draft.feedbackTone = 'info';
-      updateLocalReceipt(receiptId, { stageLabel: '版本冲突已刷新', tone: 'confirmed', error: res.payload.error || null });
+      draft.feedback = res.payload.error || '业务任务版本或状态存在冲突，已刷新最新状态。';
+      draft.feedbackTone = 'err';
+      updateLocalReceipt(receiptId, { stageLabel: verb + '受阻', tone: 'error', error: draft.feedback });
       await refreshSnapshot(true);
       if (drawerTarget) void reloadDrawerDetail();
     } else {
@@ -2296,7 +2355,7 @@ function buildArchivedSection(archivedItems) {
   const forceExpanded = archivedOpen || statusFilter === 'archived' || searchQuery.trim().length > 0;
   const toggleBtn = node('button', 'archived-toggle');
   toggleBtn.type = 'button';
-  const left = node('span', '', (forceExpanded ? '▾ ' : '▸ ') + '已归档工作单元（已交付 / 已终止）');
+  const left = node('span', '', (forceExpanded ? '▾ ' : '▸ ') + '已归档工作单元（已交付 / 已转交 / 无需处理 / 已放弃）');
   const right = node('span', 'pill calm tnum', String(archivedItems.length));
   toggleBtn.append(left, right);
   toggleBtn.addEventListener('click', () => {
@@ -3151,7 +3210,7 @@ function buildPlanStepsSection(plan, stall) {
 }
 
 function isWorkerActiveOrWaiting(w) {
-  if (!w) return false;
+  if (!w || isWorkerSuperseded(w)) return false;
   const sup = w.supervisory || fallbackActorSupervisory(w);
   return w.status === 'running'
     || w.executionStatus === 'running'
@@ -3166,7 +3225,9 @@ function partitionDrawerWorkers(workers) {
     return { primary: null, prior: [] };
   }
   if (workers.length === 1) {
-    return { primary: workers[0], prior: [] };
+    return isWorkerSuperseded(workers[0])
+      ? { primary: null, prior: [workers[0]] }
+      : { primary: workers[0], prior: [] };
   }
   const active = [];
   workers.forEach((w, idx) => {
@@ -3179,9 +3240,13 @@ function partitionDrawerWorkers(workers) {
     active.sort((a, b) => (b.sup.rank - a.sup.rank) || ((b.w.updatedAt || 0) - (a.w.updatedAt || 0)) || (b.idx - a.idx));
     primary = active[0].w;
   } else {
-    const indexed = workers.map((w, idx) => ({ w, idx }));
-    indexed.sort((a, b) => ((b.w.updatedAt || 0) - (a.w.updatedAt || 0)) || (b.idx - a.idx));
-    primary = indexed[0].w;
+    const nonSuperseded = workers
+      .map((w, idx) => ({ w, idx }))
+      .filter(entry => !isWorkerSuperseded(entry.w));
+    if (nonSuperseded.length > 0) {
+      nonSuperseded.sort((a, b) => ((b.w.updatedAt || 0) - (a.w.updatedAt || 0)) || (b.idx - a.idx));
+      primary = nonSuperseded[0].w;
+    }
   }
   const prior = workers
     .filter(w => w !== primary)
@@ -3190,7 +3255,7 @@ function partitionDrawerWorkers(workers) {
   return { primary, prior };
 }
 
-function collectDeduplicatedDeliverables(workers, milestones) {
+function collectDeduplicatedDeliverables(workers, milestones, businessTask) {
   const seen = new Set();
   const out = [];
   const pushRef = raw => {
@@ -3203,6 +3268,9 @@ function collectDeduplicatedDeliverables(workers, milestones) {
     seen.add(dedupKey);
     out.push(classified);
   };
+  for (const ref of businessTask?.deliverables || []) {
+    pushRef(ref);
+  }
   for (const w of workers || []) {
     if (w.completion?.kind === 'completed') {
       for (const ref of w.completion.deliveryReferences || []) pushRef(ref);
@@ -3219,6 +3287,7 @@ function collectDeduplicatedDeliverables(workers, milestones) {
 
 function deriveHeroNextStep(item, sup, primaryWorker, primaryPlan, workers) {
   if (!sup) return null;
+  const biz = drawerTarget?.kind === 'business' ? drawerDetail?.businessTask : null;
   if (item?.inlineAction?.kind === 'decision' || sup.subStatus === 'decision') {
     return {
       label: '待你处理',
@@ -3232,11 +3301,33 @@ function deriveHeroNextStep(item, sup, primaryWorker, primaryPlan, workers) {
     };
   }
   if (sup.status === 'blocked') {
+    if (sup.subStatus === 'declared_blocked' && biz?.statusNote) {
+      return {
+        label: '阻塞说明',
+        text: biz.statusNote,
+      };
+    }
     const detail = sup.detail || primaryWorker?.operational?.stall?.detail || primaryWorker?.watchdog?.message;
     if (detail) {
       return {
         label: sup.tone === 'warn' ? '卡顿预警' : '异常阻塞',
         text: detail,
+      };
+    }
+  }
+  if (biz?.declaredStatus === 'waiting') {
+    const waitNote = String(biz.statusNote || '').trim();
+    const pendingDeps = (biz.dependencies || []).filter(dep => dep.satisfiedAt === null);
+    if (waitNote) {
+      return {
+        label: '等待说明',
+        text: waitNote,
+      };
+    }
+    if (pendingDeps.length > 0) {
+      return {
+        label: '等待前置',
+        text: '等待任务：' + pendingDeps.map(dep => dep.title || dep.taskId).join('、'),
       };
     }
   }
@@ -3250,17 +3341,16 @@ function deriveHeroNextStep(item, sup, primaryWorker, primaryPlan, workers) {
   }
   if (sup.subStatus === 'awaiting_coordinator') {
     return {
-      label: '等待收口',
-      text: '全部子执行者已完工，等待协调者汇总打包或归档；如需手动结单可展开下方归档入口。',
+      label: '等待推进',
+      text: '执行者均已停下或完工，等待协调者汇总、继续派发或关闭任务；如需手动结单可展开下方结单入口。',
     };
   }
-  if (drawerTarget?.kind === 'business') {
-    const biz = drawerDetail?.businessTask;
+  if (biz) {
     const allDelivered = workers.length > 0 && workers.every(w => w.completion?.kind === 'completed');
-    if (biz?.lifecycle?.kind === 'active' && allDelivered) {
+    if (biz.declaredStatus !== 'closed' && allDelivered) {
       return {
-        label: '等待收口',
-        text: '全部子执行者已完工，等待协调者汇总打包或归档；如需手动结单可展开下方归档入口。',
+        label: '等待推进',
+        text: '全部执行者已收口，等待协调者汇总、继续派发或关闭任务；如需手动结单可展开下方结单入口。',
       };
     }
   }
@@ -3484,13 +3574,14 @@ function renderL2OverviewInto(body) {
   }
 
   const item = resolveDrawerSupervisoryItem();
+  const bizDetailCard = drawerTarget?.kind === 'business' ? (drawerDetail?.businessTask || null) : null;
   const workers = drawerTarget?.kind === 'business'
     ? (drawerDetail?.workers || [])
     : (drawerDetail?.task ? [drawerDetail.task] : []);
   const { primary: primaryWorker, prior: priorWorkers } = partitionDrawerWorkers(workers);
   const primaryPlan = primaryWorker ? effectiveActorPlan(primaryWorker) : null;
   const milestones = drawerDetail?.milestones || [];
-  const deliverables = collectDeduplicatedDeliverables(workers, milestones);
+  const deliverables = collectDeduplicatedDeliverables(workers, milestones, bizDetailCard);
 
   const sup = drawerTarget?.kind === 'business'
     ? (drawerDetail?.businessTask?.supervisory || item?.supervisory || null)
@@ -3535,10 +3626,39 @@ function renderL2OverviewInto(body) {
       overviewCard.append(nextBox);
     }
 
+    if (bizDetailCard) {
+      const statusNoteText = String(bizDetailCard.statusNote || '').trim();
+      const showNoteLine = (bizDetailCard.declaredStatus === 'waiting' || bizDetailCard.declaredStatus === 'blocked')
+        && statusNoteText
+        && nextStep?.text !== statusNoteText;
+      if (showNoteLine) {
+        const noteStrip = node('div', 'overview-note-strip tone-' + (bizDetailCard.declaredStatus === 'blocked' ? 'err' : 'calm'));
+        noteStrip.dataset.section = 'status-note';
+        noteStrip.append(
+          node('span', 'overview-note-label', bizDetailCard.declaredStatus === 'blocked' ? '阻塞说明' : '等待说明'),
+          node('span', '', statusNoteText),
+        );
+        overviewCard.append(noteStrip);
+      }
+
+      const unsatisfiedDeps = (bizDetailCard.dependencies || []).filter(dep => dep.satisfiedAt === null);
+      if (unsatisfiedDeps.length > 0) {
+        const depStrip = node('div', 'overview-note-strip tone-calm');
+        depStrip.dataset.section = 'dependencies';
+        depStrip.append(
+          node('span', 'overview-note-label', '前置依赖'),
+          node('span', '', '等待任务：' + unsatisfiedDeps.map(dep => dep.title || dep.taskId).join('、')),
+        );
+        overviewCard.append(depStrip);
+      }
+    }
+
     const rawSource = drawerTarget?.kind === 'business'
-      ? (drawerDetail?.businessTask?.source?.kind === 'issue'
-        ? (drawerDetail.businessTask.source.title || drawerDetail.businessTask.title || '')
-        : (drawerDetail?.businessTask?.source?.text || drawerDetail?.businessTask?.title || ''))
+      ? (bizDetailCard?.goal && bizDetailCard.goal.trim()
+        ? bizDetailCard.goal
+        : bizDetailCard?.source?.kind === 'issue'
+          ? (bizDetailCard.source.title || bizDetailCard.title || '')
+          : (bizDetailCard?.source?.text || bizDetailCard?.title || ''))
       : (drawerDetail?.task?.rawPrompt || drawerDetail?.task?.title || '');
     if (rawSource) {
       const det = node('details', 'disclosure compact');
@@ -3564,81 +3684,85 @@ function renderL2OverviewInto(body) {
       overviewCard.append(delivStrip);
     }
 
-    if (workers.length > 0 && primaryWorker) {
+    if (workers.length > 0 && (primaryWorker || priorWorkers.length > 0)) {
       const drawerKey = drawerTargetKey();
-      const hasMultiple = priorWorkers.length > 0;
-      const wSup = primaryWorker.supervisory || fallbackActorSupervisory(primaryWorker);
-      const isRunning = primaryWorker.status === 'running' || primaryWorker.executionStatus === 'running';
-      const isActivePrimary = isWorkerActiveOrWaiting(primaryWorker);
-      const hasLivePlan = Boolean(primaryPlan && primaryPlan.steps && primaryPlan.steps.length > 0);
-      const showExpandedPlan = isActivePrimary && hasLivePlan;
-
+      const hasMultiple = Boolean(primaryWorker && priorWorkers.length > 0);
       const execStrip = node('div', 'overview-substrip');
       execStrip.dataset.section = 'execution';
 
-      const cleanName = workerCleanTitle(primaryWorker);
-      const bar = node('div', 'compact-exec-bar');
-      bar.dataset.workerId = primaryWorker.id;
-      bar.dataset.workerRole = 'primary';
+      if (primaryWorker) {
+        const wSup = primaryWorker.supervisory || fallbackActorSupervisory(primaryWorker);
+        const isRunning = primaryWorker.status === 'running' || primaryWorker.executionStatus === 'running';
+        const isActivePrimary = isWorkerActiveOrWaiting(primaryWorker);
+        const hasLivePlan = Boolean(primaryPlan && primaryPlan.steps && primaryPlan.steps.length > 0);
+        const showExpandedPlan = isActivePrimary && hasLivePlan;
 
-      const barLeft = node('div', 'compact-exec-left');
-      if (hasMultiple) {
-        barLeft.append(node('span', 'current-owner-tag', '当前负责'));
-      }
-      const titleSpan = node('span', 'compact-exec-title', cleanName);
-      titleSpan.title = cleanName;
-      barLeft.append(titleSpan);
+        const cleanName = workerCleanTitle(primaryWorker);
+        const bar = node('div', 'compact-exec-bar');
+        bar.dataset.workerId = primaryWorker.id;
+        bar.dataset.workerRole = 'primary';
 
-      const pillTone = wSup.status === 'archived' && wSup.subStatus === 'delivered' ? 'ok' : (wSup.tone || 'calm');
-      const stPill = node('span', 'pill ' + pillTone);
-      stPill.append(node('span', 'dot ' + (pillTone === 'calm' ? '' : pillTone)), node('span', '', wSup.subLabel));
-      barLeft.append(stPill);
-
-      const barRight = node('div', 'compact-exec-meta');
-      if (primaryPlan && primaryPlan.totalCount > 0 && !showExpandedPlan) {
-        const pct = Math.max(0, Math.min(100, Math.round((primaryPlan.completedCount / primaryPlan.totalCount) * 100)));
-        const mp = node('span', 'mini-prog tnum');
-        const mBar = node('span', 'mini-bar');
-        const fill = node('span', 'mini-bar-fill ' + (primaryPlan.stalled ? 'warn' : pct === 100 ? 'done' : ''));
-        fill.style.width = pct + '%';
-        mBar.append(fill);
-        mp.append(mBar, node('span', '', primaryPlan.completedCount + '/' + primaryPlan.totalCount + (pct === 100 ? ' ✓' : '')));
-        barRight.append(mp);
-      }
-      barRight.append(renderNodeBadge(primaryWorker.execution?.node || primaryWorker.threadNode, primaryWorker.execution?.backend || primaryWorker.threadBackend));
-      const chip = renderModelEffortChip(primaryWorker.id, primaryWorker.execution, '当前执行者', true, isRunning);
-      if (chip) barRight.append(chip);
-
-      bar.append(barLeft, barRight);
-      execStrip.append(bar);
-
-      if (showExpandedPlan) {
-        const planWrap = node('div', 'compact-exec-plan');
-        planWrap.append(buildPlanStepsSection(primaryPlan, primaryWorker.operational?.stall || null));
-        execStrip.append(planWrap);
-        if (primaryWorker.rawPrompt) {
-          const rawDet = node('details', 'disclosure compact');
-          bindPersistentDetails(rawDet, 'worker-prompt:' + primaryWorker.id);
-          rawDet.append(node('summary', '', '查看原始派发指令（机器提示词）'), node('div', 'disclosure-box mono', primaryWorker.rawPrompt));
-          execStrip.append(rawDet);
+        const barLeft = node('div', 'compact-exec-left');
+        if (hasMultiple) {
+          barLeft.append(node('span', 'current-owner-tag', '当前负责'));
         }
-      } else if (hasLivePlan || primaryWorker.rawPrompt) {
-        const detailDet = node('details', 'disclosure compact');
-        bindPersistentDetails(detailDet, 'worker-prompt:' + primaryWorker.id);
-        detailDet.append(node('summary', '', '查看计划步骤与原始派发指令'));
-        const detBody = node('div', 'compact-exec-details');
-        if (hasLivePlan) {
-          detBody.append(buildPlanStepsSection(primaryPlan, primaryWorker.operational?.stall || null));
+        const titleSpan = node('span', 'compact-exec-title', cleanName);
+        titleSpan.title = cleanName;
+        barLeft.append(titleSpan);
+
+        const pillTone = isWorkerSuperseded(primaryWorker)
+          ? 'superseded'
+          : (wSup.status === 'archived' && wSup.subStatus === 'delivered' ? 'ok' : (wSup.tone || 'calm'));
+        const stPill = node('span', 'pill ' + pillTone);
+        stPill.append(node('span', 'dot ' + (pillTone === 'calm' || pillTone === 'superseded' ? '' : pillTone)), node('span', '', wSup.subLabel));
+        barLeft.append(stPill);
+
+        const barRight = node('div', 'compact-exec-meta');
+        if (primaryPlan && primaryPlan.totalCount > 0 && !showExpandedPlan) {
+          const pct = Math.max(0, Math.min(100, Math.round((primaryPlan.completedCount / primaryPlan.totalCount) * 100)));
+          const mp = node('span', 'mini-prog tnum');
+          const mBar = node('span', 'mini-bar');
+          const fill = node('span', 'mini-bar-fill ' + (primaryPlan.stalled ? 'warn' : pct === 100 ? 'done' : ''));
+          fill.style.width = pct + '%';
+          mBar.append(fill);
+          mp.append(mBar, node('span', '', primaryPlan.completedCount + '/' + primaryPlan.totalCount + (pct === 100 ? ' ✓' : '')));
+          barRight.append(mp);
         }
-        if (primaryWorker.rawPrompt) {
-          detBody.append(node('div', 'disclosure-box mono', primaryWorker.rawPrompt));
+        barRight.append(renderNodeBadge(primaryWorker.execution?.node || primaryWorker.threadNode, primaryWorker.execution?.backend || primaryWorker.threadBackend));
+        const chip = renderModelEffortChip(primaryWorker.id, primaryWorker.execution, '当前执行者', true, isRunning);
+        if (chip) barRight.append(chip);
+
+        bar.append(barLeft, barRight);
+        execStrip.append(bar);
+
+        if (showExpandedPlan) {
+          const planWrap = node('div', 'compact-exec-plan');
+          planWrap.append(buildPlanStepsSection(primaryPlan, primaryWorker.operational?.stall || null));
+          execStrip.append(planWrap);
+          if (primaryWorker.rawPrompt) {
+            const rawDet = node('details', 'disclosure compact');
+            bindPersistentDetails(rawDet, 'worker-prompt:' + primaryWorker.id);
+            rawDet.append(node('summary', '', '查看原始派发指令（机器提示词）'), node('div', 'disclosure-box mono', primaryWorker.rawPrompt));
+            execStrip.append(rawDet);
+          }
+        } else if (hasLivePlan || primaryWorker.rawPrompt) {
+          const detailDet = node('details', 'disclosure compact');
+          bindPersistentDetails(detailDet, 'worker-prompt:' + primaryWorker.id);
+          detailDet.append(node('summary', '', '查看计划步骤与原始派发指令'));
+          const detBody = node('div', 'compact-exec-details');
+          if (hasLivePlan) {
+            detBody.append(buildPlanStepsSection(primaryPlan, primaryWorker.operational?.stall || null));
+          }
+          if (primaryWorker.rawPrompt) {
+            detBody.append(node('div', 'disclosure-box mono', primaryWorker.rawPrompt));
+          }
+          detailDet.append(detBody);
+          execStrip.append(detailDet);
         }
-        detailDet.append(detBody);
-        execStrip.append(detailDet);
       }
 
       if (priorWorkers.length > 0) {
-        const histOpen = expandedPriorDrawers.has(drawerKey);
+        const histOpen = !primaryWorker || expandedPriorDrawers.has(drawerKey);
         const hBtn = node('button', 'history-toggle-btn');
         hBtn.type = 'button';
         hBtn.dataset.priorToggle = 'true';
@@ -3659,24 +3783,30 @@ function renderL2OverviewInto(body) {
         if (histOpen) {
           const hList = node('div', 'history-list');
           for (const pw of priorWorkers) {
+            const superseded = isWorkerSuperseded(pw);
             const pSup = pw.supervisory || fallbackActorSupervisory(pw);
             const pPlan = effectiveActorPlan(pw);
             const pName = workerCleanTitle(pw);
-            const pRow = node('div', 'prior-row');
+            const pRow = node('div', 'prior-row' + (superseded ? ' is-superseded' : ''));
             pRow.dataset.workerId = pw.id;
-            pRow.dataset.workerRole = 'prior';
+            pRow.dataset.workerRole = superseded ? 'superseded' : 'prior';
 
             const pTop = node('div', 'prior-row-top');
             const pTitleWrap = node('div', 'round-title-wrap');
-            pTitleWrap.append(node('span', 'round-index', '此前交接'));
+            pTitleWrap.append(node('span', 'round-index', superseded ? '已被替代' : '此前交接'));
             const pTitle = node('span', 'round-title', pName);
             pTitle.title = pName;
             pTitleWrap.append(pTitle);
 
             const pRight = node('div', 'round-right');
-            const pTone = pSup.status === 'archived' && pSup.subStatus === 'delivered' ? 'ok' : (pSup.tone || 'calm');
+            const pTone = superseded
+              ? 'superseded'
+              : (pSup.status === 'archived' && pSup.subStatus === 'delivered' ? 'ok' : (pSup.tone || 'calm'));
             const pPill = node('span', 'pill ' + pTone);
-            pPill.append(node('span', 'dot ' + (pTone === 'calm' ? '' : pTone)), node('span', '', pSup.subLabel));
+            pPill.append(
+              node('span', 'dot ' + (pTone === 'calm' || pTone === 'superseded' ? '' : pTone)),
+              node('span', '', superseded ? '已被替代' : pSup.subLabel),
+            );
             const askPriorBtn = node('button', 'round-ask-btn', '查看对话 / 追问');
             askPriorBtn.type = 'button';
             askPriorBtn.title = '切到该历史执行者会话核对细节或追问';
@@ -3703,27 +3833,80 @@ function renderL2OverviewInto(body) {
         || (supView.coordinators || []).find(c => c.projectId === biz.projectId)?.feishuBound,
       );
       const draft = getManualArchiveDraft(biz, workers, feishuBound);
-      const isHistorical = biz.lifecycle?.kind === 'historical';
+      const isClosed = biz.declaredStatus === 'closed';
+      const stoppedActiveWorkers = workers.filter(
+        w => w.completion?.kind !== 'completed' && w.status !== 'running' && w.executionStatus !== 'running',
+      );
+      const runningActiveWorkers = workers.filter(
+        w => w.completion?.kind !== 'completed' && (w.status === 'running' || w.executionStatus === 'running'),
+      );
+      const openBizDecisions = (drawerDetail?.decisions || biz.openDecisions || []).filter(d => d.status === 'open');
 
       const det = node('details', 'disclosure manual-archive-disclosure');
-      bindPersistentDetails(det, (isHistorical ? 'manual-reopen:' : 'manual-archive:') + biz.id);
-      det.append(node('summary', '', isHistorical ? '重新激活此业务任务…' : '手动结单归档 / 终止…'));
+      bindPersistentDetails(det, (isClosed ? 'manual-reopen:' : 'manual-archive:') + biz.id);
+      det.append(node('summary', '', isClosed ? '重新打开此业务任务…' : '手动结单归档…'));
 
       const bodyBox = node('div', 'manual-archive-body');
-      if (!isHistorical) {
+      if (!isClosed) {
         bodyBox.append(node('div', 'manual-archive-note', '仅在你想提前或手动结单时使用；不会自动合入 PR 或关闭外部 Issue。'));
+        if (runningActiveWorkers.length > 0) {
+          bodyBox.append(node('div', 'manual-archive-note', '当前仍有 ' + runningActiveWorkers.length + ' 个执行者正在运行，需先等待完成或中断后才能结单。'));
+        }
         if (!canWrite) {
-          bodyBox.append(node('div', 'muted-note', '只读模式：不可执行手动归档或终止操作。'));
+          bodyBox.append(node('div', 'muted-note', '只读模式：不可执行手动结单操作。'));
         } else {
+          bodyBox.append(node('label', 'fc-field-label', '结单结果'));
+          const outcomeRow = node('div', 'manual-outcome-row');
+          for (const opt of CLOSURE_OUTCOME_OPTIONS) {
+            const selected = (draft.outcome || 'delivered') === opt.value;
+            const oBtn = node('button', 'manual-outcome-btn' + (selected ? ' active' : ''), opt.label);
+            oBtn.type = 'button';
+            oBtn.dataset.closureOutcome = opt.value;
+            oBtn.disabled = busy;
+            oBtn.addEventListener('click', () => {
+              draft.outcome = opt.value;
+              draft.feedback = '';
+              renderDrawer();
+            });
+            outcomeRow.append(oBtn);
+          }
+          bodyBox.append(outcomeRow);
+
           bodyBox.append(node('label', 'fc-field-label', '结单说明'));
           const summaryInput = node('textarea', 'fc-input');
           summaryInput.rows = 2;
           summaryInput.dataset.manualArchiveField = 'summary';
-          summaryInput.placeholder = '输入结单说明（将记入业务任务账本）…';
+          summaryInput.placeholder = '输入结单说明（必填，将记入业务任务账本）…';
           summaryInput.value = draft.summary || '';
           summaryInput.disabled = busy;
           summaryInput.addEventListener('input', () => { draft.summary = summaryInput.value; });
           bodyBox.append(summaryInput);
+
+          if (stoppedActiveWorkers.length > 0) {
+            const autoFinLabel = node('label', 'inline-check');
+            const autoFinChk = node('input', '');
+            autoFinChk.type = 'checkbox';
+            autoFinChk.dataset.manualArchiveField = 'autoFinishWorkers';
+            autoFinChk.checked = Boolean(draft.autoFinishWorkers);
+            autoFinChk.disabled = busy;
+            autoFinChk.addEventListener('change', () => {
+              draft.autoFinishWorkers = Boolean(autoFinChk.checked);
+            });
+            autoFinLabel.append(autoFinChk, node('span', '', '随单收口已停下执行者 (' + stoppedActiveWorkers.length + ')'));
+            bodyBox.append(autoFinLabel);
+          }
+
+          if (openBizDecisions.length > 0) {
+            bodyBox.append(node('label', 'fc-field-label', '一并作废未决决策理由（存在 ' + openBizDecisions.length + ' 项待拍板）'));
+            const dismissInput = node('input', 'fc-input');
+            dismissInput.type = 'text';
+            dismissInput.dataset.manualArchiveField = 'dismissOpenDecisionsReason';
+            dismissInput.placeholder = '填写作废理由以随单关闭未决待拍板…';
+            dismissInput.value = draft.dismissOpenDecisionsReason || '';
+            dismissInput.disabled = busy;
+            dismissInput.addEventListener('input', () => { draft.dismissOpenDecisionsReason = dismissInput.value; });
+            bodyBox.append(dismissInput);
+          }
 
           if (feishuBound) {
             const chkLabel = node('label', 'inline-check');
@@ -3732,7 +3915,7 @@ function renderL2OverviewInto(body) {
             chk.checked = Boolean(draft.mirrorToFeishu);
             chk.disabled = busy;
             chk.addEventListener('change', () => { draft.mirrorToFeishu = Boolean(chk.checked); });
-            chkLabel.append(chk, node('span', '', '同步归档结论到飞书项目群'));
+            chkLabel.append(chk, node('span', '', '同步结单结论到飞书项目群'));
             bodyBox.append(chkLabel);
           }
 
@@ -3741,26 +3924,24 @@ function renderL2OverviewInto(body) {
           }
 
           const actionsRow = node('div', 'btn-row');
-          const delivBtn = node('button', 'btn-cta', busy ? '归档中…' : '确认交付归档');
-          delivBtn.type = 'button';
-          delivBtn.disabled = busy;
-          delivBtn.addEventListener('click', () => void submitManualBusinessLifecycle(biz, 'historical', 'delivered', feishuBound));
-          const termBtn = node('button', 'btn-ghost danger', '终止归档');
-          termBtn.type = 'button';
-          termBtn.disabled = busy;
-          termBtn.addEventListener('click', () => void submitManualBusinessLifecycle(biz, 'historical', 'terminated', feishuBound));
-          actionsRow.append(delivBtn, termBtn);
+          const closeBtn = node('button', 'btn-cta', busy ? '结单中…' : ('确认结单（' + closureOutcomeLabelText(draft.outcome || 'delivered') + '）'));
+          closeBtn.type = 'button';
+          closeBtn.dataset.manualArchiveSubmit = 'close';
+          closeBtn.disabled = busy;
+          closeBtn.addEventListener('click', () => void submitManualBusinessLifecycle(biz, 'close', feishuBound));
+          actionsRow.append(closeBtn);
           bodyBox.append(actionsRow);
         }
       } else {
-        bodyBox.append(node('div', 'manual-archive-note', '重新激活后，该业务任务将恢复为活跃状态，可继续由协调者跟进或派发。'));
+        const curOutcomeLabel = closureOutcomeLabelText(biz.closureOutcome || 'delivered');
+        bodyBox.append(node('div', 'manual-archive-note', '当前已结单（' + curOutcomeLabel + '）。重新打开后，该业务任务将恢复为开放状态，可继续由协调者跟进或派发。'));
         if (!canWrite) {
-          bodyBox.append(node('div', 'muted-note', '只读模式：不可重新激活此业务任务。'));
+          bodyBox.append(node('div', 'muted-note', '只读模式：不可重新打开此业务任务。'));
         } else {
           const reopenInput = node('input', 'fc-input');
           reopenInput.type = 'text';
           reopenInput.dataset.manualArchiveField = 'reopen';
-          reopenInput.placeholder = '可选：填写重新激活原因…';
+          reopenInput.placeholder = '可选：填写重新打开原因…';
           reopenInput.value = draft.reopenSummary || '';
           reopenInput.disabled = busy;
           reopenInput.addEventListener('input', () => { draft.reopenSummary = reopenInput.value; });
@@ -3782,10 +3963,11 @@ function renderL2OverviewInto(body) {
           }
 
           const actionsRow = node('div', 'btn-row');
-          const reopenBtn = node('button', 'btn-cta', busy ? '重新激活中…' : '重新激活');
+          const reopenBtn = node('button', 'btn-cta', busy ? '重新打开中…' : '重新打开');
           reopenBtn.type = 'button';
+          reopenBtn.dataset.manualArchiveSubmit = 'reopen';
           reopenBtn.disabled = busy;
-          reopenBtn.addEventListener('click', () => void submitManualBusinessLifecycle(biz, 'active', null, feishuBound));
+          reopenBtn.addEventListener('click', () => void submitManualBusinessLifecycle(biz, 'reopen', feishuBound));
           actionsRow.append(reopenBtn);
           bodyBox.append(actionsRow);
         }
@@ -4617,8 +4799,15 @@ function computeDrawerBodySig(item) {
     actDraft = [d?.feedback, [...inFlightActions].filter(k => k.includes(act.actorId))];
   }
   const bizIdForManual = drawerTarget?.kind === 'business' ? drawerDetail?.businessTask?.id : null;
+  const manualDraftForSig = bizIdForManual ? manualArchiveDrafts.get(bizIdForManual) : null;
   const manualArchiveSig = bizIdForManual
-    ? [manualArchiveDrafts.get(bizIdForManual)?.feedback || '', inFlightActions.has('lifecycle:' + bizIdForManual)]
+    ? [
+      manualDraftForSig?.outcome || 'delivered',
+      Boolean(manualDraftForSig?.autoFinishWorkers),
+      manualDraftForSig?.feedback || '',
+      manualDraftForSig?.feedbackTone || '',
+      inFlightActions.has('lifecycle:' + bizIdForManual),
+    ]
     : null;
   const targets = drawerComposerTargets();
   const currentTarget = targets.find(t => t.key === composerSelectedTargetKey) || targets[0] || null;
@@ -4642,9 +4831,15 @@ function computeDrawerBodySig(item) {
     bt: drawerDetail?.businessTask ? [
       drawerDetail.businessTask.updatedAt,
       drawerDetail.businessTask.version,
+      drawerDetail.businessTask.declaredStatus,
+      drawerDetail.businessTask.derivedSubStatus,
+      drawerDetail.businessTask.statusNote,
+      drawerDetail.businessTask.closureOutcome,
+      drawerDetail.businessTask.summary,
+      drawerDetail.businessTask.deliverables,
+      drawerDetail.businessTask.dependencies,
       drawerDetail.businessTask.supervisory,
       drawerDetail.businessTask.decisionSummary,
-      drawerDetail.businessTask.lifecycle,
     ] : null,
     tkCard: drawerDetail?.task ? [
       drawerDetail.task.updatedAt,

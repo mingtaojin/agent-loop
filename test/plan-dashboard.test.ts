@@ -31,7 +31,7 @@ function actorInput(patch: Partial<ActorOperationalInput> = {}): ActorOperationa
     role: 'worker',
     status: 'running',
     executionStatus: 'running',
-    formalCompletion: 'open',
+    formalCompletion: 'active',
     reason: null,
     requests: [],
     recovery: { attempts: 0, lastError: null },
@@ -363,8 +363,12 @@ test('LiveExecution, Reader, and startDashboard preserve workbench ETag 304 on s
     ...worker, status: 'running', executionStatus: 'running',
     threadId: 'thr-w1', threadBackend: 'codex', turnId: 'turn-1', updatedAt: 100,
   });
-  const biz = store.projects.createBusinessTask('app', coord.id, {
-    kind: 'coordinator-goal', coordinatorTaskId: coord.id, version: 1, key: 'todo', text: 'Live Todo UI', createdAt: 15,
+  const { businessTask: biz } = store.projects.createBusinessTask({
+    projectId: 'app',
+    coordinatorTaskId: coord.id,
+    title: 'Live Todo UI',
+    source: { kind: 'manual', createdAt: 15 },
+    now: 15,
   });
   store.projects.assignBusinessTask('app', biz.id, worker.id, coord.id);
 
@@ -598,8 +602,12 @@ test('real HTTP server (compiled dist/ when present) + VM /app.js end-to-end: To
     threadId: 'thr-done', threadBackend: 'codex', threadNode: 'local', turnId: 'turn-done', updatedAt: now - 2_000,
   });
 
-  const biz = store.projects.createBusinessTask('proj-1', coord.id, {
-    kind: 'coordinator-goal', coordinatorTaskId: coord.id, version: 1, key: 'live-todo', text: '工作台实时 Todo 面板', createdAt: now - 500_000,
+  const { businessTask: biz } = store.projects.createBusinessTask({
+    projectId: 'proj-1',
+    coordinatorTaskId: coord.id,
+    title: '工作台实时 Todo 面板',
+    source: { kind: 'manual', createdAt: now - 500_000 },
+    now: now - 500_000,
   });
   store.projects.assignBusinessTask('proj-1', biz.id, wRunning.id, coord.id);
   store.projects.assignBusinessTask('proj-1', biz.id, wDone.id, coord.id);
@@ -767,7 +775,13 @@ test('real HTTP server (compiled dist/ when present) + VM /app.js end-to-end: To
 
   runInContext(jsText, context);
   const settle = () => new Promise(resolveTick => setTimeout(resolveTick, 60));
-  await settle();
+  const waitUntil = async (predicate: () => boolean, timeoutMs = 3_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!predicate() && Date.now() < deadline) {
+      await new Promise(resolveTick => setTimeout(resolveTick, 15));
+    }
+  };
+  await waitUntil(() => getEl('board-host').querySelectorAll('.m-item-wrap').some(row => row.dataset.itemId === 'biz:' + biz.id));
 
   // 1. L1 full-width list shows business row with mini plan progress "2/5" and remote node badge, with ZERO SSE streams opened.
   assert.equal(activeEventSources.length, 0, 'L1 home must not open SSE');
@@ -777,7 +791,7 @@ test('real HTTP server (compiled dist/ when present) + VM /app.js end-to-end: To
   assert.equal(bizWrap.querySelectorAll('.node-badge').length, 1);
 
   bizWrap.querySelectorAll('.m-row')[0]!.click();
-  await settle();
+  await waitUntil(() => getEl('dr-body').querySelectorAll('progress').length === 1);
   assert.equal(getEl('detail-drawer').hidden, false);
   assert.equal(activeEventSources.length, 0, 'L2 drawer must not open SSE');
   const drBody = getEl('dr-body');

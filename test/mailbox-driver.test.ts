@@ -152,13 +152,18 @@ test('AGY backend without mid-turn steer queues pending input during active turn
   await fx.loop.projects.ensure();
   await fx.loop.tick();
   const coordinatorId = fx.loop.store.projects.project('mb')!.coordinatorTaskId;
-  const receipt = await fx.loop.projectAction(coordinatorId, {
-    action: 'dispatch',
-    requestId: 'agy-dispatch-1',
-    role: 'worker',
-    prompt: 'Run on AGY.',
-    execution: fx.agyWorkerProfile,
+  const receipt = await fx.loop.projectCall(coordinatorId, {
+    tool: 'manage_worker',
+    arguments: {
+      action: 'dispatch',
+      requestId: 'agy-dispatch-1',
+      title: 'Run on AGY',
+      prompt: 'Run on AGY.',
+      execution: fx.agyWorkerProfile,
+      newTask: { title: 'Run on AGY', source: { kind: 'manual' } },
+    },
   }) as { taskId: string };
+  await fx.loop.lanes.drain();
   await tickWithCoordinator(fx.loop);
 
   const worker = fx.loop.store.actors.task(receipt.taskId);

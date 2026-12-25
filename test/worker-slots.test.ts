@@ -148,14 +148,24 @@ async function createSlotsFixture(
     requestId: string,
     prompt: string,
     profile: typeof codexProfile | typeof agyLocalProfile | typeof agyNeoProfile = agyLocalProfile,
+    dispatchOptions: { deferWakeup?: boolean } = {},
   ) => {
-    const receipt = await loop.projectAction(coordinatorId, {
-      action: 'dispatch',
-      requestId,
-      role: 'worker',
-      prompt,
-      execution: profile,
-    }) as { taskId: string };
+    const title = prompt.replace(/\s+/g, ' ').trim().slice(0, 120) || 'Worker task';
+    const call = {
+      tool: 'manage_worker' as const,
+      arguments: {
+        action: 'dispatch' as const,
+        requestId,
+        title,
+        prompt,
+        execution: profile,
+        newTask: { title, source: { kind: 'manual' as const } },
+      },
+    };
+    const receipt = (dispatchOptions.deferWakeup
+      ? await loop.projects.call(coordinatorId, call)
+      : await loop.projectCall(coordinatorId, call)) as { taskId: string };
+    if (!dispatchOptions.deferWakeup) await loop.lanes.drain();
     return receipt.taskId;
   };
 
@@ -335,7 +345,7 @@ test('enforces per-(backend, node) worker slot caps, never limits coordinator, a
     role: 'worker',
     status: queuedLocal.status,
     executionStatus: queuedLocal.executionStatus,
-    formalCompletion: 'open',
+    formalCompletion: 'active',
     reason: queuedLocal.reason,
     requests: [],
     recovery: queuedLocal.recovery,
@@ -462,7 +472,7 @@ test('user follow-up outranks earlier normal dispatch when both contend for an e
   await fx.waitUntil(() => fx.loop.store.actors.task(wUser).status === 'idle', 'W_user settles to idle');
 
   // Dispatch a normal worker W_normal AND enqueue a user follow-up on W_user before next tick
-  const wNormal = await fx.dispatch('w-prio-normal', 'Normal work', fx.agyLocalProfile);
+  const wNormal = await fx.dispatch('w-prio-normal', 'Normal work', fx.agyLocalProfile, { deferWakeup: true });
   fx.loop.store.mailbox.receive(
     wUser,
     {
@@ -583,13 +593,16 @@ test('pause failure during interrupt still releases worker slot, and completing 
   assert.ok(isWorkerSlotQueuedReason(fx.loop.store.actors.task(w2).reason));
   assert.ok(isWorkerSlotQueuedReason(fx.loop.store.actors.task(w3).reason));
 
-  await fx.loop.projectAction(fx.coordinatorId, {
-    action: 'complete_task',
-    requestId: 'complete-queued-w3',
-    taskId: w3,
-    outcome: 'terminated',
-    summary: 'Cancelled while queued.',
-    deliveryReferences: [],
+  await fx.loop.projectCall(fx.coordinatorId, {
+    tool: 'manage_worker',
+    arguments: {
+      action: 'finish',
+      requestId: 'complete-queued-w3',
+      workerTaskId: w3,
+      outcome: 'terminated',
+      summary: 'Cancelled while queued.',
+      deliverables: [],
+    },
   });
   await fx.loop.lanes.drain();
   assert.equal(fx.loop.store.actors.task(w3).reason, null);

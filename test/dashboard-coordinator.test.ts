@@ -102,7 +102,7 @@ test('overview retains every explicit coordinator, open task state and formal co
   for (const state of states) {
     const card: ProjectTaskCard | undefined = project.tasks.find(value => value.id === state.id); assert.ok(card);
     assert.equal(card.status, state.status); assert.equal(card.executionStatus, state.executionStatus);
-    assert.deepEqual(card.lifecycle, { kind: 'open' });
+    assert.deepEqual(card.lifecycle, { kind: 'active' });
     assert.deepEqual(snapshot.tasks.find(value => value.id === card.id), card);
   }
   for (const outcome of ['delivered', 'terminated'] as const) {

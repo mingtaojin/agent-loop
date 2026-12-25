@@ -91,17 +91,17 @@ try {
   const token = `CONTEXT_${randomUUID()}`;
   let toolCalls = 0;
   formal.setProjectHandler(async request => {
-    assert.equal(request.call.tool, 'project_action');
-    assert.equal(request.call.arguments.action, 'status');
+    assert.equal(request.call.tool, 'project_board');
+    assert.equal(request.call.arguments.view, 'my_task');
     toolCalls++;
     return { id: 'fixture', directory: project, status: 'ok' };
   });
-  const instructions = `Harmless read-only verification in ${root}. Do not modify files, access network, read credentials, inspect other projects, or delegate. Use only the explicitly requested project_action dynamic tool. Delivery markers are metadata.`;
+  const instructions = `Harmless read-only verification in ${root}. Do not modify files, access network, read credentials, inspect other projects, or delegate. Use only the explicitly requested project_board dynamic tool. Delivery markers are metadata.`;
   const threadId = await formal.createThread({ cwd: root, instructions });
   const unrelatedId = await unrelated.createThread({ cwd: root, instructions });
   await unrelated.startTurn({ threadId: unrelatedId, deliveryId: 'unrelated-before', input: [{ kind: 'text', text: 'Reply only CLIENT_ALIVE. No tools.' }] });
   assert.match(final(await terminal(unrelated, unrelatedId)), /CLIENT_ALIVE/);
-  await formal.startTurn({ threadId, deliveryId: 'formal-before', input: [{ kind: 'text', text: `Remember ${token}. Call project_action exactly once with {"action":"status"}. Do not inspect files or call any other tool. Then reply with the remembered token and the returned directory.` }] });
+  await formal.startTurn({ threadId, deliveryId: 'formal-before', input: [{ kind: 'text', text: `Remember ${token}. Call project_board exactly once with {"view":"my_task"}. Do not inspect files or call any other tool. Then reply with the remembered token and the returned directory.` }] });
   const first = await terminal(formal, threadId);
   assert.match(final(first), new RegExp(token)); assert.equal(toolCalls, 1);
   evidence.formal = { threadId, snapshot: first, dynamicToolCalls: toolCalls };

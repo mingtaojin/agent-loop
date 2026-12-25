@@ -229,13 +229,18 @@ test('splits batch boundaries strictly in original order around attachments, spe
   assert.equal(fx.agy.starts[5]?.deliveryId, 'seq-5');
   assert.equal(fx.agy.starts[5]?.additionalDeliveryIds, undefined);
 
-  const receipt = await fx.loop.projectAction(coordinatorId, {
-    action: 'dispatch',
-    requestId: 'batch-worker-1',
-    role: 'worker',
-    prompt: 'Initial worker delegation.',
-    execution: fx.agyWorkerProfile,
+  const receipt = await fx.loop.projectCall(coordinatorId, {
+    tool: 'manage_worker',
+    arguments: {
+      action: 'dispatch',
+      requestId: 'batch-worker-1',
+      title: 'Initial worker delegation',
+      prompt: 'Initial worker delegation.',
+      execution: fx.agyWorkerProfile,
+      newTask: { title: 'Initial worker delegation', source: { kind: 'manual' } },
+    },
   }) as { taskId: string };
+  await fx.loop.lanes.drain();
   await tickWithCoordinator(fx.loop);
 
   const worker = fx.loop.store.actors.task(receipt.taskId);

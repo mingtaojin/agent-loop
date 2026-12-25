@@ -91,29 +91,46 @@ function createHarness(options: {
 
   let barrierBlocked = true;
   let decisionOpen = true;
-  let bizLifecycle: { kind: 'active'; summary: string; at: number; authorTaskId: string } | { kind: 'historical'; outcome: 'delivered' | 'terminated'; summary: string; at: number; authorTaskId: string } = {
-    kind: 'active',
-    summary: '完成 RT60 断连回归修复',
+  let bizState: {
+    declaredStatus: 'open' | 'waiting' | 'blocked' | 'closed';
+    closureOutcome: 'delivered' | 'handed_off' | 'not_needed' | 'abandoned' | null;
+    summary: string;
+    at: number;
+  } = {
+    declaredStatus: 'open',
+    closureOutcome: null,
+    summary: '',
     at: 1000,
-    authorTaskId: 'coord-1',
   };
   let bizVersion = 4;
+  const outcomeLabel = (outcome: 'delivered' | 'handed_off' | 'not_needed' | 'abandoned' | null) =>
+    outcome === 'handed_off' ? '已转交' : outcome === 'not_needed' ? '无需处理' : outcome === 'abandoned' ? '已放弃' : '已交付';
 
   const buildBizDetail = () => ({
     businessTask: {
       id: 'biz-acc',
       projectId: 'proj-1',
       title: '完成 RT60 断连回归修复',
+      goal: '',
       version: bizVersion,
       source: { kind: 'issue', issueId: 'gh:842', repository: 'org/opentest', number: 842, url: 'https://github.com/org/opentest/issues/842', title: '完成 RT60 断连回归修复' },
-      lifecycle: bizLifecycle,
+      declaredStatus: bizState.declaredStatus,
+      derivedSubStatus: bizState.declaredStatus === 'open' ? 'awaiting_coordinator' : null,
+      closureOutcome: bizState.closureOutcome,
+      statusNote: '',
+      summary: bizState.summary,
+      deliverables: [],
+      issueIds: ['gh:842'],
+      dependencies: [],
+      statusUpdatedAt: bizState.at,
+      statusAuthorTaskId: 'coord-1',
       owner: { taskId: 'coord-1', title: 'OpenTest 协调者' },
       project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
-      supervisory: bizLifecycle.kind === 'historical'
-        ? { status: 'archived', subStatus: bizLifecycle.outcome, subLabel: bizLifecycle.outcome === 'delivered' ? '已交付' : '已终止', rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: bizLifecycle.at, detail: bizLifecycle.summary }
-        : { status: 'queued_waiting', subStatus: 'awaiting_coordinator', subLabel: '等待协调者收口', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: 3000, detail: '全部子执行者已完工，等待协调者汇总或收口' },
-      decisionSummary: bizLifecycle.kind === 'historical'
-        ? { text: (bizLifecycle.outcome === 'delivered' ? '已交付：' : '已终止：') + bizLifecycle.summary, sourceKind: 'archived', sourceLabel: '结单摘要', updatedAt: bizLifecycle.at }
+      supervisory: bizState.declaredStatus === 'closed'
+        ? { status: 'archived', subStatus: bizState.closureOutcome ?? 'delivered', subLabel: outcomeLabel(bizState.closureOutcome), rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: bizState.at, detail: bizState.summary }
+        : { status: 'queued_waiting', subStatus: 'awaiting_coordinator', subLabel: '待协调者推进', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: 3000, detail: '全部执行者已收口，等待协调者汇总、派发下一步或关闭任务' },
+      decisionSummary: bizState.declaredStatus === 'closed'
+        ? { text: outcomeLabel(bizState.closureOutcome) + '：' + bizState.summary, sourceKind: 'archived', sourceLabel: '结单摘要', updatedAt: bizState.at }
         : { text: '已通过全部回归测试（含 1 项交付引用）', sourceKind: 'completion', sourceLabel: '已完工待收口', updatedAt: 3000 },
       updatedAt: 3000,
     },
@@ -186,16 +203,16 @@ function createHarness(options: {
         },
       });
     }
-    const bizIsArchived = bizLifecycle.kind === 'historical';
+    const bizIsArchived = bizState.declaredStatus === 'closed';
     items.push({
       id: 'biz:biz-acc', kind: 'business_task', projectId: 'proj-1', projectName: 'OpenTest',
       businessTaskId: 'biz-acc', actorId: 'w-done', coordinatorTaskId: 'coord-1',
       title: '完成 RT60 断连回归修复', sourceLabel: 'GitHub #842', sourceUrl: 'https://github.com/org/opentest/issues/842', version: bizVersion,
-      supervisory: bizLifecycle.kind === 'historical'
-        ? { status: 'archived', subStatus: bizLifecycle.outcome, subLabel: bizLifecycle.outcome === 'delivered' ? '已交付' : '已终止', rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: bizLifecycle.at, detail: bizLifecycle.summary }
-        : { status: 'queued_waiting', subStatus: 'awaiting_coordinator', subLabel: '等待协调者收口', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: 3000, detail: '全部子执行者已完工，等待协调者汇总或收口' },
-      decisionSummary: bizLifecycle.kind === 'historical'
-        ? { text: (bizLifecycle.outcome === 'delivered' ? '已交付：' : '已终止：') + bizLifecycle.summary, sourceKind: 'archived', sourceLabel: '结单摘要', updatedAt: bizLifecycle.at }
+      supervisory: bizState.declaredStatus === 'closed'
+        ? { status: 'archived', subStatus: bizState.closureOutcome ?? 'delivered', subLabel: outcomeLabel(bizState.closureOutcome), rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: bizState.at, detail: bizState.summary }
+        : { status: 'queued_waiting', subStatus: 'awaiting_coordinator', subLabel: '待协调者推进', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: 3000, detail: '全部执行者已收口，等待协调者汇总、派发下一步或关闭任务' },
+      decisionSummary: bizState.declaredStatus === 'closed'
+        ? { text: outcomeLabel(bizState.closureOutcome) + '：' + bizState.summary, sourceKind: 'archived', sourceLabel: '结单摘要', updatedAt: bizState.at }
         : { text: '已通过全部回归测试（含 1 项交付引用）', sourceKind: 'completion', sourceLabel: '已完工待收口', updatedAt: 3000 },
       node: 'local', backend: 'codex', model: 'gpt-5.4', planProgress: null, workersCount: 1, activeWorkerCount: 0, openDecisionCount: 0, updatedAt: 3000,
       inlineAction: null,
@@ -259,11 +276,13 @@ function createHarness(options: {
           return { ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true }) };
         }
         if (url.includes('/business-tasks/biz-acc/lifecycle')) {
-          const nextLifecycle = body.lifecycle as { kind: 'active' | 'historical'; outcome?: 'delivered' | 'terminated'; summary: string };
+          const nextLifecycle = body.lifecycle as
+            | { kind: 'close'; outcome: 'delivered' | 'handed_off' | 'not_needed' | 'abandoned'; summary: string }
+            | { kind: 'reopen'; status?: 'open' | 'waiting' | 'blocked'; summary: string };
           bizVersion += 1;
-          bizLifecycle = nextLifecycle.kind === 'active'
-            ? { kind: 'active', summary: nextLifecycle.summary, at: 9_950, authorTaskId: 'coord-1' }
-            : { kind: 'historical', outcome: nextLifecycle.outcome ?? 'delivered', summary: nextLifecycle.summary, at: 9_950, authorTaskId: 'coord-1' };
+          bizState = nextLifecycle.kind === 'reopen'
+            ? { declaredStatus: nextLifecycle.status ?? 'open', closureOutcome: null, summary: nextLifecycle.summary, at: 9_950 }
+            : { declaredStatus: 'closed', closureOutcome: nextLifecycle.outcome, summary: nextLifecycle.summary, at: 9_950 };
           return { ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true, mirrored: Boolean(body.mirrorToFeishu) }) };
         }
         return { ok: true, status: 200, headers: new Map(), json: async () => ({ ok: true, status: 'delivered', mirrored: true }) };
@@ -327,33 +346,52 @@ test('v3 workbench handles inline barrier release, acceptance lifecycle, dispatc
   const archiveDet = drBody.descendants().find(el => el.classList.contains('manual-archive-disclosure'))!;
   assert.ok(archiveDet);
   assert.equal(archiveDet.open, false, 'manual archive disclosure is collapsed by default');
-  assert.match(archiveDet.textContent, /手动结单归档 \/ 终止…/);
+  assert.match(archiveDet.textContent, /手动结单归档…/);
   assert.match(archiveDet.textContent, /不会自动合入 PR 或关闭外部 Issue/);
-  const delivBtn = archiveDet.descendants().find(el => el.tagName === 'button' && el.textContent === '确认交付归档')!;
+  const outcomeButtons = archiveDet.descendants().filter(el => el.classList.contains('manual-outcome-btn'));
+  assert.deepEqual(
+    outcomeButtons.map(b => [b.dataset.closureOutcome, b.textContent]),
+    [
+      ['delivered', '已交付'],
+      ['handed_off', '已转交'],
+      ['not_needed', '无需处理'],
+      ['abandoned', '已放弃'],
+    ],
+  );
+  const delivBtn = archiveDet.descendants().find(el => el.tagName === 'button' && el.dataset.manualArchiveSubmit === 'close')!;
   assert.ok(delivBtn);
+  assert.equal(delivBtn.textContent, '确认结单（已交付）');
   delivBtn.click();
   await flush();
   assert.equal(h.posts.at(-1)?.url, '/api/business-tasks/biz-acc/lifecycle');
   assert.equal(h.posts.at(-1)?.body.expectedVersion, 4);
-  assert.deepEqual(h.posts.at(-1)?.body.lifecycle, { kind: 'historical', outcome: 'delivered', summary: '已通过全部回归测试' });
+  assert.deepEqual(h.posts.at(-1)?.body.lifecycle, {
+    kind: 'close',
+    outcome: 'delivered',
+    summary: '已通过全部回归测试',
+    autoFinishWorkers: false,
+  });
 
   const reopenDet = h.getEl('dr-body').descendants().find(el => el.classList.contains('manual-archive-disclosure'))!;
   assert.ok(reopenDet);
   assert.equal(reopenDet.open, false);
-  assert.match(reopenDet.textContent, /重新激活此业务任务…/);
-  const reopenBtn = reopenDet.descendants().find(el => el.tagName === 'button' && el.textContent === '重新激活')!;
+  assert.match(reopenDet.textContent, /重新打开此业务任务…/);
+  const reopenBtn = reopenDet.descendants().find(el => el.tagName === 'button' && el.dataset.manualArchiveSubmit === 'reopen')!;
   reopenBtn.click();
   await flush();
   assert.equal(h.posts.at(-1)?.url, '/api/business-tasks/biz-acc/lifecycle');
   assert.equal(h.posts.at(-1)?.body.expectedVersion, 5);
-  assert.deepEqual(h.posts.at(-1)?.body.lifecycle, { kind: 'active', summary: '工作台手动重新激活' });
+  assert.deepEqual(h.posts.at(-1)?.body.lifecycle, { kind: 'reopen', status: 'open', summary: '工作台手动重新打开' });
 
-  const termBtn = h.getEl('dr-body').descendants().find(el => el.classList.contains('manual-archive-disclosure'))!.descendants().find(el => el.tagName === 'button' && el.textContent === '终止归档')!;
-  termBtn.click();
+  const reopenManualDet = h.getEl('dr-body').descendants().find(el => el.classList.contains('manual-archive-disclosure'))!;
+  reopenManualDet.descendants().find(el => el.dataset.closureOutcome === 'abandoned')!.click();
+  const abandonSubmit = h.getEl('dr-body').descendants().find(el => el.dataset.manualArchiveSubmit === 'close')!;
+  assert.equal(abandonSubmit.textContent, '确认结单（已放弃）');
+  abandonSubmit.click();
   await flush();
   assert.equal(h.posts.at(-1)?.url, '/api/business-tasks/biz-acc/lifecycle');
   assert.equal(h.posts.at(-1)?.body.expectedVersion, 6);
-  assert.equal((h.posts.at(-1)?.body.lifecycle as { outcome?: string }).outcome, 'terminated');
+  assert.equal((h.posts.at(-1)?.body.lifecycle as { outcome?: string }).outcome, 'abandoned');
   h.getEl('drawer-close-btn')?.click();
 
   // 4. Coordinator & Worker slots modal displays coordinator generation and slot load
@@ -403,4 +441,274 @@ test('v3 workbench handles 409 Feishu decision conflict with inline convergence 
   roRow.click();
   const roConfirm = ro.getEl('board-host').descendants().find(el => el.tagName === 'button' && el.textContent === '确认拍板')!;
   assert.equal(roConfirm.disabled, true);
+});
+
+test('v3 workbench displays all 4 closure outcome labels, waiting/blocked statusNote & dependencies, and muted superseded failed worker', async () => {
+  const elements = new Map<string, DomEl>();
+  const getEl = (id: string) => {
+    let el = elements.get(id);
+    if (!el) { el = new DomEl('div'); el.id = id; elements.set(id, el); }
+    return el;
+  };
+
+  const waitingBizDetail = {
+    businessTask: {
+      id: 'biz-waiting',
+      projectId: 'proj-1',
+      title: '上线后性能基准压测',
+      goal: '',
+      version: 2,
+      source: { kind: 'manual', createdAt: 1000 },
+      declaredStatus: 'waiting',
+      derivedSubStatus: null,
+      closureOutcome: null,
+      statusNote: '等待前置索引改造合入主干后再执行压测',
+      summary: '',
+      deliverables: [],
+      issueIds: [],
+      dependencies: [
+        { taskId: 'business:prereq-idx', title: '核心表联合索引改造', declaredStatus: 'open', satisfiedAt: null },
+      ],
+      statusUpdatedAt: 2000,
+      statusAuthorTaskId: 'coord-1',
+      owner: { taskId: 'coord-1', title: 'OpenTest 协调者' },
+      project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
+      supervisory: { status: 'queued_waiting', subStatus: 'waiting', subLabel: '等待中', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: 2000, detail: '等待前置索引改造合入主干后再执行压测' },
+      decisionSummary: { text: '等待前置索引改造合入主干后再执行压测', sourceKind: 'waiting_condition', sourceLabel: '等待说明', updatedAt: 2000 },
+      updatedAt: 2000,
+    },
+    coordinator: { id: 'coord-1', role: 'coordinator', title: 'OpenTest 协调者', status: 'idle', executionStatus: 'idle' },
+    workers: [],
+    decisions: [],
+    milestones: [],
+    taskRecords: [],
+    directChats: {},
+    deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+    cursor: 'ep:w',
+    timeline: [],
+  };
+
+  const blockedBizDetail = {
+    businessTask: {
+      id: 'biz-blocked',
+      projectId: 'proj-1',
+      title: '排查生产慢查询快照',
+      goal: '',
+      version: 2,
+      source: { kind: 'manual', createdAt: 1000 },
+      declaredStatus: 'blocked',
+      derivedSubStatus: null,
+      closureOutcome: null,
+      statusNote: '缺少预发只读数据库凭据，等待运维开通',
+      summary: '',
+      deliverables: [],
+      issueIds: [],
+      dependencies: [],
+      statusUpdatedAt: 2500,
+      statusAuthorTaskId: 'coord-1',
+      owner: { taskId: 'coord-1', title: 'OpenTest 协调者' },
+      project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
+      supervisory: { status: 'blocked', subStatus: 'declared_blocked', subLabel: '已阻塞', rank: 4, tone: 'err', requiresTriage: true, agingSinceAt: 2500, detail: '缺少预发只读数据库凭据，等待运维开通' },
+      decisionSummary: { text: '缺少预发只读数据库凭据，等待运维开通', sourceKind: 'declared_blocked', sourceLabel: '阻塞说明', updatedAt: 2500 },
+      updatedAt: 2500,
+    },
+    coordinator: { id: 'coord-1', role: 'coordinator', title: 'OpenTest 协调者', status: 'idle', executionStatus: 'idle' },
+    workers: [],
+    decisions: [],
+    milestones: [],
+    taskRecords: [],
+    directChats: {},
+    deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+    cursor: 'ep:b',
+    timeline: [],
+  };
+
+  const supersededBizDetail = {
+    businessTask: {
+      id: 'biz-superseded',
+      projectId: 'proj-1',
+      title: '重试接管后的构建任务',
+      goal: '',
+      version: 2,
+      source: { kind: 'manual', createdAt: 1000 },
+      declaredStatus: 'open',
+      derivedSubStatus: 'in_progress',
+      closureOutcome: null,
+      statusNote: '',
+      summary: '新执行者已接管并推进中',
+      deliverables: [],
+      issueIds: [],
+      dependencies: [],
+      statusUpdatedAt: 3000,
+      statusAuthorTaskId: 'coord-1',
+      owner: { taskId: 'coord-1', title: 'OpenTest 协调者' },
+      project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
+      supervisory: { status: 'in_progress', subStatus: 'running', subLabel: '推进中', rank: 3, tone: 'calm', requiresTriage: false, agingSinceAt: null, detail: null },
+      decisionSummary: { text: '新执行者已接管并推进中', sourceKind: 'task_summary', sourceLabel: '任务摘要', updatedAt: 3000 },
+      updatedAt: 3000,
+    },
+    coordinator: { id: 'coord-1', role: 'coordinator', title: 'OpenTest 协调者', status: 'idle', executionStatus: 'idle' },
+    workers: [
+      {
+        id: 'w-old-failed',
+        role: 'worker',
+        title: '旧失败执行者',
+        displayTitle: '首轮失败尝试',
+        status: 'failed',
+        executionStatus: 'failed',
+        formalCompletion: 'superseded',
+        completion: { kind: 'completed', outcome: 'superseded', summary: '已被新执行者替代', deliveryReferences: [], at: 2000, supersededByTaskId: 'w-new-run' },
+        updatedAt: 2000,
+        supervisory: { status: 'archived', subStatus: 'superseded', subLabel: '已被替代', rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: 2000, detail: null },
+      },
+      {
+        id: 'w-new-run',
+        role: 'worker',
+        title: '新接管执行者',
+        displayTitle: '继任构建执行者',
+        status: 'running',
+        executionStatus: 'running',
+        formalCompletion: 'active',
+        completion: { kind: 'active' },
+        updatedAt: 3000,
+        supervisory: { status: 'in_progress', subStatus: 'running', subLabel: '推进中', rank: 3, tone: 'calm', requiresTriage: false, agingSinceAt: null, detail: null },
+      },
+    ],
+    decisions: [],
+    milestones: [],
+    taskRecords: [],
+    directChats: {},
+    deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+    cursor: 'ep:s',
+    timeline: [],
+  };
+
+  const closedOutcomes = [
+    ['biz-c-deliv', 'delivered', '已交付', '功能已上线'],
+    ['biz-c-handoff', 'handed_off', '已转交', '已移交基础架构组'],
+    ['biz-c-notneeded', 'not_needed', '无需处理', '重复需求关闭'],
+    ['biz-c-abandon', 'abandoned', '已放弃', '方案取消'],
+  ] as const;
+
+  const snapshotPayload = {
+    now: 10_000,
+    interactive: true,
+    dataDir: '/data',
+    runtime: { pid: 10, status: 'running', lastSeenAt: 9_900, intervalMs: 2000 },
+    projects: [{ id: 'proj-1', name: 'OpenTest', directory: '/opentest', coordinatorTaskId: 'coord-1', members: [], tasks: [] }],
+    tasks: [],
+    businessTasks: [],
+    unassociatedWorkers: [],
+    decisions: [],
+    supervisory: {
+      counts: { needs_decision: 0, blocked: 1, in_progress: 1, queued_waiting: 1, archived: 4 },
+      items: [
+        {
+          id: 'biz:biz-blocked', kind: 'business_task', projectId: 'proj-1', projectName: 'OpenTest',
+          businessTaskId: 'biz-blocked', actorId: 'coord-1', coordinatorTaskId: 'coord-1',
+          title: '排查生产慢查询快照', sourceLabel: '业务任务', sourceUrl: null, version: 2,
+          supervisory: blockedBizDetail.businessTask.supervisory,
+          decisionSummary: blockedBizDetail.businessTask.decisionSummary,
+          node: 'local', backend: 'codex', model: null, planProgress: null, workersCount: 0, activeWorkerCount: 0, openDecisionCount: 0, updatedAt: 2500,
+          inlineAction: null,
+        },
+        {
+          id: 'biz:biz-superseded', kind: 'business_task', projectId: 'proj-1', projectName: 'OpenTest',
+          businessTaskId: 'biz-superseded', actorId: 'w-new-run', coordinatorTaskId: 'coord-1',
+          title: '重试接管后的构建任务', sourceLabel: '业务任务', sourceUrl: null, version: 2,
+          supervisory: supersededBizDetail.businessTask.supervisory,
+          decisionSummary: supersededBizDetail.businessTask.decisionSummary,
+          node: 'local', backend: 'codex', model: 'gpt-5.4', planProgress: null, workersCount: 2, activeWorkerCount: 1, openDecisionCount: 0, updatedAt: 3000,
+          inlineAction: null,
+        },
+        {
+          id: 'biz:biz-waiting', kind: 'business_task', projectId: 'proj-1', projectName: 'OpenTest',
+          businessTaskId: 'biz-waiting', actorId: 'coord-1', coordinatorTaskId: 'coord-1',
+          title: '上线后性能基准压测', sourceLabel: '业务任务', sourceUrl: null, version: 2,
+          supervisory: waitingBizDetail.businessTask.supervisory,
+          decisionSummary: waitingBizDetail.businessTask.decisionSummary,
+          node: 'local', backend: 'codex', model: null, planProgress: null, workersCount: 0, activeWorkerCount: 0, openDecisionCount: 0, updatedAt: 2000,
+          inlineAction: null,
+        },
+        ...closedOutcomes.map(([id, outcome, label, summary], idx) => ({
+          id: 'biz:' + id, kind: 'business_task', projectId: 'proj-1', projectName: 'OpenTest',
+          businessTaskId: id, actorId: 'coord-1', coordinatorTaskId: 'coord-1',
+          title: `归档任务 ${label}`, sourceLabel: '业务任务', sourceUrl: null, version: 2,
+          supervisory: { status: 'archived', subStatus: outcome, subLabel: label, rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: 1000 + idx, detail: summary },
+          decisionSummary: { text: `${label}：${summary}`, sourceKind: 'archived', sourceLabel: '结单摘要', updatedAt: 1000 + idx },
+          node: 'local', backend: 'codex', model: null, planProgress: null, workersCount: 0, activeWorkerCount: 0, openDecisionCount: 0, updatedAt: 1000 + idx,
+          inlineAction: null,
+        })),
+      ],
+      coordinators: [],
+      workerSlots: [],
+      recentReceipts: [],
+    },
+  };
+
+  const context = createContext({
+    localStorage: { getItem: () => null, setItem() {} },
+    document: {
+      documentElement: new DomEl('html'),
+      getElementById: getEl,
+      createElement: (tag: string) => new DomEl(tag),
+      createDocumentFragment: () => new DomEl('fragment'),
+      addEventListener() {},
+      activeElement: null,
+    },
+    window: { addEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {}, innerWidth: 1440 },
+    EventSource: class { close() {} addEventListener() {} },
+    fetch: async (url: string) => {
+      if (url.startsWith('/api/business-tasks/biz-waiting')) return { ok: true, status: 200, headers: new Map(), json: async () => waitingBizDetail };
+      if (url.startsWith('/api/business-tasks/biz-blocked')) return { ok: true, status: 200, headers: new Map(), json: async () => blockedBizDetail };
+      if (url.startsWith('/api/business-tasks/biz-superseded')) return { ok: true, status: 200, headers: new Map(), json: async () => supersededBizDetail };
+      return { ok: true, status: 200, headers: new Map(), json: async () => snapshotPayload };
+    },
+    URLSearchParams, Date, Math, JSON, Set, Map, Array, Object, String, Number, Boolean, RegExp, Promise,
+  });
+
+  runInContext(dashboardScript, context);
+  await flush();
+
+  // 1. List cards surface waiting & blocked statusNotes and keep superseded task in_progress (not blocked).
+  const boardText = getEl('board-host').textContent;
+  assert.match(boardText, /缺少预发只读数据库凭据，等待运维开通/);
+  assert.match(boardText, /等待前置索引改造合入主干后再执行压测/);
+  const supRow = getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-superseded')!;
+  assert.match(supRow.textContent, /推进中/);
+  assert.doesNotMatch(supRow.textContent, /执行失败/);
+
+  // 2. Expanding archived section renders all 4 closure outcome labels accurately.
+  const archToggle = getEl('board-host').descendants().find(el => el.classList.contains('archived-toggle'))!;
+  archToggle.click();
+  const expandedBoardText = getEl('board-host').textContent;
+  for (const [, , label] of closedOutcomes) {
+    assert.ok(expandedBoardText.includes(label), `archived list must render closure label ${label}`);
+  }
+
+  // 3. Opening waiting task drawer surfaces statusNote and prerequisite dependencies.
+  getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-waiting')!.descendants().find(el => el.classList.contains('m-row'))!.click();
+  await flush();
+  const waitingBody = getEl('dr-body');
+  assert.match(waitingBody.textContent, /等待前置索引改造合入主干后再执行压测/);
+  const depSection = waitingBody.descendants().find(el => el.dataset.section === 'dependencies');
+  assert.ok(depSection, 'waiting drawer must render dependencies section');
+  assert.match(depSection.textContent, /核心表联合索引改造/);
+
+  // 4. Opening blocked task drawer surfaces blocked statusNote.
+  getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-blocked')!.descendants().find(el => el.classList.contains('m-row'))!.click();
+  await flush();
+  assert.match(getEl('dr-body').textContent, /缺少预发只读数据库凭据，等待运维开通/);
+
+  // 5. Opening superseded task drawer keeps active successor primary and mutes superseded failed worker under prior records.
+  getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-superseded')!.descendants().find(el => el.classList.contains('m-row'))!.click();
+  await flush();
+  const supBody = getEl('dr-body');
+  assert.match(supBody.textContent, /继任构建执行者/);
+  const priorToggle = supBody.descendants().find(el => el.dataset.priorToggle === 'true')!;
+  priorToggle.click();
+  const supersededRow = getEl('dr-body').descendants().find(el => el.dataset.workerRole === 'superseded');
+  assert.ok(supersededRow, 'superseded failed worker must render with dataset.workerRole="superseded"');
+  assert.equal(supersededRow.classList.contains('is-superseded'), true);
+  assert.match(supersededRow.textContent, /已被替代/);
 });
