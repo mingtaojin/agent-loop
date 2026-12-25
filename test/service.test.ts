@@ -479,10 +479,19 @@ test('uncertain thread creation is reported and cannot create a second executor 
   const f = await fixture(t);
   await f.loop.projects.ensure(); await f.loop.tick();
   const coordinator = f.project().coordinatorTaskId;
-  const created = z.object({ taskId: z.string() }).parse(await f.loop.projectAction(coordinator, {
-    action: 'dispatch', execution: testExecution.worker, requestId: 'uncertain-thread', role: 'worker', prompt: 'Start worker',
-  }));
   f.codex.loseCreateAck = true;
+  const created = z.object({ taskId: z.string() }).parse(await f.loop.projectCall(coordinator, {
+    tool: 'manage_worker',
+    arguments: {
+      action: 'dispatch',
+      execution: testExecution.worker,
+      requestId: 'uncertain-thread',
+      title: 'Start worker',
+      prompt: 'Start worker',
+      newTask: { title: 'Start worker', source: { kind: 'manual' } },
+    },
+  }));
+  await f.loop.lanes.drain();
   await f.loop.tick();
   assert.equal(f.loop.store.actors.task(created.taskId).status, 'failed');
   await f.restart();

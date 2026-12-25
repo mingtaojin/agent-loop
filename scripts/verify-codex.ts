@@ -51,7 +51,7 @@ async function terminal(instance: CodexAppServer, threadId: string, onSnapshot?:
 function final(snapshot: ExecutionSnapshot) {
   return snapshot.outputs.filter(item => item.turnId === snapshot.turnId && item.phase === 'final').map(item => item.text).join('\n');
 }
-const instructions = `This is a harmless Agent Loop verification in ${workspace}. Use only this temporary fixture tree and the explicitly requested skill file ${skillPath}. Do not access real repositories, credentials, network services or remote hosts. Do not deploy, send messages or spawn agents. Delivery markers are transport metadata. Retain conversation context. Answer in plain text. When asked for engineering work use project_action with {"action":"status"} to inspect the fixture workspace paths, read each workspace AGENTS.md and follow it. Project status does not change sandbox permissions. Never fabricate a native question or approval if the tool is unavailable.`;
+const instructions = `This is a harmless Agent Loop verification in ${workspace}. Use only this temporary fixture tree and the explicitly requested skill file ${skillPath}. Do not access real repositories, credentials, network services or remote hosts. Do not deploy, send messages or spawn agents. Delivery markers are transport metadata. Retain conversation context. Answer in plain text. When asked for engineering work use project_board with {"view":"my_task"} to inspect the fixture workspace paths, read each workspace AGENTS.md and follow it. Project board does not change sandbox permissions. Never fabricate a native question or approval if the tool is unavailable.`;
 try {
   await mkdir(context, { recursive: true });
   await writeFile(join(context, 'AGENTS.md'), 'For this temporary verification, include CONTEXT_INSTRUCTIONS_LOADED in the first reply. Do not access files outside the fixture tree except the explicitly requested poteto-mode skill.\n');
@@ -126,8 +126,8 @@ try {
   resumed.instance.setProjectHandler(async request => {
     projectCalls.push(request);
     assert.equal(request.threadId, threadId);
-    assert.equal(request.call.tool, 'project_action');
-    assert.equal(request.call.arguments.action, 'status');
+    assert.equal(request.call.tool, 'project_board');
+    assert.equal(request.call.arguments.view, 'my_task');
     return {
       id: 'fixture',
       workspaces: Object.fromEntries([...resources].map(([name, item]) => [name, item.workspace])),
@@ -135,7 +135,7 @@ try {
   });
   await resumed.instance.startTurn({ threadId, deliveryId: 'verify-engineering', input: [
     { kind: 'skill', name: 'poteto-mode', path: skillPath },
-    { kind: 'text', text: 'Use poteto-mode within this harmless fixture task. Do not delegate or spawn agents. Query project_action with {"action":"status"} to inspect the fixture/one and fixture/two workspace paths. Read and obey each returned workspace AGENTS.md. Create the requested result.txt in both workspaces using the earlier remembered word. Verify actual files. Return both tokens and the remembered word. Do not commit, deploy or use network.' },
+    { kind: 'text', text: 'Use poteto-mode within this harmless fixture task. Do not delegate or spawn agents. Query project_board with {"view":"my_task"} to inspect the fixture/one and fixture/two workspace paths. Read and obey each returned workspace AGENTS.md. Create the requested result.txt in both workspaces using the earlier remembered word. Verify actual files. Return both tokens and the remembered word. Do not commit, deploy or use network.' },
   ] });
   const engineering = await terminal(resumed.instance, threadId);
   const fileEvidence: Record<string, string> = {};

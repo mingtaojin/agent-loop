@@ -17,7 +17,7 @@ import {
   SUPERVISORY_STATUS_META,
   type ActorSupervisoryInput,
 } from '../src/dashboard/view-model.js';
-import type { BusinessTask, WatchdogStallState, WorkerRouteSlotInfo, WorkerSlotQueuedInfo, WorkerSlotStatusSource } from '../src/domain.js';
+import type { WatchdogStallState, WorkerRouteSlotInfo, WorkerSignalSnapshot, WorkerSlotQueuedInfo, WorkerSlotStatusSource } from '../src/domain.js';
 import { createPlanUpdateEvent } from '../src/execution-events.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import { SurfaceCodex, testProject } from './coordinated-surfaces.js';
@@ -30,11 +30,32 @@ function supInput(patch: Partial<ActorSupervisoryInput> = {}): ActorSupervisoryI
   return {
     status: 'idle',
     executionStatus: 'idle',
-    formalCompletion: 'open',
+    formalCompletion: 'active',
     reason: null,
     requests: [],
     recovery: { attempts: 0, lastError: null },
     updatedAt: 10_000,
+    ...patch,
+  };
+}
+
+function workerSignal(patch: Partial<WorkerSignalSnapshot> = {}): WorkerSignalSnapshot {
+  return {
+    taskId: 'w-1',
+    assignmentStatus: 'active',
+    runtimeStatus: 'idle',
+    executionStatus: 'idle',
+    pendingRequest: null,
+    uncertainBarrierCount: 0,
+    oldestUncertainBarrierAt: null,
+    watchdog: null,
+    slotQueued: null,
+    nextReminder: null,
+    reason: null,
+    recoveryAttempts: 0,
+    recoveryLastError: null,
+    updatedAt: 10_000,
+    completedAt: null,
     ...patch,
   };
 }
@@ -162,28 +183,39 @@ test('SUPERVISORY_STATUS_META and deriveActorSupervisory / deriveBusinessSupervi
   assert.equal(terminatedFailedView.status, 'archived');
   assert.equal(terminatedFailedView.subStatus, 'terminated');
 
-  const activeBiz: BusinessTask['lifecycle'] = { kind: 'active', summary: 'Feature', at: 1_000, authorTaskId: 'coord' };
   const awaitingCoord = deriveBusinessSupervisory({
-    lifecycle: activeBiz,
-    workerViews: [terminatedFailedView, deriveActorSupervisory(supInput({ formalCompletion: 'delivered', completedAt: 9_900 }))],
-    openDecisions: [],
-    latestWorkerCompletedAt: 9_900,
+    declaredStatus: 'open',
+    statusNote: '',
+    closureOutcome: null,
+    summary: 'Feature',
+    statusUpdatedAt: 1_000,
     createdAt: 1_000,
     updatedAt: 9_900,
+    activeDependencies: [],
+    workers: [
+      workerSignal({ taskId: 'w-term', assignmentStatus: 'terminated', runtimeStatus: 'failed', executionStatus: 'failed', updatedAt: 9_500, completedAt: 9_500 }),
+      workerSignal({ taskId: 'w-done', assignmentStatus: 'delivered', runtimeStatus: 'idle', executionStatus: 'completed', updatedAt: 9_900, completedAt: 9_900 }),
+    ],
+    openDecisions: [],
   });
   assert.equal(awaitingCoord.status, 'queued_waiting');
   assert.equal(awaitingCoord.subStatus, 'awaiting_coordinator');
-  assert.equal(awaitingCoord.subLabel, '等待协调者收口');
+  assert.equal(awaitingCoord.subLabel, '待协调者推进');
   assert.equal(awaitingCoord.tone, 'calm');
   assert.equal(awaitingCoord.requiresTriage, false);
   assert.equal(awaitingCoord.agingSinceAt, 9_900);
 
   const pendingDispatch = deriveBusinessSupervisory({
-    lifecycle: activeBiz,
-    workerViews: [],
-    openDecisions: [],
+    declaredStatus: 'open',
+    statusNote: '',
+    closureOutcome: null,
+    summary: 'Feature',
+    statusUpdatedAt: 1_500,
     createdAt: 1_500,
     updatedAt: 1_500,
+    activeDependencies: [],
+    workers: [],
+    openDecisions: [],
   });
   assert.equal(pendingDispatch.status, 'queued_waiting');
   assert.equal(pendingDispatch.subStatus, 'pending_dispatch');
@@ -206,12 +238,16 @@ test('deriveDecisionSummary prioritizes interrupts, cleans markdown noise, and s
   assert.match(pickedReport.text, /最新阶段记录/);
 
   const accSup = deriveBusinessSupervisory({
-    lifecycle: { kind: 'active', summary: 'Ship', at: 1_000, authorTaskId: 'coord' },
-    workerViews: [deriveActorSupervisory(supInput({ formalCompletion: 'delivered', completedAt: 5_000 }))],
-    openDecisions: [],
-    latestWorkerCompletedAt: 5_000,
+    declaredStatus: 'open',
+    statusNote: '',
+    closureOutcome: null,
+    summary: 'Ship',
+    statusUpdatedAt: 1_000,
     createdAt: 1_000,
     updatedAt: 5_000,
+    activeDependencies: [],
+    workers: [workerSignal({ taskId: 'w-ship', assignmentStatus: 'delivered', runtimeStatus: 'idle', executionStatus: 'completed', updatedAt: 5_000, completedAt: 5_000 })],
+    openDecisions: [],
   });
   const accSummary = deriveDecisionSummary({
     supervisory: accSup,
@@ -241,8 +277,12 @@ test('replacePendingRequests preserves observed_at, reader projects supervisory 
   store.actors.saveTask({ ...coord, status: 'idle', executionStatus: 'idle', chatId: 'oc_p1', updatedAt: 1_500 });
 
   // Business task 1: awaiting acceptance (worker formally delivered)
-  const bizAcc = store.projects.createBusinessTask('p1', coord.id, {
-    kind: 'manual', messageId: 'm-1', chatId: 'oc_p1', senderId: 'owner', text: '交付功能 A', createdAt: 2_000,
+  const { businessTask: bizAcc } = store.projects.createBusinessTask({
+    projectId: 'p1',
+    coordinatorTaskId: coord.id,
+    title: '交付功能 A',
+    source: { kind: 'manual', createdAt: 2_000 },
+    now: 2_000,
   });
   const wAcc = store.actors.createWorker({
     id: 'w-acc', projectId: 'p1', sourceId: 'w:acc', prompt: '实现功能 A',
@@ -301,10 +341,10 @@ test('replacePendingRequests preserves observed_at, reader projects supervisory 
   store.mailbox.receive(wAcc.id, {
     id: 'agent-chat-1', chatId: '', senderId: coord.id, text: 'Internal agent ping', attachments: [], createdAt: 2_600, chatType: 'p2p',
   }, 'source', { kind: 'agent_message', projectId: 'p1', fromTaskId: coord.id, toTaskId: wAcc.id, requestId: 'am-1', references: [], sources: [] });
-  store.projects.record('p1', {
+  store.projects.upsertProjectNote('p1', {
     key: 'progress',
+    kind: 'note',
     text: '阶段验证完成',
-    expectedVersion: 0,
     authorTaskId: coord.id,
     requestId: 'rec-1',
     scope: { kind: 'task', taskId: wAcc.id },
@@ -319,7 +359,7 @@ test('replacePendingRequests preserves observed_at, reader projects supervisory 
   const accItem = ov.supervisory.items.find(i => i.businessTaskId === bizAcc.id);
   assert.equal(accItem?.supervisory.status, 'queued_waiting');
   assert.equal(accItem?.supervisory.subStatus, 'awaiting_coordinator');
-  assert.equal(accItem?.supervisory.subLabel, '等待协调者收口');
+  assert.equal(accItem?.supervisory.subLabel, '待协调者推进');
   assert.equal(accItem?.supervisory.requiresTriage, false);
   assert.equal(accItem?.inlineAction, null);
   assert.equal(accItem?.decisionSummary.sourceKind, 'completion');

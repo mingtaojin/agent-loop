@@ -115,7 +115,7 @@ test('completion state observes writes, reopen, external edits and rollback', as
     throw new Error('rollback');
   }), /rollback/);
   assert.equal(store.actors.isCompleted(task.id), true);
-  db.prepare("UPDATE actors SET completion_state = 'open' WHERE id = ?").run(task.id);
+  db.prepare("UPDATE actors SET completion_state = 'active' WHERE id = ?").run(task.id);
   assert.equal(store.actors.isCompleted(task.id), false);
 });
 

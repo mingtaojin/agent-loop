@@ -12,8 +12,9 @@ import {
   deriveBusinessRollup,
   formatStallDuration,
   type ActorOperationalInput,
+  type BusinessRollupTaskInput,
 } from '../src/dashboard/view-model.js';
-import type { BusinessTask, WatchdogStallState, WatchdogStatusSource } from '../src/domain.js';
+import type { WatchdogStallState, WatchdogStatusSource } from '../src/domain.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import { MockNodeList } from './helpers/dom-node-list.js';
 import { testExecution } from './test-config.js';
@@ -23,7 +24,7 @@ function actorInput(patch: Partial<ActorOperationalInput> = {}): ActorOperationa
     role: 'worker',
     status: 'running',
     executionStatus: 'running',
-    formalCompletion: 'open',
+    formalCompletion: 'active',
     reason: null,
     requests: [],
     recovery: { attempts: 0, lastError: null },
@@ -212,7 +213,7 @@ test('deriveActorOperational and deriveBusinessRollup project stall levels, pres
   assert.equal(attentionView.status, 'attention');
   assert.equal('stall' in attentionView, false);
 
-  const active: BusinessTask['lifecycle'] = { kind: 'active', summary: 'In progress', at: 100, authorTaskId: 'coord' };
+  const active: BusinessRollupTaskInput = { declaredStatus: 'open', closureOutcome: null, statusNote: '', summary: 'In progress' };
   const rollupWarnOverHealthy = deriveBusinessRollup(active, [healthy, warnView]);
   assert.equal(rollupWarnOverHealthy.status, 'running');
   assert.equal(rollupWarnOverHealthy.subLabel, '疑似卡顿 · 21m');
@@ -253,8 +254,12 @@ test('ProjectDashboardReader and startDashboard invalidate ETag on watchdog tran
     ...worker, status: 'running', executionStatus: 'running',
     threadId: 'thr-1', threadBackend: 'codex', turnId: 'turn-1', updatedAt: 100,
   });
-  const biz = store.projects.createBusinessTask('app', coord.id, {
-    kind: 'coordinator-goal', coordinatorTaskId: coord.id, version: 1, key: 'rel', text: 'Release build', createdAt: 15,
+  const { businessTask: biz } = store.projects.createBusinessTask({
+    projectId: 'app',
+    coordinatorTaskId: coord.id,
+    title: 'Release build',
+    source: { kind: 'manual', createdAt: 15 },
+    now: 15,
   });
   store.projects.assignBusinessTask('app', biz.id, worker.id, coord.id);
 
@@ -358,7 +363,7 @@ test('workbench UI renders stall badges, tooltips, scope tabs, and inspector Wat
   };
   const wStalled = {
     id: 'worker-stalled', projectId: 'proj-1', role: 'worker', title: '卡顿构建',
-    status: 'running', executionStatus: 'running', formalCompletion: 'open', lifecycle: { kind: 'open' },
+    status: 'running', executionStatus: 'running', formalCompletion: 'active', lifecycle: { kind: 'active' },
     threadId: 'thr-ws', turnId: 'turn-ws', chatId: null, updatedAt: now - 500,
     pendingRequests: [], uncertainBarrierCount: 0, filteredOutboxCount: 0, failedInputCount: 0,
     execution: { backend: 'codex', node: 'local', model: 'gpt-5', reasoningEffort: 'high' },
@@ -367,7 +372,7 @@ test('workbench UI renders stall badges, tooltips, scope tabs, and inspector Wat
   };
   const wHealthy = {
     id: 'worker-healthy', projectId: 'proj-1', role: 'worker', title: '健康单测',
-    status: 'running', executionStatus: 'running', formalCompletion: 'open', lifecycle: { kind: 'open' },
+    status: 'running', executionStatus: 'running', formalCompletion: 'active', lifecycle: { kind: 'active' },
     threadId: 'thr-wh', turnId: 'turn-wh', chatId: null, updatedAt: now - 200,
     pendingRequests: [], uncertainBarrierCount: 0, filteredOutboxCount: 0, failedInputCount: 0,
     execution: { backend: 'codex', node: 'local', model: 'gpt-5', reasoningEffort: 'high' },
@@ -375,27 +380,45 @@ test('workbench UI renders stall badges, tooltips, scope tabs, and inspector Wat
     operational: deriveActorOperational(actorInput({ watchdog: null })),
   };
 
-  const bizLifecycle: BusinessTask['lifecycle'] = { kind: 'active', summary: 'Run CI', at: now - 30 * 60_000, authorTaskId: 'coord-1' };
+  const bizRollupInput: BusinessRollupTaskInput = { declaredStatus: 'open', closureOutcome: null, statusNote: '', summary: 'Run CI' };
   const bizStalled = {
-    id: 'biz-stalled', projectId: 'proj-1', title: 'CI 回归排查', version: 2,
+    id: 'biz-stalled', projectId: 'proj-1', title: 'CI 回归排查', goal: '', version: 2,
     source: { kind: 'manual', createdAt: now - 30 * 60_000 },
-    lifecycle: bizLifecycle,
+    declaredStatus: 'open',
+    derivedSubStatus: 'in_progress',
+    closureOutcome: null,
+    statusNote: '',
+    summary: 'Run CI',
+    deliverables: [],
+    issueIds: [],
+    dependencies: [],
+    statusUpdatedAt: now - 30 * 60_000,
+    statusAuthorTaskId: 'coord-1',
     owner: { taskId: 'coord-1', title: '项目协调者' },
     project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
     workers: [wStalled, wHealthy],
     openDecisions: [],
-    rollup: deriveBusinessRollup(bizLifecycle, [wStalled.operational, wHealthy.operational], 0),
+    rollup: deriveBusinessRollup(bizRollupInput, [wStalled.operational, wHealthy.operational], 0),
     updatedAt: now - 200,
   };
   const bizHealthy = {
-    id: 'biz-healthy', projectId: 'proj-1', title: '常规文档同步', version: 1,
+    id: 'biz-healthy', projectId: 'proj-1', title: '常规文档同步', goal: '', version: 1,
     source: { kind: 'manual', createdAt: now - 10 * 60_000 },
-    lifecycle: bizLifecycle,
+    declaredStatus: 'open',
+    derivedSubStatus: 'in_progress',
+    closureOutcome: null,
+    statusNote: '',
+    summary: 'Run CI',
+    deliverables: [],
+    issueIds: [],
+    dependencies: [],
+    statusUpdatedAt: now - 10 * 60_000,
+    statusAuthorTaskId: 'coord-1',
     owner: { taskId: 'coord-1', title: '项目协调者' },
     project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
     workers: [wHealthy],
     openDecisions: [],
-    rollup: deriveBusinessRollup(bizLifecycle, [wHealthy.operational], 0),
+    rollup: deriveBusinessRollup(bizRollupInput, [wHealthy.operational], 0),
     updatedAt: now - 300,
   };
 

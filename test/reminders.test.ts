@@ -9,7 +9,7 @@ import { configSchema } from '../src/config.js';
 import { reminderSchema, UncertainOperationError } from '../src/domain.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import type { ExecutionPort } from '../src/ports.js';
-import type { ProjectAction } from '../src/tools.js';
+import type { ProjectToolCall } from '../src/tools.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
 import { testExecution } from './test-config.js';
@@ -21,11 +21,18 @@ class ReminderCodexFake extends CodexFake {
   projectHandler: Parameters<NonNullable<ExecutionPort['setProjectHandler']>>[0] | null = null;
   loseToolAck = false;
   setProjectHandler(handler: Parameters<NonNullable<ExecutionPort['setProjectHandler']>>[0]): void { this.projectHandler = handler; }
-  async projectAction(threadId: string, action: ProjectAction): Promise<unknown> {
+  async invokeTool(threadId: string, call: ProjectToolCall): Promise<unknown> {
     const snapshot = this.snapshot(threadId);
     assert.ok(this.projectHandler && snapshot.turnId);
-    const result = await this.projectHandler({ threadId, turnId: snapshot.turnId, connectionEpoch: 'fake-epoch',
-      callId: 'requestId' in action ? action.requestId : action.action, call: { tool: 'project_action', arguments: action } });
+    const args = call.arguments as Record<string, unknown>;
+    const callId = typeof args.requestId === 'string' ? args.requestId : call.tool;
+    const result = await this.projectHandler({
+      threadId,
+      turnId: snapshot.turnId,
+      connectionEpoch: 'fake-epoch',
+      callId,
+      call,
+    });
     if (this.loseToolAck) { this.loseToolAck = false; throw new UncertainOperationError('Tool accepted; acknowledgement lost'); }
     return result;
   }
@@ -37,14 +44,17 @@ async function fixture(t: TestContext, secondProject = false) {
   const directory = await realpath(root);
   const docsDirectory = join(directory, 'docs');
   if (secondProject) await mkdir(docsDirectory, { recursive: true });
-  const config = configSchema.parse({ execution: testExecution, dataDir: root, feishu: { userOpenId: 'owner' },
-    projects: [{ id: 'app', name: 'Application', directory, repositories: [] },
-      ...(secondProject ? [{ id: 'docs', name: 'Documentation', directory: docsDirectory, repositories: [] }] : [])] });
+  const config = configSchema.parse({
+    execution: testExecution,
+    dataDir: root,
+    feishu: { userOpenId: 'owner' },
+    projects: [
+      { id: 'app', name: 'Application', directory, repositories: [] },
+      ...(secondProject ? [{ id: 'docs', name: 'Documentation', directory: docsDirectory, repositories: [] }] : []),
+    ],
+  });
   const codex = new ReminderCodexFake(), feishu = new FeishuFake();
-  const ports = { codex, feishu, github: new GitHubFake(), workspace: {
-    async ensure(): Promise<string> { throw new Error('This reminder fixture does not allocate workspaces'); },
-    async head() { return 'fixture-head'; },
-  } };
+  const ports = { codex, feishu, github: new GitHubFake() };
   let loop = new ControlPlaneRuntime(config, ports, new ControlPlaneStore(root));
   t.after(async () => { await loop.close(); t.mock.timers.reset(); await rm(root, { recursive: true, force: true }); });
   await loop.projects.ensure(); await loop.tick();
@@ -52,23 +62,36 @@ async function fixture(t: TestContext, secondProject = false) {
     const project = loop.store.projects.project(projectId); assert.ok(project);
     return loop.store.actors.task(project.coordinatorTaskId);
   };
-  const action = async (taskId: string, action: ProjectAction) => {
+  const invoke = async (taskId: string, call: ProjectToolCall) => {
     const task = loop.store.actors.task(taskId); assert.ok(task.threadId);
-    return codex.projectAction(task.threadId, action);
+    return codex.invokeTool(task.threadId, call);
   };
-  return { root, config, codex, feishu, coordinator, action,
+  return {
+    root, config, codex, feishu, coordinator, invoke,
     get loop() { return loop; },
     async dispatch(requestId = 'worker') {
-      const result = z.object({ taskId: z.string() }).parse(await action(coordinator().id, {
-        action: 'dispatch', requestId, prompt: 'Wait for the agreed follow-up.', role: 'worker', execution: testExecution.worker,
+      const result = z.object({ taskId: z.string() }).parse(await invoke(coordinator().id, {
+        tool: 'manage_worker',
+        arguments: {
+          action: 'dispatch',
+          requestId,
+          title: 'Wait for agreed follow-up',
+          prompt: 'Wait for the agreed follow-up.',
+          execution: testExecution.worker,
+          newTask: { title: 'Reminder follow-up task', source: { kind: 'manual' } },
+        },
       }));
+      await loop.lanes.drain();
       await loop.tick();
       const worker = loop.store.actors.task(result.taskId); assert.ok(worker.threadId);
       assert.equal(worker.status, 'running');
       return worker;
     },
     async schedule(taskId: string, requestId: string, dueAt: number, text = 'Check the pending review.') {
-      return receiptSchema.parse(await action(taskId, { action: 'schedule_reminder', requestId, dueAt, text })).reminder;
+      return receiptSchema.parse(await invoke(taskId, {
+        tool: 'manage_reminder',
+        arguments: { action: 'schedule', requestId, dueAt, text },
+      })).reminder;
     },
     scheduled(taskId: string) {
       const context = loop.projects.context(taskId);
@@ -133,8 +156,9 @@ test('cancel wins before a due scan and fire wins before cancellation without wi
   const overdue = await f.schedule(caller, 'overdue', dueAt);
   const fired = await f.schedule(caller, 'fired', dueAt);
   assert.deepEqual(f.scheduled(caller).map(item => item.id).sort(), [before.id, overdue.id, fired.id].sort());
-  const cancel = async (requestId: string, reminderId: string) => receiptSchema.parse(await f.action(caller, {
-    action: 'cancel_reminder', requestId, reminderId,
+  const cancel = async (requestId: string, reminderId: string) => receiptSchema.parse(await f.invoke(caller, {
+    tool: 'manage_reminder',
+    arguments: { action: 'cancel', requestId, reminderId },
   })).reminder;
   assert.equal((await cancel('cancel-before', before.id)).status, 'cancelled');
   assert.deepEqual(f.scheduled(caller).map(item => item.id).sort(), [overdue.id, fired.id].sort());
@@ -222,28 +246,38 @@ test('paused tasks retain due reminders through restart until an explicit resume
   await f.restart(); assert.equal(f.deliveries(input.id), 1);
 });
 
-test('reminders are owner-only in task context, reject retired list_reminders, and validate safe supported epoch milliseconds', async t => {
+test('reminders are owner-only in task context, reject invalid actions, and validate safe supported epoch milliseconds', async t => {
   const f = await fixture(t, true), worker = await f.dispatch(), caller = f.coordinator().id;
   for (const dueAt of [NaN, Infinity, -Infinity, 0.5, Number.MAX_SAFE_INTEGER, -Number.MAX_SAFE_INTEGER]) {
-    await assert.rejects(f.action(caller, { action: 'schedule_reminder', requestId: 'invalid-time', dueAt, text: 'Wait.' }));
+    await assert.rejects(f.invoke(caller, {
+      tool: 'manage_reminder',
+      arguments: { action: 'schedule', requestId: 'invalid-time', dueAt, text: 'Wait.' },
+    }));
   }
   assert.deepEqual(f.scheduled(caller), []);
   const workerReminder = await f.schedule(worker.id, 'owner-only', Date.now() + 10_000);
   assert.equal(f.scheduled(worker.id)[0]?.id, workerReminder.id);
   assert.deepEqual(f.scheduled(caller), []);
   assert.deepEqual(f.scheduled(f.coordinator('docs').id), []);
-  for (const other of [caller, f.coordinator('docs').id]) await assert.rejects(f.action(other, {
-    action: 'cancel_reminder', requestId: 'foreign-cancel', reminderId: workerReminder.id,
+  for (const other of [caller, f.coordinator('docs').id]) await assert.rejects(f.invoke(other, {
+    tool: 'manage_reminder',
+    arguments: { action: 'cancel', requestId: 'foreign-cancel', reminderId: workerReminder.id },
   }), /Unknown reminder/);
   const low = await f.schedule(caller, 'low', -8_640_000_000_000_000);
   const mid = await f.schedule(caller, 'mid', 0);
   const high = await f.schedule(caller, 'high', 8_640_000_000_000_000);
   assert.deepEqual(f.scheduled(caller).map(item => item.id), [low.id, mid.id, high.id]);
-  await assert.rejects(f.action(caller, { action: 'list_reminders' } as unknown as ProjectAction));
+  await assert.rejects(f.invoke(caller, { tool: 'manage_reminder', arguments: { action: 'list' } } as unknown as ProjectToolCall));
+  await assert.rejects(f.invoke(caller, { tool: 'project_action', arguments: { action: 'list_reminders' } } as unknown as ProjectToolCall));
   assert.ok(f.codex.projectHandler && worker.threadId);
   const snapshot = f.codex.snapshot(worker.threadId); assert.ok(snapshot.turnId);
-  await assert.rejects(f.codex.projectHandler({ threadId: worker.threadId, turnId: snapshot.turnId, connectionEpoch: 'stale-epoch',
-    callId: 'stale-schedule', call: { tool: 'project_action', arguments: { action: 'schedule_reminder', requestId: 'stale-schedule', dueAt: 0, text: 'Wait.' } } }), /active/);
+  await assert.rejects(f.codex.projectHandler({
+    threadId: worker.threadId,
+    turnId: snapshot.turnId,
+    connectionEpoch: 'stale-epoch',
+    callId: 'stale-schedule',
+    call: { tool: 'manage_reminder', arguments: { action: 'schedule', requestId: 'stale-schedule', dueAt: 0, text: 'Wait.' } },
+  }), /active/);
   await f.loop.tick();
   assert.equal(f.inputs(caller).length, 2);
   assert.deepEqual(f.scheduled(caller).map(item => item.id), [high.id]);

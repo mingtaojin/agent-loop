@@ -16,11 +16,11 @@ import {
 } from '../src/domain.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import {
-  coordinatorActionSchema,
   coordinatorToolCallSchema,
-  projectActionSchema,
-  workerActionSchema,
-  type ProjectAction,
+  manageDecisionArgsSchema,
+  projectToolCallSchema,
+  workerToolCallSchema,
+  type ProjectToolCall,
 } from '../src/tools.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
 import { testExecution } from './test-config.js';
@@ -36,23 +36,22 @@ const resolveReceiptSchema = z.strictObject({
   decision: projectDecisionSchema,
 });
 
-const decisionsSectionSchema = z.object({
-  section: z.literal('decisions'),
-  counts: z.object({ openDecisions: z.number() }),
-  items: z.array(projectDecisionSchema),
-  nextOffset: z.number().nullable(),
-});
-
-const overviewDecisionsSchema = z.object({
-  counts: z.object({ openDecisions: z.number() }),
-  decisions: z.array(z.object({
+const activeBoardDecisionsSchema = z.object({
+  view: z.literal('active'),
+  projectLevelOpenDecisions: z.array(z.object({
     id: decisionIdSchema,
     title: z.string(),
-    businessTaskId: businessTaskIdSchema.nullable(),
-    status: z.enum(['open', 'resolved', 'dismissed']),
-    options: z.array(z.object({ id: z.string(), label: z.string(), recommended: z.boolean().optional() })),
+    summary: z.string(),
+    options: z.array(z.object({ id: z.string(), label: z.string(), description: z.string().optional(), recommended: z.boolean().optional() })),
     createdAt: z.number(),
-  })).optional(),
+  })),
+  items: z.array(z.object({
+    id: businessTaskIdSchema,
+    openDecisions: z.array(z.object({
+      id: decisionIdSchema,
+      title: z.string(),
+    })),
+  })),
 });
 
 async function fixture(t: TestContext) {
@@ -80,10 +79,10 @@ async function fixture(t: TestContext) {
     assert.ok(state);
     return state.coordinatorTaskId;
   };
-  const action = (value: ProjectAction, caller = coordinator()) =>
-    loop.projectAction(caller, projectActionSchema.parse(value));
-  const rawAction = (value: unknown, caller = coordinator()) =>
-    loop.projects.action(caller, value);
+  const call = (value: ProjectToolCall, caller = coordinator()) =>
+    loop.projectCall(caller, projectToolCallSchema.parse(value));
+  const rawCall = (value: unknown, caller = coordinator()) =>
+    loop.projects.call(caller, value);
   const dispatchWithBusinessTask = async (requestId: string, goalId: string, project = 'app') => {
     const coordId = coordinator(project);
     loop.store.mailbox.receive(coordId, {
@@ -95,13 +94,19 @@ async function fixture(t: TestContext) {
       attachments: [],
       createdAt: Date.now(),
     }, 'user');
-    return z.object({ taskId: z.string(), businessTaskId: businessTaskIdSchema }).parse(await action({
-      action: 'dispatch',
-      requestId,
-      source: { kind: 'input', inputId: goalId },
-      role: 'worker',
-      prompt: `Execute ${requestId}`,
-      execution: testExecution.worker,
+    return z.object({ taskId: z.string(), businessTaskId: businessTaskIdSchema }).parse(await call({
+      tool: 'manage_worker',
+      arguments: {
+        action: 'dispatch',
+        requestId,
+        title: `Execute ${requestId}`,
+        prompt: `Execute ${requestId}`,
+        execution: testExecution.worker,
+        newTask: {
+          title: `Goal for ${goalId}`,
+          source: { kind: 'user_input', inputId: goalId },
+        },
+      },
     }, coordId));
   };
 
@@ -115,8 +120,8 @@ async function fixture(t: TestContext) {
     codex,
     feishu,
     coordinator,
-    action,
-    rawAction,
+    call,
+    rawCall,
     dispatchWithBusinessTask,
     get loop() { return loop; },
     async waitForFlushes() {
@@ -193,26 +198,29 @@ test('domain schemas enforce decision invariants and reject illegal states', () 
   }).success, false, 'selectedOptionId outside options must fail');
 });
 
-test('coordinator request_decision persists, mirrors to Feishu immediately, is idempotent, and surfaces in status and context', async t => {
+test('coordinator manage_decision request persists, mirrors to Feishu immediately, is idempotent, and surfaces in board and context', async t => {
   const f = await fixture(t);
   const coordId = f.coordinator();
   const coordChatId = f.loop.store.actors.task(coordId).chatId;
   assert.ok(coordChatId, 'coordinator must have a bound project group after tick');
   const sentBefore = f.feishu.sent.length;
 
-  const requestAction = {
-    action: 'request_decision' as const,
-    requestId: 'dec-rollout-1',
-    title: '确认发布窗口',
-    summary: '需要拍板本次数据库升级是在今晚灰度还是周一全量发布。',
-    options: [
-      { id: 'canary', label: '今晚灰度发布', description: '先覆盖 10% 节点', recommended: true },
-      { id: 'monday', label: '周一全量发布' },
-    ],
-    mirrorToFeishu: true,
-  };
+  const requestCall = {
+    tool: 'manage_decision' as const,
+    arguments: {
+      action: 'request' as const,
+      requestId: 'dec-rollout-1',
+      title: '确认发布窗口',
+      summary: '需要拍板本次数据库升级是在今晚灰度还是周一全量发布。',
+      options: [
+        { id: 'canary', label: '今晚灰度发布', description: '先覆盖 10% 节点', recommended: true },
+        { id: 'monday', label: '周一全量发布' },
+      ],
+      mirrorToFeishu: true,
+    },
+  } satisfies ProjectToolCall;
 
-  const first = requestReceiptSchema.parse(await f.action(requestAction));
+  const first = requestReceiptSchema.parse(await f.call(requestCall));
   assert.equal(first.mirrored, true);
   assert.equal(first.decision.status, 'open');
   assert.equal(first.decision.resolution, null);
@@ -227,104 +235,122 @@ test('coordinator request_decision persists, mirrors to Feishu immediately, is i
   assert.match(mirroredMessages[0]!.text, /1\. 今晚灰度发布 \(推荐\) — 先覆盖 10% 节点/);
   assert.match(mirroredMessages[0]!.text, /2\. 周一全量发布/);
 
-  const retry = requestReceiptSchema.parse(await f.action(requestAction));
+  const retry = requestReceiptSchema.parse(await f.call(requestCall));
   assert.deepEqual(retry, first);
   await f.waitForFlushes();
   assert.equal(f.feishu.sent.slice(sentBefore).filter(item => item.chatId === coordChatId).length, 1, 'idempotent retry must not send duplicate Feishu message');
 
   await assert.rejects(
-    f.action({ ...requestAction, title: '不同标题冲突' }),
+    f.call({
+      tool: 'manage_decision',
+      arguments: { ...requestCall.arguments, title: '不同标题冲突' },
+    }),
     /different|conflict|already/i,
   );
 
-  const noMirror = requestReceiptSchema.parse(await f.action({
-    action: 'request_decision',
-    requestId: 'dec-silent-2',
-    title: '内部配置确认',
-    summary: '无需群推送，仅工作台记录。',
-    options: [{ id: 'keep', label: '保持默认' }],
-    mirrorToFeishu: false,
+  const noMirror = requestReceiptSchema.parse(await f.call({
+    tool: 'manage_decision',
+    arguments: {
+      action: 'request',
+      requestId: 'dec-silent-2',
+      title: '内部配置确认',
+      summary: '无需群推送，仅工作台记录。',
+      options: [{ id: 'keep', label: '保持默认' }],
+      mirrorToFeishu: false,
+    },
   }));
   assert.equal(noMirror.mirrored, false);
   await f.waitForFlushes();
   assert.equal(f.feishu.sent.slice(sentBefore).filter(item => item.chatId === coordChatId).length, 1);
 
-  const sectionStatus = decisionsSectionSchema.parse(await f.action({ action: 'status', section: 'decisions' }));
-  assert.equal(sectionStatus.counts.openDecisions, 2);
-  assert.deepEqual(sectionStatus.items.map(d => d.id), [first.decision.id, noMirror.decision.id]);
-
-  const overviewStatus = overviewDecisionsSchema.parse(await f.action({ action: 'status', section: 'overview', limit: 1 }));
-  assert.equal(overviewStatus.counts.openDecisions, 2);
-  assert.equal(overviewStatus.decisions?.length, 1);
-  assert.equal(overviewStatus.decisions?.[0]?.id, first.decision.id);
+  const activeBoard = activeBoardDecisionsSchema.parse(await f.call({
+    tool: 'project_board',
+    arguments: { view: 'active', status: 'active', offset: 0, limit: 20 },
+  }));
+  assert.deepEqual(activeBoard.projectLevelOpenDecisions.map(d => d.id), [first.decision.id, noMirror.decision.id]);
 
   const context = f.loop.projects.context(coordId);
   assert.match(context, /Open human decisions awaiting user reply as data:/);
   assert.ok(context.includes(first.decision.id));
   assert.ok(context.includes('确认发布窗口'));
-  assert.match(context, /resolve_decision/);
+  assert.match(context, /manage_decision/);
 
   await f.restart();
   assert.equal(f.loop.store.projects.getDecision('app', first.decision.id).title, '确认发布窗口');
 });
 
-test('coordinator resolve_decision closes decisions as resolved or dismissed, validates options and idempotency, and clears open context', async t => {
+test('coordinator manage_decision resolve closes decisions as resolved or dismissed, validates options and idempotency, and clears open context', async t => {
   const f = await fixture(t);
   const coordId = f.coordinator();
 
-  const createdA = requestReceiptSchema.parse(await f.action({
-    action: 'request_decision',
-    requestId: 'dec-a',
-    title: '选择日志格式',
-    summary: '需要确认日志结构。',
-    options: [
-      { id: 'json', label: '结构化 JSON', recommended: true },
-      { id: 'text', label: '纯文本' },
-    ],
-    mirrorToFeishu: false,
+  const createdA = requestReceiptSchema.parse(await f.call({
+    tool: 'manage_decision',
+    arguments: {
+      action: 'request',
+      requestId: 'dec-a',
+      title: '选择日志格式',
+      summary: '需要确认日志结构。',
+      options: [
+        { id: 'json', label: '结构化 JSON', recommended: true },
+        { id: 'text', label: '纯文本' },
+      ],
+      mirrorToFeishu: false,
+    },
   }));
-  const createdB = requestReceiptSchema.parse(await f.action({
-    action: 'request_decision',
-    requestId: 'dec-b',
-    title: '临时方案确认',
-    summary: '若需求取消则可关闭。',
-    options: [{ id: 'yes', label: '执行' }],
-    mirrorToFeishu: false,
+  const createdB = requestReceiptSchema.parse(await f.call({
+    tool: 'manage_decision',
+    arguments: {
+      action: 'request',
+      requestId: 'dec-b',
+      title: '临时方案确认',
+      summary: '若需求取消则可关闭。',
+      options: [{ id: 'yes', label: '执行' }],
+      mirrorToFeishu: false,
+    },
   }));
 
   await assert.rejects(
-    f.action({
-      action: 'resolve_decision',
-      requestId: 'res-invalid-opt',
-      decisionId: createdA.decision.id,
-      outcome: 'resolved',
-      selectedOptionId: 'missing-option',
-      note: 'User chose invalid option.',
+    f.call({
+      tool: 'manage_decision',
+      arguments: {
+        action: 'resolve',
+        requestId: 'res-invalid-opt',
+        decisionId: createdA.decision.id,
+        outcome: 'resolved',
+        selectedOptionId: 'missing-option',
+        note: 'User chose invalid option.',
+      },
     }),
     /Selected decision option does not exist/,
   );
 
   await assert.rejects(
-    f.action({
-      action: 'resolve_decision',
-      requestId: 'res-dismiss-with-opt',
-      decisionId: createdB.decision.id,
-      outcome: 'dismissed',
-      selectedOptionId: 'yes',
-      note: 'Should not allow option id on dismiss.',
+    f.call({
+      tool: 'manage_decision',
+      arguments: {
+        action: 'resolve',
+        requestId: 'res-dismiss-with-opt',
+        decisionId: createdB.decision.id,
+        outcome: 'dismissed',
+        selectedOptionId: 'yes',
+        note: 'Should not allow option id on dismiss.',
+      },
     }),
     /Dismissed decision cannot specify selectedOptionId/,
   );
 
-  const resolveAction = {
-    action: 'resolve_decision' as const,
-    requestId: 'res-a-1',
-    decisionId: createdA.decision.id,
-    outcome: 'resolved' as const,
-    selectedOptionId: 'json',
-    note: '用户在群里确认采用 JSON 格式。',
+  const resolveCall: ProjectToolCall = {
+    tool: 'manage_decision',
+    arguments: {
+      action: 'resolve',
+      requestId: 'res-a-1',
+      decisionId: createdA.decision.id,
+      outcome: 'resolved',
+      selectedOptionId: 'json',
+      note: '用户在群里确认采用 JSON 格式。',
+    },
   };
-  const resolvedA = resolveReceiptSchema.parse(await f.action(resolveAction));
+  const resolvedA = resolveReceiptSchema.parse(await f.call(resolveCall));
   assert.equal(resolvedA.decision.status, 'resolved');
   assert.equal(resolvedA.decision.resolution?.kind, 'resolved');
   if (resolvedA.decision.resolution?.kind === 'resolved') {
@@ -336,27 +362,33 @@ test('coordinator resolve_decision closes decisions as resolved or dismissed, va
   }
   assert.equal(resolvedA.decision.responseIdempotencyKey, 'coord:res-a-1');
 
-  const retryResolve = resolveReceiptSchema.parse(await f.action(resolveAction));
+  const retryResolve = resolveReceiptSchema.parse(await f.call(resolveCall));
   assert.deepEqual(retryResolve, resolvedA);
 
   await assert.rejects(
-    f.action({
-      action: 'resolve_decision',
-      requestId: 'res-a-second',
-      decisionId: createdA.decision.id,
-      outcome: 'resolved',
-      selectedOptionId: 'text',
-      note: '尝试二次修改已关闭决策。',
+    f.call({
+      tool: 'manage_decision',
+      arguments: {
+        action: 'resolve',
+        requestId: 'res-a-second',
+        decisionId: createdA.decision.id,
+        outcome: 'resolved',
+        selectedOptionId: 'text',
+        note: '尝试二次修改已关闭决策。',
+      },
     }),
     /Decision is already closed/,
   );
 
-  const dismissedB = resolveReceiptSchema.parse(await f.action({
-    action: 'resolve_decision',
-    requestId: 'res-b-1',
-    decisionId: createdB.decision.id,
-    outcome: 'dismissed',
-    note: '需求已取消，决策不再适用。',
+  const dismissedB = resolveReceiptSchema.parse(await f.call({
+    tool: 'manage_decision',
+    arguments: {
+      action: 'resolve',
+      requestId: 'res-b-1',
+      decisionId: createdB.decision.id,
+      outcome: 'dismissed',
+      note: '需求已取消，决策不再适用。',
+    },
   }));
   assert.equal(dismissedB.decision.status, 'dismissed');
   assert.equal(dismissedB.decision.resolution?.kind, 'dismissed');
@@ -369,9 +401,11 @@ test('coordinator resolve_decision closes decisions as resolved or dismissed, va
   assert.equal(context.includes(createdB.decision.id), false);
   assert.match(context, /Open human decisions awaiting user reply as data: \[\]/);
 
-  const overview = overviewDecisionsSchema.parse(await f.action({ action: 'status', section: 'overview' }));
-  assert.equal(overview.counts.openDecisions, 0);
-  assert.deepEqual(overview.decisions, []);
+  const activeBoard = activeBoardDecisionsSchema.parse(await f.call({
+    tool: 'project_board',
+    arguments: { view: 'active', status: 'active', offset: 0, limit: 20 },
+  }));
+  assert.deepEqual(activeBoard.projectLevelOpenDecisions, []);
 });
 
 test('repository batch open decision lookups and response idempotency behave cleanly without N+1', async t => {
@@ -486,89 +520,125 @@ test('repository batch open decision lookups and response idempotency behave cle
   assert.equal(f.loop.store.projects.openDecisionsByBusinessTask().size, 0);
 });
 
-test('workers cannot call request_decision or resolve_decision and only see decisions for their own business tasks', async t => {
+test('workers cannot call manage_decision and my_task only exposes resolved decisions for their own business task', async t => {
   const f = await fixture(t);
   const w1 = await f.dispatchWithBusinessTask('disp-w1', 'goal-w1');
   const w2 = await f.dispatchWithBusinessTask('disp-w2', 'goal-w2');
 
-  const d1 = requestReceiptSchema.parse(await f.action({
-    action: 'request_decision',
-    requestId: 'dec-for-w1',
-    title: 'Decision for Worker 1',
-    summary: 'Scoped to business task 1.',
-    businessTaskId: w1.businessTaskId,
-    options: [{ id: 'a', label: 'A' }],
-    mirrorToFeishu: false,
-  }));
-  await f.action({
-    action: 'request_decision',
-    requestId: 'dec-for-w2',
-    title: 'Decision for Worker 2',
-    summary: 'Scoped to business task 2.',
-    businessTaskId: w2.businessTaskId,
-    options: [{ id: 'b', label: 'B' }],
-    mirrorToFeishu: false,
-  });
-  await f.action({
-    action: 'request_decision',
-    requestId: 'dec-project-only',
-    title: 'Project decision without business task',
-    summary: 'Not linked to any worker.',
-    options: [{ id: 'c', label: 'C' }],
-    mirrorToFeishu: false,
-  });
-
-  await assert.rejects(
-    f.rawAction({
-      action: 'request_decision',
-      requestId: 'worker-attempt-req',
-      title: 'Worker cannot ask directly',
-      summary: 'Forbidden.',
+  const d1 = requestReceiptSchema.parse(await f.call({
+    tool: 'manage_decision',
+    arguments: {
+      action: 'request',
+      requestId: 'dec-for-w1',
+      title: 'Decision for Worker 1',
+      summary: 'Scoped to business task 1.',
+      businessTaskId: w1.businessTaskId,
       options: [{ id: 'a', label: 'A' }],
+      mirrorToFeishu: false,
+    },
+  }));
+  const d2 = requestReceiptSchema.parse(await f.call({
+    tool: 'manage_decision',
+    arguments: {
+      action: 'request',
+      requestId: 'dec-for-w2',
+      title: 'Decision for Worker 2',
+      summary: 'Scoped to business task 2.',
+      businessTaskId: w2.businessTaskId,
+      options: [{ id: 'b', label: 'B' }],
+      mirrorToFeishu: false,
+    },
+  }));
+  await f.call({
+    tool: 'manage_decision',
+    arguments: {
+      action: 'request',
+      requestId: 'dec-project-only',
+      title: 'Project decision without business task',
+      summary: 'Not linked to any worker.',
+      options: [{ id: 'c', label: 'C' }],
+      mirrorToFeishu: false,
+    },
+  });
+
+  await assert.rejects(
+    f.rawCall({
+      tool: 'manage_decision',
+      arguments: {
+        action: 'request',
+        requestId: 'worker-attempt-req',
+        title: 'Worker cannot ask directly',
+        summary: 'Forbidden.',
+        options: [{ id: 'a', label: 'A' }],
+      },
     }, w1.taskId),
     z.ZodError,
   );
   await assert.rejects(
-    f.rawAction({
-      action: 'resolve_decision',
-      requestId: 'worker-attempt-res',
-      decisionId: d1.decision.id,
-      outcome: 'dismissed',
-      note: 'Worker cannot resolve.',
+    f.rawCall({
+      tool: 'manage_decision',
+      arguments: {
+        action: 'resolve',
+        requestId: 'worker-attempt-res',
+        decisionId: d1.decision.id,
+        outcome: 'dismissed',
+        note: 'Worker cannot resolve.',
+      },
     }, w1.taskId),
     z.ZodError,
   );
 
-  const w1Decisions = decisionsSectionSchema.parse(await f.action({ action: 'status', section: 'decisions' }, w1.taskId));
-  assert.deepEqual(w1Decisions.items.map(item => item.id), [d1.decision.id]);
-  assert.equal(w1Decisions.counts.openDecisions, 1);
+  // Resolve d1 and d2; worker 1 should see only d1 in my_task.resolvedDecisions
+  await f.call({
+    tool: 'manage_decision',
+    arguments: {
+      action: 'resolve',
+      requestId: 'resolve-d1',
+      decisionId: d1.decision.id,
+      outcome: 'resolved',
+      selectedOptionId: 'a',
+      note: 'Use option A for W1.',
+    },
+  });
+  await f.call({
+    tool: 'manage_decision',
+    arguments: {
+      action: 'resolve',
+      requestId: 'resolve-d2',
+      decisionId: d2.decision.id,
+      outcome: 'resolved',
+      selectedOptionId: 'b',
+      note: 'Use option B for W2.',
+    },
+  });
 
-  const w1Overview = overviewDecisionsSchema.parse(await f.action({ action: 'status', section: 'overview' }, w1.taskId));
-  assert.equal(w1Overview.counts.openDecisions, 1);
-  assert.equal(w1Overview.decisions, undefined);
+  const w1MyTask = z.object({
+    resolvedDecisions: z.array(projectDecisionSchema),
+  }).parse(await f.call({
+    tool: 'project_board',
+    arguments: { view: 'my_task', offset: 0, limit: 20 },
+  }, w1.taskId));
+  assert.deepEqual(w1MyTask.resolvedDecisions.map(item => item.id), [d1.decision.id]);
 });
 
-test('AGY MCP and Codex dynamic tool JSON Schema generation cleanly includes decision actions for coordinator only', () => {
+test('AGY MCP and Codex tool JSON Schema generation exposes 8 tools to coordinator (including manage_decision) and 3 tools to worker', () => {
   const fullCoordinatorSchema = z.toJSONSchema(coordinatorToolCallSchema, { io: 'input' }) as Record<string, unknown>;
-  const inputCoordinatorSchema = z.toJSONSchema(coordinatorActionSchema, { io: 'input' }) as Record<string, unknown>;
-  const inputWorkerSchema = z.toJSONSchema(workerActionSchema, { io: 'input' }) as Record<string, unknown>;
+  const fullWorkerSchema = z.toJSONSchema(workerToolCallSchema, { io: 'input' }) as Record<string, unknown>;
+  const decisionSchema = z.toJSONSchema(manageDecisionArgsSchema, { io: 'input' }) as Record<string, unknown>;
 
-  assert.ok(JSON.stringify(fullCoordinatorSchema).includes('"request_decision"'));
-  assert.ok(JSON.stringify(fullCoordinatorSchema).includes('"resolve_decision"'));
-  assert.ok(JSON.stringify(inputCoordinatorSchema).includes('"request_decision"'));
-  assert.ok(JSON.stringify(inputCoordinatorSchema).includes('"resolve_decision"'));
-  assert.equal(JSON.stringify(inputWorkerSchema).includes('"request_decision"'), false);
-  assert.equal(JSON.stringify(inputWorkerSchema).includes('"resolve_decision"'), false);
+  assert.ok(JSON.stringify(fullCoordinatorSchema).includes('"manage_decision"'));
+  assert.ok(JSON.stringify(decisionSchema).includes('"request"'));
+  assert.ok(JSON.stringify(decisionSchema).includes('"resolve"'));
+  assert.equal(JSON.stringify(fullWorkerSchema).includes('"manage_decision"'), false);
 
-  const agyCoordProjectTool = agyCoordinatorHostTools.find(tool => tool.name === 'project_action');
-  const agyWorkerProjectTool = agyWorkerHostTools.find(tool => tool.name === 'project_action');
-  assert.ok(agyCoordProjectTool && agyWorkerProjectTool);
-  const agyCoordText = JSON.stringify(agyCoordProjectTool.inputSchema);
-  const agyWorkerText = JSON.stringify(agyWorkerProjectTool.inputSchema);
-  assert.ok(agyCoordText.includes('"request_decision"'));
-  assert.ok(agyCoordText.includes('"resolve_decision"'));
-  assert.ok(agyCoordText.includes('"decisions"'));
-  assert.equal(agyWorkerText.includes('"request_decision"'), false);
-  assert.equal(agyWorkerText.includes('"resolve_decision"'), false);
-  assert.ok(agyWorkerText.includes('"decisions"'));
+  assert.equal(agyCoordinatorHostTools.length, 8);
+  assert.equal(agyWorkerHostTools.length, 3);
+  const agyCoordDecisionTool = agyCoordinatorHostTools.find(tool => tool.name === 'manage_decision');
+  const agyWorkerDecisionTool = agyWorkerHostTools.find(tool => tool.name === 'manage_decision');
+  assert.ok(agyCoordDecisionTool);
+  assert.equal(agyWorkerDecisionTool, undefined);
+  assert.ok(JSON.stringify(agyCoordDecisionTool.inputSchema).includes('"request"'));
+  assert.ok(JSON.stringify(agyCoordDecisionTool.inputSchema).includes('"resolve"'));
+  assert.equal(agyCoordinatorHostTools.some(tool => (tool.name as string) === 'project_action'), false);
+  assert.equal(agyWorkerHostTools.some(tool => (tool.name as string) === 'project_action'), false);
 });

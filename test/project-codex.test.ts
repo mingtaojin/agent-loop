@@ -10,7 +10,14 @@ import { configSchema } from '../src/config.js';
 import { UncertainOperationError } from '../src/domain.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import type { ProjectRequest } from '../src/ports.js';
-import { coordinatorActionSchema, projectActionSchema, workerActionSchema, type ProjectRole } from '../src/tools.js';
+import {
+  coordinatorHostToolNames,
+  coordinatorToolCallSchema,
+  projectToolCallSchema,
+  workerHostToolNames,
+  workerToolCallSchema,
+  type ProjectRole,
+} from '../src/tools.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import { FeishuFake, GitHubFake } from './fakes.js';
 
@@ -79,7 +86,7 @@ createInterface({ input: process.stdin }).on('line', line => {
       for (const [index, call] of plannedCalls.entries()) {
         const request = { id: call.rpcId ?? (current.id + '-wire-' + index), method: 'item/tool/call', params: {
           threadId: current.id, turnId: turn.id, callId: 'call-' + index,
-          tool: 'project_action', arguments: { action: 'status' }, ...call,
+          tool: 'project_board', arguments: { view: 'my_task' }, ...call,
         } };
         send(request);
         if (settings.duplicate) send(request);
@@ -151,9 +158,9 @@ test('project tools register only on new formal threads after a handler is insta
   assert.deepEqual(registrations.map(row => row.dynamicTools.map(tool => tool.name)), [
     [],
     [],
-    ['project_action', 'send_agent_message', 'send_group_message'],
-    ['project_action', 'send_agent_message'],
-    ['project_action', 'send_agent_message'],
+    [...coordinatorHostToolNames],
+    [...workerHostToolNames],
+    [...workerHostToolNames],
   ]);
   const resumed = rows.find(row => row.method === 'thread/resume');
   assert.ok(resumed);
@@ -170,7 +177,7 @@ function actionBranches(inputSchema: Record<string, unknown>) {
   const branches = z.array(schemaBranchSchema).parse(raw);
   return branches.map(branch => {
     const name = branch.properties.action.const ?? branch.properties.action.enum?.[0];
-    assert.ok(name, 'Expected action literal in project_action schema branch');
+    assert.ok(name, 'Expected action literal in tool schema branch');
     return { name, branch };
   });
 }
@@ -187,72 +194,86 @@ test('coordinator and worker threads receive distinct role-scoped dynamic tool s
   assert.ok(defaultTools && coordinatorTools && workerTools);
   assert.deepEqual(defaultTools, workerTools);
 
-  const coordinatorProjectTool = coordinatorTools.find(tool => tool.name === 'project_action');
-  const workerProjectTool = workerTools.find(tool => tool.name === 'project_action');
-  assert.ok(coordinatorProjectTool && workerProjectTool);
+  assert.deepEqual(coordinatorTools.map(tool => tool.name), [...coordinatorHostToolNames]);
+  assert.deepEqual(workerTools.map(tool => tool.name), [...workerHostToolNames]);
+  assert.equal(coordinatorTools.length, 8);
+  assert.equal(workerTools.length, 3);
 
-  const { $schema: _coordSchema, ...expectedCoordinator } = z.toJSONSchema(coordinatorActionSchema, { io: 'input' });
-  const { $schema: _workerSchema, ...expectedWorker } = z.toJSONSchema(workerActionSchema, { io: 'input' });
-  assert.deepEqual(coordinatorProjectTool.inputSchema, expectedCoordinator);
-  assert.deepEqual(workerProjectTool.inputSchema, expectedWorker);
-  assert.notDeepEqual(workerProjectTool.inputSchema, coordinatorProjectTool.inputSchema);
+  type RegisteredTool = { name: string; type: 'function'; inputSchema: Record<string, unknown> };
+  for (const option of coordinatorToolCallSchema.options) {
+    const toolName = option.shape.tool.value;
+    const registered: RegisteredTool | undefined = coordinatorTools.find(tool => tool.name === toolName);
+    assert.ok(registered, `Missing coordinator tool ${toolName}`);
+    const { $schema: _ignored, ...expectedSchema } = z.toJSONSchema(option.shape.arguments, { io: 'input' });
+    assert.deepEqual(registered.inputSchema, expectedSchema);
+  }
+  for (const option of workerToolCallSchema.options) {
+    const toolName = option.shape.tool.value;
+    const registered: RegisteredTool | undefined = workerTools.find(tool => tool.name === toolName);
+    assert.ok(registered, `Missing worker tool ${toolName}`);
+    const { $schema: _ignored, ...expectedSchema } = z.toJSONSchema(option.shape.arguments, { io: 'input' });
+    assert.deepEqual(registered.inputSchema, expectedSchema);
+  }
 
-  assert.deepEqual(coordinatorTools.map(tool => tool.name), ['project_action', 'send_agent_message', 'send_group_message']);
-  assert.deepEqual(workerTools.map(tool => tool.name), ['project_action', 'send_agent_message']);
-
-  const coordinatorActions = actionBranches(coordinatorProjectTool.inputSchema);
-  const workerActions = actionBranches(workerProjectTool.inputSchema);
-  assert.deepEqual(coordinatorActions.map(item => item.name).sort(), [
-    'cancel_reminder', 'complete_task', 'dispatch',
-    'record', 'request_decision', 'resolve_decision',
-    'schedule_reminder', 'set_business_task_lifecycle', 'status',
-  ]);
-  assert.deepEqual(workerActions.map(item => item.name).sort(), [
-    'cancel_reminder', 'record', 'schedule_reminder', 'status',
-  ]);
-
-  const dispatchBranch = coordinatorActions.find(item => item.name === 'dispatch')?.branch;
+  const manageWorkerTool = coordinatorTools.find(tool => tool.name === 'manage_worker');
+  assert.ok(manageWorkerTool);
+  assert.deepEqual(actionBranches(manageWorkerTool.inputSchema).map(item => item.name).sort(), ['dispatch', 'finish', 'reopen']);
+  const dispatchBranch = actionBranches(manageWorkerTool.inputSchema).find(item => item.name === 'dispatch')?.branch;
   const dispatchProps = dispatchBranch?.properties as Record<string, { description?: string }> | undefined;
-  assert.ok(dispatchProps?.prompt?.description && dispatchProps?.execution?.description && dispatchProps?.source?.description);
+  assert.ok(dispatchProps?.prompt?.description && dispatchProps?.execution?.description && dispatchProps?.title?.description);
+
+  const manageBusinessTaskTool = coordinatorTools.find(tool => tool.name === 'manage_business_task');
+  assert.ok(manageBusinessTaskTool);
+  assert.deepEqual(actionBranches(manageBusinessTaskTool.inputSchema).map(item => item.name).sort(), ['close', 'create', 'reopen', 'update']);
+
   const coordSendAgent = coordinatorTools.find(tool => tool.name === 'send_agent_message');
   const sendAgentProps = (coordSendAgent?.inputSchema as { properties?: Record<string, { description?: string }> })?.properties;
   assert.ok(sendAgentProps?.requestId?.description && sendAgentProps?.taskId?.description && sendAgentProps?.text?.description);
 
   const workerSerialized = JSON.stringify(workerTools);
   const coordinatorSerialized = JSON.stringify(coordinatorTools);
-  assert.equal(workerSerialized.includes('"send_group_message"'), false, 'Worker tools must not expose send_group_message');
-  for (const coordinatorOnly of ['dispatch', 'set_business_task_lifecycle', 'complete_task', 'request_decision', 'resolve_decision']) {
-    assert.equal(workerSerialized.includes(`"${coordinatorOnly}"`), false, `Worker schema leaked coordinator action ${coordinatorOnly}`);
+  for (const coordinatorOnly of ['send_group_message', 'manage_business_task', 'manage_worker', 'manage_decision', 'manage_project_rule']) {
+    assert.equal(workerSerialized.includes(`"${coordinatorOnly}"`), false, `Worker schema leaked coordinator tool ${coordinatorOnly}`);
   }
   for (const retired of [
-    'open_group', 'ensure_workspace', 'release_workspace', 'rotate', 'control', 'list_reminders',
+    'project_action', 'open_group', 'ensure_workspace', 'release_workspace', 'rotate', 'control', 'list_reminders',
     'claim_intake', 'unassigned_intakes', 'allocate_artifacts', 'register_artifact', 'cleanup_artifacts',
-    'create_business_task', 'assign_business_task', 'plan_group_cleanup', 'confirm_group_cleanup', 'apply_group_cleanup',
+    'create_business_task', 'assign_business_task', 'set_business_task_lifecycle', 'complete_task',
+    'plan_group_cleanup', 'confirm_group_cleanup', 'apply_group_cleanup',
   ]) {
     assert.equal(coordinatorSerialized.includes(`"${retired}"`), false, `Coordinator schema retained retired ${retired}`);
     assert.equal(workerSerialized.includes(`"${retired}"`), false, `Worker schema retained retired ${retired}`);
   }
-  assert.ok(JSON.stringify(workerProjectTool).length < JSON.stringify(coordinatorProjectTool).length * 0.55,
-    `Expected worker project_action schema (${JSON.stringify(workerProjectTool).length}B) to be <55% of coordinator (${JSON.stringify(coordinatorProjectTool).length}B)`);
-  assert.ok(workerSerialized.length < coordinatorSerialized.length * 0.75,
+  assert.ok(workerSerialized.length < coordinatorSerialized.length * 0.4,
     `Expected worker dynamicTools payload (${workerSerialized.length}B) to be much smaller than coordinator (${coordinatorSerialized.length}B)`);
 });
 
-test('worker thread records task facts without a Feishu group and rejects open_group, send_group_message, and coordinator-only actions', async t => {
+test('worker thread operates without a Feishu group and rejects project_action, send_group_message, manage_project_rule, record, and coordinator-only tools', async t => {
   const f = await adapter(t, {
     callsByThread: {
       'thread-1': [
-        { rpcId: 'coord-dispatch', arguments: { action: 'dispatch', requestId: 'spawn-worker', prompt: 'Handle worker task.', execution: testExecution.worker } },
+        {
+          rpcId: 'coord-dispatch',
+          tool: 'manage_worker',
+          arguments: {
+            action: 'dispatch',
+            requestId: 'spawn-worker',
+            title: 'Handle worker task',
+            prompt: 'Handle worker task.',
+            execution: testExecution.worker,
+            newTask: { title: 'Handle worker task' },
+          },
+        },
       ],
       'thread-2': [
-        { rpcId: 'worker-status', arguments: { action: 'status' } },
-        { rpcId: 'worker-open-group', arguments: { action: 'open_group', requestId: 'open-own-group' } },
+        { rpcId: 'worker-board', tool: 'project_board', arguments: { view: 'my_task' } },
+        { rpcId: 'worker-legacy-action', tool: 'project_action', arguments: { action: 'status' } },
         { rpcId: 'worker-group-msg', tool: 'send_group_message', arguments: { requestId: 'forbid-group-msg', text: 'Should not post' } },
-        { rpcId: 'worker-dispatch', arguments: { action: 'dispatch', requestId: 'forbid-dispatch', prompt: 'Nested worker', execution: testExecution.worker } },
-        { rpcId: 'worker-complete', arguments: { action: 'complete_task', requestId: 'forbid-complete', taskId: 'target-task', outcome: 'delivered', summary: 'Done', deliveryReferences: [] } },
-        { rpcId: 'worker-lifecycle', arguments: { action: 'set_business_task_lifecycle', requestId: 'forbid-lifecycle', businessTaskId: 'bt-1', expectedVersion: 1, lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Done' } } },
-        { rpcId: 'worker-request-decision', arguments: { action: 'request_decision', requestId: 'forbid-req-dec', title: 'Choice', summary: 'Choose.', options: [{ id: 'a', label: 'A' }] } },
-        { rpcId: 'worker-resolve-decision', arguments: { action: 'resolve_decision', requestId: 'forbid-res-dec', decisionId: 'decision:0123456789abcdef01234567', outcome: 'dismissed', note: 'No' } },
+        { rpcId: 'worker-dispatch', tool: 'manage_worker', arguments: { action: 'dispatch', requestId: 'forbid-dispatch', title: 'Nested', prompt: 'Nested worker', execution: testExecution.worker, newTask: { title: 'Nested' } } },
+        { rpcId: 'worker-business-task', tool: 'manage_business_task', arguments: { action: 'create', requestId: 'forbid-bt', title: 'Forbidden' } },
+        { rpcId: 'worker-decision', tool: 'manage_decision', arguments: { action: 'request', requestId: 'forbid-dec', title: 'Choice', summary: 'Choose.', options: [{ id: 'a', label: 'A' }] } },
+        { rpcId: 'worker-rule', tool: 'manage_project_rule', arguments: { action: 'upsert', requestId: 'forbid-rule', key: 'k', kind: 'rule', scope: { kind: 'project' }, text: 'Forbidden' } },
+        { rpcId: 'worker-record', tool: 'record', arguments: { requestId: 'forbid-record', key: 'k', text: 'Forbidden' } },
       ],
     },
     expectedRepliesByThread: { 'thread-1': 1, 'thread-2': 8 },
@@ -282,13 +303,8 @@ test('worker thread records task facts without a Feishu group and rejects open_g
   const wire = await f.records();
   const starts = wire.filter(row => row.method === 'thread/start').map(row => toolsSchema.parse(row.params).dynamicTools);
   assert.equal(starts.length, 2);
-  assert.deepEqual(starts[0]?.map(tool => tool.name), ['project_action', 'send_agent_message', 'send_group_message']);
-  assert.deepEqual(starts[1]?.map(tool => tool.name), ['project_action', 'send_agent_message']);
-  const coordTool = starts[0]?.find(tool => tool.name === 'project_action');
-  const workerTool = starts[1]?.find(tool => tool.name === 'project_action');
-  assert.ok(coordTool && workerTool);
-  assert.equal(actionBranches(coordTool.inputSchema).length, 9);
-  assert.equal(actionBranches(workerTool.inputSchema).length, 4);
+  assert.deepEqual(starts[0]?.map(tool => tool.name), [...coordinatorHostToolNames]);
+  assert.deepEqual(starts[1]?.map(tool => tool.name), [...workerHostToolNames]);
 
   const project = loop.store.projects.project('app');
   assert.ok(project);
@@ -305,14 +321,22 @@ test('worker thread records task facts without a Feishu group and rejects open_g
     return toolResultSchema.parse(row.result);
   };
 
-  assert.equal(replyFor('worker-status').success, true);
+  assert.equal(replyFor('worker-board').success, true);
 
-  for (const forbiddenId of ['worker-open-group', 'worker-group-msg', 'worker-dispatch', 'worker-complete', 'worker-lifecycle', 'worker-request-decision', 'worker-resolve-decision']) {
+  for (const forbiddenId of [
+    'worker-legacy-action',
+    'worker-group-msg',
+    'worker-dispatch',
+    'worker-business-task',
+    'worker-decision',
+    'worker-rule',
+    'worker-record',
+  ]) {
     const rejected = replyFor(forbiddenId);
     assert.equal(rejected.success, false, `Expected ${forbiddenId} to be rejected for worker`);
   }
   assert.equal(loop.store.projects.project('app')?.members.length, 2);
-  assert.equal(loop.store.actors.readCompletion(workerMember.taskId).lifecycle.kind, 'open');
+  assert.equal(loop.store.actors.readCompletion(workerMember.taskId).lifecycle.kind, 'active');
 });
 
 test('project role model remains attached when guidance updates resume its Thread', async t => {
@@ -339,99 +363,121 @@ test('role reasoning is sent on Thread creation, resume and every new Turn', asy
   for (const row of turns) assert.equal(z.object({ effort: z.string() }).parse(row.params).effort, 'high');
 });
 
-const coordinatorValidActions = [
-  { action: 'status' },
-  ...['overview', 'issues', 'comments', 'records', 'tasks', 'messages', 'business_tasks', 'decisions'].map(section => ({ action: 'status', section, offset: 2, limit: 10 })),
-  { action: 'schedule_reminder', requestId: 'rem-1', dueAt: 1_700_000_000_000, text: 'Follow up on review.' },
-  { action: 'cancel_reminder', requestId: 'rem-cancel', reminderId: 'reminder-1' },
-  { action: 'dispatch', execution: testExecution.worker, requestId: 'dispatch-default', prompt: 'Investigate within the assigned scope.' },
-  { action: 'dispatch', execution: testExecution.worker, requestId: 'dispatch-worker', prompt: 'Verify the fixed artifact.', source: { kind: 'issue', issueId: 'issue-1' }, issueId: 'issue-1', role: 'worker' },
-  { action: 'set_business_task_lifecycle', requestId: 'biz-archive', businessTaskId: 'bt-1', expectedVersion: 1, lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Shipped.' } },
-  { action: 'complete_task', requestId: 'complete-1', taskId: 'task-1', outcome: 'delivered', summary: 'Completed.', deliveryReferences: ['commit:abc'] },
-  { action: 'request_decision', requestId: 'dec-req-1', title: 'Choose storage', summary: 'Compare SQLite vs file.', options: [{ id: 'sqlite', label: 'SQLite', recommended: true }, { id: 'file', label: 'JSON file' }] },
-  { action: 'resolve_decision', requestId: 'dec-res-1', decisionId: 'decision:0123456789abcdef01234567', outcome: 'resolved', selectedOptionId: 'sqlite', note: 'User confirmed SQLite.' },
-  { action: 'record', requestId: 'record-1', key: 'decision', text: 'Confirmed scope', expectedVersion: 0 },
-];
+const coordinatorValidCalls = [
+  { tool: 'project_board', arguments: { view: 'active' } },
+  ...(['triage_issues', 'archived', 'issues', 'comments', 'messages', 'rules'] as const).map(view => ({ tool: 'project_board', arguments: { view, offset: 2, limit: 10 } })),
+  { tool: 'project_board', arguments: { view: 'task_detail', businessTaskId: 'bt-1' } },
+  { tool: 'manage_reminder', arguments: { action: 'schedule', requestId: 'rem-1', dueAt: 1_700_000_000_000, text: 'Follow up on review.' } },
+  { tool: 'manage_reminder', arguments: { action: 'cancel', requestId: 'rem-cancel', reminderId: 'reminder-1' } },
+  { tool: 'manage_business_task', arguments: { action: 'create', requestId: 'bt-create', title: 'Investigate issue' } },
+  { tool: 'manage_business_task', arguments: { action: 'update', requestId: 'bt-update', businessTaskId: 'bt-1', status: 'waiting', statusNote: 'Waiting for CI' } },
+  { tool: 'manage_business_task', arguments: { action: 'close', requestId: 'bt-close', businessTaskId: 'bt-1', outcome: 'delivered', summary: 'Shipped.' } },
+  { tool: 'manage_business_task', arguments: { action: 'reopen', requestId: 'bt-reopen', businessTaskId: 'bt-1', summary: 'Regression found.' } },
+  { tool: 'manage_worker', arguments: { action: 'dispatch', requestId: 'dispatch-default', title: 'Investigate', prompt: 'Investigate within the assigned scope.', execution: testExecution.worker, newTask: { title: 'Investigate' } } },
+  { tool: 'manage_worker', arguments: { action: 'dispatch', requestId: 'dispatch-worker', title: 'Verify fix', prompt: 'Verify the fixed artifact.', execution: testExecution.worker, businessTaskId: 'bt-1' } },
+  { tool: 'manage_worker', arguments: { action: 'finish', requestId: 'finish-1', workerTaskId: 'task-1', outcome: 'delivered', summary: 'Completed.', deliverables: ['commit:abc'] } },
+  { tool: 'manage_worker', arguments: { action: 'reopen', requestId: 'reopen-1', workerTaskId: 'task-1', reason: 'Need follow-up verification.' } },
+  { tool: 'manage_decision', arguments: { action: 'request', requestId: 'dec-req-1', title: 'Choose storage', summary: 'Compare SQLite vs file.', options: [{ id: 'sqlite', label: 'SQLite', recommended: true }, { id: 'file', label: 'JSON file' }] } },
+  { tool: 'manage_decision', arguments: { action: 'resolve', requestId: 'dec-res-1', decisionId: 'decision:0123456789abcdef01234567', outcome: 'resolved', selectedOptionId: 'sqlite', note: 'User confirmed SQLite.' } },
+  { tool: 'manage_project_rule', arguments: { action: 'upsert', requestId: 'rule-1', key: 'decision', kind: 'rule', scope: { kind: 'project' }, text: 'Confirmed scope' } },
+  { tool: 'manage_project_rule', arguments: { action: 'archive', requestId: 'rule-2', key: 'decision', scope: { kind: 'project' }, reason: 'Superseded' } },
+] as const;
 
-test('every coordinator project action reaches only its handler with validated caller scope and returns its result', async t => {
-  const f = await adapter(t, { calls: coordinatorValidActions.map(arguments_ => ({ arguments: arguments_ })), expectedReplies: coordinatorValidActions.length });
+test('every coordinator project tool call reaches only its handler with validated caller scope and returns its result', async t => {
+  const f = await adapter(t, { calls: coordinatorValidCalls.map(call => ({ tool: call.tool, arguments: call.arguments })), expectedReplies: coordinatorValidCalls.length });
   const requests: ProjectRequest[] = [];
   f.server.setProjectHandler(async request => {
     requests.push(request);
     assert.equal((await f.server.inspect(request.threadId)).status, 'running');
-    return { accepted: request.call.tool === 'project_action' ? request.call.arguments.action : request.call.tool, callId: request.callId };
+    const action = 'action' in request.call.arguments ? request.call.arguments.action : null;
+    return { accepted: action ? `${request.call.tool}:${action}` : request.call.tool, callId: request.callId };
   });
   const active = await f.start(undefined, 'coordinator');
-  const replies = await f.results(coordinatorValidActions.length);
-  assert.deepEqual(requests, coordinatorValidActions.map((action, index) => ({ ...active, connectionEpoch: requests[0]?.connectionEpoch, callId: 'call-' + index, call: { tool: 'project_action', arguments: projectActionSchema.parse(action) } })));
+  const replies = await f.results(coordinatorValidCalls.length);
+  assert.deepEqual(
+    requests,
+    coordinatorValidCalls.map((call, index) => ({
+      ...active,
+      connectionEpoch: requests[0]?.connectionEpoch,
+      callId: 'call-' + index,
+      call: coordinatorToolCallSchema.parse(call),
+    })),
+  );
   assert.ok(replies.every(reply => reply.success));
-  assert.deepEqual(replies.map(reply => JSON.parse(reply.contentItems[0]?.text ?? 'null')), coordinatorValidActions.map((action, index) => ({ accepted: action.action, callId: 'call-' + index })));
+  assert.deepEqual(
+    replies.map(reply => JSON.parse(reply.contentItems[0]?.text ?? 'null')),
+    coordinatorValidCalls.map((call, index) => {
+      const action = 'action' in call.arguments ? call.arguments.action : null;
+      return { accepted: action ? `${call.tool}:${action}` : call.tool, callId: 'call-' + index };
+    }),
+  );
 });
 
-test('codex adapter ingress rejects open_group for both roles and send_group_message for worker before reaching handler', async t => {
+test('codex adapter ingress rejects project_action for both roles and coordinator-only tools for worker before reaching handler', async t => {
   const f = await adapter(t, {
     callsByThread: {
       'thread-1': [
-        { rpcId: 'coord-status', arguments: { action: 'status' } },
-        { rpcId: 'coord-open-group', arguments: { action: 'open_group', requestId: 'open-from-coord', taskId: 'task-1' } },
+        { rpcId: 'coord-board', tool: 'project_board', arguments: { view: 'active' } },
+        { rpcId: 'coord-legacy', tool: 'project_action', arguments: { action: 'status' } },
       ],
       'thread-2': [
-        { rpcId: 'worker-status', arguments: { action: 'status' } },
-        { rpcId: 'worker-open-group', arguments: { action: 'open_group', requestId: 'open-from-worker' } },
+        { rpcId: 'worker-board', tool: 'project_board', arguments: { view: 'my_task' } },
+        { rpcId: 'worker-legacy', tool: 'project_action', arguments: { action: 'status' } },
         { rpcId: 'worker-group-msg', tool: 'send_group_message', arguments: { requestId: 'forbid-gm', text: 'Worker group post' } },
-        { rpcId: 'worker-dispatch', arguments: { action: 'dispatch', execution: testExecution.worker, requestId: 'forbid-d', prompt: 'Nope' } },
+        { rpcId: 'worker-dispatch', tool: 'manage_worker', arguments: { action: 'dispatch', execution: testExecution.worker, requestId: 'forbid-d', title: 'Nope', prompt: 'Nope', newTask: { title: 'Nope' } } },
+        { rpcId: 'worker-rule', tool: 'manage_project_rule', arguments: { action: 'upsert', requestId: 'forbid-r', key: 'k', kind: 'rule', scope: { kind: 'project' }, text: 'Nope' } },
       ],
     },
-    expectedRepliesByThread: { 'thread-1': 2, 'thread-2': 4 },
+    expectedRepliesByThread: { 'thread-1': 2, 'thread-2': 5 },
   });
   const handled: ProjectRequest[] = [];
   f.server.setProjectHandler(async request => { handled.push(request); return { accepted: true }; });
   await f.start(undefined, 'coordinator');
   await f.results(2);
   await f.start(undefined, 'worker');
-  await f.results(6);
+  await f.results(7);
   const rows = await f.records();
   const replyFor = (id: string) => toolResultSchema.parse(rows.find(row => row.id === id && !row.method)?.result);
-  assert.equal(replyFor('coord-status').success, true);
-  assert.equal(replyFor('coord-open-group').success, false);
-  assert.equal(replyFor('worker-status').success, true);
-  assert.equal(replyFor('worker-open-group').success, false);
+  assert.equal(replyFor('coord-board').success, true);
+  assert.equal(replyFor('coord-legacy').success, false);
+  assert.equal(replyFor('worker-board').success, true);
+  assert.equal(replyFor('worker-legacy').success, false);
   assert.equal(replyFor('worker-group-msg').success, false);
   assert.equal(replyFor('worker-dispatch').success, false);
+  assert.equal(replyFor('worker-rule').success, false);
   assert.equal(handled.length, 2, 'adapter ingress must reject disallowed tools/actions before invoking projectHandler');
 });
 
 const invalidCalls = [
   { name: 'unknown thread', call: { threadId: 'unknown-thread' }, error: /unknown thread/ },
-  { name: 'stale turn', call: { turnId: 'previous-turn' }, error: /inactive turn/ },
+  { name: 'stale turn', call: { turnId: 'previous-turn', arguments: { view: 'active' } }, error: /inactive turn/ },
   { name: 'namespaced project tool', call: { namespace: 'invented' }, error: /Unsupported dynamic tool/ },
   { name: 'unknown tool', call: { tool: 'invented' }, error: /Unsupported dynamic tool/ },
-  { name: 'unknown action', call: { arguments: { action: 'invented' } } },
-  { name: 'project identity spoofing', call: { arguments: { action: 'status', projectId: 'other-project' } } },
-  { name: 'caller identity spoofing', call: { arguments: { action: 'status', taskId: 'another-caller' } } },
-  { name: 'unknown status section', call: { arguments: { action: 'status', section: 'secrets' } } },
-  { name: 'negative status offset', call: { arguments: { action: 'status', offset: -1 } } },
-  { name: 'fractional status offset', call: { arguments: { action: 'status', offset: 0.5 } } },
-  { name: 'zero status limit', call: { arguments: { action: 'status', limit: 0 } } },
-  { name: 'oversized status page', call: { arguments: { action: 'status', limit: 101 } } },
-  { name: 'missing request ID', call: { arguments: { action: 'dispatch', execution: testExecution.worker, prompt: 'Work' } } },
-  { name: 'empty dispatch prompt', call: { arguments: { action: 'dispatch', execution: testExecution.worker, requestId: 'request', prompt: '' } } },
-  { name: 'blank dispatch prompt', call: { arguments: { action: 'dispatch', execution: testExecution.worker, requestId: 'request', prompt: ' \n\t' } } },
-  { name: 'blank request ID', call: { arguments: { action: 'dispatch', execution: testExecution.worker, requestId: '  ', prompt: 'Work' } } },
-  { name: 'control character in request ID', call: { arguments: { action: 'dispatch', execution: testExecution.worker, requestId: 'request\u0000', prompt: 'Work' } } },
-  { name: 'invalid worker role', call: { arguments: { action: 'dispatch', execution: testExecution.worker, requestId: 'request', prompt: 'Work', role: 'coordinator' } } },
-  { name: 'invalid report kind', call: { arguments: { action: 'report', requestId: 'request', kind: 'approval', text: 'Approve' } } },
-  { name: 'negative record version', call: { arguments: { action: 'record', requestId: 'request', key: 'key', text: 'text', expectedVersion: -1 } } },
-  { name: 'fractional record version', call: { arguments: { action: 'record', requestId: 'request', key: 'key', text: 'text', expectedVersion: 0.5 } } },
-  { name: 'oversized request ID', call: { arguments: { action: 'send', requestId: 'x'.repeat(10001), taskId: 'task', text: 'text' } } },
-  { name: 'oversized text', call: { arguments: { action: 'report', requestId: 'request', kind: 'update', text: 'x'.repeat(1000001) } } },
+  { name: 'legacy project_action tool', call: { tool: 'project_action', arguments: { action: 'status' } }, error: /Unsupported dynamic tool/ },
+  { name: 'project identity spoofing', call: { tool: 'project_board', arguments: { view: 'active', projectId: 'other-project' } } },
+  { name: 'caller identity spoofing', call: { tool: 'project_board', arguments: { view: 'active', taskId: 'another-caller' } } },
+  { name: 'unknown board view', call: { tool: 'project_board', arguments: { view: 'secrets' } } },
+  { name: 'task_detail without businessTaskId', call: { tool: 'project_board', arguments: { view: 'task_detail' } } },
+  { name: 'negative board offset', call: { tool: 'project_board', arguments: { view: 'active', offset: -1 } } },
+  { name: 'fractional board offset', call: { tool: 'project_board', arguments: { view: 'active', offset: 0.5 } } },
+  { name: 'zero board limit', call: { tool: 'project_board', arguments: { view: 'active', limit: 0 } } },
+  { name: 'oversized board page', call: { tool: 'project_board', arguments: { view: 'active', limit: 101 } } },
+  { name: 'missing request ID', call: { tool: 'manage_worker', arguments: { action: 'dispatch', title: 'Work', execution: testExecution.worker, prompt: 'Work', newTask: { title: 'Work' } } } },
+  { name: 'empty dispatch prompt', call: { tool: 'manage_worker', arguments: { action: 'dispatch', title: 'Work', execution: testExecution.worker, requestId: 'request', prompt: '', newTask: { title: 'Work' } } } },
+  { name: 'blank dispatch prompt', call: { tool: 'manage_worker', arguments: { action: 'dispatch', title: 'Work', execution: testExecution.worker, requestId: 'request', prompt: ' \n\t', newTask: { title: 'Work' } } } },
+  { name: 'blank request ID', call: { tool: 'manage_worker', arguments: { action: 'dispatch', title: 'Work', execution: testExecution.worker, requestId: '  ', prompt: 'Work', newTask: { title: 'Work' } } } },
+  { name: 'control character in request ID', call: { tool: 'manage_worker', arguments: { action: 'dispatch', title: 'Work', execution: testExecution.worker, requestId: 'request\u0000', prompt: 'Work', newTask: { title: 'Work' } } } },
+  { name: 'dispatch missing both businessTaskId and newTask', call: { tool: 'manage_worker', arguments: { action: 'dispatch', title: 'Work', execution: testExecution.worker, requestId: 'request', prompt: 'Work' } } },
+  { name: 'waiting business task without statusNote', call: { tool: 'manage_business_task', arguments: { action: 'create', requestId: 'bt-wait', title: 'Wait', status: 'waiting' } } },
+  { name: 'oversized request ID', call: { tool: 'send_agent_message', arguments: { requestId: 'x'.repeat(10001), taskId: 'task', text: 'text' } } },
+  { name: 'oversized agent message text', call: { tool: 'send_agent_message', arguments: { requestId: 'request', taskId: 'task', text: 'x'.repeat(1_501) } } },
 ];
 
 for (const invalid of invalidCalls) test(`project tool rejects ${invalid.name} before invoking a handler`, async t => {
   const f = await adapter(t, { calls: [invalid.call] });
   let calls = 0;
   f.server.setProjectHandler(async () => { calls++; return null; });
-  await f.start();
+  await f.start(undefined, 'coordinator');
   if (invalid.name === 'unknown thread') {
     await delay(50);
     assert.equal((await f.records()).filter(row => !row.method).length, 0);
@@ -495,17 +541,30 @@ test('duplicate native RPC requests invoke the project handler once', async t =>
   assert.equal(calls, 1);
 });
 
-test('project action bounds accept the largest valid identifiers, text, and status page', async t => {
-  const actions = [
-    { action: 'dispatch', execution: testExecution.worker, requestId: 'r'.repeat(512), prompt: 'p'.repeat(131_072) },
-    { action: 'status', section: 'records', offset: Number.MAX_SAFE_INTEGER, limit: 100 },
+test('project tool bounds accept the largest valid identifiers, text, and board page', async t => {
+  const calls = [
+    {
+      tool: 'manage_worker' as const,
+      arguments: {
+        action: 'dispatch' as const,
+        title: 't'.repeat(120),
+        execution: testExecution.worker,
+        requestId: 'r'.repeat(512),
+        prompt: 'p'.repeat(131_072),
+        newTask: { title: 't'.repeat(200) },
+      },
+    },
+    {
+      tool: 'project_board' as const,
+      arguments: { view: 'rules' as const, offset: Number.MAX_SAFE_INTEGER, limit: 100 },
+    },
   ];
-  const f = await adapter(t, { calls: actions.map(action => ({ arguments: action })), expectedReplies: actions.length });
+  const f = await adapter(t, { calls, expectedReplies: calls.length });
   const requests: ProjectRequest[] = [];
   f.server.setProjectHandler(async request => { requests.push(request); return null; });
   await f.start(undefined, 'coordinator');
-  assert.ok((await f.results(actions.length)).every(reply => reply.success));
-  assert.deepEqual(requests.map(request => request.call.arguments), actions.map(action => projectActionSchema.parse(action)));
+  assert.ok((await f.results(calls.length)).every(reply => reply.success));
+  assert.deepEqual(requests.map(request => request.call), calls.map(call => projectToolCallSchema.parse(call)));
 });
 
 test('a project callback from a lost connection cannot answer its replacement transport', async t => {
@@ -626,14 +685,11 @@ for (const [tool, args] of [
   await f.start(undefined, 'coordinator'); assert.equal((await f.results())[0]?.success, false); assert.equal(called, false);
 });
 
-for (const action of [
-  'open_group', 'send', 'report', 'deliver_result', 'announce',
-  'release_workspace', 'rotate', 'control', 'list_reminders',
-  'claim_intake', 'unassigned_intakes', 'allocate_artifacts', 'register_artifact', 'cleanup_artifacts',
-  'create_business_task', 'assign_business_task',
-  'plan_group_cleanup', 'confirm_group_cleanup', 'apply_group_cleanup',
-]) test(`retired action ${action} is rejected by native ingress`, async t => {
-  const f = await adapter(t, { calls: [{ arguments: { action, requestId: 'old', taskId: 'worker', text: 'Old command' } }] });
+for (const retiredTool of [
+  'project_action', 'open_group', 'ensure_workspace', 'record',
+  'create_business_task', 'assign_business_task', 'set_business_task_lifecycle', 'complete_task',
+]) test(`retired tool ${retiredTool} is rejected by native ingress`, async t => {
+  const f = await adapter(t, { calls: [{ tool: retiredTool, arguments: { requestId: 'old', taskId: 'worker', text: 'Old command' } }] });
   let called = false; f.server.setProjectHandler(async () => { called = true; });
   await f.start(undefined, 'coordinator'); assert.equal((await f.results())[0]?.success, false); assert.equal(called, false);
 });

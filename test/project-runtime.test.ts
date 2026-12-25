@@ -9,11 +9,11 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import { configSchema, ExecutionConfigWatcher } from '../src/config.js';
 import { inspectCoordinatorPrompts } from '../src/control/coordinator-prompts.js';
-import { sourceCommentSchema, taskSchema, type IncomingMessage, type PendingRequest, type Source } from '../src/domain.js';
+import { sourceCommentSchema, type IncomingMessage, type PendingRequest, type Source } from '../src/domain.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { FeishuApiError, GroupCreationRejected, type ExecutionPort } from '../src/ports.js';
 import { groupGeneration, retireTaskGroup, GroupManager } from '../src/control/group-manager.js';
-import { agentMessageMaxChars, type ProjectAction, type ProjectToolCall } from '../src/tools.js';
+import { agentMessageMaxChars, type ProjectToolCall } from '../src/tools.js';
 import { projectStateSchema } from '../src/domain.js';
 import type { ReasoningEffort } from '../src/execution.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
@@ -31,23 +31,43 @@ class ProjectCodexFake extends CodexFake {
   }
 }
 
-async function nativeWorkerAction(f: Awaited<ReturnType<typeof fixture>>, taskId: string, action: ProjectAction) {
+async function nativeToolCall(f: Awaited<ReturnType<typeof fixture>>, taskId: string, call: ProjectToolCall) {
   const task = f.loop.store.actors.task(taskId);
   assert.ok(task.threadId && f.codex.projectHandler);
   const snapshot = f.codex.snapshot(task.threadId);
   assert.ok(snapshot.turnId);
-  return f.codex.projectHandler({ threadId: task.threadId, turnId: snapshot.turnId,
-    connectionEpoch: 'fake-epoch', callId: 'requestId' in action ? action.requestId : action.action, call: { tool: 'project_action', arguments: action } });
+  const args = call.arguments as Record<string, unknown>;
+  const callId = typeof args.requestId === 'string' ? args.requestId : call.tool;
+  return f.codex.projectHandler({
+    threadId: task.threadId,
+    turnId: snapshot.turnId,
+    connectionEpoch: 'fake-epoch',
+    callId,
+    call,
+  });
 }
 
-const dispatchReceipt = z.object({ taskId: z.string().min(1) });
-const overviewSchema = z.object({
-  id: z.string(), coordinatorTaskId: z.string(), version: z.number(),
-  counts: z.object({ issues: z.number(), comments: z.number(), tasks: z.number(), records: z.number() }),
-  members: projectStateSchema.shape.members,
-  records: z.array(projectStateSchema.shape.records.element.extend({ truncated: z.boolean().optional() })),
-  tasks: z.array(taskSchema.pick({ status: true, executionStatus: true, reason: true, chatId: true, threadId: true })
-    .extend({ taskId: z.string(), role: z.enum(['coordinator', 'worker']) })),
+const dispatchReceipt = z.object({ taskId: z.string().min(1), businessTaskId: z.string().min(1) });
+const activeBoardSchema = z.object({
+  projectId: z.string(),
+  coordinatorTaskId: z.string(),
+  view: z.literal('active'),
+  offset: z.number(),
+  limit: z.number(),
+  total: z.number(),
+  items: z.array(z.object({
+    id: z.string(),
+    title: z.string(),
+    declaredStatus: z.enum(['open', 'waiting', 'blocked', 'closed']),
+    workers: z.array(z.object({
+      taskId: z.string(),
+      runtimeStatus: z.string(),
+      executionStatus: z.string(),
+      assignmentStatus: z.string(),
+    })),
+  })),
+  triageIssueCount: z.number(),
+  activeRuleKeys: z.array(z.string()),
   nextOffset: z.number().nullable(),
 });
 
@@ -66,7 +86,7 @@ async function requestReport(f: Awaited<ReturnType<typeof fixture>>, taskId: str
 test('delegated workers stay permanently group-less and retired group tools are rejected', async t => {
   const f = await fixture(t, { secondProject: true }); await f.initialize();
   const worker = await f.dispatch('lazy-worker', 'Investigate the requested change.');
-  await f.dispatch('lazy-secondWorker', 'Verify independently.', { role: 'worker' });
+  await f.dispatch('lazy-secondWorker', 'Verify independently.');
   assert.equal(f.feishu.groups.size, 2);
   assert.ok(worker.threadId);
   const snapshot = f.codex.snapshot(worker.threadId);
@@ -89,9 +109,9 @@ test('delegated workers stay permanently group-less and retired group tools are 
   await f.restart(); await f.loop.tick();
   assert.equal(f.feishu.groups.size, 2);
   assert.equal(f.loop.store.actors.task(worker.id).chatId, null);
-  await assert.rejects(f.loop.projectAction(worker.id, { action: 'open_group', requestId: 'self-reuse', taskId: worker.id } as never));
-  await assert.rejects(f.loop.projectAction(f.coordinator('docs').id, { action: 'open_group', requestId: 'foreign', taskId: worker.id } as never));
-  await assert.rejects(f.loop.projectAction(f.coordinator().id, { action: 'open_group', requestId: 'self', taskId: f.coordinator().id } as never));
+  await assert.rejects(f.loop.projectCall(worker.id, { tool: 'project_action', arguments: { action: 'open_group', requestId: 'self-reuse', taskId: worker.id } } as never));
+  await assert.rejects(f.loop.projectCall(f.coordinator('docs').id, { tool: 'project_action', arguments: { action: 'open_group', requestId: 'foreign', taskId: worker.id } } as never));
+  await assert.rejects(f.loop.projectCall(f.coordinator().id, { tool: 'project_action', arguments: { action: 'open_group', requestId: 'self', taskId: f.coordinator().id } } as never));
   await assert.rejects(f.loop.projectCall(worker.id, { tool: 'send_group_message', arguments: { requestId: 'worker-group', text: 'Nope' } } as never));
   await assert.rejects(new GroupManager(f.loop.store, f.feishu).open(worker.id), /coordinators/);
 });
@@ -388,11 +408,31 @@ async function fixture(t: TestContext, options: {
     get loop() { return loop; },
     messages: (taskId: string) => loop.store.mailbox.inputs(taskId).filter(input => input.provenance.kind === 'agent_message'),
     async initialize() { await loop.collect(); await loop.tick(); return coordinator(); },
-    async status(callerId = coordinator().id) { return overviewSchema.parse(await loop.projectAction(callerId, { action: 'status' })); },
-    async dispatch(requestId: string, prompt: string, extra: { issueId?: string; role?: 'worker'; callerId?: string } = {}) {
-      const result = dispatchReceipt.parse(await loop.projectAction(extra.callerId ?? coordinator().id, {
-        action: 'dispatch', execution: testExecution.worker, requestId, prompt, role: extra.role ?? 'worker', ...(extra.issueId ? { issueId: extra.issueId } : {}),
+    async boardActive(callerId = coordinator().id) {
+      return activeBoardSchema.parse(await loop.projectCall(callerId, {
+        tool: 'project_board',
+        arguments: { view: 'active', status: 'active', offset: 0, limit: 20 },
       }));
+    },
+    async dispatch(requestId: string, prompt: string, extra: { issueId?: string; callerId?: string; title?: string } = {}) {
+      const title = (extra.title ?? prompt.replace(/\s+/g, ' ').trim()).slice(0, 120) || requestId;
+      const result = dispatchReceipt.parse(await loop.projectCall(extra.callerId ?? coordinator().id, {
+        tool: 'manage_worker',
+        arguments: {
+          action: 'dispatch',
+          requestId,
+          title,
+          prompt,
+          execution: testExecution.worker,
+          newTask: {
+            title,
+            ...(extra.issueId
+              ? { issueIds: [extra.issueId], source: { kind: 'issue' as const, issueId: extra.issueId } }
+              : { source: { kind: 'manual' as const } }),
+          },
+        },
+      }));
+      await loop.lanes.drain();
       await loop.tick();
       const task = loop.store.actors.task(result.taskId);
       assert.equal(task.status, 'running', task.reason ?? 'Delegated task must launch');
@@ -446,54 +486,81 @@ test('project collection uses configured repository criteria across repositories
   const builtInCoordinatorPrompt = await readFile(new URL('../prompts/coordinator.md', import.meta.url), 'utf8');
   assert.ok((f.codex.created[0]?.instructions ?? '').includes(builtInCoordinatorPrompt));
   assert.doesNotMatch(f.codex.created[0]?.instructions ?? '', /Orchestrate/);
-  assert.equal((await f.status()).counts.issues, matched.length);
+  assert.equal((await f.boardActive()).triageIssueCount, matched.length);
 });
 
 test('dispatch is idempotent under concurrent requests and restart, rejects conflicts and carries generic worker guidance', async t => {
   const f = await fixture(t); f.github.sources = [projectIssue(12)];
   const coordinator = await f.initialize();
-  const action: ProjectAction = { action: 'dispatch', execution: testExecution.worker, requestId: 'investigate-12', issueId: f.github.sources[0]!.id,
-    role: 'worker', prompt: 'Investigate batch export. Deliver findings and acceptance criteria only. Do not edit business code or deploy.' };
-  const [first, duplicate] = await Promise.all([f.loop.projectAction(coordinator.id, action), f.loop.projectAction(coordinator.id, action)]);
+  const call = {
+    tool: 'manage_worker' as const,
+    arguments: {
+      action: 'dispatch' as const,
+      requestId: 'investigate-12',
+      title: 'Investigate batch export',
+      prompt: 'Investigate batch export. Deliver findings and acceptance criteria only. Do not edit business code or deploy.',
+      execution: testExecution.worker,
+      newTask: {
+        title: 'Batch export investigation',
+        source: { kind: 'issue' as const, issueId: f.github.sources[0]!.id },
+      },
+    },
+  } satisfies ProjectToolCall;
+  const [first, duplicate] = await Promise.all([f.loop.projectCall(coordinator.id, call), f.loop.projectCall(coordinator.id, call)]);
   assert.deepEqual(first, duplicate);
   const { taskId } = dispatchReceipt.parse(first);
+  await f.loop.lanes.drain();
   await f.loop.tick();
   const worker = f.loop.store.actors.task(taskId); assert.ok(worker.threadId);
   assert.deepEqual(f.state().members.find(member => member.taskId === taskId), { taskId, role: 'worker', issueId: f.github.sources[0]!.id });
   assert.equal(worker.source.kind, 'dispatch');
-  if (worker.source.kind === 'dispatch') assert.equal(worker.source.prompt, action.prompt);
-  const creation = f.codex.created.find(input => input.instructions.includes(action.prompt)); assert.ok(creation);
+  if (worker.source.kind === 'dispatch') assert.equal(worker.source.prompt, call.arguments.prompt);
+  const creation = f.codex.created.find(input => input.instructions.includes(call.arguments.prompt)); assert.ok(creation);
   assert.match(creation.instructions, /poteto-mode/);
-  assert.ok(creation.instructions.includes(action.prompt));
-  await assert.rejects(f.loop.projectAction(coordinator.id, { ...action, prompt: 'Different scope under the same request' }), /different|conflict|already/i);
-  const secondWorker = await f.dispatch('verify-12', 'Independently verify the specified artifact. Do not change the author branch.', { role: 'worker' });
+  assert.ok(creation.instructions.includes(call.arguments.prompt));
+  await assert.rejects(f.loop.projectCall(coordinator.id, {
+    tool: 'manage_worker',
+    arguments: { ...call.arguments, prompt: 'Different scope under the same request' },
+  }), /different|conflict|already/i);
+  const secondWorker = await f.dispatch('verify-12', 'Independently verify the specified artifact. Do not change the author branch.');
   assert.equal(f.state().members.find(member => member.taskId === secondWorker.id)?.role, 'worker');
   assert.notEqual(secondWorker.threadId, worker.threadId);
   const starts = f.codex.starts.length, groups = f.feishu.groups.size;
   await f.restart();
-  assert.deepEqual(await f.loop.projectAction(coordinator.id, action), first);
+  assert.deepEqual(await f.loop.projectCall(coordinator.id, call), first);
   await f.loop.collect(); await f.loop.tick();
   assert.equal(f.loop.tasks().length, 3);
   assert.equal(f.codex.starts.length, starts);
   assert.equal(f.feishu.groups.size, groups);
 });
 
-test('a durable dispatch intent rejects changed retries after its result receipt is lost', async t => {
+test('a failed dispatch receipt write rolls back worker and business task atomically so retry succeeds cleanly', async t => {
   const f = await fixture(t); const coordinator = await f.initialize();
-  const action: ProjectAction = { action: 'dispatch', execution: testExecution.worker, requestId: 'lost-receipt', role: 'worker', prompt: 'Investigate the existing export contract only.' };
+  const call = {
+    tool: 'manage_worker' as const,
+    arguments: {
+      action: 'dispatch' as const,
+      requestId: 'atomic-rollback-dispatch',
+      title: 'Investigate export contract',
+      prompt: 'Investigate the existing export contract only.',
+      execution: testExecution.worker,
+      newTask: { title: 'Export contract check', source: { kind: 'manual' as const } },
+    },
+  } satisfies ProjectToolCall;
   t.mock.method(f.loop.store.projects, 'saveReceipt', () => { throw new Error('Simulated receipt write failure'); }, { times: 1 });
-  await assert.rejects(f.loop.projectAction(coordinator.id, action), /Simulated receipt write failure/);
-  const member = f.state().members.find(member => member.role === 'worker'); assert.ok(member);
-  assert.equal(f.loop.store.projects.receipt('app', coordinator.id, action.requestId)?.status, 'intent');
-  assert.equal(f.loop.store.actors.task(member.taskId).threadId, null);
+  await assert.rejects(f.loop.projectCall(coordinator.id, call), /Simulated receipt write failure/);
+  assert.equal(f.state().members.filter(member => member.role === 'worker').length, 0);
+  assert.equal(f.loop.store.projects.listBusinessTasks('app').length, 0);
+  assert.equal(f.loop.store.projects.receipt('app', coordinator.id, 'atomic-rollback-dispatch'), null);
+
   await f.restart();
-  await assert.rejects(f.loop.projectAction(coordinator.id, { ...action, prompt: 'Expand the task to implementation and deployment.' }), /different|conflict|already/i);
-  assert.deepEqual(dispatchReceipt.parse(await f.loop.projectAction(coordinator.id, action)), { taskId: member.taskId });
+  const receipt = dispatchReceipt.parse(await f.loop.projectCall(coordinator.id, call));
+  await f.loop.lanes.drain();
   await f.loop.tick();
   assert.equal(f.loop.tasks().length, 2);
-  assert.equal(f.events(member.taskId, 'delegation').length, 1);
-  assert.equal(f.events(member.taskId, 'delegation')[0]?.message.text, action.prompt);
-  const threadId = f.loop.store.actors.task(member.taskId).threadId; assert.ok(threadId);
+  assert.equal(f.events(receipt.taskId, 'delegation').length, 1);
+  assert.equal(f.events(receipt.taskId, 'delegation')[0]?.message.text, call.arguments.prompt);
+  const threadId = f.loop.store.actors.task(receipt.taskId).threadId; assert.ok(threadId);
   assert.equal(f.codex.starts.filter(input => input.threadId === threadId).length, 1);
 });
 
@@ -510,7 +577,10 @@ test('new Issue comments reach only the coordinator until explicitly sent to the
   assert.equal(received.length, 1); assert.ok(received[0]?.message.text.includes(comment.body));
   assert.ok(received[0]?.message.text.includes(comment.url));
   assert.equal(f.loop.store.mailbox.inputs(worker.id).length, workerInputs);
-  const page = z.object({ items: z.array(sourceCommentSchema) }).parse(await f.loop.projectAction(f.coordinator().id, { action: 'status', section: 'comments' }));
+  const page = z.object({ items: z.array(sourceCommentSchema) }).parse(await f.loop.projectCall(f.coordinator().id, {
+    tool: 'project_board',
+    arguments: { view: 'comments', status: 'active', offset: 0, limit: 20 },
+  }));
   assert.deepEqual(page.items, [comment]);
   const action: ProjectToolCall = { tool: 'send_agent_message', arguments: { requestId: 'forward-13', taskId: worker.id, text: `Source ${comment.url}, author ${comment.author}. Check this new evidence within the existing scope. ${comment.body}` } };
   await f.loop.projectCall(f.coordinator().id, action); await f.loop.projectCall(f.coordinator().id, action); await f.loop.tick();
@@ -558,7 +628,7 @@ test('a direct project-group reply is visible only after an explicit group messa
   assert.deepEqual(messages(), [...before, '当前任务仍在调查。']);
 });
 
-test('Feature dispatch uses the supplied scope without business authorization fields', async t => {
+test('Feature dispatch uses the supplied scope and optional authorization cleanly', async t => {
   const f = await fixture(t); f.github.sources = [projectIssue(29)]; await f.initialize();
   const prompt = 'Implement the requested feature. Do not deploy.';
   const worker = await f.dispatch('feature-implementation', prompt, { issueId: projectIssue(29).id });
@@ -594,57 +664,121 @@ test('native Worker questions wake the coordinator and its answer resumes that W
   assert.equal(f.loop.store.actors.task(other.id).status, 'running');
 });
 
-test('CAS records reject stale writers and preserve immutable decisions, authors and versions across restart', async t => {
+test('manage_project_rule upserts and archives without expectedVersion, persists across restart, and paginates via project_board rules', async t => {
   const f = await fixture(t); await f.initialize();
   const worker = await f.dispatch('record-author', 'Investigate the acceptance contract.');
-  const first: ProjectAction = { action: 'record', requestId: 'decision-1', key: 'export-scope', text: 'Owner confirmed selected rows only.', expectedVersion: 0 };
-  const result = await f.loop.projectAction(f.coordinator().id, first);
-  assert.deepEqual(await f.loop.projectAction(f.coordinator().id, first), result);
-  const changes = await Promise.allSettled([
-    f.loop.projectAction(f.coordinator().id, { action: 'record', requestId: 'decision-2', key: 'export-scope', text: 'Owner revised scope to all rows.', expectedVersion: 1 }),
-    f.loop.projectAction(worker.id, { action: 'record', requestId: 'concurrent-evidence', key: 'evidence', text: 'Observed selected-row behavior.', expectedVersion: 1 }),
-  ]);
-  assert.equal(changes.filter(change => change.status === 'fulfilled').length, 1);
-  assert.equal(changes.filter(change => change.status === 'rejected').length, 1);
+  const first: ProjectToolCall = {
+    tool: 'manage_project_rule',
+    arguments: {
+      action: 'upsert',
+      requestId: 'rule-1',
+      key: 'export-scope',
+      kind: 'rule',
+      scope: { kind: 'project' },
+      text: 'Owner confirmed selected rows only.',
+    },
+  };
+  const result = await f.loop.projectCall(f.coordinator().id, first);
+  assert.deepEqual(await f.loop.projectCall(f.coordinator().id, first), result);
+
+  // Worker cannot write rules
+  await assert.rejects(f.loop.projectCall(worker.id, first as never), z.ZodError);
+
+  // Overwriting same key without expectedVersion succeeds and preserves immutable version history
+  await f.loop.projectCall(f.coordinator().id, {
+    tool: 'manage_project_rule',
+    arguments: {
+      action: 'upsert',
+      requestId: 'rule-2',
+      key: 'export-scope',
+      kind: 'rule',
+      scope: { kind: 'project' },
+      text: 'Owner revised scope to all rows.',
+    },
+  });
+  await f.loop.projectCall(f.coordinator().id, {
+    tool: 'manage_project_rule',
+    arguments: {
+      action: 'upsert',
+      requestId: 'note-1',
+      key: 'staging-host',
+      kind: 'note',
+      scope: { kind: 'coordinator' },
+      text: 'Staging runs on 10.0.0.9.',
+    },
+  });
+
   const history = f.state().records;
-  assert.equal(history.length, 2); assert.deepEqual(history.map(record => record.version), [1, 2]);
-  assert.equal(history[0]?.text, first.text); assert.equal(history[0]?.authorTaskId, f.coordinator().id);
-  await assert.rejects(f.loop.projectAction(worker.id, { action: 'record', requestId: 'stale-write', key: 'export-scope', text: 'Unconfirmed assumption.', expectedVersion: 0 }), /version|conflict/i);
+  assert.equal(history.length, 3);
+  assert.deepEqual(history.map(record => record.version), [1, 2, 3]);
+
   await f.restart();
   assert.deepEqual(f.state().records, history);
-  assert.ok(f.loop.projects.context(f.coordinator().id).includes(history[1]!.text));
-  assert.ok(f.codex.instructionUpdates.every(update => !update.instructions.includes(history[1]!.text)));
-  assert.deepEqual(await f.loop.projectAction(f.coordinator().id, first), result);
-  const firstPage = z.object({ items: projectStateSchema.shape.records, nextOffset: z.number().nullable() })
-    .parse(await f.loop.projectAction(f.coordinator().id, { action: 'status', section: 'records', offset: 0, limit: 1 }));
-  assert.deepEqual(firstPage.items, [history[0]]); assert.equal(firstPage.nextOffset, 1);
-  const secondPage = z.object({ items: projectStateSchema.shape.records, nextOffset: z.number().nullable() })
-    .parse(await f.loop.projectAction(f.coordinator().id, { action: 'status', section: 'records', offset: 1, limit: 1 }));
-  assert.deepEqual(secondPage.items, [history[1]]); assert.equal(secondPage.nextOffset, null);
-  assert.equal((await f.status()).version, 2);
+  const coordContext = f.loop.projects.context(f.coordinator().id);
+  assert.ok(coordContext.includes('Owner revised scope to all rows.'));
+  assert.equal(coordContext.includes('Staging runs on 10.0.0.9.'), false, 'kind="note" must stay out of hot context');
+  assert.ok(f.codex.instructionUpdates.every(update => !update.instructions.includes('Owner revised scope to all rows.')));
+  assert.deepEqual(await f.loop.projectCall(f.coordinator().id, first), result);
+
+  const page1 = z.object({ items: projectStateSchema.shape.records, nextOffset: z.number().nullable() }).parse(
+    await f.loop.projectCall(f.coordinator().id, {
+      tool: 'project_board',
+      arguments: { view: 'rules', status: 'active', offset: 0, limit: 1 },
+    }),
+  );
+  assert.equal(page1.items.length, 1);
+  assert.equal(page1.items[0]?.key, 'staging-host');
+  assert.equal(page1.nextOffset, 1);
+
+  const page2 = z.object({ items: projectStateSchema.shape.records, nextOffset: z.number().nullable() }).parse(
+    await f.loop.projectCall(f.coordinator().id, {
+      tool: 'project_board',
+      arguments: { view: 'rules', status: 'active', offset: 1, limit: 1 },
+    }),
+  );
+  assert.equal(page2.items.length, 1);
+  assert.equal(page2.items[0]?.key, 'export-scope');
+  assert.equal(page2.items[0]?.text, 'Owner revised scope to all rows.');
+  assert.equal(page2.nextOffset, null);
 });
 
-test('status bounds its overview while paginated Issue and record history retain complete source evidence', async t => {
+test('project_board paginates issues newest-first and preserves full rule text', async t => {
   const f = await fixture(t);
-  f.github.sources = Array.from({ length: 25 }, (_, index) => projectIssue(index + 30));
+  f.github.sources = Array.from({ length: 25 }, (_, index) => projectIssue(index + 30, 'example/frontend', {
+    updatedAt: new Date(Date.UTC(2026, 10, 1, 0, index)).toISOString(),
+  }));
   const coordinator = await f.initialize();
-  await f.loop.projectAction(coordinator.id, { action: 'record', requestId: 'initial-scope', key: 'scope', text: 'Initial confirmed scope.', expectedVersion: 0 });
   const text = 'Confirmed scope and evidence from the owner. '.repeat(200);
-  await f.loop.projectAction(coordinator.id, { action: 'record', requestId: 'updated-scope', key: 'scope', text, expectedVersion: 1 });
-  const overview = overviewSchema.extend({ issues: z.array(z.object({ id: z.string() })) })
-    .parse(await f.loop.projectAction(coordinator.id, { action: 'status', limit: 2 }));
-  assert.equal(overview.counts.issues, 25); assert.equal(overview.issues.length, 2); assert.equal(overview.nextOffset, 2);
-  assert.equal(overview.counts.records, 2); assert.equal(overview.records.length, 1);
-  assert.equal(overview.records[0]?.requestId, 'updated-scope');
-  assert.equal(overview.records[0]?.truncated, true);
-  assert.ok(overview.records[0]?.text && text.startsWith(overview.records[0].text) && overview.records[0].text.length < text.length);
-  const issues = z.object({ items: projectStateSchema.shape.issues, nextOffset: z.number().nullable() })
-    .parse(await f.loop.projectAction(coordinator.id, { action: 'status', section: 'issues', offset: 2, limit: 100 }));
-  assert.deepEqual(issues.items, f.github.sources.slice(2)); assert.equal(issues.nextOffset, null);
-  const records = z.object({ items: projectStateSchema.shape.records })
-    .parse(await f.loop.projectAction(coordinator.id, { action: 'status', section: 'records', limit: 100 }));
-  assert.equal(records.items.length, 2); assert.equal(records.items[0]?.text, 'Initial confirmed scope.');
-  assert.equal(records.items[1]?.text, text);
+  await f.loop.projectCall(coordinator.id, {
+    tool: 'manage_project_rule',
+    arguments: {
+      action: 'upsert',
+      requestId: 'long-rule',
+      key: 'scope',
+      kind: 'rule',
+      scope: { kind: 'project' },
+      text,
+    },
+  });
+
+  const firstIssues = z.object({ total: z.number(), items: projectStateSchema.shape.issues, nextOffset: z.number().nullable() })
+    .parse(await f.loop.projectCall(coordinator.id, {
+      tool: 'project_board',
+      arguments: { view: 'issues', status: 'active', offset: 0, limit: 2 },
+    }));
+  assert.equal(firstIssues.total, 25);
+  assert.equal(firstIssues.items.length, 2);
+  assert.equal(firstIssues.items[0]?.number, 54);
+  assert.equal(firstIssues.items[1]?.number, 53);
+  assert.equal(firstIssues.nextOffset, 2);
+
+  const rules = z.object({ items: projectStateSchema.shape.records })
+    .parse(await f.loop.projectCall(coordinator.id, {
+      tool: 'project_board',
+      arguments: { view: 'rules', status: 'active', offset: 0, limit: 100 },
+    }));
+  assert.equal(rules.items.length, 1);
+  assert.equal(rules.items[0]?.text, text);
 });
 
 test('Worker identity stays fixed while coordinator hot reload applies to existing tasks', async t => {
@@ -675,21 +809,31 @@ test('configured coordinator and Worker use the shared role profiles', async t =
 
 test('dispatch persisted before launch is recovered once and an uncertain accepted input is never resent', async t => {
   const f = await fixture(t); await f.initialize();
-  const action: ProjectAction = { action: 'dispatch', execution: testExecution.worker, requestId: 'before-restart', role: 'worker', prompt: 'Investigate without changing source.' };
-  const receipt = dispatchReceipt.parse(await f.loop.projectAction(f.coordinator().id, action));
+  const call: ProjectToolCall = {
+    tool: 'manage_worker',
+    arguments: {
+      action: 'dispatch',
+      requestId: 'before-restart',
+      title: 'Investigate safely',
+      prompt: 'Investigate without changing source.',
+      execution: testExecution.worker,
+      newTask: { title: 'Safe investigation', source: { kind: 'manual' } },
+    },
+  };
+  const receipt = dispatchReceipt.parse(await f.loop.projects.call(f.coordinator().id, call));
   assert.equal(f.loop.store.actors.task(receipt.taskId).threadId, null);
   f.codex.loseInputAck = true;
   await f.restart();
   const worker = f.loop.store.actors.task(receipt.taskId); assert.ok(worker.threadId);
   assert.equal(f.events(worker.id, 'delegation')[0]?.status, 'uncertain');
   const starts = f.codex.starts.filter(input => input.threadId === worker.threadId).length; assert.equal(starts, 1);
-  await f.restart(); await f.loop.projectAction(f.coordinator().id, action); await f.loop.tick();
+  await f.restart(); await f.loop.projectCall(f.coordinator().id, call); await f.loop.tick();
   assert.equal(f.events(worker.id, 'delegation')[0]?.status, 'delivered');
   assert.equal(f.codex.starts.filter(input => input.threadId === worker.threadId).length, starts);
   assert.equal(f.loop.tasks().length, 2); assert.equal(f.feishu.groups.size, 1);
 });
 
-test('project and role permissions reject cross-project messages, foreign Issues and Worker dispatch or closeout', async t => {
+test('project and role permissions reject cross-project messages, foreign Issues and Worker dispatch or finish', async t => {
   const f = await fixture(t, { secondProject: true });
   const appIssue = projectIssue(21), docsIssue = projectIssue(22, 'example/docs'); f.github.sources = [appIssue, docsIssue];
   await f.initialize();
@@ -697,16 +841,63 @@ test('project and role permissions reject cross-project messages, foreign Issues
   const worker = await f.dispatch('app-worker', 'Investigate application export.', { issueId: appIssue.id });
   const foreign = await f.dispatch('docs-worker', 'Investigate documentation.', { callerId: docs.id, issueId: docsIssue.id });
   const before = f.loop.store.mailbox.inputs(foreign.id).length;
-  const forbidden: { caller: string; action: ProjectAction }[] = [
-    { caller: app.id, action: { action: 'dispatch', execution: testExecution.worker, requestId: 'foreign-issue', issueId: docsIssue.id, role: 'worker', prompt: 'Take over another project.' } },
-    { caller: worker.id, action: { action: 'dispatch', execution: testExecution.worker, requestId: 'worker-dispatch', role: 'worker', prompt: 'Spawn a peer.' } },
-    { caller: worker.id, action: { action: 'complete_task', requestId: 'worker-complete', taskId: worker.id, outcome: 'delivered', summary: 'Self close.', deliveryReferences: [] } },
+  const forbidden: { caller: string; call: ProjectToolCall }[] = [
+    {
+      caller: app.id,
+      call: {
+        tool: 'manage_worker',
+        arguments: {
+          action: 'dispatch',
+          requestId: 'foreign-issue',
+          title: 'Take over foreign',
+          prompt: 'Take over another project.',
+          execution: testExecution.worker,
+          newTask: { title: 'Foreign issue task', source: { kind: 'issue', issueId: docsIssue.id } },
+        },
+      },
+    },
+    {
+      caller: worker.id,
+      call: {
+        tool: 'manage_worker',
+        arguments: {
+          action: 'dispatch',
+          requestId: 'worker-dispatch',
+          title: 'Spawn peer',
+          prompt: 'Spawn a peer.',
+          execution: testExecution.worker,
+          newTask: { title: 'Peer', source: { kind: 'manual' } },
+        },
+      },
+    },
+    {
+      caller: worker.id,
+      call: {
+        tool: 'manage_worker',
+        arguments: {
+          action: 'finish',
+          requestId: 'worker-complete',
+          workerTaskId: worker.id,
+          outcome: 'delivered',
+          summary: 'Self close.',
+          deliverables: [],
+        },
+      },
+    },
   ];
-  for (const attempt of forbidden) await assert.rejects(f.loop.projectAction(attempt.caller, attempt.action));
-  const appStatus = await f.status(worker.id);
-  assert.equal(appStatus.id, 'app'); assert.ok(appStatus.tasks.every(task => task.taskId !== foreign.id && task.taskId !== docs.id));
-  assert.equal(f.loop.store.mailbox.inputs(foreign.id).length, before); assert.equal(f.loop.tasks().length, 4);
-  await assert.rejects(f.loop.projectAction('unassociated-task-id', { action: 'status' }), /project|bound/i);
+  for (const attempt of forbidden) await assert.rejects(f.loop.projectCall(attempt.caller, attempt.call));
+  const workerBoard = JSON.stringify(await f.loop.projectCall(worker.id, {
+    tool: 'project_board',
+    arguments: { view: 'my_task', offset: 0, limit: 20 },
+  }));
+  assert.ok(workerBoard.includes('"projectId":"app"'));
+  assert.ok(!workerBoard.includes(foreign.id) && !workerBoard.includes(docs.id));
+  assert.equal(f.loop.store.mailbox.inputs(foreign.id).length, before);
+  assert.equal(f.loop.tasks().length, 4);
+  await assert.rejects(f.loop.projectCall('unassociated-task-id', {
+    tool: 'project_board',
+    arguments: { view: 'my_task', offset: 0, limit: 20 },
+  }), /project|bound/i);
 });
 
 test('a final investigation reply stays local and an explicit report wakes the coordinator', async t => {
@@ -716,8 +907,9 @@ test('a final investigation reply stays local and an explicit report wakes the c
   const result = 'Investigation is complete. docs/findings.md contains the root cause. No implementation, PR or verification has been delivered.';
   f.codex.complete(worker.threadId!, result);
   await f.loop.tick(); await f.loop.tick();
-  const status = await f.status(); const observed = status.tasks.find(task => task.taskId === worker.id); assert.ok(observed);
-  assert.equal(observed.status, 'idle'); assert.equal(observed.executionStatus, 'completed');
+  const board = await f.boardActive();
+  const observed = board.items.flatMap(item => item.workers).find(w => w.taskId === worker.id); assert.ok(observed);
+  assert.equal(observed.runtimeStatus, 'idle'); assert.equal(observed.executionStatus, 'completed');
   assert.equal(f.events(f.coordinator().id, 'final_answer').length, 0);
   assert.equal(f.coordinator().status, 'idle');
   assert.equal(f.codex.starts.filter(input => input.threadId === worker.threadId).length, 1);
@@ -749,7 +941,7 @@ test('Worker workbench direct input is delivered once without writing any coordi
   assert.equal(f.events(f.coordinator().id, 'owner_input').length, 0);
 });
 
-test('task record sentinels stay out of unrelated instructions and every status section', async t => {
+test('private task issues, comments, requests and coordinator-only rules stay isolated from unrelated workers', async t => {
   const f = await fixture(t); await f.initialize();
   const privateIssue = projectIssue(91, 'example/frontend', { title: 'A_PRIVATE_ISSUE_TITLE', body: 'A_PRIVATE_ISSUE_BODY' });
   f.loop.store.projects.issue('app', privateIssue);
@@ -757,9 +949,19 @@ test('task record sentinels stay out of unrelated instructions and every status 
     url: 'https://example.test/comment', author: 'owner', body: 'A_PRIVATE_COMMENT_BODY', createdAt: '2026-11-14T01:00:00Z', updatedAt: '2026-11-14T01:00:00Z' }));
   const a = await f.dispatch('private-a', 'Task A.', { issueId: privateIssue.id });
   const b = await f.dispatch('private-b', 'Task B.');
-  const secondWorker = await f.dispatch('private-secondWorker', 'Verify selected evidence.', { role: 'worker' });
+  const secondWorker = await f.dispatch('private-secondWorker', 'Verify selected evidence.');
   const before = f.loop.projects.instructions(b.id);
-  await f.loop.projectAction(a.id, { action: 'record', requestId: 'a-private', key: 'requirements', text: 'A_PRIVATE_RECORD_SENTINEL', expectedVersion: 0 });
+  await f.loop.projectCall(f.coordinator().id, {
+    tool: 'manage_project_rule',
+    arguments: {
+      action: 'upsert',
+      requestId: 'coord-private-rule',
+      key: 'coord-only',
+      kind: 'rule',
+      scope: { kind: 'coordinator' },
+      text: 'A_PRIVATE_COORD_RULE_SENTINEL',
+    },
+  });
   assert.equal(f.loop.projects.instructions(b.id), before);
   const saved = f.loop.store.actors.task(a.id);
   saved.reason = 'A_PRIVATE_REASON_SENTINEL';
@@ -767,99 +969,85 @@ test('task record sentinels stay out of unrelated instructions and every status 
     prompt: 'A_PRIVATE_PROMPT_SENTINEL', method: 'item/tool/requestUserInput', payload: {}, isBlocking: true, connectionEpoch: 'scope-test' }];
   f.loop.store.actors.saveTask(saved);
   f.loop.store.outbox.enqueue(a.id, 'A_PRIVATE_OUTPUT_SENTINEL', 'private-output');
+
   for (const caller of [b, secondWorker]) {
-    for (const section of ['overview', 'records', 'tasks', 'issues', 'comments', 'messages', 'business_tasks'] as const) {
-      const response = await f.loop.projectAction(caller.id, { action: 'status', section, limit: 1 });
-      assert.doesNotMatch(JSON.stringify(response), /A_PRIVATE_/, `${caller.id} ${section}`);
+    assert.doesNotMatch(f.loop.projects.context(caller.id), /A_PRIVATE_/);
+    for (const view of ['my_task', 'issues', 'comments', 'messages'] as const) {
+      const response = await f.loop.projectCall(caller.id, {
+        tool: 'project_board',
+        arguments: { view, offset: 0, limit: 20 },
+      });
+      assert.doesNotMatch(JSON.stringify(response), /A_PRIVATE_/, `${caller.id} ${view}`);
     }
   }
-  assert.match(JSON.stringify(await f.loop.projectAction(a.id, { action: 'status', section: 'records' })), /A_PRIVATE_RECORD_SENTINEL/);
-  assert.match(JSON.stringify(await f.loop.projectAction(f.coordinator().id, { action: 'status', section: 'tasks' })), /A_PRIVATE_PROMPT_SENTINEL/);
+  assert.match(JSON.stringify(await f.loop.projectCall(a.id, { tool: 'project_board', arguments: { view: 'issues', offset: 0, limit: 20 } })), /A_PRIVATE_ISSUE_TITLE/);
+  assert.match(JSON.stringify(await f.loop.projectCall(f.coordinator().id, { tool: 'project_board', arguments: { view: 'active', status: 'active', offset: 0, limit: 20 } })), /A_PRIVATE_PROMPT_SENTINEL/);
 });
 
-test('record acknowledgements sanitize both new writes and legacy full-state receipt replays', async t => {
-  const f = await fixture(t); await f.initialize();
-  const a = await f.dispatch('receipt-a', 'Task A.');
-  const b = await f.dispatch('receipt-b', 'Task B.');
-  await f.loop.projectAction(a.id, { action: 'record', requestId: 'receipt-private', key: 'private', text: 'RECEIPT_PRIVATE_SENTINEL', expectedVersion: 0 });
-  const action: ProjectAction = { action: 'record', requestId: 'receipt-b-write', key: 'own', text: 'Own evidence.', expectedVersion: 1 };
-  const response = await f.loop.projectAction(b.id, action);
-  assert.doesNotMatch(JSON.stringify(response), /RECEIPT_PRIVATE_SENTINEL/);
-  assert.deepEqual(Object.keys(z.object({ accepted: z.literal(true), requestId: z.string(), key: z.string(), version: z.number() }).parse(response)).sort(), ['accepted', 'key', 'requestId', 'version']);
-  const savedReceipt = f.loop.store.projects.receipt('app', b.id, action.requestId);
-  assert.ok(savedReceipt);
-  f.loop.store.db.prepare('UPDATE action_receipts SET result_json = ? WHERE project_id = ? AND caller_actor_id = ? AND request_id = ?')
-    .run(JSON.stringify(f.state()), 'app', b.id, action.requestId);
-  const historical = f.loop.store.projects.receipt('app', b.id, action.requestId);
-  const replay = await f.loop.projectAction(b.id, action);
-  assert.deepEqual(replay, response);
-  assert.deepEqual(f.loop.store.projects.receipt('app', b.id, action.requestId), historical);
-});
-
-
-test('scoped records retain same-key identities, caller defaults and explicit coordinator routing after restart', async t => {
+test('scoped project vs coordinator rules preserve scope isolation and survive restart', async t => {
   const f = await fixture(t, { secondProject: true }); await f.initialize();
   const a = await f.dispatch('scope-a', 'Task A.');
-  const b = await f.dispatch('scope-b', 'Task B.');
-  const secondWorker = await f.dispatch('scope-v', 'Verify selected evidence.', { role: 'worker' });
-  const record = (callerId: string, requestId: string, text: string, scope?: Extract<ProjectAction, { action: 'record' }>['scope']) =>
-    f.loop.projectAction(callerId, { action: 'record', requestId, key: 'same-key', text, expectedVersion: f.state().version, ...(scope ? { scope } : {}) });
-  await record(a.id, 'a', 'A_ONLY');
-  await record(b.id, 'b', 'B_ONLY');
-  await record(secondWorker.id, 'v', 'VERIFIER_ONLY');
-  await record(f.coordinator().id, 'coord', 'COORDINATOR_ONLY');
-  await record(f.coordinator().id, 'shared', 'PROJECT_SHARED', { kind: 'project' });
-  await record(f.coordinator().id, 'routed', 'SELECTED_A_EVIDENCE', { kind: 'task', taskId: secondWorker.id });
-  for (const scope of [{ kind: 'project' }, { kind: 'coordinator' }] as const)
-    await assert.rejects(record(b.id, `forbidden-${scope.kind}`, 'FORBIDDEN', scope), z.ZodError);
-  await assert.rejects(record(b.id, 'forbidden-task', 'FORBIDDEN', { kind: 'task', taskId: a.id }), /Only the coordinator/);
-  await assert.rejects(record(f.coordinator().id, 'foreign', 'FORBIDDEN', { kind: 'task', taskId: f.coordinator('docs').id }), /does not belong/);
-  await assert.rejects(record(f.coordinator().id, 'missing', 'FORBIDDEN', { kind: 'task', taskId: 'missing' }), /does not belong/);
-  const all = await f.status();
-  assert.equal(all.records.length, 5);
-  await record(f.coordinator().id, 'coordinator-task', 'COORDINATOR_TASK_TARGET', { kind: 'task', taskId: f.coordinator().id });
-  assert.match(f.loop.projects.context(f.coordinator().id), /COORDINATOR_TASK_TARGET/);
-  assert.doesNotMatch(f.loop.projects.context(a.id), /COORDINATOR_TASK_TARGET/);
-  assert.ok(f.loop.projects.context(a.id).includes('A_ONLY'));
-  assert.doesNotMatch(f.loop.projects.context(a.id), /B_ONLY|COORDINATOR_ONLY|SELECTED_A_EVIDENCE|VERIFIER_ONLY/);
-  assert.match(f.loop.projects.context(secondWorker.id), /SELECTED_A_EVIDENCE/);
-  assert.doesNotMatch(f.loop.projects.context(f.coordinator().id), /A_ONLY|B_ONLY|SELECTED_A_EVIDENCE|VERIFIER_ONLY/);
+  const coordId = f.coordinator().id;
+
+  await f.loop.projectCall(coordId, {
+    tool: 'manage_project_rule',
+    arguments: { action: 'upsert', requestId: 'coord-only-1', key: 'same-key', kind: 'rule', scope: { kind: 'coordinator' }, text: 'COORDINATOR_ONLY' },
+  });
+  await f.loop.projectCall(coordId, {
+    tool: 'manage_project_rule',
+    arguments: { action: 'upsert', requestId: 'project-shared-1', key: 'same-key', kind: 'rule', scope: { kind: 'project' }, text: 'PROJECT_SHARED' },
+  });
+
+  assert.match(f.loop.projects.context(coordId), /COORDINATOR_ONLY/);
+  assert.match(f.loop.projects.context(coordId), /PROJECT_SHARED/);
+  assert.match(f.loop.projects.context(a.id), /PROJECT_SHARED/);
+  assert.doesNotMatch(f.loop.projects.context(a.id), /COORDINATOR_ONLY/);
   assert.doesNotMatch(f.loop.projects.context(f.coordinator('docs').id), /PROJECT_SHARED/);
-  const page = z.object({ counts: z.object({ records: z.number() }), items: projectStateSchema.shape.records, nextOffset: z.number().nullable() });
-  const first = page.parse(await f.loop.projectAction(a.id, { action: 'status', section: 'records', limit: 1 }));
-  const second = page.parse(await f.loop.projectAction(a.id, { action: 'status', section: 'records', limit: 1, offset: 1 }));
-  assert.equal(first.counts.records, 2); assert.equal(first.items[0]?.text, 'A_ONLY'); assert.equal(first.nextOffset, 1);
-  assert.equal(second.items[0]?.text, 'PROJECT_SHARED'); assert.equal(second.nextOffset, null);
-  const before = f.state(); const context = f.loop.projects.context(a.id);
+
+  const before = f.state();
+  const workerCtx = f.loop.projects.context(a.id);
   await f.restart();
-  assert.deepEqual(f.state(), before); assert.equal(f.loop.projects.context(a.id), context);
-  await assert.rejects(f.loop.projectAction(a.id, { action: 'record', requestId: 'a', key: 'same-key', text: 'A_ONLY', expectedVersion: 0, scope: { kind: 'task', taskId: a.id } }), /different content/);
-  await assert.rejects(f.loop.projectAction(f.coordinator().id, { action: 'record', requestId: 'coord', key: 'same-key', text: 'COORDINATOR_ONLY', expectedVersion: 3, scope: { kind: 'project' } }), /different content/);
+  assert.deepEqual(f.state(), before);
+  assert.equal(f.loop.projects.context(a.id), workerCtx);
+
+  await assert.rejects(f.loop.projectCall(coordId, {
+    tool: 'manage_project_rule',
+    arguments: { action: 'upsert', requestId: 'coord-only-1', key: 'same-key', kind: 'rule', scope: { kind: 'project' }, text: 'COORDINATOR_ONLY' },
+  }), /different content/);
 });
 
-test('record writes enqueue no turn and actual inputs receive only current task context', async t => {
+test('rule writes enqueue no turn and actual inputs receive only current role-scoped rules', async t => {
   const f = await fixture(t); await f.initialize();
-  const a = await f.dispatch('context-a', 'Task A.'); const b = await f.dispatch('context-b', 'Task B.');
+  const a = await f.dispatch('context-a', 'Task A.');
+  const b = await f.dispatch('context-b', 'Task B.');
   const beforeB = f.loop.projects.context(b.id);
   const starts = f.codex.starts.length, steers = f.codex.steers.length;
   const instructions = f.loop.projects.instructions(b.id);
-  await f.loop.projectAction(a.id, { action: 'record', requestId: 'context-write', key: 'scope', text: 'A_DYNAMIC_RECORD', expectedVersion: 0 });
+
+  await f.loop.projectCall(f.coordinator().id, {
+    tool: 'manage_project_rule',
+    arguments: { action: 'upsert', requestId: 'coord-rule-write', key: 'coord-secret', kind: 'rule', scope: { kind: 'coordinator' }, text: 'COORD_ONLY_RULE' },
+  });
   await f.loop.tick();
-  assert.equal(f.codex.starts.length, starts); assert.equal(f.codex.steers.length, steers);
+  assert.equal(f.codex.starts.length, starts);
+  assert.equal(f.codex.steers.length, steers);
   assert.equal(f.loop.projects.context(b.id), beforeB);
   assert.equal(f.loop.projects.instructions(b.id), instructions);
-  const inputA = await f.sendDirectWorker(a.id, 'context-input-a', 'Continue A.');
+
   const inputB = await f.sendDirectWorker(b.id, 'context-input-b', 'Continue B.');
-  assert.match(f.codex.steers.find(input => input.deliveryId === inputA.inputId)?.additionalContext ?? '', /A_DYNAMIC_RECORD/);
   assert.equal(f.codex.steers.find(input => input.deliveryId === inputB.inputId)?.additionalContext, beforeB);
-  assert.ok(f.codex.instructionUpdates.every(update => !update.instructions.includes('A_DYNAMIC_RECORD')));
-  await f.loop.projectAction(f.coordinator().id, { action: 'record', requestId: 'shared-context', key: 'rule', text: 'SHARED_DYNAMIC_RULE', expectedVersion: 1, scope: { kind: 'project' } });
+  assert.ok(f.codex.instructionUpdates.every(update => !update.instructions.includes('COORD_ONLY_RULE')));
+
+  await f.loop.projectCall(f.coordinator().id, {
+    tool: 'manage_project_rule',
+    arguments: { action: 'upsert', requestId: 'shared-context', key: 'shared-rule', kind: 'rule', scope: { kind: 'project' }, text: 'SHARED_DYNAMIC_RULE' },
+  });
   f.codex.complete(a.threadId!, null); await f.loop.tick();
   const nextTurn = await f.sendDirectWorker(a.id, 'context-new-turn', 'Next task input.');
   const started = f.codex.starts.find(input => input.deliveryId === nextTurn.inputId);
-  assert.match(started?.additionalContext ?? '', /A_DYNAMIC_RECORD/);
   assert.match(started?.additionalContext ?? '', /SHARED_DYNAMIC_RULE/);
-  assert.doesNotMatch(JSON.stringify(started?.input), /DYNAMIC_RECORD|DYNAMIC_RULE/);
+  assert.doesNotMatch(started?.additionalContext ?? '', /COORD_ONLY_RULE/);
+  assert.doesNotMatch(JSON.stringify(started?.input), /SHARED_DYNAMIC_RULE/);
 });
 
 test('running observation preserves approval identity and full inspection still reconciles unknown deliveries and startup', async t => {
@@ -903,7 +1091,7 @@ test('running observation preserves approval identity and full inspection still 
 for (const running of [false, true]) {
   test(`worker final reply stays local and leaves Feishu silent with coordinator running=${running}`, async t => {
     const f = await fixture(t); await f.initialize();
-    const worker = await f.dispatch('local-final', 'Discuss the current findings.', { role: 'worker' });
+    const worker = await f.dispatch('local-final', 'Discuss the current findings.');
     if (!running) await f.idleCoordinator();
     const coordinator = f.coordinator();
     const starts = f.codex.starts.length, steers = f.codex.steers.length, feishuSent = f.feishu.sent.length;
@@ -958,7 +1146,7 @@ for (const kind of ['result', 'question', 'update'] as const) for (const running
 test('elapsed time and restarts leave idle project members waiting until an explicit event arrives', async t => {
   const f = await fixture(t); await f.initialize();
   const worker = await f.dispatch('quiet-worker', 'Wait for discussion.');
-  const secondWorker = await f.dispatch('quiet-secondWorker', 'Wait for verification input.', { role: 'worker' });
+  const secondWorker = await f.dispatch('quiet-secondWorker', 'Wait for verification input.');
   f.codex.complete(worker.threadId!, null); f.codex.complete(secondWorker.threadId!, null);
   await f.idleCoordinator();
   const starts = f.codex.starts.length, steers = f.codex.steers.length;
@@ -1007,22 +1195,21 @@ for (const status of ['failed', 'interrupted'] as const) test(`Worker ${status} 
   assert.equal(f.events(f.coordinator().id, 'execution_status').length, 1);
 });
 
-test('current reporting and event guidance reaches new and resumed Worker, secondWorker and coordinator Threads', async t => {
+test('current reporting and event guidance reaches new and resumed Worker and coordinator Threads', async t => {
   const f = await fixture(t); await f.initialize();
   const worker = await f.dispatch('guidance-worker', 'Discuss scope.');
-  const secondWorker = await f.dispatch('guidance-secondWorker', 'Verify the result.', { role: 'worker' });
+  const secondWorker = await f.dispatch('guidance-secondWorker', 'Verify the result.');
   const assertWorkerGuidance = (instructions: string) => {
-    for (const requirement of ['send_agent_message', 'Coordinator taskId:', 'requestId'])
+    for (const requirement of ['send_agent_message', 'manage_reminder', 'project_board', 'Coordinator taskId:', 'requestId'])
       assert.ok(instructions.includes(requirement), requirement);
-    assert.ok(!instructions.includes('send_group_message'), 'Worker instructions must not mention send_group_message');
     assert.ok(!instructions.includes('open_group'), 'Worker instructions must not mention open_group');
-    assert.ok(!instructions.includes('Worker reports to the coordinator require an explicit request'));
+    assert.ok(!instructions.includes('project_action'), 'Worker instructions must not mention project_action');
   };
-  for (const role of ['worker', 'worker']) {
-    const created = f.codex.created.find(input => input.instructions.includes(`Project role: ${role}.`)); assert.ok(created);
-    assertWorkerGuidance(created.instructions);
-  }
+  const createdWorker = f.codex.created.find(input => input.instructions.includes('Project role: worker.'));
+  assert.ok(createdWorker);
+  assertWorkerGuidance(createdWorker.instructions);
   assert.ok(f.codex.created[0]?.instructions.includes('send_group_message'));
+  assert.ok(f.codex.created[0]?.instructions.includes('manage_business_task'));
   assert.ok(!f.codex.created[0]?.instructions.includes('open_group'));
   await f.restart();
   for (const task of [worker, secondWorker]) {
@@ -1152,17 +1339,19 @@ test('message references preserve actual owner provenance and reject forged sour
     arguments: { requestId: 'exact-limit', taskId: f.coordinator().id, text: 'x'.repeat(agentMessageMaxChars) },
   }));
   assert.ok(boundaryReceipt.inputId);
-  const page = z.object({ items: z.array(z.unknown()) }).parse(await f.loop.projectAction(coordinator.id, { action: 'status', section: 'messages' }));
+  const page = z.object({ items: z.array(z.unknown()) }).parse(await f.loop.projectCall(coordinator.id, {
+    tool: 'project_board',
+    arguments: { view: 'messages', status: 'active', offset: 0, limit: 20 },
+  }));
   assert.ok(JSON.stringify(page).includes(owner.id));
   assert.ok(!JSON.stringify(page).includes(foreign.id));
 });
 
-test('open_group is rejected for both roles and send_group_message is rejected for Workers', async t => {
+test('retired project_action is rejected for both roles and send_group_message is rejected for Workers', async t => {
   const f = await fixture(t); await f.initialize();
   const worker = await f.dispatch('retired-tools-worker', 'Stay group-less.');
-  const openAction = { action: 'open_group', requestId: 'self-open', taskId: worker.id } as never;
-  await assert.rejects(nativeWorkerAction(f, worker.id, openAction));
-  await assert.rejects(f.loop.projectAction(f.coordinator().id, { action: 'open_group', requestId: 'coord-open', taskId: worker.id } as never));
+  await assert.rejects(nativeToolCall(f, worker.id, { tool: 'project_action', arguments: { action: 'open_group', requestId: 'self-open', taskId: worker.id } } as never));
+  await assert.rejects(f.loop.projectCall(f.coordinator().id, { tool: 'project_action', arguments: { action: 'open_group', requestId: 'coord-open', taskId: worker.id } } as never));
   await assert.rejects(nativeMessage(f, worker.id, { tool: 'send_group_message', arguments: { requestId: 'worker-grp', text: 'Forbidden' } } as never));
   await assert.rejects(f.loop.projectCall(worker.id, { tool: 'send_group_message', arguments: { requestId: 'worker-grp-2', text: 'Forbidden' } } as never));
   assert.equal(f.loop.store.actors.task(worker.id).chatId, null);
@@ -1210,8 +1399,17 @@ test('slow group verification leaves Agent messages available and detects a bind
 test('immediate dispatch then message starts the original Worker with its assignment and current tools', async t => {
   const f = await fixture(t); const coordinator = await f.initialize();
   const prompt = 'Inspect only. Preserve the original restriction.';
-  const { taskId } = dispatchReceipt.parse(await f.loop.projectAction(coordinator.id,
-    { action: 'dispatch', execution: testExecution.worker, requestId: 'immediate-dispatch', role: 'worker', prompt }));
+  const { taskId } = dispatchReceipt.parse(await f.loop.projectCall(coordinator.id, {
+    tool: 'manage_worker',
+    arguments: {
+      action: 'dispatch',
+      requestId: 'immediate-dispatch',
+      title: 'Inspect only',
+      prompt,
+      execution: testExecution.worker,
+      newTask: { title: 'Inspect restriction', source: { kind: 'manual' } },
+    },
+  }));
   const receipt = agentReceipt.parse(await nativeMessage(f, coordinator.id,
     { tool: 'send_agent_message', arguments: { requestId: 'immediate-message', taskId, text: 'Check the second file too.' } }));
   await eventually(() => assert.equal(f.loop.store.mailbox.input(taskId, receipt.inputId)?.status, 'delivered'));
@@ -1219,14 +1417,25 @@ test('immediate dispatch then message starts the original Worker with its assign
   const creation = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${taskId}.`)); assert.ok(creation);
   assert.ok(creation.instructions.includes(prompt));
   assert.match(creation.instructions, /send_agent_message/);
-  assert.doesNotMatch(creation.instructions, /send_group_message|open_group/);
+  assert.match(creation.instructions, /project_board/);
+  assert.doesNotMatch(creation.instructions, /open_group|project_action/);
   assert.equal(f.codex.starts.filter(entry => entry.threadId === worker.threadId).length, 1);
 });
 
 test('agent-message deliveries omit unchanged runtime instructions and inject updates only once when instructions change', async t => {
   const f = await fixture(t); const coordinator = await f.initialize();
-  const { taskId: workerId } = dispatchReceipt.parse(await f.loop.projectAction(coordinator.id,
-    { action: 'dispatch', execution: testExecution.worker, requestId: 'dedup-dispatch', role: 'worker', prompt: 'Deliver concise evidence only.' }));
+  const { taskId: workerId } = dispatchReceipt.parse(await f.loop.projectCall(coordinator.id, {
+    tool: 'manage_worker',
+    arguments: {
+      action: 'dispatch',
+      requestId: 'dedup-dispatch',
+      title: 'Deliver evidence',
+      prompt: 'Deliver concise evidence only.',
+      execution: testExecution.worker,
+      newTask: { title: 'Evidence task', source: { kind: 'manual' } },
+    },
+  }));
+  await f.loop.lanes.drain();
   await f.loop.tick();
   const worker = f.loop.store.actors.task(workerId); assert.ok(worker.threadId);
   const coordThread = coordinator.threadId!;
@@ -1275,16 +1484,26 @@ test('agent-message deliveries omit unchanged runtime instructions and inject up
 
 test('role prompts and runtime instructions discourage routine progress chatter and bare acknowledgements', async t => {
   const f = await fixture(t); const coordinator = await f.initialize();
-  const { taskId: workerId } = dispatchReceipt.parse(await f.loop.projectAction(coordinator.id,
-    { action: 'dispatch', execution: testExecution.worker, requestId: 'quiet-dispatch', role: 'worker', prompt: 'Investigate silently until deliverable.' }));
+  const { taskId: workerId } = dispatchReceipt.parse(await f.loop.projectCall(coordinator.id, {
+    tool: 'manage_worker',
+    arguments: {
+      action: 'dispatch',
+      requestId: 'quiet-dispatch',
+      title: 'Investigate silently',
+      prompt: 'Investigate silently until deliverable.',
+      execution: testExecution.worker,
+      newTask: { title: 'Silent investigation', source: { kind: 'manual' } },
+    },
+  }));
+  await f.loop.lanes.drain();
   await f.loop.tick();
   const coordCreation = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${coordinator.id}.`));
   const workerCreation = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${workerId}.`));
   assert.ok(coordCreation && workerCreation);
-  assert.match(workerCreation.instructions, /不要为“已收到\/已接手”.*常规阶段性过程进展/);
-  assert.match(coordCreation.instructions, /不要仅回复“收到”或催问无阻塞的常规进展/);
-  assert.match(workerCreation.instructions, /not routine progress or bare acknowledgements/);
-  assert.match(coordCreation.instructions, /not routine progress or bare acknowledgements/);
+  assert.match(workerCreation.instructions, /不要为“已收到”.*常规过程进展/);
+  assert.match(coordCreation.instructions, /不发纯“收到”或无阻塞催问/);
+  assert.match(workerCreation.instructions, /Your three host tools are project_board/);
+  assert.match(coordCreation.instructions, /Your eight host tools are project_board/);
 });
 
 test('custom engineering.coordinatorPromptPath applies only to coordinators while workers keep built-in worker.md', async t => {
@@ -1404,14 +1623,12 @@ test('layered coordinator prompt composition appends project overlay with explic
   const appWorkerCreated = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${appWorker.id}.`));
   assert.ok(appCoordCreated && docsCoordCreated && appWorkerCreated);
 
-  // 1. Append semantics & explicit precedence declaration (global base always wins)
   assert.ok(appCoordCreated.instructions.includes('GLOBAL_COORDINATOR_BASE_SENTINEL'));
   assert.ok(appCoordCreated.instructions.includes('APP_PROJECT_OVERLAY_SENTINEL'));
   assert.equal(appCoordCreated.instructions.includes('DOCS_PROJECT_OVERLAY_SENTINEL'), false);
   assert.match(appCoordCreated.instructions, /append-only/i);
   assert.match(appCoordCreated.instructions, /global base prompt ALWAYS takes precedence/);
 
-  // 2. Stable prefix order: Global Base -> Project Overlay -> Project Shared Context -> Runtime Environment
   const idxBase = appCoordCreated.instructions.indexOf('GLOBAL_COORDINATOR_BASE_SENTINEL');
   const idxContract = appCoordCreated.instructions.indexOf('Platform coordination contract');
   const idxOverlayHeader = appCoordCreated.instructions.indexOf('Project coordinator overlay');
@@ -1424,19 +1641,16 @@ test('layered coordinator prompt composition appends project overlay with explic
     && idxOverlayHeader < idxOverlay && idxOverlay < idxSharedHeader
     && idxSharedHeader < idxShared && idxShared < idxRole && idxRole < idxEnv);
 
-  // 3. Cross-project shared stable prefix (byte-for-byte identical global base across coordinators)
   assert.equal(
     appCoordCreated.instructions.slice(0, idxOverlayHeader),
     docsCoordCreated.instructions.slice(0, docsCoordCreated.instructions.indexOf('Project coordinator overlay')),
   );
 
-  // 4. Scoped Instructions isolation: project coordinator overlay never leaks to Workers, while shared context does
   assert.equal(appWorkerCreated.instructions.includes('GLOBAL_COORDINATOR_BASE_SENTINEL'), false);
   assert.equal(appWorkerCreated.instructions.includes('APP_PROJECT_OVERLAY_SENTINEL'), false);
   assert.equal(appWorkerCreated.instructions.includes('DOCS_PROJECT_OVERLAY_SENTINEL'), false);
   assert.ok(appWorkerCreated.instructions.includes('APP_SHARED_CONTEXT_SENTINEL'));
 
-  // 5. Diagnostic hash matches actual runtime delivered instructions hash byte-for-byte
   const diag = await inspectCoordinatorPrompts(f.config, f.loop.store);
   const diagApp = diag.coordinators.find(item => item.projectId === 'app');
   const diagDocs = diag.coordinators.find(item => item.projectId === 'docs');
@@ -1492,7 +1706,6 @@ test('content-hash drift detection refreshes only the affected coordinator on ov
   const workerHash1 = hashOf(appWorker.id);
   assert.ok(appHash1 && docsHash1 && workerHash1);
 
-  // Edit single project overlay (app): only app coordinator refreshes; docs coordinator and app worker stay untouched.
   await writeFile(appOverlayPath, 'APP_OVERLAY_V2');
   const appTurn1 = await wake(appCoord.id, 'drift-app-1', 'App check after app overlay edit.');
   const docsTurn1 = await wake(docsCoord.id, 'drift-docs-1', 'Docs check after app overlay edit.');
@@ -1506,7 +1719,6 @@ test('content-hash drift detection refreshes only the affected coordinator on ov
   assert.equal(hashOf(docsCoord.id), docsHash1);
   assert.equal(hashOf(appWorker.id), workerHash1);
 
-  // Edit global base: BOTH app and docs coordinators refresh on their next turn; worker stays untouched.
   await writeFile(basePath, 'GLOBAL_BASE_V2');
   const appTurn2 = await wake(appCoord.id, 'drift-app-2', 'App check after global base edit.');
   const docsTurn2 = await wake(docsCoord.id, 'drift-docs-2', 'Docs check after global base edit.');
@@ -1556,8 +1768,6 @@ test('last-known-good reload isolates broken project overlay and broken global b
   const appHashBefore = f.loop.store.actors.deliveredInstructionsHash(appCoord.id);
   const docsHashBefore = f.loop.store.actors.deliveredInstructionsHash(docsCoord.id);
 
-  // Empty app overlay while validly updating docs overlay:
-  // app falls back to LKG and records a scoped diagnostic; docs hot-reloads normally.
   await writeFile(appOverlayPath, '   \n\t  ');
   await writeFile(docsOverlayPath, 'VALID_DOCS_OVERLAY_V2');
   const appFallbackTurn = await wake(appCoord.id, 'lkg-app-1', 'Wake app while overlay is empty.');
@@ -1569,13 +1779,11 @@ test('last-known-good reload isolates broken project overlay and broken global b
   assert.notEqual(f.loop.store.actors.deliveredInstructionsHash(docsCoord.id), docsHashBefore);
   assert.ok(f.loop.store.diagnostics().some(entry => entry.scope === 'prompt:overlay:app' && entry.message.includes('nonempty file')));
 
-  // Fix app overlay: app automatically recovers and delivers updated instructions on next turn.
   await writeFile(appOverlayPath, 'VALID_APP_OVERLAY_V2');
   const appRecoveredTurn = await wake(appCoord.id, 'lkg-app-2', 'Wake app after overlay recovery.');
   assert.ok(inputText(appRecoveredTurn.input).includes('VALID_APP_OVERLAY_V2'));
   assert.notEqual(f.loop.store.actors.deliveredInstructionsHash(appCoord.id), appHashBefore);
 
-  // Delete global base at runtime: coordinators continue on LKG global base and record base diagnostic, then recover when restored.
   const appHashAfterOverlayRecovery = f.loop.store.actors.deliveredInstructionsHash(appCoord.id);
   await rm(basePath);
   const appBaseFallbackTurn = await wake(appCoord.id, 'lkg-base-1', 'Wake app while global base is missing.');

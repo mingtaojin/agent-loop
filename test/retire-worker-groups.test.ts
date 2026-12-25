@@ -13,10 +13,10 @@ import { startDashboard } from '../src/dashboard/server.js';
 import type { IncomingMessage, PendingRequest } from '../src/domain.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import {
-  coordinatorActionSchema,
+  coordinatorHostToolNames,
   coordinatorToolCallSchema,
-  projectActionSchema,
-  workerActionSchema,
+  projectToolCallSchema,
+  workerHostToolNames,
   workerToolCallSchema,
 } from '../src/tools.js';
 import { dispatchWorker, testProject } from './coordinated-runtime.js';
@@ -74,16 +74,16 @@ test('legacy SQLite v6 database boots cleanly, isolates historical Worker group 
   const project = bootstrap.store.projects.routing('fixture');
   assert.ok(project);
   const coordinatorId = project.coordinatorTaskId;
-  const biz = bootstrap.store.projects.createBusinessTask(project.id, coordinatorId, {
-    kind: 'coordinator-goal',
+  const biz = bootstrap.store.projects.createBusinessTask({
+    projectId: project.id,
     coordinatorTaskId: coordinatorId,
-    version: 1,
-    key: 'legacy-compat-goal',
-    text: '验证旧库 Worker 退群平滑兼容',
-    createdAt: now - 20_000,
+    title: '验证旧库 Worker 退群平滑兼容',
+    source: { kind: 'manual', createdAt: now - 20_000 },
+  }).businessTask;
+  const worker = await dispatchWorker(bootstrap, '历史带群 Worker 任务', {
+    requestId: 'legacy-dispatch-1',
+    businessTaskId: biz.id,
   });
-  const worker = await dispatchWorker(bootstrap, '历史带群 Worker 任务', { requestId: 'legacy-dispatch-1' });
-  bootstrap.store.projects.assignBusinessTask(project.id, biz.id, worker.id, coordinatorId);
   assert.ok(worker.threadId);
   const workerThreadId = worker.threadId;
   fx.codex.complete(workerThreadId, '历史已完成的一轮输出');
@@ -414,13 +414,16 @@ test('coordinator project group non-regression: group verification, send_group_m
   assert.equal(loop.store.mailbox.input(coord.id, offlineMsg.id)?.status, 'delivered');
 
   const sentBeforeDecision = fx.feishu.sent.filter(m => m.chatId === coord.chatId).length;
-  await loop.projectAction(coord.id, {
-    action: 'request_decision',
-    requestId: 'coord-dec-1',
-    title: '确认发布窗口',
-    summary: '请选择发布时间。',
-    options: [{ id: 'tonight', label: '今晚发布', recommended: true }, { id: 'tomorrow', label: '明日发布' }],
-    mirrorToFeishu: true,
+  await loop.projectCall(coord.id, {
+    tool: 'manage_decision',
+    arguments: {
+      action: 'request',
+      requestId: 'coord-dec-1',
+      title: '确认发布窗口',
+      summary: '请选择发布时间。',
+      options: [{ id: 'tonight', label: '今晚发布', recommended: true }, { id: 'tomorrow', label: '明日发布' }],
+      mirrorToFeishu: true,
+    },
   });
   await loop.tick();
   const decisionNotices = fx.feishu.sent.filter(m => m.chatId === coord.chatId).slice(sentBeforeDecision);
@@ -463,7 +466,7 @@ test('coordinator project group non-regression: group verification, send_group_m
   );
 });
 
-test('runtime and schemas reject retired open_group for both roles, reject Worker send_group_message, and reject GroupManager.open(workerId)', async t => {
+test('runtime and schemas expose 8 coordinator + 3 worker host tools and reject project_action, worker manage_project_rule/record/send_group_message, and GroupManager.open(workerId)', async t => {
   const fx = await baseFixture(t);
   const loop = new ControlPlaneRuntime(fx.config, { github: fx.github, feishu: fx.feishu, codex: fx.codex });
   t.after(async () => { await loop.close(); });
@@ -473,23 +476,42 @@ test('runtime and schemas reject retired open_group for both roles, reject Worke
   const coordinatorId = loop.store.projects.routing('fixture')!.coordinatorTaskId;
   const worker = await dispatchWorker(loop, 'Verify retired tools rejection', { requestId: 'retire-reject-1' });
 
-  for (const payload of [
-    { action: 'open_group', requestId: 'open-1', taskId: worker.id },
-    { action: 'open_group', requestId: 'open-2' },
+  assert.deepEqual(
+    coordinatorToolCallSchema.options.map(option => option.shape.tool.value),
+    [...coordinatorHostToolNames],
+  );
+  assert.deepEqual(
+    workerToolCallSchema.options.map(option => option.shape.tool.value),
+    [...workerHostToolNames],
+  );
+  assert.equal(coordinatorHostToolNames.length, 8);
+  assert.equal(workerHostToolNames.length, 3);
+
+  for (const legacyCall of [
+    { tool: 'project_action', arguments: { action: 'open_group', requestId: 'open-1', taskId: worker.id } },
+    { tool: 'project_action', arguments: { action: 'status' } },
+    { tool: 'record', arguments: { requestId: 'rec-1', key: 'k', text: 'v' } },
   ]) {
-    assert.equal(projectActionSchema.safeParse(payload).success, false);
-    assert.equal(coordinatorActionSchema.safeParse(payload).success, false);
-    assert.equal(workerActionSchema.safeParse(payload).success, false);
+    assert.equal(projectToolCallSchema.safeParse(legacyCall).success, false);
+    assert.equal(coordinatorToolCallSchema.safeParse(legacyCall).success, false);
+    assert.equal(workerToolCallSchema.safeParse(legacyCall).success, false);
   }
   const sendGroupCall = { tool: 'send_group_message', arguments: { requestId: 'grp-1', text: 'Hello' } };
   assert.equal(workerToolCallSchema.safeParse(sendGroupCall).success, false);
   assert.equal(coordinatorToolCallSchema.safeParse(sendGroupCall).success, true);
 
-  await assert.rejects(loop.projectAction(coordinatorId, { action: 'open_group', requestId: 'c-open-1', taskId: worker.id } as never));
-  await assert.rejects(loop.projectAction(worker.id, { action: 'open_group', requestId: 'w-open-1', taskId: worker.id } as never));
+  const projectRuleCall = {
+    tool: 'manage_project_rule',
+    arguments: { action: 'upsert', requestId: 'rule-1', key: 'k', kind: 'rule', scope: { kind: 'project' }, text: 'Policy' },
+  };
+  assert.equal(workerToolCallSchema.safeParse(projectRuleCall).success, false);
+  assert.equal(coordinatorToolCallSchema.safeParse(projectRuleCall).success, true);
+
   await assert.rejects(loop.projectCall(coordinatorId, { tool: 'project_action', arguments: { action: 'open_group', requestId: 'c-open-2', taskId: worker.id } } as never));
   await assert.rejects(loop.projectCall(worker.id, { tool: 'project_action', arguments: { action: 'open_group', requestId: 'w-open-2' } } as never));
   await assert.rejects(loop.projectCall(worker.id, { tool: 'send_group_message', arguments: { requestId: 'w-grp-1', text: 'Forbidden' } } as never));
+  await assert.rejects(loop.projectCall(worker.id, projectRuleCall as never));
+  await assert.rejects(loop.projectCall(worker.id, { tool: 'record', arguments: { requestId: 'w-rec-1', key: 'k', text: 'Forbidden' } } as never));
 
   await assert.rejects(new GroupManager(loop.store, fx.feishu).open(worker.id), /coordinators/);
   assert.equal(loop.store.actors.task(worker.id).chatId, null);

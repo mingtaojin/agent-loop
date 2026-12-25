@@ -10,7 +10,7 @@ import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { startDashboard } from '../src/dashboard/server.js';
 import type { PendingRequest } from '../src/domain.js';
 import type { ExecutionCapabilities } from '../src/execution.js';
-import { dispatchWorker, testProject, workerGroupCount } from './coordinated-runtime.js';
+import { dispatchWorker, testProject, tickWithCoordinator, workerGroupCount } from './coordinated-runtime.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
 import { testExecution } from './test-config.js';
 
@@ -374,24 +374,23 @@ test('business task lifecycle updates version, releases idle worker thread, mirr
   const coordTask = fx.loop.store.actors.task(fx.coordinatorTaskId);
   assert.ok(coordTask.chatId);
 
-  await fx.loop.projectAction(fx.coordinatorTaskId, {
-    action: 'record',
-    requestId: 'rec-biz-1',
-    key: 'goal-1',
-    text: '升级日志采集链路',
-    expectedVersion: 0,
-  });
   const dispatchReceipt = z.object({ taskId: z.string(), businessTaskId: z.string() }).parse(
-    await fx.loop.projectAction(fx.coordinatorTaskId, {
-      action: 'dispatch',
-      requestId: 'disp-biz-1',
-      role: 'worker',
-      prompt: '实现日志采集升级',
-      execution: testExecution.worker,
-      source: { kind: 'project-record', version: 1, key: 'goal-1' },
+    await fx.loop.projectCall(fx.coordinatorTaskId, {
+      tool: 'manage_worker',
+      arguments: {
+        action: 'dispatch',
+        requestId: 'disp-biz-1',
+        title: '升级日志采集链路',
+        prompt: '实现日志采集升级',
+        execution: testExecution.worker,
+        newTask: {
+          title: '升级日志采集链路',
+          source: { kind: 'manual' },
+        },
+      },
     }),
   );
-  await fx.loop.tick();
+  await tickWithCoordinator(fx.loop);
   const worker = fx.loop.store.actors.task(dispatchReceipt.taskId);
   assert.ok(worker.threadId);
   fx.codex.complete(worker.threadId, '升级完成');
@@ -405,7 +404,7 @@ test('business task lifecycle updates version, releases idle worker thread, mirr
     `${fx.dashboard.url}/api/business-tasks/${encodeURIComponent(initialBiz.id)}/lifecycle`,
     {
       expectedVersion: initialVersion + 99,
-      lifecycle: { kind: 'historical', outcome: 'delivered', summary: '过期的版本提交' },
+      lifecycle: { kind: 'close', outcome: 'delivered', summary: '过期的版本提交', autoFinishWorkers: true },
       mirrorToFeishu: true,
     },
     { 'Idempotency-Key': 'lc-stale-1' },
@@ -417,7 +416,7 @@ test('business task lifecycle updates version, releases idle worker thread, mirr
     `${fx.dashboard.url}/api/business-tasks/${encodeURIComponent(initialBiz.id)}/lifecycle`,
     {
       expectedVersion: initialVersion,
-      lifecycle: { kind: 'historical', outcome: 'delivered', summary: '全部检查已通过，交付完成' },
+      lifecycle: { kind: 'close', outcome: 'delivered', summary: '全部检查已通过，交付完成', autoFinishWorkers: true },
       mirrorToFeishu: true,
     },
     { 'Idempotency-Key': 'lc-deliver-1' },
@@ -425,10 +424,11 @@ test('business task lifecycle updates version, releases idle worker thread, mirr
   assert.equal(delivered.status, 200);
   assert.equal(delivered.body.ok, true);
   assert.equal(delivered.body.mirrored, true);
-  const updatedBiz = delivered.body.businessTask as { version: number; lifecycle: { kind: string; outcome?: string; summary: string } };
+  const updatedBiz = delivered.body.businessTask as { version: number; declaredStatus: string; closureOutcome: string | null; summary: string };
   assert.equal(updatedBiz.version, initialVersion + 1);
-  assert.equal(updatedBiz.lifecycle.kind, 'historical');
-  assert.equal(updatedBiz.lifecycle.outcome, 'delivered');
+  assert.equal(updatedBiz.declaredStatus, 'closed');
+  assert.equal(updatedBiz.closureOutcome, 'delivered');
+  assert.equal(updatedBiz.summary, '全部检查已通过，交付完成');
 
   await waitFor(
     () => fx.codex.releasedThreads.includes(worker.threadId!) && fx.feishu.sent.length > feishuSentBefore,
@@ -445,7 +445,7 @@ test('business task lifecycle updates version, releases idle worker thread, mirr
     `${fx.dashboard.url}/api/business-tasks/${encodeURIComponent(initialBiz.id)}/lifecycle`,
     {
       expectedVersion: initialVersion,
-      lifecycle: { kind: 'historical', outcome: 'delivered', summary: '全部检查已通过，交付完成' },
+      lifecycle: { kind: 'close', outcome: 'delivered', summary: '全部检查已通过，交付完成', autoFinishWorkers: true },
       mirrorToFeishu: true,
     },
     { 'Idempotency-Key': 'lc-deliver-1' },
@@ -461,7 +461,7 @@ test('business task lifecycle updates version, releases idle worker thread, mirr
     `${fx.dashboard.url}/api/business-tasks/${encodeURIComponent(initialBiz.id)}/lifecycle`,
     {
       expectedVersion: initialVersion,
-      lifecycle: { kind: 'historical', outcome: 'terminated', summary: '改为终止' },
+      lifecycle: { kind: 'close', outcome: 'abandoned', summary: '改为放弃', autoFinishWorkers: true },
       mirrorToFeishu: false,
     },
     { 'Idempotency-Key': 'lc-deliver-1' },
@@ -472,17 +472,122 @@ test('business task lifecycle updates version, releases idle worker thread, mirr
     `${fx.dashboard.url}/api/business-tasks/${encodeURIComponent(initialBiz.id)}/lifecycle`,
     {
       expectedVersion: initialVersion + 1,
-      lifecycle: { kind: 'active', summary: '需要补充性能回归验证' },
+      lifecycle: { kind: 'reopen', status: 'open', summary: '需要补充性能回归验证' },
       mirrorToFeishu: false,
     },
     { 'Idempotency-Key': 'lc-reopen-1' },
   );
   assert.equal(reopened.status, 200);
   assert.equal(reopened.body.mirrored, false);
-  const reopenedBiz = reopened.body.businessTask as { version: number; lifecycle: { kind: string; summary: string } };
+  const reopenedBiz = reopened.body.businessTask as { version: number; declaredStatus: string; closureOutcome: string | null; summary: string };
   assert.equal(reopenedBiz.version, initialVersion + 2);
-  assert.equal(reopenedBiz.lifecycle.kind, 'active');
-  assert.equal(reopenedBiz.lifecycle.summary, '需要补充性能回归验证');
+  assert.equal(reopenedBiz.declaredStatus, 'open');
+  assert.equal(reopenedBiz.closureOutcome, null);
+  assert.equal(reopenedBiz.summary, '需要补充性能回归验证');
+});
+
+test('workbench business task close enforces Invariant 3: returns 409 on active workers or open decisions unless explicit flags are supplied', async t => {
+  const fx = await workbenchFixture(t);
+  const dispatchReceipt = z.object({ taskId: z.string(), businessTaskId: z.string() }).parse(
+    await fx.loop.projectCall(fx.coordinatorTaskId, {
+      tool: 'manage_worker',
+      arguments: {
+        action: 'dispatch',
+        requestId: 'inv3-disp-1',
+        title: '不变量 3 校验任务',
+        prompt: '执行不变量 3 验证任务',
+        execution: testExecution.worker,
+        newTask: { title: '不变量 3 校验任务', source: { kind: 'manual' } },
+      },
+    }),
+  );
+  await tickWithCoordinator(fx.loop);
+  const worker = fx.loop.store.actors.task(dispatchReceipt.taskId);
+  assert.ok(worker.threadId);
+  assert.equal(worker.status, 'running');
+
+  const bizId = dispatchReceipt.businessTaskId;
+  const bizV1 = fx.loop.store.projects.findBusinessTask(bizId)!;
+
+  // 1. Running worker blocks close even when autoFinishWorkers=true.
+  const whileRunning = await postJson(
+    `${fx.dashboard.url}/api/business-tasks/${encodeURIComponent(bizId)}/lifecycle`,
+    {
+      expectedVersion: bizV1.version,
+      lifecycle: { kind: 'close', outcome: 'handed_off', summary: '尝试在运行中结单', autoFinishWorkers: true },
+      mirrorToFeishu: false,
+    },
+    { 'Idempotency-Key': 'inv3-running-1' },
+  );
+  assert.equal(whileRunning.status, 409);
+
+  // Stop worker (idle, still formally active) + open a decision on the business task.
+  fx.codex.complete(worker.threadId, '阶段完成，等待拍板');
+  await fx.loop.tick();
+  const decReceipt = z.object({ decision: z.object({ id: z.string() }) }).parse(
+    await fx.loop.projectCall(fx.coordinatorTaskId, {
+      tool: 'manage_decision',
+      arguments: {
+        action: 'request',
+        requestId: 'inv3-dec-1',
+        title: '是否转交外部团队',
+        summary: '确认是否直接转交处理。',
+        businessTaskId: bizV1.id,
+        options: [{ id: 'handoff', label: '转交处理', recommended: true }],
+        mirrorToFeishu: false,
+      },
+    }),
+  );
+
+  // 2. Active stopped worker without autoFinishWorkers -> 409.
+  const noAutoFinish = await postJson(
+    `${fx.dashboard.url}/api/business-tasks/${encodeURIComponent(bizId)}/lifecycle`,
+    {
+      expectedVersion: bizV1.version,
+      lifecycle: { kind: 'close', outcome: 'handed_off', summary: '准备转交' },
+      mirrorToFeishu: false,
+    },
+    { 'Idempotency-Key': 'inv3-no-autofinish' },
+  );
+  assert.equal(noAutoFinish.status, 409);
+
+  // 3. With autoFinishWorkers=true but missing dismissOpenDecisionsReason -> 409 on open decision.
+  const noDismissReason = await postJson(
+    `${fx.dashboard.url}/api/business-tasks/${encodeURIComponent(bizId)}/lifecycle`,
+    {
+      expectedVersion: bizV1.version,
+      lifecycle: { kind: 'close', outcome: 'handed_off', summary: '准备转交', autoFinishWorkers: true },
+      mirrorToFeishu: false,
+    },
+    { 'Idempotency-Key': 'inv3-no-dismiss' },
+  );
+  assert.equal(noDismissReason.status, 409);
+  assert.equal(fx.loop.store.actors.isCompleted(worker.id), false, 'failed close must not partially finish worker');
+  assert.equal(fx.loop.store.projects.findDecision(decReceipt.decision.id)?.status, 'open');
+
+  // 4. Providing both autoFinishWorkers=true and dismissOpenDecisionsReason succeeds atomically.
+  const closed = await postJson(
+    `${fx.dashboard.url}/api/business-tasks/${encodeURIComponent(bizId)}/lifecycle`,
+    {
+      expectedVersion: bizV1.version,
+      lifecycle: {
+        kind: 'close',
+        outcome: 'handed_off',
+        summary: '已转交平台团队跟进',
+        autoFinishWorkers: true,
+        dismissOpenDecisionsReason: '任务已转交，原待拍板不再需要',
+      },
+      mirrorToFeishu: false,
+    },
+    { 'Idempotency-Key': 'inv3-ok-1' },
+  );
+  assert.equal(closed.status, 200);
+  const closedBiz = closed.body.businessTask as { declaredStatus: string; closureOutcome: string | null; summary: string };
+  assert.equal(closedBiz.declaredStatus, 'closed');
+  assert.equal(closedBiz.closureOutcome, 'handed_off');
+  assert.equal(closedBiz.summary, '已转交平台团队跟进');
+  assert.equal(fx.loop.store.actors.isCompleted(worker.id), true);
+  assert.equal(fx.loop.store.projects.findDecision(decReceipt.decision.id)?.status, 'dismissed');
 });
 
 test('coordinator chat persists dashboard input, correlates business task, mirrors to Feishu without backfill loop, and enforces idempotency', async t => {
@@ -553,8 +658,11 @@ test('coordinator chat persists dashboard input, correlates business task, mirro
   await fx.loop.recover();
   assert.equal(fx.loop.store.mailbox.inputs(fx.coordinatorTaskId).length, mailboxCountBefore);
 
-  const biz = fx.loop.store.projects.createBusinessTask(fx.projectId, fx.coordinatorTaskId, {
-    kind: 'coordinator-goal', coordinatorTaskId: fx.coordinatorTaskId, version: 1, key: 'chat-biz', text: '索引优化任务', createdAt: Date.now(),
+  const { businessTask: biz } = fx.loop.store.projects.createBusinessTask({
+    projectId: fx.projectId,
+    coordinatorTaskId: fx.coordinatorTaskId,
+    title: '索引优化任务',
+    source: { kind: 'manual', createdAt: Date.now() },
   });
   const scopedRes = await postJson(
     `${fx.dashboard.url}/api/projects/${fx.projectId}/messages`,
@@ -722,7 +830,7 @@ test('security, CSRF, content-type, size limit, 404, read-only compatibility, an
   assert.equal(
     (await postJson(`${fx.dashboard.url}/api/business-tasks/missing-biz/lifecycle`, {
       expectedVersion: 1,
-      lifecycle: { kind: 'active', summary: 'reopen' },
+      lifecycle: { kind: 'reopen', status: 'open', summary: 'reopen' },
       mirrorToFeishu: false,
     })).status,
     404,

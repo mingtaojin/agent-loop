@@ -79,8 +79,19 @@ test('real Codex adapter sends the saved pair on start, resume and every turn af
   t.after(async () => { await loop.close(); await rm(root, { recursive: true, force: true }); });
   await loop.collect(); await loop.tick();
   const coordinator = loop.store.projects.project('app')!.coordinatorTaskId;
-  const action = { action: 'dispatch' as const, requestId: 'wire-worker', prompt: 'Use this immutable pair.', role: 'worker' as const, execution: profileB };
-  const receipt = z.object({ taskId: z.string() }).parse(await loop.projectAction(coordinator, action));
+  const dispatchCall = {
+    tool: 'manage_worker' as const,
+    arguments: {
+      action: 'dispatch' as const,
+      requestId: 'wire-worker',
+      title: 'Use this immutable pair',
+      prompt: 'Use this immutable pair.',
+      execution: profileB,
+      newTask: { title: 'Use this immutable pair', source: { kind: 'manual' as const } },
+    },
+  };
+  const receipt = z.object({ taskId: z.string(), businessTaskId: z.string() }).parse(await loop.projectCall(coordinator, dispatchCall));
+  await loop.lanes.drain();
   await loop.tick(); await loop.tick();
   const worker = loop.store.actors.task(receipt.taskId); assert.ok(worker.threadId);
   const first = (await readFile(log, 'utf8')).trim().split('\n').map(line => requestSchema.parse(JSON.parse(line))).filter(row => row.method === 'thread/start');
@@ -103,7 +114,7 @@ test('real Codex adapter sends the saved pair on start, resume and every turn af
   for (let attempt = 0; loop.store.mailbox.input(worker.id, third.inputId)?.status !== 'delivered' && attempt < 200; attempt++) await delay(10);
   assert.equal(loop.store.mailbox.input(worker.id, third.inputId)?.status, 'delivered');
   await loop.tick(); await loop.tick();
-  assert.deepEqual(await loop.projectAction(coordinator, action), receipt);
+  assert.deepEqual(await loop.projectCall(coordinator, dispatchCall), receipt);
   const rows = (await readFile(log, 'utf8')).trim().split('\n').map(line => requestSchema.parse(JSON.parse(line)));
   const resumes = rows.filter(row => row.method === 'thread/resume' && row.params?.threadId === worker.threadId);
   assert.ok(resumes.length > 0);
@@ -114,8 +125,15 @@ test('real Codex adapter sends the saved pair on start, resume and every turn af
   assert.equal(turns.length, 3);
   for (const row of turns) assert.equal(row.params?.effort, profileB.reasoningEffort);
   assert.ok(rows.some(row => row.method === 'thread/resume' && row.params?.model === 'coordinator-new' && row.params.config?.model_reasoning_effort === 'xhigh'));
-  const newWorker = z.object({ taskId: z.string() }).parse(await loop.projectAction(coordinator, { ...action, requestId: 'new-a', execution: profileA }));
+  const newWorker = z.object({ taskId: z.string() }).parse(await loop.projectCall(coordinator, {
+    tool: 'manage_worker',
+    arguments: { ...dispatchCall.arguments, requestId: 'new-a', execution: profileA },
+  }));
+  await loop.lanes.drain();
   await loop.tick();
   assert.deepEqual(loop.store.actors.task(newWorker.taskId).workerExecution?.profile, profileA);
-  await assert.rejects(loop.projectAction(coordinator, { ...action, requestId: 'deleted-pair' }), /outside the configured allowlist/);
+  await assert.rejects(loop.projectCall(coordinator, {
+    tool: 'manage_worker',
+    arguments: { ...dispatchCall.arguments, requestId: 'deleted-pair' },
+  }), /outside the configured allowlist/);
 });

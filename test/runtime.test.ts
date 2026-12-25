@@ -77,9 +77,22 @@ async function fixture(t: TestContext) {
       await loop.collect();
       await loop.tick();
       const coordinatorId = loop.store.projects.project('runtime')!.coordinatorTaskId;
-      await loop.projectAction(coordinatorId, {
-        action: 'dispatch', execution: testExecution.worker, requestId: 'test-issue-1', issueId: 'issue-1', role: 'worker', prompt: 'Investigate Issue 1.',
+      await loop.projectCall(coordinatorId, {
+        tool: 'manage_worker',
+        arguments: {
+          action: 'dispatch',
+          execution: testExecution.worker,
+          requestId: 'test-issue-1',
+          title: 'Investigate Issue 1',
+          prompt: 'Investigate Issue 1.',
+          newTask: {
+            title: 'Investigate Issue 1',
+            issueIds: ['issue-1'],
+            source: { kind: 'issue', issueId: 'issue-1' },
+          },
+        },
       });
+      await loop.lanes.drain();
       await loop.tick();
       return task();
     },
@@ -117,11 +130,10 @@ test('retired project tool requests reject before old receipts, cards, inbox or 
   const project = f.loop.store.projects.project('runtime'); assert.ok(project);
   const caller = project.coordinatorTaskId;
   const old = { action: 'request_decision', requestId: 'old-decision', key: 'strategy', prompt: 'Choose.', options: ['A', 'B'] };
-  f.loop.store.projects.saveReceipt('runtime', caller, old.requestId, 'historical-fingerprint', { accepted: true, cardId: 'old-card' });
+  f.loop.store.projects.saveReceipt('runtime', caller, old.requestId, 'historical-fingerprint', { accepted: true, cardId: 'old-card' }, 'manage_decision', 'request');
   const before = { project: f.loop.store.projects.project('runtime'), cards: f.loop.store.outbox.interruptCards(), inputs: f.loop.store.mailbox.inputs(caller), sent: f.feishu.sent.length };
   for (const requestId of ['new-decision', old.requestId]) {
-    await assert.rejects(f.loop.projects.call(caller, { tool: 'project_action', arguments: { ...old, requestId } }), z.ZodError);
-    await assert.rejects(f.loop.projects.action(caller, { ...old, requestId }), z.ZodError);
+    await assert.rejects(f.loop.projects.call(caller, { tool: 'project_action', arguments: { ...old, requestId } } as never), z.ZodError);
     assert.deepEqual(f.loop.store.projects.receipt('runtime', caller, requestId), requestId === old.requestId ? f.loop.store.projects.receipt('runtime', caller, old.requestId) : null);
   }
   assert.deepEqual({ project: f.loop.store.projects.project('runtime'), cards: f.loop.store.outbox.interruptCards(), inputs: f.loop.store.mailbox.inputs(caller), sent: f.feishu.sent.length }, before);

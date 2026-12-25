@@ -249,21 +249,28 @@ test('GitHubIngress skips closed and historical archived issues during comment s
   );
   assert.equal(github.commentCalls.length, 3);
 
-  const dispatched = z.object({ businessTaskId: businessTaskSchema.shape.id }).parse(await loop.projectAction(coordinatorId, {
-    action: 'dispatch',
-    requestId: 'biz-203',
-    source: { kind: 'issue', issueId: 'issue-203' },
-    role: 'worker',
-    prompt: 'Fix issue 203.',
-    execution: testExecution.worker,
+  const created = z.object({ businessTask: businessTaskSchema }).parse(await loop.projectCall(coordinatorId, {
+    tool: 'manage_business_task',
+    arguments: {
+      action: 'create',
+      requestId: 'biz-203',
+      title: 'Fix issue 203',
+      status: 'open',
+      issueIds: ['issue-203'],
+      source: { kind: 'issue', issueId: 'issue-203' },
+    },
   }));
-  const businessTask = loop.store.projects.getBusinessTask('proj', dispatched.businessTaskId);
-  await loop.projectAction(coordinatorId, {
-    action: 'set_business_task_lifecycle',
-    requestId: 'archive-203',
-    businessTaskId: businessTask.id,
-    expectedVersion: businessTask.version,
-    lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Completed and archived.' },
+  const businessTask = created.businessTask;
+  await loop.projectCall(coordinatorId, {
+    tool: 'manage_business_task',
+    arguments: {
+      action: 'close',
+      requestId: 'archive-203',
+      businessTaskId: businessTask.id,
+      outcome: 'delivered',
+      summary: 'Completed and archived.',
+      autoFinishWorkers: false,
+    },
   });
 
   github.sources[1] = issue(202, { state: 'closed', updatedAt: '2026-11-04T01:05:00Z' });
@@ -308,12 +315,15 @@ test('GitHubIngress skips closed and historical archived issues during comment s
 
   github.sources[1] = issue(202, { state: 'open', updatedAt: '2026-11-04T01:15:00Z' });
   const archivedTask = loop.store.projects.getBusinessTask('proj', businessTask.id);
-  await loop.projectAction(coordinatorId, {
-    action: 'set_business_task_lifecycle',
-    requestId: 'reopen-203',
-    businessTaskId: archivedTask.id,
-    expectedVersion: archivedTask.version,
-    lifecycle: { kind: 'active', summary: 'Reopened for follow-up.' },
+  await loop.projectCall(coordinatorId, {
+    tool: 'manage_business_task',
+    arguments: {
+      action: 'reopen',
+      requestId: 'reopen-203',
+      businessTaskId: archivedTask.id,
+      status: 'open',
+      summary: 'Reopened for follow-up.',
+    },
   });
 
   await loop.collect();

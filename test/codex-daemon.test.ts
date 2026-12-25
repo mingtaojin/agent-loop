@@ -154,7 +154,7 @@ test('foreign native requests and events are ignored before progress or tool han
   server.setProjectHandler(async () => { tools++; throw new Error('Foreign request escaped'); });
   server.setEventHandler(event => { events.push(event.text); });
   const threadId = await create(server, f.root); await start(server, threadId);
-  f.broadcast({ id: 'foreign-tool', method: 'item/tool/call', params: { threadId: 'foreign', turnId: 'foreign-turn', callId: 'foreign', tool: 'project_action', arguments: { action: 'status' } } });
+  f.broadcast({ id: 'foreign-tool', method: 'item/tool/call', params: { threadId: 'foreign', turnId: 'foreign-turn', callId: 'foreign', tool: 'project_board', arguments: { view: 'active' } } });
   f.broadcast({ id: 'foreign-approval', method: 'item/commandExecution/requestApproval', params: { threadId: 'foreign', turnId: 'foreign-turn' } });
   f.broadcast({ method: 'item/completed', params: { threadId: 'foreign', turnId: 'foreign-turn', item: { id: 'foreign-output', type: 'agentMessage', text: 'FOREIGN_OUTPUT', phase: 'final_answer' } } });
   await delay(30);

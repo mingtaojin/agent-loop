@@ -203,8 +203,8 @@ try {
         const text = values.shape === 'unicode'
           ? '项目协调者的历史决策与验收记录。'.repeat(Math.max(1, Math.floor(textLength / Buffer.byteLength('项目协调者的历史决策与验收记录。'))))
           : 'Local investigation notes, decisions, acceptance, evidence, and retained result. '.repeat(Math.ceil(textLength / 78)).slice(0, textLength);
-        store.projects.record(project.id, {
-          requestId: `record-${index}`, key: `evidence-${index % 30}`, text, expectedVersion: index,
+        store.projects.upsertProjectNote(project.id, {
+          requestId: `record-${index}`, key: `evidence-${index % 30}`, kind: 'note', text,
           authorTaskId: coordinatorId, scope: { kind: 'project' },
         });
       }

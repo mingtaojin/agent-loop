@@ -38,7 +38,7 @@ createInterface({ input: process.stdin }).on('line', line => {
    if (mode === 'lost-approval') process.exit(24);
    if (mode === 'duplicate-approval') { send({ id: 'wire-approval', method: 'item/commandExecution/requestApproval', params: { threadId: 'thread-1', turnId: turns.at(-1).id, itemId: 'item-1', startedAtMs: Date.now(), command: 'echo safe' } }); return; }
    if (mode.startsWith('project-tool')) {
-     if (!['project-tool', 'project-tool-loss'].includes(mode)) { if (m.result.success !== false) throw new Error('invalid tool succeeded'); complete(); return; }
+     if (!['project-tool', 'project-tool-loss', 'project-tool-coordinator'].includes(mode)) { if (m.result.success !== false) throw new Error('invalid tool succeeded'); complete(); return; }
      if (m.id !== 'project-wire' || !m.result.success || JSON.parse(m.result.contentItems[0].text).status !== 'ok') throw new Error('incorrect project tool result');
      complete(); return;
    }
@@ -59,7 +59,13 @@ createInterface({ input: process.stdin }).on('line', line => {
  switch(m.method) {
  case 'thread/start':
   if (mode.startsWith('project-tool')) {
-   if (p.dynamicTools?.[0]?.name !== 'project_action' || p.dynamicTools[0].type !== 'function') throw new Error('missing dynamic project tool');
+   const names = (p.dynamicTools || []).map(t => t.name);
+   if (!names.includes('project_board') || !p.dynamicTools.every(t => t.type === 'function')) throw new Error('missing dynamic project tool');
+   if (mode === 'project-tool-coordinator') {
+    if (names.length !== 8 || names.includes('project_action')) throw new Error('unexpected coordinator dynamicTools: ' + names.join(','));
+   } else {
+    if (names.length !== 3 || names.includes('project_action') || names.includes('manage_project_rule')) throw new Error('unexpected worker dynamicTools: ' + names.join(','));
+   }
   } else if (!Array.isArray(p.dynamicTools) || p.dynamicTools.length !== 0) throw new Error('unexpected dynamic tools without project handler');
   if (p.ephemeral !== false || p.approvalsReviewer !== 'user') throw new Error('missing durable or approval configuration');
   result = { thread: thread() }; break;
@@ -106,7 +112,18 @@ createInterface({ input: process.stdin }).on('line', line => {
    if (mode === 'paginated-start-completed') { send({ method: 'turn/started', params: { threadId: 'thread-1', turn: { id: turns.at(-1).id } } }); complete(); }
   }
   if (mode === 'project-tool-completed') turns.at(-1).status = 'completed';
-  if (mode.startsWith('project-tool')) send({ id: 'project-wire', method: 'item/tool/call', params: { threadId: mode === 'project-tool-unknown' ? 'unknown-thread' : 'thread-1', turnId: mode === 'project-tool-stale' ? 'old-turn' : turns.at(-1).id, callId: 'project-call', tool: mode === 'project-tool-unknown-tool' ? 'ensure_workspace' : 'project_action', arguments: mode === 'project-tool-invalid' ? { action: 'status', projectId: 'forged' } : { action: 'status' } } });
+  if (mode.startsWith('project-tool')) {
+   const tool = mode === 'project-tool-unknown-tool' ? 'project_action'
+    : mode === 'project-tool-worker-rule' ? 'manage_project_rule'
+    : mode === 'project-tool-worker-record' ? 'record'
+    : 'project_board';
+   const args = mode === 'project-tool-invalid' ? { view: 'my_task', projectId: 'forged' }
+    : mode === 'project-tool-coordinator' ? { view: 'active' }
+    : tool === 'manage_project_rule' ? { action: 'upsert', requestId: 'r1', key: 'k', kind: 'rule', scope: { kind: 'project' }, text: 'x' }
+    : tool === 'project_action' ? { action: 'status' }
+    : { view: 'my_task' };
+   send({ id: 'project-wire', method: 'item/tool/call', params: { threadId: mode === 'project-tool-unknown' ? 'unknown-thread' : 'thread-1', turnId: mode === 'project-tool-stale' ? 'old-turn' : turns.at(-1).id, callId: 'project-call', tool, arguments: args } });
+  }
   if (mode === 'outputs') {
     const item = { id: 'progress-1', type: 'agentMessage', phase: 'commentary', text: 'Complete progress sentence.' };
     const partial = { id: 'partial-1', type: 'agentMessage', phase: 'partial_answer', text: 'First part of the answer.' };
@@ -685,7 +702,23 @@ test('project tool handling remains asynchronous while an RPC and callback inspe
   for (let attempt = 0; snapshot.status === 'running' && attempt < 10; attempt++) snapshot = await server.inspect('thread-1');
   assert.equal(snapshot.status, 'completed');
   assert.ok(requests[0]?.connectionEpoch);
-  assert.deepEqual(requests, [{ threadId: 'thread-1', turnId: 'turn-1', connectionEpoch: requests[0]?.connectionEpoch, callId: 'project-call', call: { tool: 'project_action', arguments: { action: 'status' } } }]);
+  assert.deepEqual(requests, [{ threadId: 'thread-1', turnId: 'turn-1', connectionEpoch: requests[0]?.connectionEpoch, callId: 'project-call', call: { tool: 'project_board', arguments: { view: 'my_task', offset: 0, limit: 20 } } }]);
+});
+
+test('coordinator thread registers 8 host tools and accepts coordinator project_board calls', async t => {
+  const server = adapter('project-tool-coordinator'); t.after(() => server.close());
+  const requests: ProjectRequest[] = [];
+  server.setProjectHandler(async request => {
+    requests.push(request);
+    return { status: 'ok' };
+  });
+  const threadId = await server.createThread({ cwd: '/tmp', instructions: 'Coordinate', role: 'coordinator' });
+  await server.startTurn({ threadId, deliveryId: 'delivery-coord', input: [{ kind: 'text', text: 'Inspect board' }] });
+  let snapshot = await server.inspect('thread-1');
+  for (let attempt = 0; snapshot.status === 'running' && attempt < 10; attempt++) snapshot = await server.inspect('thread-1');
+  assert.equal(snapshot.status, 'completed');
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0]?.call, { tool: 'project_board', arguments: { view: 'active', status: 'active', offset: 0, limit: 20 } });
 });
 
 test('inspection replaces historical developer instructions using the current runtime contract', async t => {
@@ -720,7 +753,7 @@ test('concurrent recovery replaces one transport and resumes the original thread
 });
 
 
-for (const mode of ['project-tool-stale', 'project-tool-unknown', 'project-tool-completed', 'project-tool-unknown-tool', 'project-tool-invalid']) test(`${mode} cannot invoke the project handler with an invalid native request`, async t => {
+for (const mode of ['project-tool-stale', 'project-tool-unknown', 'project-tool-completed', 'project-tool-unknown-tool', 'project-tool-worker-rule', 'project-tool-worker-record', 'project-tool-invalid']) test(`${mode} cannot invoke the project handler with an invalid native request`, async t => {
   const server = adapter(mode); t.after(() => server.close());
   let calls = 0;
   server.setProjectHandler(async () => { calls++; throw new Error('must not invoke project handler'); });
@@ -941,7 +974,7 @@ test('late native requests remain available to the original Thread and tool hand
   await f.inject([
     { id: 'command', method: 'item/commandExecution/requestApproval', params },
     { id: 'question', method: 'item/tool/requestUserInput', params: { ...params, isBlocking: false, questions: [{ id: 'q', header: 'Q', question: 'Continue?', options: null }] } },
-    { id: 'dynamic', method: 'item/tool/call', params: { ...params, callId: 'call', tool: 'project_action', arguments: { action: 'status' } } },
+    { id: 'dynamic', method: 'item/tool/call', params: { ...params, callId: 'call', tool: 'project_board', arguments: { view: 'my_task' } } },
   ]);
   const responses = await f.responses(1);
   assert.equal(responses[0]?.id, 'dynamic'); assert.equal(toolCalls, 1);

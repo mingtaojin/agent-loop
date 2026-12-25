@@ -183,12 +183,22 @@ function createDetailHarness(options: {
       version: 3,
       source: {
         kind: 'issue',
+        issueId: 'issue-1482',
         repository: 'crysound/OpenTest',
         number: 1482,
         url: 'https://github.com/crysound/OpenTest/issues/1482',
         title: '原始需求：后处理图表配置保存触发 1482 校验异常',
       },
-      lifecycle: { kind: 'active', summary: '修复 1482', at: 1000, authorTaskId: 'coord-1' },
+      declaredStatus: 'open',
+      derivedSubStatus: 'in_progress',
+      closureOutcome: null,
+      statusNote: '',
+      summary: '修复 1482',
+      deliverables: [],
+      issueIds: ['issue-1482'],
+      dependencies: [],
+      statusUpdatedAt: 1000,
+      statusAuthorTaskId: 'coord-1',
       owner: { taskId: 'coord-1', title: 'OpenTest 项目协调者' },
       project: { id: 'proj-1', name: 'OpenTest', directory: '/opentest' },
       supervisory: { status: 'needs_decision', subStatus: 'decision', subLabel: '待你拍板', rank: 6, tone: 'warn', requiresTriage: true, agingSinceAt: 2000, detail: '是否创建 #1482 打包 PR？' },
@@ -358,28 +368,45 @@ function createDetailHarness(options: {
   });
 
   let singleVersion = 1;
-  let singleLifecycle: { kind: 'active'; summary: string; at: number; authorTaskId: string } | { kind: 'historical'; outcome: 'delivered' | 'terminated'; summary: string; at: number; authorTaskId: string } = {
-    kind: 'active',
-    summary: '单执行者任务',
+  let singleState: {
+    declaredStatus: 'open' | 'waiting' | 'blocked' | 'closed';
+    closureOutcome: 'delivered' | 'handed_off' | 'not_needed' | 'abandoned' | null;
+    summary: string;
+    at: number;
+  } = {
+    declaredStatus: 'open',
+    closureOutcome: null,
+    summary: '',
     at: 1000,
-    authorTaskId: 'coord-1',
   };
+  const outcomeLabel = (outcome: 'delivered' | 'handed_off' | 'not_needed' | 'abandoned' | null) =>
+    outcome === 'handed_off' ? '已转交' : outcome === 'not_needed' ? '无需处理' : outcome === 'abandoned' ? '已放弃' : '已交付';
 
   const singleDetail = () => ({
     businessTask: {
       id: 'biz-single',
       projectId: 'proj-1',
       title: '单执行者独立功能交付',
+      goal: '',
       version: singleVersion,
-      source: { kind: 'manual', messageId: 'm1', chatId: 'oc_1', senderId: 'owner', text: '单执行者目标', createdAt: 1000 },
-      lifecycle: singleLifecycle,
+      source: { kind: 'user_input', messageId: 'm1', chatId: 'oc_1', senderId: 'owner', text: '单执行者目标', createdAt: 1000 },
+      declaredStatus: singleState.declaredStatus,
+      derivedSubStatus: singleState.declaredStatus === 'open' ? 'awaiting_coordinator' : null,
+      closureOutcome: singleState.closureOutcome,
+      statusNote: '',
+      summary: singleState.summary,
+      deliverables: [],
+      issueIds: [],
+      dependencies: [],
+      statusUpdatedAt: singleState.at,
+      statusAuthorTaskId: 'coord-1',
       owner: { taskId: 'coord-1', title: 'OpenTest 项目协调者' },
       project: { id: 'proj-1', name: 'OpenTest 项目协调者', directory: '/opentest' },
-      supervisory: singleLifecycle.kind === 'historical'
-        ? { status: 'archived', subStatus: singleLifecycle.outcome, subLabel: singleLifecycle.outcome === 'delivered' ? '已交付' : '已终止', rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: singleLifecycle.at, detail: singleLifecycle.summary }
-        : { status: 'queued_waiting', subStatus: 'awaiting_coordinator', subLabel: '等待协调者收口', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: 4000, detail: '全部子执行者已完工，等待协调者汇总或收口' },
-      decisionSummary: singleLifecycle.kind === 'historical'
-        ? { text: (singleLifecycle.outcome === 'delivered' ? '已交付：' : '已终止：') + singleLifecycle.summary, sourceKind: 'archived', sourceLabel: '结单摘要', updatedAt: singleLifecycle.at }
+      supervisory: singleState.declaredStatus === 'closed'
+        ? { status: 'archived', subStatus: singleState.closureOutcome ?? 'delivered', subLabel: outcomeLabel(singleState.closureOutcome), rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: singleState.at, detail: singleState.summary }
+        : { status: 'queued_waiting', subStatus: 'awaiting_coordinator', subLabel: '待协调者推进', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: 4000, detail: '全部执行者已收口，等待协调者汇总、派发下一步或关闭任务' },
+      decisionSummary: singleState.declaredStatus === 'closed'
+        ? { text: outcomeLabel(singleState.closureOutcome) + '：' + singleState.summary, sourceKind: 'archived', sourceLabel: '结单摘要', updatedAt: singleState.at }
         : { text: '单执行者已完成全部验收步骤。', sourceKind: 'completion', sourceLabel: '已完工待收口', updatedAt: 4000 },
       updatedAt: 4000,
     },
@@ -458,7 +485,7 @@ function createDetailHarness(options: {
     unassociatedWorkers: [],
     decisions: [],
     supervisory: {
-      counts: { needs_decision: 1, blocked: 0, in_progress: 0, queued_waiting: singleLifecycle.kind === 'historical' ? 0 : 1, archived: singleLifecycle.kind === 'historical' ? 1 : 0 },
+      counts: { needs_decision: 1, blocked: 0, in_progress: 0, queued_waiting: singleState.declaredStatus === 'closed' ? 0 : 1, archived: singleState.declaredStatus === 'closed' ? 1 : 0 },
       items: [
         {
           id: 'biz:biz-multi',
@@ -507,11 +534,11 @@ function createDetailHarness(options: {
           sourceLabel: '业务任务',
           sourceUrl: null,
           version: singleVersion,
-          supervisory: singleLifecycle.kind === 'historical'
-            ? { status: 'archived', subStatus: singleLifecycle.outcome, subLabel: singleLifecycle.outcome === 'delivered' ? '已交付' : '已终止', rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: singleLifecycle.at, detail: singleLifecycle.summary }
-            : { status: 'queued_waiting', subStatus: 'awaiting_coordinator', subLabel: '等待协调者收口', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: 4000, detail: '全部子执行者已完工，等待协调者汇总或收口' },
-          decisionSummary: singleLifecycle.kind === 'historical'
-            ? { text: (singleLifecycle.outcome === 'delivered' ? '已交付：' : '已终止：') + singleLifecycle.summary, sourceKind: 'archived', sourceLabel: '结单摘要', updatedAt: singleLifecycle.at }
+          supervisory: singleState.declaredStatus === 'closed'
+            ? { status: 'archived', subStatus: singleState.closureOutcome ?? 'delivered', subLabel: outcomeLabel(singleState.closureOutcome), rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: singleState.at, detail: singleState.summary }
+            : { status: 'queued_waiting', subStatus: 'awaiting_coordinator', subLabel: '待协调者推进', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: 4000, detail: '全部执行者已收口，等待协调者汇总、派发下一步或关闭任务' },
+          decisionSummary: singleState.declaredStatus === 'closed'
+            ? { text: outcomeLabel(singleState.closureOutcome) + '：' + singleState.summary, sourceKind: 'archived', sourceLabel: '结单摘要', updatedAt: singleState.at }
             : { text: '单执行者已完成全部验收步骤。', sourceKind: 'completion', sourceLabel: '已完工待收口', updatedAt: 4000 },
           node: 'local',
           backend: 'agy',
@@ -603,11 +630,13 @@ function createDetailHarness(options: {
           };
         }
         if (url.includes('/business-tasks/biz-single/lifecycle')) {
-          const nextLifecycle = body.lifecycle as { kind: 'active' | 'historical'; outcome?: 'delivered' | 'terminated'; summary: string };
+          const nextLifecycle = body.lifecycle as
+            | { kind: 'close'; outcome: 'delivered' | 'handed_off' | 'not_needed' | 'abandoned'; summary: string }
+            | { kind: 'reopen'; status?: 'open' | 'waiting' | 'blocked'; summary: string };
           singleVersion += 1;
-          singleLifecycle = nextLifecycle.kind === 'active'
-            ? { kind: 'active', summary: nextLifecycle.summary, at: 9_900, authorTaskId: 'coord-1' }
-            : { kind: 'historical', outcome: nextLifecycle.outcome ?? 'delivered', summary: nextLifecycle.summary, at: 9_900, authorTaskId: 'coord-1' };
+          singleState = nextLifecycle.kind === 'reopen'
+            ? { declaredStatus: nextLifecycle.status ?? 'open', closureOutcome: null, summary: nextLifecycle.summary, at: 9_900 }
+            : { declaredStatus: 'closed', closureOutcome: nextLifecycle.outcome, summary: nextLifecycle.summary, at: 9_900 };
           return {
             ok: true,
             status: 200,
@@ -783,14 +812,14 @@ test('3-layer detail drawer: compact top overview, immediate unified progress & 
   assert.doesNotMatch(h.getEl('dr-head').textContent, /项目协调者\s*项目协调者/, 'project name ending with 协调者 must not duplicate suffix');
   const singleBody = h.getEl('dr-body');
   assert.equal(singleBody.descendants().some(el => el.classList.contains('kind-acceptance')), false, 'no intrusive acceptance card in drawer');
-  assert.match(singleBody.textContent, /等待收口/);
-  assert.match(singleBody.textContent, /等待协调者汇总打包或归档/);
+  assert.match(singleBody.textContent, /等待推进/);
+  assert.match(singleBody.textContent, /等待协调者汇总、继续派发或关闭任务/);
 
   const manualDet = singleBody.descendants().find(el => el.classList.contains('manual-archive-disclosure'))!;
   assert.ok(manualDet, 'low-key manual archive disclosure renders inside overview card');
   assert.equal(manualDet.dataset.detailKey, 'manual-archive:biz-single');
   assert.equal(manualDet.open, false, 'manual archive disclosure starts collapsed');
-  assert.match(manualDet.textContent, /手动结单归档 \/ 终止…/);
+  assert.match(manualDet.textContent, /手动结单归档…/);
   const summaryTa = manualDet.descendants().find(el => el.dataset.manualArchiveField === 'summary')!;
   assert.equal(summaryTa.value, '全部完成，所有回归测试均已绿灯通过。');
 
@@ -813,22 +842,27 @@ test('3-layer detail drawer: compact top overview, immediate unified progress & 
   h.getEl('dr-body').findById('drawer-focus-chat-toggle')!.click();
 
   const activeManualDet = h.getEl('dr-body').descendants().find(el => el.classList.contains('manual-archive-disclosure'))!;
-  activeManualDet.descendants().find(el => el.tagName === 'button' && el.textContent === '确认交付归档')!.click();
+  activeManualDet.descendants().find(el => el.tagName === 'button' && el.dataset.manualArchiveSubmit === 'close')!.click();
   await flush();
   assert.equal(h.posts.at(-1)?.url, '/api/business-tasks/biz-single/lifecycle');
-  assert.deepEqual(h.posts.at(-1)?.body.lifecycle, { kind: 'historical', outcome: 'delivered', summary: '全部完成，所有回归测试均已绿灯通过。' });
+  assert.deepEqual(h.posts.at(-1)?.body.lifecycle, {
+    kind: 'close',
+    outcome: 'delivered',
+    summary: '全部完成，所有回归测试均已绿灯通过。',
+    autoFinishWorkers: false,
+  });
 
   const reopenDet = h.getEl('dr-body').descendants().find(el => el.classList.contains('manual-archive-disclosure'))!;
   assert.equal(reopenDet.dataset.detailKey, 'manual-reopen:biz-single');
   assert.equal(reopenDet.open, false);
-  assert.match(reopenDet.textContent, /重新激活此业务任务…/);
+  assert.match(reopenDet.textContent, /重新打开此业务任务…/);
   const reopenInput = reopenDet.descendants().find(el => el.dataset.manualArchiveField === 'reopen')!;
   reopenInput.value = '补充后续回归';
   reopenInput.dispatch('input');
-  reopenDet.descendants().find(el => el.tagName === 'button' && el.textContent === '重新激活')!.click();
+  reopenDet.descendants().find(el => el.tagName === 'button' && el.dataset.manualArchiveSubmit === 'reopen')!.click();
   await flush();
   assert.equal(h.posts.at(-1)?.url, '/api/business-tasks/biz-single/lifecycle');
-  assert.deepEqual(h.posts.at(-1)?.body.lifecycle, { kind: 'active', summary: '补充后续回归' });
+  assert.deepEqual(h.posts.at(-1)?.body.lifecycle, { kind: 'reopen', status: 'open', summary: '补充后续回归' });
 
   const ro = createDetailHarness({ interactive: false });
   await flush();

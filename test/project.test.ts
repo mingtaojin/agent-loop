@@ -18,14 +18,16 @@ import {
   type SourceComment,
 } from '../src/domain.js';
 import {
-  coordinatorActionSchema,
   coordinatorHostToolNames,
+  coordinatorProjectBoardArgsSchema,
   coordinatorToolCallSchema,
-  projectActionSchema,
-  workerActionSchema,
+  manageBusinessTaskArgsSchema,
+  manageWorkerArgsSchema,
+  projectToolCallSchema,
   workerHostToolNames,
+  workerProjectBoardArgsSchema,
   workerToolCallSchema,
-  type ProjectAction,
+  type CoordinatorToolCall,
 } from '../src/tools.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 
@@ -171,91 +173,245 @@ test('project intake can require an assigned account AND Bug classification', ()
   assert.equal(matchesProjectIssue({ ...bug, state: 'closed' }, project), false);
 });
 
-test('project actions are discriminated strict shapes with role-scoped coordinator vs worker schemas', () => {
-  const actions: ProjectAction[] = [
-    { action: 'status' },
-    { action: 'schedule_reminder', requestId: 'rem', dueAt: 1_700_000_000_000, text: 'Recheck.' },
-    { action: 'cancel_reminder', requestId: 'cancel', reminderId: 'rem-1' },
-    { action: 'dispatch', execution: testExecution.worker, requestId: 'd', prompt: 'Investigate.', role: 'worker' },
+test('v9 host tools enforce strict 8 coordinator vs 3 worker tool contracts and reject retired project_action', () => {
+  assert.deepEqual(coordinatorHostToolNames, [
+    'send_agent_message',
+    'send_group_message',
+    'manage_reminder',
+    'project_board',
+    'manage_business_task',
+    'manage_worker',
+    'manage_decision',
+    'manage_project_rule',
+  ]);
+  assert.deepEqual(workerHostToolNames, [
+    'send_agent_message',
+    'manage_reminder',
+    'project_board',
+  ]);
+
+  const coordinatorCalls: CoordinatorToolCall[] = [
+    { tool: 'send_agent_message', arguments: { requestId: 'msg-1', taskId: 'worker-1', text: 'Check tests.' } },
+    { tool: 'send_group_message', arguments: { requestId: 'grp-1', text: 'Update owner.' } },
+    { tool: 'manage_reminder', arguments: { action: 'schedule', requestId: 'rem-1', dueAt: 1_700_000_000_000, text: 'Recheck.' } },
+    { tool: 'manage_reminder', arguments: { action: 'cancel', requestId: 'rem-2', reminderId: 'rem-id' } },
+    { tool: 'project_board', arguments: { view: 'active', status: 'active', offset: 0, limit: 20 } },
     {
-      action: 'set_business_task_lifecycle', requestId: 'biz', businessTaskId: businessTaskIdSchema.parse('bt-1'), expectedVersion: 1,
-      lifecycle: { kind: 'historical', outcome: 'delivered', summary: 'Shipped.' },
+      tool: 'manage_business_task',
+      arguments: {
+        action: 'create',
+        requestId: 'bt-create',
+        title: 'Export CSV',
+        status: 'open',
+        source: { kind: 'manual' },
+      },
     },
-    { action: 'complete_task', requestId: 'done', taskId: 'worker-1', outcome: 'delivered', summary: 'Done.', deliveryReferences: [] },
     {
-      action: 'request_decision', requestId: 'dec-req', title: 'Choose rollout', summary: 'Pick rollout path.',
-      options: [{ id: 'a', label: 'Canary', recommended: true }, { id: 'b', label: 'Full' }], mirrorToFeishu: true,
+      tool: 'manage_business_task',
+      arguments: {
+        action: 'close',
+        requestId: 'bt-close',
+        businessTaskId: businessTaskIdSchema.parse('bt-1'),
+        outcome: 'delivered',
+        summary: 'Shipped.',
+        autoFinishWorkers: false,
+      },
     },
     {
-      action: 'resolve_decision', requestId: 'dec-res', decisionId: decisionIdSchema.parse('decision:0123456789abcdef01234567'),
-      outcome: 'resolved', selectedOptionId: 'a', note: 'Owner picked canary.',
+      tool: 'manage_worker',
+      arguments: {
+        action: 'dispatch',
+        requestId: 'w-dispatch',
+        title: 'Investigate export',
+        prompt: 'Investigate.',
+        execution: testExecution.worker,
+        businessTaskId: businessTaskIdSchema.parse('bt-1'),
+      },
     },
-    { action: 'record', requestId: 'n', key: 'decision', text: 'CSV.', expectedVersion: 0 },
+    {
+      tool: 'manage_worker',
+      arguments: {
+        action: 'finish',
+        requestId: 'w-finish',
+        workerTaskId: 'worker-1',
+        outcome: 'delivered',
+        summary: 'Done.',
+        deliverables: [],
+      },
+    },
+    {
+      tool: 'manage_worker',
+      arguments: {
+        action: 'reopen',
+        requestId: 'w-reopen',
+        workerTaskId: 'worker-1',
+        reason: 'Follow-up fix needed.',
+      },
+    },
+    {
+      tool: 'manage_decision',
+      arguments: {
+        action: 'request',
+        requestId: 'dec-req',
+        title: 'Choose rollout',
+        summary: 'Pick rollout path.',
+        options: [{ id: 'a', label: 'Canary', recommended: true }, { id: 'b', label: 'Full' }],
+        mirrorToFeishu: true,
+      },
+    },
+    {
+      tool: 'manage_decision',
+      arguments: {
+        action: 'resolve',
+        requestId: 'dec-res',
+        decisionId: decisionIdSchema.parse('decision:0123456789abcdef01234567'),
+        outcome: 'resolved',
+        selectedOptionId: 'a',
+        note: 'Owner picked canary.',
+      },
+    },
+    {
+      tool: 'manage_project_rule',
+      arguments: {
+        action: 'upsert',
+        requestId: 'rule-1',
+        key: 'deploy-policy',
+        kind: 'rule',
+        scope: { kind: 'project' },
+        text: 'Never deploy without approval.',
+      },
+    },
+    {
+      tool: 'manage_project_rule',
+      arguments: {
+        action: 'archive',
+        requestId: 'rule-2',
+        key: 'deploy-policy',
+        scope: { kind: 'project' },
+        reason: 'Replaced.',
+      },
+    },
   ];
-  for (const action of actions) {
-    assert.deepEqual(projectActionSchema.parse(action), action);
-    assert.deepEqual(coordinatorActionSchema.parse(action), action);
+
+  for (const call of coordinatorCalls) {
+    assert.deepEqual(coordinatorToolCallSchema.parse(call), call);
+    assert.deepEqual(projectToolCallSchema.parse(call), call);
   }
-  assert.deepEqual(projectActionSchema.parse({ action: 'dispatch', execution: testExecution.worker, requestId: 'd', prompt: 'Investigate.' }), actions[3]);
-  for (const retiredOpenGroup of [
-    { action: 'open_group', requestId: 'grp', taskId: 'worker-1' },
-    { action: 'open_group', requestId: 'self-grp' },
+
+  for (const retired of [
+    { tool: 'project_action', arguments: { action: 'status' } },
+    { tool: 'project_action', arguments: { action: 'record', requestId: 'r', key: 'k', text: 't', expectedVersion: 0 } },
+    { tool: 'project_action', arguments: { action: 'open_group', requestId: 'g', taskId: 'w1' } },
   ]) {
-    assert.equal(projectActionSchema.safeParse(retiredOpenGroup).success, false);
-    assert.equal(coordinatorActionSchema.safeParse(retiredOpenGroup).success, false);
-    assert.equal(workerActionSchema.safeParse(retiredOpenGroup).success, false);
+    assert.equal(projectToolCallSchema.safeParse(retired).success, false);
+    assert.equal(coordinatorToolCallSchema.safeParse(retired).success, false);
+    assert.equal(workerToolCallSchema.safeParse(retired).success, false);
   }
-  const groupCall = { tool: 'send_group_message', arguments: { requestId: 'grp-msg', text: 'Update owner.' } };
-  assert.equal(coordinatorToolCallSchema.safeParse(groupCall).success, true);
-  assert.equal(workerToolCallSchema.safeParse(groupCall).success, false);
-  assert.deepEqual(coordinatorHostToolNames, ['project_action', 'send_agent_message', 'send_group_message']);
-  assert.deepEqual(workerHostToolNames, ['project_action', 'send_agent_message']);
-  assert.deepEqual(workerActionSchema.parse({ action: 'record', requestId: 'n', key: 'note', text: 'Local.', expectedVersion: 0, scope: { kind: 'task', taskId: 'worker-1' } }),
-    { action: 'record', requestId: 'n', key: 'note', text: 'Local.', expectedVersion: 0, scope: { kind: 'task', taskId: 'worker-1' } });
-  for (const scope of [{ kind: 'project' }, { kind: 'coordinator' }]) {
-    assert.equal(workerActionSchema.safeParse({ action: 'record', requestId: 'n', key: 'note', text: 'Global.', expectedVersion: 0, scope }).success, false);
+
+  for (const coordinatorOnly of coordinatorCalls.filter(item =>
+    ['send_group_message', 'manage_business_task', 'manage_worker', 'manage_decision', 'manage_project_rule'].includes(item.tool),
+  )) {
+    assert.equal(workerToolCallSchema.safeParse(coordinatorOnly).success, false);
   }
-  for (const coordinatorOnly of actions.filter(item => ['dispatch', 'set_business_task_lifecycle', 'complete_task', 'request_decision', 'resolve_decision'].includes(item.action))) {
-    assert.equal(workerActionSchema.safeParse(coordinatorOnly).success, false);
-  }
-  for (const action of actions) assert.equal(projectActionSchema.safeParse({ ...action, projectId: 'other' }).success, false);
+
+  assert.equal(
+    workerToolCallSchema.safeParse({ tool: 'project_board', arguments: { view: 'my_task' } }).success,
+    true,
+  );
+  assert.equal(
+    workerToolCallSchema.safeParse({ tool: 'project_board', arguments: { view: 'active' } }).success,
+    false,
+  );
 });
 
-test('status accepts optional bounded paging without injecting defaults', () => {
-  const unpaged: ProjectAction = { action: 'status' };
-  assert.deepEqual(projectActionSchema.parse(unpaged), unpaged);
-  for (const section of ['overview', 'issues', 'comments', 'records', 'tasks', 'messages', 'business_tasks', 'decisions'] as const) {
-    const action = { action: 'status' as const, section, offset: 0, limit: 100 };
-    assert.deepEqual(projectActionSchema.parse(action), action);
+test('project_board validates role-specific views, task_detail requirement, and bounded pagination', () => {
+  for (const view of ['active', 'triage_issues', 'archived', 'issues', 'comments', 'messages', 'rules'] as const) {
+    const parsed = coordinatorProjectBoardArgsSchema.parse({ view, offset: 0, limit: 100 });
+    assert.equal(parsed.view, view);
   }
-  for (const input of [{ section: 'all' }, { offset: -1 }, { offset: 0.5 }, { offset: Infinity },
-    { offset: Number.MAX_SAFE_INTEGER + 1 }, { limit: 0 }, { limit: 101 }, { limit: 1.5 }, { limit: '10' }, { cursor: 'next' }]) {
-    assert.equal(projectActionSchema.safeParse({ action: 'status', ...input }).success, false);
+  assert.equal(coordinatorProjectBoardArgsSchema.safeParse({ view: 'task_detail' }).success, false);
+  assert.equal(
+    coordinatorProjectBoardArgsSchema.safeParse({ view: 'task_detail', businessTaskId: businessTaskIdSchema.parse('bt-1') }).success,
+    true,
+  );
+  for (const view of ['my_task', 'issues', 'comments', 'messages'] as const) {
+    assert.equal(workerProjectBoardArgsSchema.parse({ view }).view, view);
   }
-  assert.deepEqual(projectActionSchema.parse({ action: 'status', offset: 20 }), { action: 'status', offset: 20 });
+  for (const input of [
+    { view: 'all' },
+    { offset: -1 },
+    { offset: 0.5 },
+    { offset: Infinity },
+    { offset: Number.MAX_SAFE_INTEGER + 1 },
+    { limit: 0 },
+    { limit: 101 },
+    { limit: 1.5 },
+    { limit: '10' },
+    { cursor: 'next' },
+  ]) {
+    assert.equal(coordinatorProjectBoardArgsSchema.safeParse(input).success, false);
+  }
 });
 
-test('project actions reject blank or oversized payloads, retired actions and invalid record versions', () => {
-  const invalid: unknown[] = [
-    { action: 'dispatch', execution: testExecution.worker, requestId: 'd', prompt: ' ' },
-    { action: 'dispatch', execution: testExecution.worker, requestId: 'd', prompt: 'p'.repeat(131_073) },
-    { action: 'dispatch', execution: testExecution.worker, requestId: 'd', prompt: 'Work.', role: 'coordinator' },
-    { action: 'send', requestId: '', taskId: 'w', text: 'Hello.' },
-    { action: 'send', requestId: 's', taskId: 'w'.repeat(513), text: 'Hello.' },
-    { action: 'send', requestId: 's', taskId: 'w', text: '' },
-    { action: 'report', requestId: 'r', kind: 'approval', text: 'Approved.' },
-    { action: 'record', requestId: 'n', key: 'decision', text: 'CSV.', expectedVersion: -1 },
-    { action: 'record', requestId: 'n', key: 'decision', text: 'CSV.', expectedVersion: 0.5 },
-    { action: 'record', requestId: 'n', key: 'decision', text: 'CSV.', expectedVersion: Number.MAX_SAFE_INTEGER + 1 },
-    { action: 'open_group', requestId: ' ' },
-    { action: 'open_group', requestId: 'grp', taskId: 'worker-1' },
-    { action: 'open_group', requestId: 'self-grp' },
-    { action: 'cleanup_artifacts', requestId: 'r', taskId: 'w', scopeIds: [] },
-    { action: 'list_reminders' },
-    { action: 'control', requestId: 'r', taskId: 'w', operation: 'pause' },
-    { action: 'unknown' },
+test('manage_worker and manage_business_task schemas enforce invariants and reject invalid payloads', () => {
+  const invalidWorker: unknown[] = [
+    // Missing both businessTaskId and newTask
+    { action: 'dispatch', requestId: 'd1', title: 'Work', prompt: 'Investigate.', execution: testExecution.worker },
+    // Providing both businessTaskId and newTask
+    {
+      action: 'dispatch',
+      requestId: 'd2',
+      title: 'Work',
+      prompt: 'Investigate.',
+      execution: testExecution.worker,
+      businessTaskId: businessTaskIdSchema.parse('bt-1'),
+      newTask: { title: 'New task' },
+    },
+    // supersedeWorkerId with newTask
+    {
+      action: 'dispatch',
+      requestId: 'd3',
+      title: 'Work',
+      prompt: 'Investigate.',
+      execution: testExecution.worker,
+      newTask: { title: 'New task' },
+      supersedeWorkerId: 'w-old',
+    },
+    // Blank title or prompt
+    { action: 'dispatch', requestId: 'd4', title: '   ', prompt: 'Investigate.', execution: testExecution.worker, newTask: { title: 'T' } },
+    { action: 'dispatch', requestId: 'd5', title: 'Work', prompt: ' ', execution: testExecution.worker, newTask: { title: 'T' } },
+    { action: 'dispatch', requestId: 'd6', title: 'Work', prompt: 'p'.repeat(131_073), execution: testExecution.worker, newTask: { title: 'T' } },
+    // Both taskUpdate and closeTask on finish
+    {
+      action: 'finish',
+      requestId: 'f1',
+      workerTaskId: 'w-1',
+      outcome: 'delivered',
+      summary: 'Done',
+      taskUpdate: { summary: 'U' },
+      closeTask: { outcome: 'delivered' },
+    },
   ];
-  for (const action of invalid) assert.equal(projectActionSchema.safeParse(action).success, false);
+  for (const input of invalidWorker) {
+    assert.equal(manageWorkerArgsSchema.safeParse(input).success, false);
+  }
+
+  const invalidBusinessTask: unknown[] = [
+    // waiting / blocked without statusNote
+    { action: 'create', requestId: 'c1', title: 'Wait task', status: 'waiting' },
+    { action: 'create', requestId: 'c2', title: 'Block task', status: 'blocked', statusNote: '   ' },
+    // waitForTaskIds with open status
+    { action: 'create', requestId: 'c3', title: 'Bad wait', status: 'open', waitForTaskIds: ['bt-0'] },
+    // close with blank summary
+    { action: 'close', requestId: 'cl1', businessTaskId: 'bt-1', outcome: 'delivered', summary: '   ' },
+    // deliverables + addDeliverables mutually exclusive
+    { action: 'update', requestId: 'u1', businessTaskId: 'bt-1', deliverables: ['a'], addDeliverables: ['b'] },
+    // issueIds + addIssueIds mutually exclusive
+    { action: 'update', requestId: 'u2', businessTaskId: 'bt-1', issueIds: ['i1'], addIssueIds: ['i2'] },
+  ];
+  for (const input of invalidBusinessTask) {
+    assert.equal(manageBusinessTaskArgsSchema.safeParse(input).success, false);
+  }
 });
 
 test('project creation is durable and idempotent while project and coordinator identities remain fixed', t => {
@@ -279,7 +435,6 @@ test('membership rejects cross-project reuse, duplicate coordinators and missing
   fx.create(); fx.create(config('beta'), 'beta-coordinator');
   fx.addWorker('alpha', 'worker');
   assert.throws(() => fx.addWorker('beta', 'worker'));
-  assert.throws(() => projectActionSchema.parse({ action: 'dispatch', execution: testExecution.worker, requestId: 'v', prompt: 'Verify.', role: 'verifier', issueId: 'issue-1' }));
   assert.throws(() => fx.store.actors.createCoordinator({
     id: 'second-coordinator', projectId: 'alpha', sourceId: 'second-coord', prompt: 'Duplicate', contextDirectory: fx.directory, skillPath: null,
   }));
@@ -380,67 +535,135 @@ test('receipts scope request identity by project and caller and reject conflicti
   const fx = fixture(t); fx.create(); fx.create(config('beta'), 'beta-coordinator');
   fx.addWorker('alpha', 'worker');
   assert.equal(fx.projects.receipt('alpha', 'coordinator', 'same'), null);
-  fx.projects.saveReceipt('alpha', 'coordinator', 'same', 'dispatch-one', { taskId: 'worker', status: 'created' });
-  fx.projects.saveReceipt('alpha', 'coordinator', 'same', 'dispatch-one', { status: 'created', taskId: 'worker' });
-  fx.projects.saveReceipt('alpha', 'worker', 'same', 'report-one', null);
-  fx.projects.saveReceipt('beta', 'beta-coordinator', 'same', 'dispatch-two', ['another-task']);
+  fx.projects.saveReceipt('alpha', 'coordinator', 'same', 'dispatch-one', { taskId: 'worker', status: 'created' }, 'manage_worker', 'dispatch');
+  fx.projects.saveReceipt('alpha', 'coordinator', 'same', 'dispatch-one', { status: 'created', taskId: 'worker' }, 'manage_worker', 'dispatch');
+  fx.projects.saveReceipt('alpha', 'worker', 'same', 'report-one', null, 'send_agent_message', null);
+  fx.projects.saveReceipt('beta', 'beta-coordinator', 'same', 'dispatch-two', ['another-task'], 'manage_worker', 'dispatch');
   fx.restart();
   assert.deepEqual(fx.projects.receipt('alpha', 'coordinator', 'same'),
     { fingerprint: 'dispatch-one', status: 'committed', value: { taskId: 'worker', status: 'created' } });
   assert.deepEqual(fx.projects.receipt('alpha', 'worker', 'same'), { fingerprint: 'report-one', status: 'committed', value: null });
   assert.deepEqual(fx.projects.receipt('beta', 'beta-coordinator', 'same'), { fingerprint: 'dispatch-two', status: 'committed', value: ['another-task'] });
-  assert.throws(() => fx.projects.saveReceipt('alpha', 'coordinator', 'same', 'different', {}));
-  assert.throws(() => fx.projects.saveReceipt('alpha', 'coordinator', 'same', 'dispatch-one', { taskId: 'different' }));
+  assert.throws(() => fx.projects.saveReceipt('alpha', 'coordinator', 'same', 'different', {}, 'manage_worker', 'dispatch'));
+  assert.throws(() => fx.projects.saveReceipt('alpha', 'coordinator', 'same', 'dispatch-one', { taskId: 'different' }, 'manage_worker', 'dispatch'));
   assert.throws(() => fx.projects.receipt('beta', 'coordinator', 'same'));
-  assert.throws(() => fx.projects.saveReceipt('alpha', 'outsider', 'same', 'f', {}));
+  assert.throws(() => fx.projects.saveReceipt('alpha', 'outsider', 'same', 'f', {}, 'manage_worker', 'dispatch'));
 });
 
 test('relational receipt composite primary key cannot collide on identifiers containing delimiters', t => {
   const fx = fixture(t); fx.create();
   fx.addWorker('alpha', 'worker:one');
   fx.addWorker('alpha', 'worker');
-  fx.projects.saveReceipt('alpha', 'worker:one', 'two', 'f1', 'first');
-  fx.projects.saveReceipt('alpha', 'worker', 'one:two', 'f2', 'second');
+  fx.projects.saveReceipt('alpha', 'worker:one', 'two', 'f1', 'first', 'send_agent_message', null);
+  fx.projects.saveReceipt('alpha', 'worker', 'one:two', 'f2', 'second', 'send_agent_message', null);
   assert.equal(fx.projects.receipt('alpha', 'worker:one', 'two')?.value, 'first');
   assert.equal(fx.projects.receipt('alpha', 'worker', 'one:two')?.value, 'second');
 });
 
-test('record CAS rejects stale writers and idempotent retries preserve immutable history', t => {
+test('project rules and notes upsert/archive without expectedVersion lock, preserve immutable history, and remain idempotent', t => {
   const fx = fixture(t); fx.create();
   fx.addWorker('alpha', 'worker');
-  const original = { requestId: 'decision-1', key: 'format', text: 'CSV.', expectedVersion: 0, authorTaskId: 'coordinator' };
-  const first = fx.write(() => fx.projects.record('alpha', original));
+
+  const first = fx.write(() => fx.projects.upsertProjectNote('alpha', {
+    requestId: 'rule-1',
+    authorTaskId: 'coordinator',
+    key: 'format',
+    kind: 'rule',
+    scope: { kind: 'project' },
+    text: 'CSV.',
+  }));
   assert.equal(first.version, 1);
-  assert.equal(first.records[0]?.text, 'CSV.');
-  assert.ok((first.records[0]?.createdAt ?? 0) > 0);
-  assert.throws(() => fx.projects.record('alpha', { ...original, requestId: 'stale', text: 'JSON.' }));
-  const second = fx.write(() => fx.projects.record('alpha', {
-    requestId: 'decision-2', key: 'format', text: 'JSON.', expectedVersion: 1, authorTaskId: 'worker',
+  assert.equal(first.kind, 'rule');
+  assert.equal(first.status, 'active');
+  assert.equal(first.text, 'CSV.');
+  assert.ok(first.createdAt > 0);
+
+  // Overwriting same key without expectedVersion succeeds and increments version
+  const second = fx.write(() => fx.projects.upsertProjectNote('alpha', {
+    requestId: 'rule-2',
+    authorTaskId: 'coordinator',
+    key: 'format',
+    kind: 'rule',
+    scope: { kind: 'project' },
+    text: 'JSON.',
   }));
   assert.equal(second.version, 2);
-  fx.restart();
-  assert.deepEqual(fx.projects.record('alpha', original), second);
-  assert.equal(fx.state().records.length, 2);
-  assert.throws(() => fx.projects.record('alpha', { ...original, key: 'other' }));
-  assert.throws(() => fx.projects.record('alpha', { ...original, text: 'Changed.' }));
-  assert.throws(() => fx.projects.record('alpha', { ...original, expectedVersion: 2 }));
-  assert.throws(() => fx.projects.record('alpha', { ...original, requestId: 'outsider', expectedVersion: 2, authorTaskId: 'unknown' }));
-  assert.deepEqual(fx.state(), second);
-});
 
-test('record request IDs are scoped to their author while the CAS version is project-wide', t => {
-  const fx = fixture(t); fx.create();
-  fx.addWorker('alpha', 'second-worker');
-  const input = { requestId: 'shared', key: 'evidence', text: 'Author report.', expectedVersion: 0, authorTaskId: 'coordinator' };
-  fx.projects.record('alpha', input);
-  const second = fx.projects.record('alpha', { ...input, text: 'Worker result.', expectedVersion: 1, authorTaskId: 'second-worker' });
-  assert.deepEqual(second.records.map(record => [record.authorTaskId, record.version]), [['coordinator', 1], ['second-worker', 2]]);
+  // Worker cannot publish project/coordinator rules
+  assert.throws(() => fx.projects.upsertProjectNote('alpha', {
+    requestId: 'worker-forbidden',
+    authorTaskId: 'worker',
+    key: 'format',
+    kind: 'rule',
+    scope: { kind: 'project' },
+    text: 'Forbidden.',
+  }), /Only the coordinator/);
+
+  // Archive records a new immutable archived version while keeping prior history
+  const archived = fx.write(() => fx.projects.archiveProjectNote('alpha', {
+    requestId: 'rule-archive-1',
+    authorTaskId: 'coordinator',
+    key: 'format',
+    scope: { kind: 'project' },
+    reason: 'Format rule retired',
+  }));
+  assert.equal(archived.version, 3);
+  assert.equal(archived.status, 'archived');
+  assert.match(archived.text, /Format rule retired/);
+
+  fx.restart();
+
+  // Idempotent retries replay original records cleanly
+  assert.deepEqual(fx.projects.upsertProjectNote('alpha', {
+    requestId: 'rule-1',
+    authorTaskId: 'coordinator',
+    key: 'format',
+    kind: 'rule',
+    scope: { kind: 'project' },
+    text: 'CSV.',
+  }), first);
+  assert.deepEqual(fx.projects.archiveProjectNote('alpha', {
+    requestId: 'rule-archive-1',
+    authorTaskId: 'coordinator',
+    key: 'format',
+    scope: { kind: 'project' },
+    reason: 'Format rule retired',
+  }), archived);
+
+  // Conflicting retry with same requestId fails
+  assert.throws(() => fx.projects.upsertProjectNote('alpha', {
+    requestId: 'rule-1',
+    authorTaskId: 'coordinator',
+    key: 'format',
+    kind: 'rule',
+    scope: { kind: 'project' },
+    text: 'Changed.',
+  }));
+  assert.throws(() => fx.projects.upsertProjectNote('alpha', {
+    requestId: 'outsider-req',
+    authorTaskId: 'unknown',
+    key: 'format',
+    kind: 'rule',
+    scope: { kind: 'project' },
+    text: 'Nope.',
+  }));
+
+  assert.equal(fx.state().records.length, 3);
+  assert.deepEqual(fx.projects.listCurrentNotes('alpha', { status: 'active' }), []);
+  assert.equal(fx.projects.listCurrentNotes('alpha', { status: 'archived' }).length, 1);
 });
 
 test('projectStateSchema validates structural invariants', t => {
   const fx = fixture(t); fx.create();
   fx.projects.issue('alpha', source()); fx.projects.comment('alpha', comment());
-  fx.projects.record('alpha', { requestId: 'r', key: 'decision', text: 'CSV.', expectedVersion: 0, authorTaskId: 'coordinator' });
+  fx.projects.upsertProjectNote('alpha', {
+    requestId: 'r',
+    key: 'decision',
+    kind: 'rule',
+    scope: { kind: 'project' },
+    text: 'CSV.',
+    authorTaskId: 'coordinator',
+  });
   const original = fx.state();
   const invalid: unknown[] = [
     { ...original, unknown: true },
@@ -469,8 +692,15 @@ test('caller transactions atomically roll back project membership, revisions, re
   assert.throws(() => fx.write(() => {
     fx.projects.issue('alpha', source()); fx.projects.comment('alpha', comment());
     fx.addWorker('alpha', 'worker', 'issue-1');
-    fx.projects.record('alpha', { requestId: 'r', key: 'decision', text: 'CSV.', expectedVersion: 0, authorTaskId: 'coordinator' });
-    fx.projects.saveReceipt('alpha', 'coordinator', 'dispatch', 'f', { taskId: 'worker' });
+    fx.projects.upsertProjectNote('alpha', {
+      requestId: 'r',
+      key: 'decision',
+      kind: 'rule',
+      scope: { kind: 'project' },
+      text: 'CSV.',
+      authorTaskId: 'coordinator',
+    });
+    fx.projects.saveReceipt('alpha', 'coordinator', 'dispatch', 'f', { taskId: 'worker' }, 'manage_worker', 'dispatch');
     throw new Error('Abort dispatch');
   }));
   assert.deepEqual(fx.state(), original);
@@ -516,7 +746,14 @@ test('routing snapshots contain only independent project identity and ownership 
     fx.projects.issue('alpha', source());
     fx.projects.comment('alpha', comment());
     fx.addWorker('alpha', 'worker', 'issue-1');
-    fx.projects.record('alpha', { requestId: 'record', key: 'decision', text: 'Preserve history.', expectedVersion: 0, authorTaskId: 'coordinator' });
+    fx.projects.upsertProjectNote('alpha', {
+      requestId: 'record',
+      key: 'decision',
+      kind: 'rule',
+      scope: { kind: 'project' },
+      text: 'Preserve history.',
+      authorTaskId: 'coordinator',
+    });
   });
   const full = fx.state();
   const expected = {

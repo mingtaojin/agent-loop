@@ -32,7 +32,7 @@ import { ProjectDashboardReader } from '../src/dashboard/reader.js';
 import { executionRouteKey, type ExecutionProfile } from '../src/execution.js';
 import type { RemoteFilesPort } from '../src/ports.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
-import { projectActionSchema } from '../src/tools.js';
+import { coordinatorToolCallSchema, workerToolCallSchema } from '../src/tools.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
 
 const execFileAsync = promisify(execFile);
@@ -162,12 +162,12 @@ test('AgyMcpBridge supports LAN binding with explicit publicHost, IPv6 brackets,
   const toolResp = await fetch(loopbackUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${issued.token}` },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'project_action', arguments: { action: 'status' } } }),
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'project_board', arguments: { view: 'my_task' } } }),
   });
   assert.equal(toolResp.status, 200);
   const body = await toolResp.json() as { result?: { isError?: boolean; content?: { text: string }[] } };
   assert.equal(body.result?.isError, false);
-  assert.deepEqual(calls, [{ tool: 'project_action', role: 'worker' }]);
+  assert.deepEqual(calls, [{ tool: 'project_board', role: 'worker' }]);
 
   const ipv6Bridge = new AgyMcpBridge(undefined, { listenHost: '127.0.0.1', publicHost: 'fd00::5' });
   t.after(() => ipv6Bridge.close());
@@ -411,24 +411,35 @@ test('local AGY coordinator dispatches to both local and remote neo AGY workers 
   assert.equal(f.localAgy.created.length, 1);
   assert.equal(f.neoAgy.created.length, 0);
 
-  const localDispatch = z.object({ taskId: z.string() }).parse(await f.runtime.projectAction(
+  const localDispatch = z.object({ taskId: z.string() }).parse(await f.runtime.projectCall(
     f.coordinatorId,
-    projectActionSchema.parse({
-      action: 'dispatch',
-      requestId: 'disp-local',
-      prompt: 'Handle local work',
-      execution: f.localWorkerProfile,
+    coordinatorToolCallSchema.parse({
+      tool: 'manage_worker',
+      arguments: {
+        action: 'dispatch',
+        requestId: 'disp-local',
+        title: 'Handle local work',
+        prompt: 'Handle local work',
+        execution: f.localWorkerProfile,
+        newTask: { title: 'Handle local work' },
+      },
     }),
   ));
-  const neoDispatch = z.object({ taskId: z.string() }).parse(await f.runtime.projectAction(
+  const neoDispatch = z.object({ taskId: z.string() }).parse(await f.runtime.projectCall(
     f.coordinatorId,
-    projectActionSchema.parse({
-      action: 'dispatch',
-      requestId: 'disp-neo',
-      prompt: 'Handle heavy work on neo',
-      execution: f.neoWorkerProfile,
+    coordinatorToolCallSchema.parse({
+      tool: 'manage_worker',
+      arguments: {
+        action: 'dispatch',
+        requestId: 'disp-neo',
+        title: 'Handle heavy work on neo',
+        prompt: 'Handle heavy work on neo',
+        execution: f.neoWorkerProfile,
+        newTask: { title: 'Handle heavy work on neo' },
+      },
     }),
   ));
+  await f.runtime.lanes.drain();
   await f.runtime.tick();
 
   const localWorker = f.runtime.store.actors.task(localDispatch.taskId);
@@ -448,14 +459,18 @@ test('local AGY coordinator dispatches to both local and remote neo AGY workers 
   assert.match(neoCreated.instructions, new RegExp(`"taskDataDirectory":"/Users/an/\\.agent-loop-remote/tasks/${neoWorker.id}"`));
   assert.deepEqual(f.remoteFiles.ensured, [{ node: 'neo', path: `/Users/an/.agent-loop-remote/tasks/${neoWorker.id}` }]);
 
-  const neoStatus = await f.runtime.projectAction(neoWorker.id, projectActionSchema.parse({ action: 'status' })) as {
-    directory: string;
-    tasks: { taskId: string; threadBackend: string | null; threadNode: string | null }[];
-  };
-  assert.equal(neoStatus.directory, '/Users/an/IdeaProjects/opentest');
-  const neoStatusRow = neoStatus.tasks.find(item => item.taskId === neoWorker.id);
-  assert.equal(neoStatusRow?.threadBackend, 'agy');
-  assert.equal(neoStatusRow?.threadNode, 'neo');
+  const neoBoard = await f.runtime.projectCall(
+    neoWorker.id,
+    workerToolCallSchema.parse({ tool: 'project_board', arguments: { view: 'my_task' } }),
+  ) as { directory: string; myAssignment: { taskId: string } };
+  assert.equal(neoBoard.directory, '/Users/an/IdeaProjects/opentest');
+  assert.equal(neoBoard.myAssignment.taskId, neoWorker.id);
+  const coordBoard = await f.runtime.projectCall(
+    f.coordinatorId,
+    coordinatorToolCallSchema.parse({ tool: 'project_board', arguments: { view: 'active' } }),
+  ) as { items: { workers: { taskId: string; node: string }[] }[] };
+  const neoBoardRow = coordBoard.items.flatMap(item => item.workers).find(item => item.taskId === neoWorker.id);
+  assert.equal(neoBoardRow?.node, 'neo');
 
   assert.equal(neoWorker.chatId, null, 'Remote Worker must not bind an independent Feishu group');
   f.neoAgy.complete(neoWorker.threadId!, 'Ready for attachment');

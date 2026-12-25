@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { SchemaVersionMismatchError, projectConfigSchema, type PendingRequest } from '../src/domain.js';
+import { CURRENT_TOOL_CONTRACT_VERSION, SchemaVersionMismatchError, projectConfigSchema, type PendingRequest } from '../src/domain.js';
 import { ControlPlaneStore, REQUIRED_TABLES, SCHEMA_VERSION } from '../src/storage/index.js';
 import { createV4Database } from './schema-v4.js';
 import { testExecution } from './test-config.js';
@@ -24,69 +24,7 @@ function pendingRequest(overrides: Partial<PendingRequest> = {}): PendingRequest
   };
 }
 
-test('fresh v8 database creates exact 26 STRICT tables with user_version=8, display_title, coordinator execution_effort, plan_update CHECK, and partial plan index', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v8-schema-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-
-  const store = new ControlPlaneStore(dir);
-  t.after(() => store.close());
-
-  const versionRow = store.db.prepare('PRAGMA user_version').get() as { user_version: number };
-  assert.equal(versionRow.user_version, 8);
-  assert.equal(SCHEMA_VERSION, 8);
-
-  const tables = (store.db.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string; sql: string }>);
-  assert.deepEqual(
-    tables.map(row => row.name),
-    [...REQUIRED_TABLES].sort(),
-  );
-  assert.equal(tables.length, 26);
-  for (const row of tables) {
-    assert.match(row.sql, /\)\s*STRICT\s*$/i, `table ${row.name} must be STRICT`);
-  }
-  assert.equal(tables.some(row => ['meta', 'tasks', 'diagnostics'].includes(row.name)), false);
-  const columns = (table: string) => (store.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(row => row.name);
-  assert.ok(columns('actors').includes('execution_node') && columns('actors').includes('thread_node') && columns('actors').includes('display_title'));
-  assert.ok(columns('actor_thread_history').includes('node'));
-  for (const column of ['from_node', 'to_node', 'previous_thread_node']) assert.ok(columns('execution_migrations').includes(column));
-  assert.ok(columns('execution_events').includes('thread_node'));
-  for (const column of ['id', 'project_id', 'coordinator_actor_id', 'business_task_id', 'request_id', 'title', 'summary', 'options_json', 'status', 'resolution_json', 'response_idempotency_key', 'created_at', 'updated_at']) {
-    assert.ok(columns('project_decisions').includes(column), `project_decisions missing ${column}`);
-  }
-
-  const eventsTable = tables.find(row => row.name === 'execution_events');
-  assert.ok(eventsTable && eventsTable.sql.includes("'plan_update'"), 'execution_events CHECK must allow plan_update');
-
-  const planIndex = store.db.prepare(
-    "SELECT name, sql FROM sqlite_master WHERE type='index' AND name='idx_execution_events_plan_latest'",
-  ).get() as { name?: string; sql?: string } | undefined;
-  assert.ok(planIndex && typeof planIndex.sql === 'string', 'idx_execution_events_plan_latest must exist');
-  assert.match(planIndex.sql, /WHERE\s+kind\s*=\s*'plan_update'/i);
-
-  store.projects.ensureProjectRow(projectConfigSchema.parse({ id: 'p1', name: 'P1', directory: join(dir, 'repo'), repositories: [] }));
-  store.actors.createCoordinator({
-    id: 'coord-1',
-    projectId: 'p1',
-    sourceId: 'project:p1',
-    prompt: 'Coordinate project p1.',
-    contextDirectory: join(dir, 'ctx-coord'),
-    skillPath: null,
-  });
-  store.db.prepare(`
-    INSERT INTO execution_events (
-      actor_id, thread_id, thread_backend, thread_node, turn_id, item_id, event_key, seq,
-      kind, label, text, is_final_answer, created_at
-    ) VALUES ('coord-1', 'thread-1', 'agy', 'local', 'turn-1', 'plan', 'k-plan', 1, 'plan_update', '任务步骤 · 0/1', '{}', 0, 100)
-  `).run();
-  assert.throws(() => store.db.prepare(`
-    INSERT INTO execution_events (
-      actor_id, thread_id, thread_backend, thread_node, turn_id, item_id, event_key, seq,
-      kind, label, text, is_final_answer, created_at
-    ) VALUES ('coord-1', 'thread-1', 'agy', 'local', 'turn-1', 'bad', 'k-bad', 2, 'unknown_kind', 'bad', '{}', 0, 101)
-  `).run(), /CHECK constraint failed/);
-});
-
-const OLD_V6_EXECUTION_EVENTS_DDL = `CREATE TABLE execution_events__v6 (
+const V5_BASE_EXECUTION_EVENTS_DDL = `CREATE TABLE execution_events__v6 (
   actor_id        TEXT    NOT NULL REFERENCES actors(id),
   thread_id       TEXT    NOT NULL,
   thread_backend  TEXT    NOT NULL CHECK (thread_backend IN ('codex', 'agy')),
@@ -103,21 +41,7 @@ const OLD_V6_EXECUTION_EVENTS_DDL = `CREATE TABLE execution_events__v6 (
   PRIMARY KEY (actor_id, thread_id, event_key)
 ) STRICT;`;
 
-function downgradeExecutionEventsToV6(db: DatabaseSync): void {
-  db.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;');
-  db.exec(OLD_V6_EXECUTION_EVENTS_DDL);
-  db.exec(`
-    INSERT INTO execution_events__v6 SELECT * FROM execution_events;
-    DROP TABLE execution_events;
-    ALTER TABLE execution_events__v6 RENAME TO execution_events;
-    CREATE INDEX idx_execution_events_actor_seq ON execution_events (actor_id, seq);
-    CREATE INDEX idx_execution_events_thread_seq ON execution_events (thread_id, seq);
-    COMMIT;
-    PRAGMA foreign_keys = ON;
-  `);
-}
-
-const OLD_V7_ACTORS_DDL = `CREATE TABLE actors__v7 (
+const V7_ACTORS_DDL = `CREATE TABLE actors__v7 (
   id                              TEXT    PRIMARY KEY,
   project_id                      TEXT    NOT NULL REFERENCES projects(id),
   source_id                       TEXT    NOT NULL UNIQUE,
@@ -197,46 +121,182 @@ const OLD_V7_ACTORS_DDL = `CREATE TABLE actors__v7 (
   )
 ) STRICT;`;
 
-function downgradeActorsToV7(db: DatabaseSync): void {
+const V8_ACTORS_DDL = V7_ACTORS_DDL
+  .replace('actors__v7', 'actors__v8')
+  .replace('  delegation_prompt', '  display_title                   TEXT    CHECK (display_title IS NULL OR length(trim(display_title)) > 0),\n  delegation_prompt')
+  .replace('AND delegation_prompt IS NULL', 'AND display_title IS NULL\n      AND delegation_prompt IS NULL')
+  .replace('AND execution_effort IS NULL', "AND (execution_effort IS NULL OR execution_effort IN ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'))");
+
+const PROJECT_DECISIONS_DDL = `CREATE TABLE project_decisions (
+  id                        TEXT    PRIMARY KEY,
+  project_id                TEXT    NOT NULL REFERENCES projects(id),
+  coordinator_actor_id      TEXT    NOT NULL REFERENCES actors(id),
+  business_task_id          TEXT    REFERENCES business_tasks(id),
+  request_id                TEXT    NOT NULL,
+  title                     TEXT    NOT NULL CHECK (length(trim(title)) > 0),
+  summary                   TEXT    NOT NULL CHECK (length(trim(summary)) > 0),
+  options_json              TEXT    NOT NULL,
+  status                    TEXT    NOT NULL CHECK (status IN ('open', 'resolved', 'dismissed')),
+  resolution_json           TEXT,
+  response_idempotency_key  TEXT,
+  created_at                INTEGER NOT NULL,
+  updated_at                INTEGER NOT NULL,
+  UNIQUE (project_id, request_id),
+  CHECK ((status = 'open' AND resolution_json IS NULL) OR (status != 'open' AND resolution_json IS NOT NULL))
+) STRICT;`;
+
+async function createVersionedDatabase(dir: string, version: 4 | 5 | 6 | 7 | 8 | 9): Promise<void> {
+  if (version === 9) {
+    new ControlPlaneStore(dir).close();
+    return;
+  }
+  await createV4Database(dir);
+  if (version === 4) return;
+
+  const db = new DatabaseSync(join(dir, 'tasks.sqlite'));
+  try {
+    db.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;');
+    // Upgrade v4 -> v5 shape
+    db.exec(version >= 8 ? V8_ACTORS_DDL : V7_ACTORS_DDL);
+    db.exec(`DROP TABLE actors; ALTER TABLE ${version >= 8 ? 'actors__v8' : 'actors__v7'} RENAME TO actors;`);
+    db.exec(`
+      ALTER TABLE actor_thread_history ADD COLUMN node TEXT NOT NULL DEFAULT 'local';
+      ALTER TABLE execution_migrations ADD COLUMN from_node TEXT;
+      ALTER TABLE execution_migrations ADD COLUMN to_node TEXT NOT NULL DEFAULT 'local';
+      ALTER TABLE execution_migrations ADD COLUMN previous_thread_node TEXT;
+      ALTER TABLE execution_events ADD COLUMN thread_node TEXT NOT NULL DEFAULT 'local';
+    `);
+    if (version >= 6) {
+      db.exec(PROJECT_DECISIONS_DDL);
+    }
+    if (version >= 7) {
+      db.exec(`
+        CREATE TABLE execution_events__v7 (
+          actor_id        TEXT    NOT NULL REFERENCES actors(id),
+          thread_id       TEXT    NOT NULL,
+          thread_backend  TEXT    NOT NULL CHECK (thread_backend IN ('codex', 'agy')),
+          thread_node     TEXT    NOT NULL DEFAULT 'local' CHECK (length(trim(thread_node)) > 0),
+          turn_id         TEXT,
+          item_id         TEXT,
+          event_key       TEXT    NOT NULL,
+          seq             INTEGER NOT NULL,
+          kind            TEXT    NOT NULL CHECK (kind IN ('agent_start', 'agent_delta', 'agent_message', 'tool_start', 'tool_output', 'tool_end', 'turn_start', 'turn_end', 'turn_status', 'plan_update', 'error')),
+          label           TEXT    NOT NULL,
+          text            TEXT    NOT NULL,
+          is_final_answer INTEGER NOT NULL DEFAULT 0 CHECK (is_final_answer IN (0, 1)),
+          created_at      INTEGER,
+          PRIMARY KEY (actor_id, thread_id, event_key)
+        ) STRICT;
+        DROP TABLE execution_events;
+        ALTER TABLE execution_events__v7 RENAME TO execution_events;
+      `);
+    }
+    db.exec(`PRAGMA user_version = ${version}; COMMIT;`);
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON;');
+    db.close();
+  }
+}
+
+function downgradeExecutionEventsToV6(db: DatabaseSync): void {
   db.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;');
-  db.exec(OLD_V7_ACTORS_DDL);
+  db.exec(V5_BASE_EXECUTION_EVENTS_DDL);
   db.exec(`
-    INSERT INTO actors__v7 (
-      id, project_id, source_id, role, context_directory, skill_path, lifecycle_status, execution_status, reason,
-      coordinator_prompt, delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
-      issue_id, business_task_id, predecessor_actor_id,
-      execution_backend, execution_model, execution_effort, execution_node,
-      chat_id, group_generation, thread_id, thread_backend, thread_node, turn_id, last_handled_turn_id,
-      session_generation, last_rotated_generation, session_turn_count, last_counted_turn_id,
-      delivered_instructions_hash, last_final_summary, completion_state,
-      recovery_attempts, recovery_next_attempt_at, recovery_last_error, recovery_interrupted_turn_id,
-      recovery_last_continuation_seq, created_at, updated_at
-    )
-    SELECT
-      id, project_id, source_id, role, context_directory, skill_path, lifecycle_status, execution_status, reason,
-      coordinator_prompt, delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
-      issue_id, business_task_id, predecessor_actor_id,
-      execution_backend, execution_model, CASE WHEN role = 'coordinator' THEN NULL ELSE execution_effort END, execution_node,
-      chat_id, group_generation, thread_id, thread_backend, thread_node, turn_id, last_handled_turn_id,
-      session_generation, last_rotated_generation, session_turn_count, last_counted_turn_id,
-      delivered_instructions_hash, last_final_summary, completion_state,
-      recovery_attempts, recovery_next_attempt_at, recovery_last_error, recovery_interrupted_turn_id,
-      recovery_last_continuation_seq, created_at, updated_at
-    FROM actors;
-    DROP TABLE actors;
-    ALTER TABLE actors__v7 RENAME TO actors;
-    CREATE UNIQUE INDEX idx_actors_one_coordinator_per_project ON actors (project_id) WHERE role = 'coordinator';
-    CREATE UNIQUE INDEX idx_actors_worker_dispatch_unique ON actors (project_id, dispatched_by_actor_id, dispatch_request_id) WHERE role = 'worker';
-    CREATE INDEX idx_actors_project_role ON actors (project_id, role, updated_at DESC);
-    CREATE INDEX idx_actors_business_task ON actors (business_task_id) WHERE business_task_id IS NOT NULL;
-    CREATE INDEX idx_actors_project_issue ON actors (project_id, issue_id) WHERE issue_id IS NOT NULL;
+    INSERT INTO execution_events__v6 SELECT * FROM execution_events;
+    DROP TABLE execution_events;
+    ALTER TABLE execution_events__v6 RENAME TO execution_events;
+    CREATE INDEX idx_execution_events_actor_seq ON execution_events (actor_id, seq);
+    CREATE INDEX idx_execution_events_thread_seq ON execution_events (thread_id, seq);
     COMMIT;
     PRAGMA foreign_keys = ON;
   `);
 }
 
-test('incompatible schema versions, stray meta table, missing tables, or corrupted v8 CHECK fail fast and release owner lock', async t => {
-  const cases: Array<{ name: string; seed: 'none' | 'v4' | 'v5' | 'v6' | 'v7' | 'v8'; setup: (db: DatabaseSync) => void; expectedFound: number; readOnly?: boolean }> = [
+test('fresh v9 database creates exact 28 STRICT tables with user_version=9, v9 columns, CHECK constraints, and indexes', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v9-schema-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const store = new ControlPlaneStore(dir);
+  t.after(() => store.close());
+
+  const versionRow = store.db.prepare('PRAGMA user_version').get() as { user_version: number };
+  assert.equal(versionRow.user_version, 9);
+  assert.equal(SCHEMA_VERSION, 9);
+
+  const tables = store.db.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string; sql: string }>;
+  assert.deepEqual(
+    tables.map(row => row.name),
+    [...REQUIRED_TABLES].sort(),
+  );
+  assert.equal(tables.length, 28);
+  for (const row of tables) {
+    assert.match(row.sql, /\)\s*STRICT\s*$/i, `table ${row.name} must be STRICT`);
+  }
+  assert.equal(tables.some(row => ['meta', 'tasks', 'diagnostics'].includes(row.name)), false);
+
+  const columns = (table: string) => (store.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(row => row.name);
+  for (const col of ['execution_node', 'thread_node', 'display_title', 'superseded_by_actor_id', 'authorization_json', 'tool_contract_version']) {
+    assert.ok(columns('actors').includes(col), `actors missing ${col}`);
+  }
+  assert.ok(columns('actor_completions').includes('superseded_by_actor_id'));
+  for (const col of ['goal', 'declared_status', 'status_note', 'closure_outcome', 'summary', 'deliverables_json', 'status_updated_at', 'status_author_actor_id']) {
+    assert.ok(columns('business_tasks').includes(col), `business_tasks missing ${col}`);
+  }
+  for (const col of ['project_id', 'business_task_id', 'issue_id', 'created_at']) {
+    assert.ok(columns('business_task_issues').includes(col), `business_task_issues missing ${col}`);
+  }
+  for (const col of ['business_task_id', 'depends_on_task_id', 'created_at', 'satisfied_at']) {
+    assert.ok(columns('business_task_dependencies').includes(col), `business_task_dependencies missing ${col}`);
+  }
+  for (const col of ['declared_status', 'closure_outcome', 'summary', 'request_id', 'payload_json']) {
+    assert.ok(columns('business_task_events').includes(col), `business_task_events missing ${col}`);
+  }
+  for (const col of ['kind', 'status']) {
+    assert.ok(columns('project_records').includes(col), `project_records missing ${col}`);
+  }
+  for (const col of ['id', 'project_id', 'coordinator_actor_id', 'business_task_id', 'request_id', 'title', 'summary', 'options_json', 'status', 'resolution_json', 'response_idempotency_key', 'created_at', 'updated_at']) {
+    assert.ok(columns('project_decisions').includes(col), `project_decisions missing ${col}`);
+  }
+
+  const eventsTable = tables.find(row => row.name === 'execution_events');
+  assert.ok(eventsTable && eventsTable.sql.includes("'plan_update'"), 'execution_events CHECK must allow plan_update');
+
+  const receiptsTable = tables.find(row => row.name === 'action_receipts');
+  assert.ok(receiptsTable && receiptsTable.sql.includes("'manage_business_task'") && receiptsTable.sql.includes("'manage_worker'"));
+
+  const planIndex = store.db.prepare(
+    "SELECT name, sql FROM sqlite_master WHERE type='index' AND name='idx_execution_events_plan_latest'",
+  ).get() as { name?: string; sql?: string } | undefined;
+  assert.ok(planIndex && typeof planIndex.sql === 'string', 'idx_execution_events_plan_latest must exist');
+  assert.match(planIndex.sql, /WHERE\s+kind\s*=\s*'plan_update'/i);
+
+  store.projects.ensureProjectRow(projectConfigSchema.parse({ id: 'p1', name: 'P1', directory: join(dir, 'repo'), repositories: [] }));
+  store.actors.createCoordinator({
+    id: 'coord-1',
+    projectId: 'p1',
+    sourceId: 'project:p1',
+    prompt: 'Coordinate project p1.',
+    contextDirectory: join(dir, 'ctx-coord'),
+    skillPath: null,
+  });
+  assert.equal(store.actors.toolContractVersion('coord-1'), CURRENT_TOOL_CONTRACT_VERSION);
+
+  store.db.prepare(`
+    INSERT INTO execution_events (
+      actor_id, thread_id, thread_backend, thread_node, turn_id, item_id, event_key, seq,
+      kind, label, text, is_final_answer, created_at
+    ) VALUES ('coord-1', 'thread-1', 'agy', 'local', 'turn-1', 'plan', 'k-plan', 1, 'plan_update', '任务步骤 · 0/1', '{}', 0, 100)
+  `).run();
+  assert.throws(() => store.db.prepare(`
+    INSERT INTO execution_events (
+      actor_id, thread_id, thread_backend, thread_node, turn_id, item_id, event_key, seq,
+      kind, label, text, is_final_answer, created_at
+    ) VALUES ('coord-1', 'thread-1', 'agy', 'local', 'turn-1', 'bad', 'k-bad', 2, 'unknown_kind', 'bad', '{}', 0, 101)
+  `).run(), /CHECK constraint failed/);
+});
+
+test('incompatible schema versions, stray meta table, missing tables, or corrupted CHECK constraints fail fast and release owner lock', async t => {
+  const cases: Array<{ name: string; seed: 'none' | 4 | 5 | 6 | 7 | 8 | 9; setup: (db: DatabaseSync) => void; expectedFound: number; readOnly?: boolean }> = [
     {
       name: 'old user_version=3 database',
       seed: 'none',
@@ -246,54 +306,36 @@ test('incompatible schema versions, stray meta table, missing tables, or corrupt
       },
       expectedFound: 3,
     },
-    { name: 'v8 database with stray meta table', seed: 'v8', setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 8 },
-    { name: 'v8 database missing required table', seed: 'v8', setup: db => db.exec('DROP TABLE project_decisions'), expectedFound: 8 },
-    { name: 'corrupted v8 database missing plan_update in execution_events CHECK', seed: 'v8', setup: db => downgradeExecutionEventsToV6(db), expectedFound: 8 },
-    { name: 'corrupted v8 database missing display_title column', seed: 'v8', setup: db => downgradeActorsToV7(db), expectedFound: 8 },
-    { name: 'v7 database with stray meta table', seed: 'v7', setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 7 },
-    { name: 'v7 database missing required table', seed: 'v7', setup: db => db.exec('DROP TABLE project_decisions'), expectedFound: 7 },
-    { name: 'corrupted v7 database missing plan_update in execution_events CHECK', seed: 'v7', setup: db => downgradeExecutionEventsToV6(db), expectedFound: 7 },
-    { name: 'read-only open of an unmigrated v7 database', seed: 'v7', setup: () => undefined, expectedFound: 7, readOnly: true },
-    { name: 'v6 database with stray meta table', seed: 'v6', setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 6 },
-    { name: 'v6 database missing required table', seed: 'v6', setup: db => db.exec('DROP TABLE project_decisions'), expectedFound: 6 },
-    { name: 'read-only open of an unmigrated v6 database', seed: 'v6', setup: () => undefined, expectedFound: 6, readOnly: true },
-    { name: 'v5 database with stray meta table', seed: 'v5', setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 5 },
-    { name: 'v5 database missing required table', seed: 'v5', setup: db => db.exec('DROP TABLE execution_events'), expectedFound: 5 },
-    { name: 'read-only open of an unmigrated v5 database', seed: 'v5', setup: () => undefined, expectedFound: 5, readOnly: true },
-    { name: 'v4 database with stray meta table', seed: 'v4', setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 4 },
-    { name: 'v4 database missing required table', seed: 'v4', setup: db => db.exec('DROP TABLE execution_events'), expectedFound: 4 },
-    { name: 'read-only open of an unmigrated v4 database', seed: 'v4', setup: () => undefined, expectedFound: 4, readOnly: true },
+    { name: 'v9 database with stray meta table', seed: 9, setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 9 },
+    { name: 'v9 database missing business_task_issues table', seed: 9, setup: db => db.exec('DROP TABLE business_task_issues'), expectedFound: 9 },
+    { name: 'v9 database missing business_task_dependencies table', seed: 9, setup: db => db.exec('DROP TABLE business_task_dependencies'), expectedFound: 9 },
+    { name: 'corrupted v9 database missing plan_update in execution_events CHECK', seed: 9, setup: db => downgradeExecutionEventsToV6(db), expectedFound: 9 },
+    { name: 'v8 database with stray meta table', seed: 8, setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 8 },
+    { name: 'v8 database missing required table', seed: 8, setup: db => db.exec('DROP TABLE project_decisions'), expectedFound: 8 },
+    { name: 'corrupted v8 database missing plan_update in execution_events CHECK', seed: 8, setup: db => downgradeExecutionEventsToV6(db), expectedFound: 8 },
+    { name: 'read-only open of an unmigrated v8 database', seed: 8, setup: () => undefined, expectedFound: 8, readOnly: true },
+    { name: 'v7 database with stray meta table', seed: 7, setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 7 },
+    { name: 'v7 database missing required table', seed: 7, setup: db => db.exec('DROP TABLE project_decisions'), expectedFound: 7 },
+    { name: 'corrupted v7 database missing plan_update in execution_events CHECK', seed: 7, setup: db => downgradeExecutionEventsToV6(db), expectedFound: 7 },
+    { name: 'read-only open of an unmigrated v7 database', seed: 7, setup: () => undefined, expectedFound: 7, readOnly: true },
+    { name: 'v6 database with stray meta table', seed: 6, setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 6 },
+    { name: 'v6 database missing required table', seed: 6, setup: db => db.exec('DROP TABLE project_decisions'), expectedFound: 6 },
+    { name: 'read-only open of an unmigrated v6 database', seed: 6, setup: () => undefined, expectedFound: 6, readOnly: true },
+    { name: 'v5 database with stray meta table', seed: 5, setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 5 },
+    { name: 'v5 database missing required table', seed: 5, setup: db => db.exec('DROP TABLE execution_events'), expectedFound: 5 },
+    { name: 'read-only open of an unmigrated v5 database', seed: 5, setup: () => undefined, expectedFound: 5, readOnly: true },
+    { name: 'v4 database with stray meta table', seed: 4, setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 4 },
+    { name: 'v4 database missing required table', seed: 4, setup: db => db.exec('DROP TABLE execution_events'), expectedFound: 4 },
+    { name: 'read-only open of an unmigrated v4 database', seed: 4, setup: () => undefined, expectedFound: 4, readOnly: true },
   ];
 
   for (const scenario of cases) {
     const dir = await mkdtemp(join(tmpdir(), 'agent-loop-schema-mismatch-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
 
-    if (scenario.seed === 'v8') new ControlPlaneStore(dir).close();
-    if (scenario.seed === 'v7') {
-      new ControlPlaneStore(dir).close();
-      const downgrade = new DatabaseSync(join(dir, 'tasks.sqlite'));
-      downgradeActorsToV7(downgrade);
-      downgrade.exec('PRAGMA user_version = 7;');
-      downgrade.close();
+    if (scenario.seed !== 'none') {
+      await createVersionedDatabase(dir, scenario.seed);
     }
-    if (scenario.seed === 'v6') {
-      new ControlPlaneStore(dir).close();
-      const downgrade = new DatabaseSync(join(dir, 'tasks.sqlite'));
-      downgradeActorsToV7(downgrade);
-      downgradeExecutionEventsToV6(downgrade);
-      downgrade.exec('PRAGMA user_version = 6;');
-      downgrade.close();
-    }
-    if (scenario.seed === 'v5') {
-      new ControlPlaneStore(dir).close();
-      const downgrade = new DatabaseSync(join(dir, 'tasks.sqlite'));
-      downgradeActorsToV7(downgrade);
-      downgradeExecutionEventsToV6(downgrade);
-      downgrade.exec('DROP TABLE project_decisions; PRAGMA user_version = 5;');
-      downgrade.close();
-    }
-    if (scenario.seed === 'v4') await createV4Database(dir);
     const raw = new DatabaseSync(join(dir, 'tasks.sqlite'));
     scenario.setup(raw);
     raw.close();
@@ -316,7 +358,7 @@ test('incompatible schema versions, stray meta table, missing tables, or corrupt
 });
 
 test('read-only open tolerates missing database directory and returns empty results', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v4-ro-empty-'));
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v9-ro-empty-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const store = new ControlPlaneStore(dir, { readOnly: true });
@@ -330,8 +372,8 @@ test('read-only open tolerates missing database directory and returns empty resu
   assert.equal(store.projects.project('missing'), null);
 });
 
-test('v4 relational constraints enforce actor roles, pairing, outbox invariants, business task FKs, and interrupt card uniqueness', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v4-constraints-'));
+test('v9 relational constraints enforce actor roles, business task invariants, dependencies, outbox, and decisions', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v9-constraints-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const store = new ControlPlaneStore(dir);
@@ -366,6 +408,10 @@ test('v4 relational constraints enforce actor roles, pairing, outbox invariants,
     () => store.db.prepare("UPDATE actors SET display_title = 'Coordinator Title' WHERE id = ?").run(coordinator.id),
     /CHECK constraint failed/,
   );
+  assert.throws(
+    () => store.db.prepare("UPDATE actors SET completion_state = 'delivered' WHERE id = ?").run(coordinator.id),
+    /CHECK constraint failed/,
+  );
   store.db.prepare("UPDATE actors SET execution_effort = 'medium' WHERE id = ?").run(coordinator.id);
   assert.equal(store.actors.coordinatorReasoningEffort(coordinator.id), 'medium');
   assert.throws(
@@ -395,6 +441,11 @@ test('v4 relational constraints enforce actor roles, pairing, outbox invariants,
     () => store.db.prepare("UPDATE actors SET display_title = '   ' WHERE id = ?").run(worker.id),
     /CHECK constraint failed/,
   );
+  // superseded_by_actor_id requires completion_state = 'superseded'
+  assert.throws(
+    () => store.db.prepare("UPDATE actors SET superseded_by_actor_id = 'coord-1' WHERE id = ?").run(worker.id),
+    /CHECK constraint failed/,
+  );
 
   assert.throws(
     () => store.db.prepare('UPDATE actors SET execution_backend = NULL WHERE id = ?').run(worker.id),
@@ -409,20 +460,67 @@ test('v4 relational constraints enforce actor roles, pairing, outbox invariants,
     /CHECK constraint failed/,
   );
 
+  // Business task FK and CHECK constraints
   assert.throws(
     () => store.db.prepare(`
       INSERT INTO business_tasks (
-        id, project_id, coordinator_actor_id, title, source_kind, source_identity, source_json,
-        lifecycle_kind, lifecycle_outcome, lifecycle_summary, lifecycle_at, lifecycle_author_actor_id,
-        version, created_at, updated_at
+        id, project_id, coordinator_actor_id, title, goal, source_kind, source_json,
+        declared_status, status_note, closure_outcome, summary, deliverables_json,
+        status_updated_at, status_author_actor_id, version, created_at, updated_at
       ) VALUES (
-        'bt-bad', 'p1', 'missing-actor', 'Bad', 'manual', 'manual:bad', '{}',
-        'active', NULL, 'Active', 1, 'coord-1', 1, 1, 1
+        'bt-bad-fk', 'p1', 'missing-actor', 'Bad', '', 'manual', '{"kind":"manual","createdAt":1}',
+        'open', '', NULL, '', '[]', 1, 'coord-1', 1, 1, 1
       )
     `).run(),
     /FOREIGN KEY constraint failed/,
   );
+  assert.throws(
+    () => store.db.prepare(`
+      INSERT INTO business_tasks (
+        id, project_id, coordinator_actor_id, title, goal, source_kind, source_json,
+        declared_status, status_note, closure_outcome, summary, deliverables_json,
+        status_updated_at, status_author_actor_id, version, created_at, updated_at
+      ) VALUES (
+        'bt-bad-closed', 'p1', 'coord-1', 'Closed without outcome', '', 'manual', '{"kind":"manual","createdAt":1}',
+        'closed', '', NULL, 'Done', '[]', 1, 'coord-1', 1, 1, 1
+      )
+    `).run(),
+    /CHECK constraint failed/,
+  );
+  assert.throws(
+    () => store.db.prepare(`
+      INSERT INTO business_tasks (
+        id, project_id, coordinator_actor_id, title, goal, source_kind, source_json,
+        declared_status, status_note, closure_outcome, summary, deliverables_json,
+        status_updated_at, status_author_actor_id, version, created_at, updated_at
+      ) VALUES (
+        'bt-bad-waiting', 'p1', 'coord-1', 'Waiting without note', '', 'manual', '{"kind":"manual","createdAt":1}',
+        'waiting', '   ', NULL, '', '[]', 1, 'coord-1', 1, 1, 1
+      )
+    `).run(),
+    /CHECK constraint failed/,
+  );
 
+  // Self-dependency rejected by business_task_dependencies CHECK
+  store.db.prepare(`
+    INSERT INTO business_tasks (
+      id, project_id, coordinator_actor_id, title, goal, source_kind, source_json,
+      declared_status, status_note, closure_outcome, summary, deliverables_json,
+      status_updated_at, status_author_actor_id, version, created_at, updated_at
+    ) VALUES (
+      'bt-ok-1', 'p1', 'coord-1', 'Valid task', '', 'manual', '{"kind":"manual","createdAt":1}',
+      'open', '', NULL, '', '[]', 1, 'coord-1', 1, 1, 1
+    )
+  `).run();
+  assert.throws(
+    () => store.db.prepare(`
+      INSERT INTO business_task_dependencies (business_task_id, depends_on_task_id, created_at, satisfied_at)
+      VALUES ('bt-ok-1', 'bt-ok-1', 1, NULL)
+    `).run(),
+    /CHECK constraint failed/,
+  );
+
+  // Outbox constraints
   assert.throws(
     () => store.db.prepare(`
       INSERT INTO actor_outbox (
@@ -535,7 +633,7 @@ test('v4 relational constraints enforce actor roles, pairing, outbox invariants,
 });
 
 test('transaction rollback reverts SQLite rows and in-memory threadId-to-actorId index together', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v4-tx-'));
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v9-tx-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const store = new ControlPlaneStore(dir);

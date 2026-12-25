@@ -404,9 +404,9 @@ for (const closeFails of [false, true]) test(`CLI startup failure closes dashboa
 test('CLI repeated signals during runtime startup close both services without announcing started', async t => {
   const fixture = await runFixture(t, { startup: 'slow' });
   await waitFor(() => access(join(fixture.root, 'feishu-started')).then(() => true, () => false));
-  await waitFor(() => fetch(fixture.url).then(response => { void response.body?.cancel(); return response.status === 200; }, () => false));
+  await waitFor(() => fetch(fixture.url, { headers: { connection: 'close' } }).then(response => { void response.body?.cancel(); return response.status === 200; }, () => false));
   fixture.child.kill('SIGTERM');
-  await waitFor(() => fetch(fixture.url).then(response => { void response.body?.cancel(); return false; }, () => true));
+  await waitFor(() => fetch(fixture.url, { headers: { connection: 'close' } }).then(response => { void response.body?.cancel(); return false; }, () => true));
   fixture.child.kill('SIGTERM');
   await writeFile(join(fixture.root, 'finish-startup'), 'yes');
   assert.deepEqual(await fixture.exited, { code: 0, signal: null });

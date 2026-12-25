@@ -1074,20 +1074,42 @@ test('loopback AgyMcpBridge security fencing: token-derived identity, active/end
   const token2 = mcp2.url.split('/mcp/')[1]!;
   const baseUrl = mcp1.url.slice(0, mcp1.url.indexOf('/mcp/'));
 
-  assert.deepEqual(agyCoordinatorHostTools.map(tool => tool.name), ['project_action', 'send_agent_message', 'send_group_message']);
-  assert.deepEqual(agyWorkerHostTools.map(tool => tool.name), ['project_action', 'send_agent_message']);
+  const expectedCoordinatorTools = [
+    'send_agent_message',
+    'send_group_message',
+    'manage_reminder',
+    'project_board',
+    'manage_business_task',
+    'manage_worker',
+    'manage_decision',
+    'manage_project_rule',
+  ];
+  const expectedWorkerTools = [
+    'send_agent_message',
+    'manage_reminder',
+    'project_board',
+  ];
+
+  assert.deepEqual(agyCoordinatorHostTools.map(tool => tool.name), expectedCoordinatorTools);
+  assert.deepEqual(agyWorkerHostTools.map(tool => tool.name), expectedWorkerTools);
+  assert.ok(!JSON.stringify(agyCoordinatorHostTools).includes('"project_action"'));
   assert.ok(!JSON.stringify(agyCoordinatorHostTools).includes('"open_group"'));
+  assert.ok(!JSON.stringify(agyWorkerHostTools).includes('"project_action"'));
   assert.ok(!JSON.stringify(agyWorkerHostTools).includes('"open_group"'));
   assert.ok(!JSON.stringify(agyWorkerHostTools).includes('"send_group_message"'));
+  assert.ok(!JSON.stringify(agyWorkerHostTools).includes('"manage_project_rule"'));
 
   const coordinatorGuidance = server.promptGuidanceForRole('coordinator');
   const workerGuidance = server.promptGuidanceForRole('worker');
-  for (const toolName of ['project_action', 'send_agent_message', 'send_group_message']) {
+  for (const toolName of expectedCoordinatorTools) {
     assert.ok(coordinatorGuidance.includes(toolName), `Coordinator prompt guidance must mention ${toolName}`);
   }
-  assert.ok(workerGuidance.includes('project_action'));
-  assert.ok(workerGuidance.includes('send_agent_message'));
-  assert.ok(!workerGuidance.includes('send_group_message'), 'Worker prompt guidance must omit send_group_message');
+  for (const toolName of expectedWorkerTools) {
+    assert.ok(workerGuidance.includes(toolName), `Worker prompt guidance must mention ${toolName}`);
+  }
+  for (const coordinatorOnly of ['send_group_message', 'manage_business_task', 'manage_worker', 'manage_decision', 'manage_project_rule', 'project_action']) {
+    assert.ok(!workerGuidance.includes(coordinatorOnly), `Worker prompt guidance must omit ${coordinatorOnly}`);
+  }
 
   const coordToolsRes = await postMcp(mcp1.url, { jsonrpc: '2.0', id: 'list-coord', method: 'tools/list' }, { Authorization: `Bearer ${token1}` });
   const workerToolsRes = await postMcp(mcp2.url, { jsonrpc: '2.0', id: 'list-worker', method: 'tools/list' }, { Authorization: `Bearer ${token2}` });
@@ -1095,62 +1117,61 @@ test('loopback AgyMcpBridge security fencing: token-derived identity, active/end
   assert.equal(workerToolsRes.status, 200);
   const coordTools = (coordToolsRes.json.result as { tools: { name: string; inputSchema: unknown }[] }).tools;
   const workerTools = (workerToolsRes.json.result as { tools: { name: string; inputSchema: unknown }[] }).tools;
-  assert.deepEqual(coordTools.map(tool => tool.name), ['project_action', 'send_agent_message', 'send_group_message']);
-  assert.deepEqual(workerTools.map(tool => tool.name), ['project_action', 'send_agent_message']);
-  const coordSchemaJson = JSON.stringify(coordTools[0]?.inputSchema);
-  const workerSchemaJson = JSON.stringify(workerTools[0]?.inputSchema);
+  assert.deepEqual(coordTools.map(tool => tool.name), expectedCoordinatorTools);
+  assert.deepEqual(workerTools.map(tool => tool.name), expectedWorkerTools);
+  const coordSchemaJson = JSON.stringify(coordTools);
+  const workerSchemaJson = JSON.stringify(workerTools);
   assert.ok(coordSchemaJson.includes('"dispatch"'));
   assert.ok(!workerSchemaJson.includes('"dispatch"'));
+  assert.ok(!coordSchemaJson.includes('"project_action"'));
+  assert.ok(!workerSchemaJson.includes('"project_action"'));
   assert.ok(!coordSchemaJson.includes('"open_group"'));
   assert.ok(!workerSchemaJson.includes('"open_group"'));
   assert.ok(!coordSchemaJson.includes('"ensure_workspace"'));
   assert.ok(!workerSchemaJson.includes('"ensure_workspace"'));
+  assert.ok(!workerSchemaJson.includes('"manage_project_rule"'));
 
   const turn1 = await server.startTurn({ threadId: s1, deliveryId: 'mcp-turn-1', input: [{ kind: 'text', text: 'Run' }] });
   const turn2 = await server.startTurn({ threadId: s2, deliveryId: 'mcp-worker-turn-1', input: [{ kind: 'text', text: 'Run worker' }] });
   await waitFor(() => pending.has(s1) && pending.has(s2));
   void turn2;
 
-  const workerGroupBlocked = await postMcp(
-    mcp2.url,
-    {
-      jsonrpc: '2.0',
-      id: 'worker-group-blocked',
-      method: 'tools/call',
-      params: { name: 'send_group_message', arguments: { requestId: 'w-grp-1', text: 'Forbidden worker group post' } },
-    },
-    { Authorization: `Bearer ${token2}` },
-  );
-  assert.equal(workerGroupBlocked.status, 200);
-  const workerGroupBlockedResult = workerGroupBlocked.json.result as { isError: boolean; content: { text: string }[] };
-  assert.equal(workerGroupBlockedResult.isError, true);
-  assert.match(workerGroupBlockedResult.content[0]!.text, /Unsupported host tool: send_group_message/);
+  for (const forbidden of [
+    { id: 'worker-group-blocked', name: 'send_group_message', arguments: { requestId: 'w-grp-1', text: 'Forbidden worker group post' } },
+    { id: 'worker-rule-blocked', name: 'manage_project_rule', arguments: { action: 'upsert', requestId: 'w-rule-1', key: 'k', kind: 'rule', scope: { kind: 'project' }, text: 'Forbidden' } },
+    { id: 'worker-record-blocked', name: 'record', arguments: { requestId: 'w-rec-1', key: 'k', text: 'Forbidden' } },
+    { id: 'worker-legacy-blocked', name: 'project_action', arguments: { action: 'status' } },
+  ]) {
+    const blocked = await postMcp(
+      mcp2.url,
+      {
+        jsonrpc: '2.0',
+        id: forbidden.id,
+        method: 'tools/call',
+        params: { name: forbidden.name, arguments: forbidden.arguments },
+      },
+      { Authorization: `Bearer ${token2}` },
+    );
+    assert.equal(blocked.status, 200);
+    const blockedResult = blocked.json.result as { isError: boolean; content: { text: string }[] };
+    assert.equal(blockedResult.isError, true);
+    assert.match(blockedResult.content[0]!.text, new RegExp(`Unsupported host tool: ${forbidden.name}`));
+  }
 
-  const coordOpenGroupBlocked = await postMcp(
+  const coordLegacyBlocked = await postMcp(
     mcp1.url,
     {
       jsonrpc: '2.0',
-      id: 'coord-open-group-blocked',
+      id: 'coord-legacy-blocked',
       method: 'tools/call',
-      params: { name: 'project_action', arguments: { action: 'open_group', requestId: 'og-coord', taskId: 'task-beta' } },
+      params: { name: 'project_action', arguments: { action: 'status' } },
     },
     { Authorization: `Bearer ${token1}` },
   );
-  assert.equal(coordOpenGroupBlocked.status, 200);
-  assert.equal((coordOpenGroupBlocked.json.result as { isError: boolean }).isError, true);
-
-  const workerOpenGroupBlocked = await postMcp(
-    mcp2.url,
-    {
-      jsonrpc: '2.0',
-      id: 'worker-open-group-blocked',
-      method: 'tools/call',
-      params: { name: 'project_action', arguments: { action: 'open_group', requestId: 'og-worker', taskId: 'task-beta' } },
-    },
-    { Authorization: `Bearer ${token2}` },
-  );
-  assert.equal(workerOpenGroupBlocked.status, 200);
-  assert.equal((workerOpenGroupBlocked.json.result as { isError: boolean }).isError, true);
+  assert.equal(coordLegacyBlocked.status, 200);
+  const coordLegacyResult = coordLegacyBlocked.json.result as { isError: boolean; content: { text: string }[] };
+  assert.equal(coordLegacyResult.isError, true);
+  assert.match(coordLegacyResult.content[0]!.text, /Unsupported host tool: project_action/);
   assert.equal(projectCalls.length, 0, 'disallowed tools/actions must be rejected before invoking projectHandler');
   pending.get(s2)!.complete('end_turn');
 
@@ -1490,7 +1511,7 @@ test('session/load replay detects interrupted turns for unfinished or failed too
     closed: false,
     historyUpdates: [
       { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '[agent-loop-delivery:d-tool-only]\nDispatch worker' } },
-      { sessionUpdate: 'tool_call', toolCallId: 'tc-2b', kind: 'mcp', name: 'project_action', status: 'completed', title: 'dispatch' },
+      { sessionUpdate: 'tool_call', toolCallId: 'tc-2b', kind: 'mcp', name: 'manage_worker', status: 'completed', title: 'dispatch' },
     ],
   });
   const toolOnly = await server.inspect('completed-tool-only-session', 'Inst', 'gemini-4-carbon', 'low', 'task-2b', 'coordinator', anchorCwd);
