@@ -3,7 +3,7 @@ import { constants, watch, type FSWatcher } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
-import { errorMessage, projectConfigSchema } from './domain.js';
+import { projectConfigSchema } from './domain.js';
 import {
   agyAppDataDirSchema,
   agyPermissionModeSchema,
@@ -20,7 +20,6 @@ import {
   validateMaxConcurrentWorkersConfig,
   type ExecutionNodeConfig,
 } from './execution.js';
-import { builtInRolePromptPath, readValidatedPromptFile } from './control/coordinator-prompts.js';
 
 const environmentName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'Use an environment variable name, not a credential');
 const positiveMilliseconds = z.number().int().positive();
@@ -55,7 +54,6 @@ export const configSchema = z.strictObject({
   }).default({ host: '0.0.0.0', port: 8787 }),
   engineering: z.strictObject({
     skillPath: z.string().min(1).optional(),
-    coordinatorPromptPath: z.string().trim().min(1).optional(),
   }).optional(),
   projects: z.array(projectConfigSchema).default([]).superRefine((projects, context) => {
     const ids = new Set<string>(), repositories = new Set<string>();
@@ -160,7 +158,7 @@ export function remoteNodeAgySettings(execution: Config['execution'], node: Exec
   return { ...inherited, ...node.agy };
 }
 
-export async function loadConfigWithoutPromptFileValidation(path: string): Promise<Config> {
+export async function loadConfigWithoutFileValidation(path: string): Promise<Config> {
   const configPath = resolve(path);
   const directory = dirname(configPath);
   const raw: unknown = JSON.parse(await readFile(configPath, 'utf8'));
@@ -168,55 +166,22 @@ export async function loadConfigWithoutPromptFileValidation(path: string): Promi
   config.dataDir = resolve(directory, config.dataDir);
   for (const project of config.projects) {
     project.directory = resolve(directory, project.directory);
-    if (project.coordinatorPromptPath) {
-      project.coordinatorPromptPath = resolve(directory, project.coordinatorPromptPath);
-    }
   }
   const guidance = config.engineering;
-  if (guidance) {
-    if (guidance.skillPath) guidance.skillPath = resolve(directory, guidance.skillPath);
-    if (guidance.coordinatorPromptPath) guidance.coordinatorPromptPath = resolve(directory, guidance.coordinatorPromptPath);
-  }
+  if (guidance?.skillPath) guidance.skillPath = resolve(directory, guidance.skillPath);
   return config;
 }
 
 export async function loadConfig(path: string): Promise<Config> {
-  const config = await loadConfigWithoutPromptFileValidation(path);
-  const guidance = config.engineering;
-  if (guidance) {
-    for (const file of [guidance.skillPath, guidance.coordinatorPromptPath]) {
-      if (!file) continue;
-      await access(file, constants.R_OK);
-      if (!(await stat(file)).isFile() || !(await readFile(file, 'utf8')).trim()) {
-        throw new Error(`Engineering guidance must be a readable, nonempty file: ${file}`);
-      }
+  const config = await loadConfigWithoutFileValidation(path);
+  const skillPath = config.engineering?.skillPath;
+  if (skillPath) {
+    await access(skillPath, constants.R_OK);
+    if (!(await stat(skillPath)).isFile() || !(await readFile(skillPath, 'utf8')).trim()) {
+      throw new Error(`Engineering guidance must be a readable, nonempty file: ${skillPath}`);
     }
   }
-  for (const project of config.projects) {
-    if (!project.coordinatorPromptPath) continue;
-    await readValidatedPromptFile(project.coordinatorPromptPath, `Project "${project.id}" coordinator overlay prompt`);
-  }
   return config;
-}
-
-function applyGlobalCoordinatorPromptPath(target: Config, nextPromptPath: string | undefined): void {
-  if (nextPromptPath !== undefined) {
-    target.engineering = { ...target.engineering, coordinatorPromptPath: nextPromptPath };
-  } else if (target.engineering && 'coordinatorPromptPath' in target.engineering) {
-    const { coordinatorPromptPath: _removed, ...rest } = target.engineering;
-    target.engineering = Object.values(rest).some(value => value !== undefined) ? rest : undefined;
-  }
-}
-
-function applyProjectOverlayPath(
-  project: Config['projects'][number],
-  nextPromptPath: string | undefined,
-): void {
-  if (nextPromptPath !== undefined) {
-    project.coordinatorPromptPath = nextPromptPath;
-  } else {
-    delete project.coordinatorPromptPath;
-  }
 }
 
 function applyProjectGitHubFilter(
@@ -240,7 +205,6 @@ export function applyReloadableConfig(target: Config, next: Config): void {
   target.execution = next.execution;
   target.mailbox = next.mailbox;
   target.watchdog = next.watchdog;
-  applyGlobalCoordinatorPromptPath(target, next.engineering?.coordinatorPromptPath);
   const nextProjects = new Map(next.projects.map(project => [project.id, project]));
   for (const project of target.projects) {
     const updated = nextProjects.get(project.id);
@@ -248,7 +212,6 @@ export function applyReloadableConfig(target: Config, next: Config): void {
     project.instructions = updated.instructions;
     project.repositories = updated.repositories;
     applyProjectGitHubFilter(project, updated.githubFilter);
-    applyProjectOverlayPath(project, updated.coordinatorPromptPath);
   }
 }
 
@@ -287,55 +250,8 @@ export class ExecutionConfigWatcher {
     if (this.loading) { this.dirty = true; return; }
     this.loading = true;
     try {
-      const next = await loadConfigWithoutPromptFileValidation(this.path);
-      if (!isDeepStrictEqual(
-        stripReloadableExecutionNodeFields(this.target.execution.nodes),
-        stripReloadableExecutionNodeFields(next.execution.nodes),
-      )) {
-        throw new Error('execution.nodes changed; restart Agent Loop to register remote execution nodes');
-      }
-
-      let globalValid = true;
-      const nextGlobalPromptPath = next.engineering?.coordinatorPromptPath;
-      try {
-        if (nextGlobalPromptPath !== undefined) {
-          await readValidatedPromptFile(nextGlobalPromptPath, 'Engineering guidance');
-        } else {
-          await readValidatedPromptFile(builtInRolePromptPath('coordinator'), 'Coordinator global base prompt');
-        }
-      } catch (error) {
-        globalValid = false;
-        this.diagnostic(error);
-      }
-
-      if (globalValid) {
-        this.target.execution = next.execution;
-        this.target.mailbox = next.mailbox;
-        this.target.watchdog = next.watchdog;
-        applyGlobalCoordinatorPromptPath(this.target, nextGlobalPromptPath);
-      }
-
-      const nextProjects = new Map(next.projects.map(project => [project.id, project]));
-      for (const project of this.target.projects) {
-        const updated = nextProjects.get(project.id);
-        if (!updated) continue;
-        project.instructions = updated.instructions;
-        project.repositories = updated.repositories;
-        applyProjectGitHubFilter(project, updated.githubFilter);
-        if (updated.coordinatorPromptPath === undefined) {
-          applyProjectOverlayPath(project, undefined);
-          continue;
-        }
-        try {
-          await readValidatedPromptFile(
-            updated.coordinatorPromptPath,
-            `Project "${project.id}" coordinator overlay prompt`,
-          );
-          applyProjectOverlayPath(project, updated.coordinatorPromptPath);
-        } catch (error) {
-          this.diagnostic(new Error(`Project "${project.id}" coordinator overlay reload rejected; keeping last-known-good: ${errorMessage(error)}`));
-        }
-      }
+      const next = await loadConfigWithoutFileValidation(this.path);
+      applyReloadableConfig(this.target, next);
 
       if (this.onReload) {
         try {

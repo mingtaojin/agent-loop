@@ -239,12 +239,12 @@ test('dispatched Workers execute with the Worker role prompt and coordinator del
   const f = await fixture(t);
   f.config.projects[0]!.repositories[0]!.criteria.taskTypes = ['bug', 'feature'];
   await f.launch([1, 2]);
-  const role = await readFile(new URL('../prompts/worker.md', import.meta.url), 'utf8');
+  const role = (await readFile(new URL('../prompts/worker.md', import.meta.url), 'utf8')).trimEnd();
   const calls = workerCalls(f.loop, f.codex);
   assert.equal(calls.created.length, 2);
   for (const created of calls.created) {
     assert.ok(created.instructions.startsWith(role));
-    assert.ok(created.instructions.includes('项目协调者委派说明：'));
+    assert.ok(created.instructions.includes('## 本次派单说明'));
     assert.equal(created.model, 'test-worker');
     assert.equal(created.reasoningEffort, 'xhigh');
   }
@@ -262,11 +262,11 @@ test('retained Worker roles preserve native project tools and configured skill p
     return inspect(threadId);
   };
   await f.restart();
-  const role = await readFile(new URL('../prompts/worker.md', import.meta.url), 'utf8');
+  const role = (await readFile(new URL('../prompts/worker.md', import.meta.url), 'utf8')).trimEnd();
   assert.ok(resumedInstructions.length > 0);
   for (const instructions of resumedInstructions) {
     assert.ok(instructions.startsWith(role));
-    assert.ok(instructions.includes('关联仓库：example/project。'));
+    assert.ok(instructions.includes('关联仓库=example/project'));
     assert.ok(instructions.includes(JSON.stringify(f.config.engineering!.skillPath)));
     assert.ok(!instructions.includes('project-client'));
     assert.ok(!instructions.includes('workspace-client'));

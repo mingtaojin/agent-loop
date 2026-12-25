@@ -353,9 +353,6 @@ test('group creation records its history window before verification so early off
 
 async function fixture(t: TestContext, options: {
   secondProject?: boolean;
-  coordinatorPromptPath?: string;
-  appOverlayPath?: string;
-  docsOverlayPath?: string;
   appInstructions?: string;
   docsInstructions?: string;
 } = {}) {
@@ -369,7 +366,6 @@ async function fixture(t: TestContext, options: {
       name: 'Application',
       directory,
       instructions: options.appInstructions ?? 'Keep author and secondWorker independent. Never deploy.',
-      ...(options.appOverlayPath ? { coordinatorPromptPath: options.appOverlayPath } : {}),
       repositories: [
         { name: 'example/frontend', criteria: { labelsAny: ['coordinate'], taskTypes: null } },
         { name: 'example/backend', criteria: { labelsAny: ['backend-project'], taskTypes: null } },
@@ -380,12 +376,10 @@ async function fixture(t: TestContext, options: {
       name: 'Documentation',
       directory: docsDirectory,
       ...(options.docsInstructions !== undefined ? { instructions: options.docsInstructions } : {}),
-      ...(options.docsOverlayPath ? { coordinatorPromptPath: options.docsOverlayPath } : {}),
       repositories: [{ name: 'example/docs', criteria: { labelsAny: ['coordinate'], taskTypes: null } }],
     }] : []),
   ] }).projects;
   const config = configSchema.parse({ execution: testExecution, dataDir: root, feishu: { userOpenId: 'owner' },
-    ...(options.coordinatorPromptPath ? { engineering: { coordinatorPromptPath: options.coordinatorPromptPath } } : {}),
     recovery: { maxAttempts: 2, retryDelayMs: 1 },
     projects: projectConfigs,
   });
@@ -1200,17 +1194,17 @@ test('current reporting and event guidance reaches new and resumed Worker and co
   const worker = await f.dispatch('guidance-worker', 'Discuss scope.');
   const secondWorker = await f.dispatch('guidance-secondWorker', 'Verify the result.');
   const assertWorkerGuidance = (instructions: string) => {
-    for (const requirement of ['send_agent_message', 'manage_reminder', 'project_board', '协调者 taskId：', 'requestId'])
+    for (const requirement of ['send_agent_message', 'manage_reminder', 'project_board', '协调者 taskId=', 'requestId'])
       assert.ok(instructions.includes(requirement), requirement);
     assert.ok(!instructions.includes('open_group'), 'Worker instructions must not mention open_group');
     assert.ok(!instructions.includes('project_action'), 'Worker instructions must not mention project_action');
   };
-  const createdWorker = f.codex.created.find(input => input.instructions.includes('项目角色：worker。'));
+  const createdWorker = f.codex.created.find(input => input.instructions.includes('角色=worker；'));
   assert.ok(createdWorker);
   assertWorkerGuidance(createdWorker.instructions);
   assert.ok(f.codex.created[0]?.instructions.includes('send_group_message'));
   assert.ok(f.codex.created[0]?.instructions.includes('project_board'));
-  assert.ok(f.codex.created[0]?.instructions.includes('平台协调底线（不可覆盖）：'));
+  assert.ok(f.codex.created[0]?.instructions.includes('## 当前项目与运行环境'));
   assert.ok(!f.codex.created[0]?.instructions.includes('open_group'));
   assert.ok(!f.codex.created[0]?.instructions.includes('project_action'));
   await f.restart();
@@ -1416,7 +1410,7 @@ test('immediate dispatch then message starts the original Worker with its assign
     { tool: 'send_agent_message', arguments: { requestId: 'immediate-message', taskId, text: 'Check the second file too.' } }));
   await eventually(() => assert.equal(f.loop.store.mailbox.input(taskId, receipt.inputId)?.status, 'delivered'));
   const worker = f.loop.store.actors.task(taskId); assert.ok(worker.threadId);
-  const creation = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId：${taskId}。`)); assert.ok(creation);
+  const creation = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId=${taskId}；`)); assert.ok(creation);
   assert.ok(creation.instructions.includes(prompt));
   assert.match(creation.instructions, /send_agent_message/);
   assert.match(creation.instructions, /project_board/);
@@ -1499,163 +1493,54 @@ test('role prompts and runtime instructions discourage routine progress chatter 
   }));
   await f.loop.lanes.drain();
   await f.loop.tick();
-  const coordCreation = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId：${coordinator.id}。`));
-  const workerCreation = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId：${workerId}。`));
+  const coordCreation = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId=${coordinator.id}；`));
+  const workerCreation = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId=${workerId}；`));
   assert.ok(coordCreation && workerCreation);
   assert.match(workerCreation.instructions, /不发“收到”或常规过程播报/);
   assert.match(coordCreation.instructions, /不发纯“收到”或无阻塞催问/);
-  assert.match(workerCreation.instructions, /平台执行者底线（不可覆盖）：/);
-  assert.match(workerCreation.instructions, /生效的项目规则属于必须遵守的操作规范/);
-  assert.equal(workerCreation.instructions.includes('Your three host tools are'), false);
-  assert.match(coordCreation.instructions, /平台协调底线（不可覆盖）：/);
-  assert.match(coordCreation.instructions, /生效的项目规则属于必须遵守的操作规范/);
-  assert.equal(coordCreation.instructions.includes('Your eight host tools are'), false);
+  assert.match(workerCreation.instructions, /生效项目规则必须严格遵守/);
+  assert.match(coordCreation.instructions, /生效项目规则必须严格遵守/);
+  assert.equal(workerCreation.instructions.includes('平台执行者底线'), false);
+  assert.equal(coordCreation.instructions.includes('平台协调底线'), false);
+  assert.equal(coordCreation.instructions.includes('项目协调者叠加层'), false);
 });
 
-test('custom engineering.coordinatorPromptPath applies only to coordinators while workers keep built-in worker.md', async t => {
-  const promptDir = await mkdtemp(join(tmpdir(), 'agent-loop-custom-coord-'));
-  t.after(() => rm(promptDir, { recursive: true, force: true }));
-  const customPromptPath = join(promptDir, 'coordinator-custom.md');
-  await writeFile(customPromptPath, 'CUSTOM_COORDINATOR_GLOBAL_POLICY\nDelegate concrete work to one Worker.');
-
-  const f = await fixture(t, { coordinatorPromptPath: customPromptPath });
-  const coordinator = await f.initialize();
-  const worker = await f.dispatch('custom-coord-worker', 'Fix the isolated bug end to end.');
-
-  const coordCreation = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId：${coordinator.id}。`));
-  const workerCreation = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId：${worker.id}。`));
-  assert.ok(coordCreation && workerCreation);
-  const builtInCoordinator = await readFile(new URL('../prompts/coordinator.md', import.meta.url), 'utf8');
-  const builtInWorker = await readFile(new URL('../prompts/worker.md', import.meta.url), 'utf8');
-
-  assert.ok(coordCreation.instructions.includes('CUSTOM_COORDINATOR_GLOBAL_POLICY'));
-  assert.equal(coordCreation.instructions.includes(builtInCoordinator), false);
-  assert.ok(workerCreation.instructions.includes(builtInWorker));
-  assert.equal(workerCreation.instructions.includes('CUSTOM_COORDINATOR_GLOBAL_POLICY'), false);
-});
-
-test('coordinator prompt file edits, hot-switched paths, and fallback to default deliver updated instructions on next wakeup', async t => {
-  const promptDir = await mkdtemp(join(tmpdir(), 'agent-loop-coord-hotreload-'));
-  const canonicalPromptDir = await realpath(promptDir);
-  t.after(() => rm(promptDir, { recursive: true, force: true }));
-  const promptA = join(canonicalPromptDir, 'coord-a.md');
-  const promptB = join(canonicalPromptDir, 'coord-b.md');
-  const configFile = join(canonicalPromptDir, 'config.json');
-  await writeFile(promptA, 'CUSTOM_COORD_PROMPT_A_V1');
-  await writeFile(promptB, 'CUSTOM_COORD_PROMPT_B_V1');
-
-  const f = await fixture(t, { coordinatorPromptPath: promptA });
-  const writeWatchedConfig = (coordinatorPromptPath?: string) => writeFile(configFile, JSON.stringify({
-    execution: testExecution,
-    feishu: { userOpenId: 'owner' },
-    ...(coordinatorPromptPath ? { engineering: { coordinatorPromptPath } } : {}),
-  }));
-  await writeWatchedConfig('./coord-a.md');
-  const watcherErrors: unknown[] = [];
-  const watcher = new ExecutionConfigWatcher(configFile, f.config, error => watcherErrors.push(error));
-  watcher.start(); t.after(() => watcher.close());
-
-  const coordinator = await f.initialize();
-  const hash1 = f.loop.store.actors.deliveredInstructionsHash(coordinator.id);
-  assert.ok(hash1);
-  assert.ok((f.codex.created[0]?.instructions ?? '').includes('CUSTOM_COORD_PROMPT_A_V1'));
-
-  const wakeCoordinator = async (id: string, text: string) => {
-    await f.idleCoordinator();
-    await f.loop.receive(f.message(id, text, coordinator.chatId!));
-    const started = f.codex.starts.find(entry => entry.deliveryId === id);
-    assert.ok(started);
-    return started;
-  };
-
-  const inputText = (input: { kind: string; text?: string }[]) => input.map(item => item.kind === 'text' ? (item.text ?? '') : '').join('\n');
-
-  await writeFile(promptA, 'CUSTOM_COORD_PROMPT_A_V2');
-  const turnV2 = await wakeCoordinator('wake-v2', 'Check status after in-place prompt edit.');
-  assert.ok(inputText(turnV2.input).includes('CUSTOM_COORD_PROMPT_A_V2'));
-  assert.equal(f.codex.instructionUpdates.at(-1)?.instructions.includes('CUSTOM_COORD_PROMPT_A_V2'), true);
-  const hash2 = f.loop.store.actors.deliveredInstructionsHash(coordinator.id);
-  assert.ok(hash2 && hash2 !== hash1);
-
-  const turnV2Repeat = await wakeCoordinator('wake-v2-repeat', 'No prompt change this turn.');
-  assert.equal(inputText(turnV2Repeat.input).includes('CUSTOM_COORD_PROMPT_A_V2'), false);
-  assert.equal(f.loop.store.actors.deliveredInstructionsHash(coordinator.id), hash2);
-
-  await writeWatchedConfig('./coord-b.md');
-  await eventually(() => assert.equal(f.config.engineering?.coordinatorPromptPath, promptB));
-  const turnB = await wakeCoordinator('wake-b', 'Check status after hot-switching path.');
-  assert.ok(inputText(turnB.input).includes('CUSTOM_COORD_PROMPT_B_V1'));
-  assert.equal(f.codex.instructionUpdates.at(-1)?.instructions.includes('CUSTOM_COORD_PROMPT_B_V1'), true);
-  const hash3 = f.loop.store.actors.deliveredInstructionsHash(coordinator.id);
-  assert.ok(hash3 && hash3 !== hash2);
-
-  await writeWatchedConfig(undefined);
-  await eventually(() => assert.equal(f.config.engineering?.coordinatorPromptPath, undefined));
-  const turnDefault = await wakeCoordinator('wake-default', 'Check status after removing custom path.');
-  const builtInCoordinator = await readFile(new URL('../prompts/coordinator.md', import.meta.url), 'utf8');
-  assert.ok(inputText(turnDefault.input).includes(builtInCoordinator));
-  assert.equal(inputText(turnDefault.input).includes('CUSTOM_COORD_PROMPT_B_V1'), false);
-  assert.equal(f.codex.instructionUpdates.at(-1)?.instructions.includes(builtInCoordinator), true);
-  const hash4 = f.loop.store.actors.deliveredInstructionsHash(coordinator.id);
-  assert.ok(hash4 && hash4 !== hash3);
-  assert.deepEqual(watcherErrors, []);
-});
-
-test('layered coordinator prompt composition appends project overlay with explicit precedence, stable prefix order, and Worker isolation', async t => {
-  const promptDir = await mkdtemp(join(tmpdir(), 'agent-loop-layered-prompts-'));
-  t.after(() => rm(promptDir, { recursive: true, force: true }));
-  const basePath = join(promptDir, 'base.md');
-  const appOverlayPath = join(promptDir, 'app-overlay.md');
-  const docsOverlayPath = join(promptDir, 'docs-overlay.md');
-  await writeFile(basePath, 'GLOBAL_COORDINATOR_BASE_SENTINEL\nGlobal base discipline.');
-  await writeFile(appOverlayPath, 'APP_PROJECT_OVERLAY_SENTINEL\nApp-only coordinator workflow.');
-  await writeFile(docsOverlayPath, 'DOCS_PROJECT_OVERLAY_SENTINEL\nDocs-only coordinator workflow.');
-
+test('three-layer prompt composition keeps built-in role prompt prefix identical across projects and isolates per-project instruction drift', async t => {
   const f = await fixture(t, {
     secondProject: true,
-    coordinatorPromptPath: basePath,
-    appOverlayPath,
-    docsOverlayPath,
-    appInstructions: 'APP_SHARED_CONTEXT_SENTINEL',
-    docsInstructions: 'DOCS_SHARED_CONTEXT_SENTINEL',
+    appInstructions: 'APP_PROJECT_NOTE_V1',
+    docsInstructions: 'DOCS_PROJECT_NOTE_V1',
   });
   await f.initialize();
   const appCoord = f.coordinator('app');
   const docsCoord = f.coordinator('docs');
-  const appWorker = await f.dispatch('layered-worker', 'Implement feature within app.', { callerId: appCoord.id });
+  const appWorker = await f.dispatch('three-layer-worker', 'Implement feature within app.', { callerId: appCoord.id });
 
-  const appCoordCreated = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId：${appCoord.id}。`));
-  const docsCoordCreated = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId：${docsCoord.id}。`));
-  const appWorkerCreated = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId：${appWorker.id}。`));
+  const builtInCoordinator = (await readFile(new URL('../prompts/coordinator.md', import.meta.url), 'utf8')).trimEnd();
+  const builtInWorker = (await readFile(new URL('../prompts/worker.md', import.meta.url), 'utf8')).trimEnd();
+  const appCoordCreated = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId=${appCoord.id}；`));
+  const docsCoordCreated = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId=${docsCoord.id}；`));
+  const appWorkerCreated = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId=${appWorker.id}；`));
   assert.ok(appCoordCreated && docsCoordCreated && appWorkerCreated);
 
-  assert.ok(appCoordCreated.instructions.includes('GLOBAL_COORDINATOR_BASE_SENTINEL'));
-  assert.ok(appCoordCreated.instructions.includes('APP_PROJECT_OVERLAY_SENTINEL'));
-  assert.equal(appCoordCreated.instructions.includes('DOCS_PROJECT_OVERLAY_SENTINEL'), false);
-  assert.match(appCoordCreated.instructions, /仅追加给本项目协调者/);
-  assert.match(appCoordCreated.instructions, /一律以全局基座和平台底线为准/);
+  assert.ok(appCoordCreated.instructions.startsWith(builtInCoordinator));
+  assert.ok(docsCoordCreated.instructions.startsWith(builtInCoordinator));
+  assert.ok(appWorkerCreated.instructions.startsWith(builtInWorker));
 
-  const idxBase = appCoordCreated.instructions.indexOf('GLOBAL_COORDINATOR_BASE_SENTINEL');
-  const idxContract = appCoordCreated.instructions.indexOf('平台协调底线（不可覆盖）：');
-  const idxOverlayHeader = appCoordCreated.instructions.indexOf('项目协调者叠加层');
-  const idxOverlay = appCoordCreated.instructions.indexOf('APP_PROJECT_OVERLAY_SENTINEL');
-  const idxSharedHeader = appCoordCreated.instructions.indexOf('项目共享背景');
-  const idxShared = appCoordCreated.instructions.indexOf('APP_SHARED_CONTEXT_SENTINEL');
-  const idxRole = appCoordCreated.instructions.indexOf('项目角色：coordinator。');
+  const idxProjectHeader = appCoordCreated.instructions.indexOf('## 当前项目与运行环境');
+  const idxProjectNote = appCoordCreated.instructions.indexOf('APP_PROJECT_NOTE_V1');
+  const idxRole = appCoordCreated.instructions.indexOf('角色=coordinator；');
   const idxEnv = appCoordCreated.instructions.indexOf('运行环境：');
-  assert.ok(idxBase >= 0 && idxBase < idxContract && idxContract < idxOverlayHeader
-    && idxOverlayHeader < idxOverlay && idxOverlay < idxSharedHeader
-    && idxSharedHeader < idxShared && idxShared < idxRole && idxRole < idxEnv);
+  assert.ok(idxProjectHeader > 0 && idxProjectHeader < idxProjectNote && idxProjectNote < idxRole && idxRole < idxEnv);
 
+  // Both coordinators share an identical static role prompt prefix before the project section
   assert.equal(
-    appCoordCreated.instructions.slice(0, idxOverlayHeader),
-    docsCoordCreated.instructions.slice(0, docsCoordCreated.instructions.indexOf('项目协调者叠加层')),
+    appCoordCreated.instructions.slice(0, idxProjectHeader),
+    docsCoordCreated.instructions.slice(0, docsCoordCreated.instructions.indexOf('## 当前项目与运行环境')),
   );
-
-  assert.equal(appWorkerCreated.instructions.includes('GLOBAL_COORDINATOR_BASE_SENTINEL'), false);
-  assert.equal(appWorkerCreated.instructions.includes('APP_PROJECT_OVERLAY_SENTINEL'), false);
-  assert.equal(appWorkerCreated.instructions.includes('DOCS_PROJECT_OVERLAY_SENTINEL'), false);
-  assert.ok(appWorkerCreated.instructions.includes('APP_SHARED_CONTEXT_SENTINEL'));
+  assert.equal(appCoordCreated.instructions.includes('DOCS_PROJECT_NOTE_V1'), false);
+  assert.ok(appWorkerCreated.instructions.includes('## 本次派单说明'));
+  assert.ok(appWorkerCreated.instructions.includes('APP_PROJECT_NOTE_V1'));
 
   const diag = await inspectCoordinatorPrompts(f.config, f.loop.store);
   const diagApp = diag.coordinators.find(item => item.projectId === 'app');
@@ -1665,101 +1550,9 @@ test('layered coordinator prompt composition appends project overlay with explic
   assert.equal(diagDocs.effectiveInstructionsHash, f.loop.store.actors.deliveredInstructionsHash(docsCoord.id));
   assert.equal(diagApp.pendingRefresh, false);
   assert.equal(diagDocs.pendingRefresh, false);
-});
 
-test('content-hash drift detection refreshes only the affected coordinator on overlay edits and all active coordinators on base edits', async t => {
-  const promptDir = await mkdtemp(join(tmpdir(), 'agent-loop-drift-isolation-'));
-  const canonicalDir = await realpath(promptDir);
-  t.after(() => rm(promptDir, { recursive: true, force: true }));
-  const basePath = join(canonicalDir, 'base.md');
-  const appOverlayPath = join(canonicalDir, 'app-overlay.md');
-  const docsOverlayPath = join(canonicalDir, 'docs-overlay.md');
-  await writeFile(basePath, 'GLOBAL_BASE_V1');
-  await writeFile(appOverlayPath, 'APP_OVERLAY_V1');
-  await writeFile(docsOverlayPath, 'DOCS_OVERLAY_V1');
-
-  const f = await fixture(t, {
-    secondProject: true,
-    coordinatorPromptPath: basePath,
-    appOverlayPath,
-    docsOverlayPath,
-  });
-  await f.initialize();
-  const appCoord = f.coordinator('app');
-  const docsCoord = f.coordinator('docs');
-  const appWorker = await f.dispatch('drift-worker', 'Keep working independently.', { callerId: appCoord.id });
-
+  // Updating app project instructions only refreshes app coordinator, leaving docs coordinator unchanged
   const hashOf = (taskId: string) => f.loop.store.actors.deliveredInstructionsHash(taskId);
-  const inputText = (input: { kind: string; text?: string }[]) => input.map(item => item.kind === 'text' ? (item.text ?? '') : '').join('\n');
-  const wake = async (taskId: string, deliveryId: string, text: string) => {
-    const task = f.loop.store.actors.task(taskId);
-    f.codex.complete(task.threadId!, null);
-    await f.loop.tick();
-    let expectedDeliveryId = deliveryId;
-    if (task.chatId) {
-      await f.loop.receive(f.message(deliveryId, text, task.chatId));
-    } else {
-      const sent = await f.sendDirectWorker(taskId, deliveryId, text);
-      expectedDeliveryId = sent.inputId;
-    }
-    const started = f.codex.starts.find(entry => entry.deliveryId === expectedDeliveryId);
-    assert.ok(started);
-    return started;
-  };
-
-  const appHash1 = hashOf(appCoord.id);
-  const docsHash1 = hashOf(docsCoord.id);
-  const workerHash1 = hashOf(appWorker.id);
-  assert.ok(appHash1 && docsHash1 && workerHash1);
-
-  await writeFile(appOverlayPath, 'APP_OVERLAY_V2');
-  const appTurn1 = await wake(appCoord.id, 'drift-app-1', 'App check after app overlay edit.');
-  const docsTurn1 = await wake(docsCoord.id, 'drift-docs-1', 'Docs check after app overlay edit.');
-  const workerTurn1 = await wake(appWorker.id, 'drift-worker-1', 'Worker check after app overlay edit.');
-
-  assert.ok(inputText(appTurn1.input).includes('APP_OVERLAY_V2'));
-  assert.equal(inputText(docsTurn1.input).includes('运行环境：'), false);
-  assert.equal(inputText(workerTurn1.input).includes('运行环境：'), false);
-  const appHash2 = hashOf(appCoord.id);
-  assert.ok(appHash2 && appHash2 !== appHash1);
-  assert.equal(hashOf(docsCoord.id), docsHash1);
-  assert.equal(hashOf(appWorker.id), workerHash1);
-
-  await writeFile(basePath, 'GLOBAL_BASE_V2');
-  const appTurn2 = await wake(appCoord.id, 'drift-app-2', 'App check after global base edit.');
-  const docsTurn2 = await wake(docsCoord.id, 'drift-docs-2', 'Docs check after global base edit.');
-  const workerTurn2 = await wake(appWorker.id, 'drift-worker-2', 'Worker check after global base edit.');
-
-  assert.ok(inputText(appTurn2.input).includes('GLOBAL_BASE_V2'));
-  assert.ok(inputText(appTurn2.input).includes('APP_OVERLAY_V2'));
-  assert.ok(inputText(docsTurn2.input).includes('GLOBAL_BASE_V2'));
-  assert.ok(inputText(docsTurn2.input).includes('DOCS_OVERLAY_V1'));
-  assert.equal(inputText(workerTurn2.input).includes('运行环境：'), false);
-  assert.notEqual(hashOf(appCoord.id), appHash2);
-  assert.notEqual(hashOf(docsCoord.id), docsHash1);
-  assert.equal(hashOf(appWorker.id), workerHash1);
-});
-
-test('last-known-good reload isolates broken project overlay and broken global base without interrupting coordinators', async t => {
-  const promptDir = await mkdtemp(join(tmpdir(), 'agent-loop-lkg-runtime-'));
-  t.after(() => rm(promptDir, { recursive: true, force: true }));
-  const basePath = join(promptDir, 'base.md');
-  const appOverlayPath = join(promptDir, 'app-overlay.md');
-  const docsOverlayPath = join(promptDir, 'docs-overlay.md');
-  await writeFile(basePath, 'VALID_GLOBAL_BASE_V1');
-  await writeFile(appOverlayPath, 'VALID_APP_OVERLAY_V1');
-  await writeFile(docsOverlayPath, 'VALID_DOCS_OVERLAY_V1');
-
-  const f = await fixture(t, {
-    secondProject: true,
-    coordinatorPromptPath: basePath,
-    appOverlayPath,
-    docsOverlayPath,
-  });
-  await f.initialize();
-  const appCoord = f.coordinator('app');
-  const docsCoord = f.coordinator('docs');
-
   const inputText = (input: { kind: string; text?: string }[]) => input.map(item => item.kind === 'text' ? (item.text ?? '') : '').join('\n');
   const wake = async (taskId: string, deliveryId: string, text: string) => {
     const task = f.loop.store.actors.task(taskId);
@@ -1771,37 +1564,15 @@ test('last-known-good reload isolates broken project overlay and broken global b
     return started;
   };
 
-  const appHashBefore = f.loop.store.actors.deliveredInstructionsHash(appCoord.id);
-  const docsHashBefore = f.loop.store.actors.deliveredInstructionsHash(docsCoord.id);
-
-  await writeFile(appOverlayPath, '   \n\t  ');
-  await writeFile(docsOverlayPath, 'VALID_DOCS_OVERLAY_V2');
-  const appFallbackTurn = await wake(appCoord.id, 'lkg-app-1', 'Wake app while overlay is empty.');
-  const docsHealthyTurn = await wake(docsCoord.id, 'lkg-docs-1', 'Wake docs after valid overlay update.');
-
-  assert.equal(inputText(appFallbackTurn.input).includes('运行环境：'), false);
-  assert.equal(f.loop.store.actors.deliveredInstructionsHash(appCoord.id), appHashBefore);
-  assert.ok(inputText(docsHealthyTurn.input).includes('VALID_DOCS_OVERLAY_V2'));
-  assert.notEqual(f.loop.store.actors.deliveredInstructionsHash(docsCoord.id), docsHashBefore);
-  assert.ok(f.loop.store.diagnostics().some(entry => entry.scope === 'prompt:overlay:app' && entry.message.includes('nonempty file')));
-
-  await writeFile(appOverlayPath, 'VALID_APP_OVERLAY_V2');
-  const appRecoveredTurn = await wake(appCoord.id, 'lkg-app-2', 'Wake app after overlay recovery.');
-  assert.ok(inputText(appRecoveredTurn.input).includes('VALID_APP_OVERLAY_V2'));
-  assert.notEqual(f.loop.store.actors.deliveredInstructionsHash(appCoord.id), appHashBefore);
-
-  const appHashAfterOverlayRecovery = f.loop.store.actors.deliveredInstructionsHash(appCoord.id);
-  await rm(basePath);
-  const appBaseFallbackTurn = await wake(appCoord.id, 'lkg-base-1', 'Wake app while global base is missing.');
-  assert.equal(inputText(appBaseFallbackTurn.input).includes('运行环境：'), false);
-  assert.equal(f.loop.store.actors.deliveredInstructionsHash(appCoord.id), appHashAfterOverlayRecovery);
-  assert.ok(f.loop.store.diagnostics().some(entry => entry.scope === 'prompt:base'));
-
-  await writeFile(basePath, 'VALID_GLOBAL_BASE_V2');
-  const appBaseRecoveredTurn = await wake(appCoord.id, 'lkg-base-2', 'Wake app after global base recovery.');
-  assert.ok(inputText(appBaseRecoveredTurn.input).includes('VALID_GLOBAL_BASE_V2'));
-  assert.ok(inputText(appBaseRecoveredTurn.input).includes('VALID_APP_OVERLAY_V2'));
-  assert.notEqual(f.loop.store.actors.deliveredInstructionsHash(appCoord.id), appHashAfterOverlayRecovery);
+  const appHash1 = hashOf(appCoord.id);
+  const docsHash1 = hashOf(docsCoord.id);
+  f.config.projects[0]!.instructions = 'APP_PROJECT_NOTE_V2';
+  const appTurn = await wake(appCoord.id, 'drift-app-1', 'App check after project note edit.');
+  const docsTurn = await wake(docsCoord.id, 'drift-docs-1', 'Docs check after app note edit.');
+  assert.ok(inputText(appTurn.input).includes('APP_PROJECT_NOTE_V2'));
+  assert.equal(inputText(docsTurn.input).includes('运行环境：'), false);
+  assert.notEqual(hashOf(appCoord.id), appHash1);
+  assert.equal(hashOf(docsCoord.id), docsHash1);
 });
 
 test('coordinator automatically unbinds and archives its session when idle at turn threshold without waking until a real event arrives', async t => {

@@ -1,4 +1,3 @@
-import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import type { Config } from '../config.js';
 import { ExecutionBackendMismatchError, type ProjectConfig, type Task } from '../domain.js';
@@ -22,7 +21,7 @@ import {
   builtInRolePromptPath,
   composeCoordinatorInstructions,
   composeWorkerInstructions,
-  CoordinatorPromptRegistry,
+  readValidatedPromptFile,
   sha256Hex,
 } from './coordinator-prompts.js';
 
@@ -43,8 +42,6 @@ export interface PromptProjectLookup {
 }
 
 export class PromptAssembler {
-  private readonly coordinatorPrompts = new CoordinatorPromptRegistry();
-
   constructor(
     private readonly config: Config,
     private readonly store: ControlPlaneStore,
@@ -54,7 +51,13 @@ export class PromptAssembler {
   ) {}
 
   async prime(): Promise<void> {
-    await this.coordinatorPrompts.prime(this.config, this.reportProblem);
+    for (const role of ['coordinator', 'worker'] as const) {
+      try {
+        await readValidatedPromptFile(builtInRolePromptPath(role), `${role} role prompt`);
+      } catch (error) {
+        this.reportProblem(`prompt:${role}`, error);
+      }
+    }
   }
 
   resolveDefaultBackend(): ExecutionBackend {
@@ -176,17 +179,17 @@ export class PromptAssembler {
       taskDataDirectory: this.executionContextDirectory(task),
       skillPath: this.executionSkillPath(task),
     };
+    const rolePrompt = await readValidatedPromptFile(
+      builtInRolePromptPath(membership.role),
+      `${membership.role} role prompt`,
+    );
     if (membership.role === 'coordinator') {
-      const base = await this.coordinatorPrompts.resolveBase(this.config, this.reportProblem);
-      const overlay = await this.coordinatorPrompts.resolveOverlay(project, this.reportProblem);
       return composeCoordinatorInstructions({
-        baseContent: base.layer.content,
-        overlayContent: overlay.layer?.content ?? null,
+        roleContent: rolePrompt.content,
         runtime,
       }).text;
     }
-    const workerBaseContent = await readFile(builtInRolePromptPath('worker'), 'utf8');
     const delegation = task.source.kind === 'dispatch' ? task.source.prompt : null;
-    return composeWorkerInstructions({ workerBaseContent, delegation, runtime });
+    return composeWorkerInstructions({ roleContent: rolePrompt.content, delegation, runtime });
   }
 }

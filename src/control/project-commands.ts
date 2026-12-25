@@ -429,8 +429,14 @@ export class ProjectCommandService {
   instructions(taskId: string): string {
     const descriptor = this.runtimeDescriptor(taskId);
     if (!descriptor) return '';
-    const sharedContext = descriptor.projectInstructions.trim() ? descriptor.projectInstructions : '（无）';
-    return `\n项目共享背景：\n${sharedContext}\n\n项目角色：${descriptor.role}。项目：${descriptor.projectId}。当前 taskId：${descriptor.taskId}。协调者 taskId：${descriptor.coordinatorTaskId}。项目目录：${descriptor.directory}。关联仓库：${descriptor.repositories.join(', ')}。`;
+    const projectNote = descriptor.projectInstructions.trim();
+    const repositories = descriptor.repositories.join(', ') || '（无）';
+    const lines = ['\n## 当前项目与运行环境', ''];
+    if (projectNote) lines.push(`- 项目说明：${projectNote}`);
+    lines.push(
+      `- 身份与目录：角色=${descriptor.role}；项目=${descriptor.projectId}；当前 taskId=${descriptor.taskId}；协调者 taskId=${descriptor.coordinatorTaskId}；项目目录=${descriptor.directory}；关联仓库=${repositories}`,
+    );
+    return lines.join('\n');
   }
 
   private buildTitleMap(tasks: readonly BusinessTask[]): Map<string, string> {
