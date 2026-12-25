@@ -74,6 +74,8 @@ export const PINNED_RECORDS_MAX_SERIALIZED_CHARS = 12_000;
 export const PINNED_RECORDS_MAX_COUNT = 32;
 export const PINNED_OMITTED_KEYS_LIMIT = 32;
 export const PINNED_DISPLAY_KEY_LIMIT = 128;
+export const ACTIVE_RULES_HEADING = 'Active project rules (binding operational guidelines; follow strictly, never substituting for explicit user approval on a specific merge, deployment, or native permission)';
+
 export const ACTIVE_BOARD_DIGEST_LIMIT = 25;
 export const RECENT_CHANGES_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const RECENT_CHANGES_LIMIT = 10;
@@ -620,7 +622,7 @@ export class ProjectCommandService {
         scopeKind: 'project',
       });
       const selectedRules = selectActiveRules(projectRuleRecords);
-      const rulesSection = this.formatHotRulesSection(selectedRules, 'Active project rules as data');
+      const rulesSection = this.formatHotRulesSection(selectedRules, ACTIVE_RULES_HEADING);
 
       return [
         assignedTaskSection.trimEnd(),
@@ -716,7 +718,7 @@ export class ProjectCommandService {
       status: 'active',
     }).filter(record => record.scope.kind === 'project' || record.scope.kind === 'coordinator');
     const selectedRules = selectActiveRules(activeRuleRecords);
-    const rulesSection = this.formatHotRulesSection(selectedRules, 'Active project rules as data');
+    const rulesSection = this.formatHotRulesSection(selectedRules, ACTIVE_RULES_HEADING);
 
     const sections: string[] = [];
     if (rotationNote) sections.push(rotationNote.trimEnd());

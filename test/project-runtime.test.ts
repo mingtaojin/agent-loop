@@ -1209,8 +1209,10 @@ test('current reporting and event guidance reaches new and resumed Worker and co
   assert.ok(createdWorker);
   assertWorkerGuidance(createdWorker.instructions);
   assert.ok(f.codex.created[0]?.instructions.includes('send_group_message'));
-  assert.ok(f.codex.created[0]?.instructions.includes('manage_business_task'));
+  assert.ok(f.codex.created[0]?.instructions.includes('project_board'));
+  assert.ok(f.codex.created[0]?.instructions.includes('Platform coordination contract (non-overridable):'));
   assert.ok(!f.codex.created[0]?.instructions.includes('open_group'));
+  assert.ok(!f.codex.created[0]?.instructions.includes('project_action'));
   await f.restart();
   for (const task of [worker, secondWorker]) {
     const update = f.codex.instructionUpdates.filter(input => input.threadId === task.threadId).at(-1); assert.ok(update);
@@ -1500,10 +1502,14 @@ test('role prompts and runtime instructions discourage routine progress chatter 
   const coordCreation = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${coordinator.id}.`));
   const workerCreation = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${workerId}.`));
   assert.ok(coordCreation && workerCreation);
-  assert.match(workerCreation.instructions, /不要为“已收到”.*常规过程进展/);
+  assert.match(workerCreation.instructions, /不发“收到”或常规过程播报/);
   assert.match(coordCreation.instructions, /不发纯“收到”或无阻塞催问/);
-  assert.match(workerCreation.instructions, /Your three host tools are project_board/);
-  assert.match(coordCreation.instructions, /Your eight host tools are project_board/);
+  assert.match(workerCreation.instructions, /Platform worker contract \(non-overridable\):/);
+  assert.match(workerCreation.instructions, /Active project rules are binding operational guidelines/);
+  assert.equal(workerCreation.instructions.includes('Your three host tools are'), false);
+  assert.match(coordCreation.instructions, /Platform coordination contract \(non-overridable\):/);
+  assert.match(coordCreation.instructions, /Active project rules are binding operational guidelines/);
+  assert.equal(coordCreation.instructions.includes('Your eight host tools are'), false);
 });
 
 test('custom engineering.coordinatorPromptPath applies only to coordinators while workers keep built-in worker.md', async t => {

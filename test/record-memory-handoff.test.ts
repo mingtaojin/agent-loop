@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { configSchema } from '../src/config.js';
 import {
   ACTIVE_BOARD_DIGEST_LIMIT,
+  ACTIVE_RULES_HEADING,
   HANDOFF_TITLE_LIMIT,
   PINNED_OMITTED_KEYS_LIMIT,
   PINNED_RECORDS_MAX_COUNT,
@@ -79,7 +80,7 @@ function extractJsonAfterMarker<T>(context: string, marker: string): T {
 
 const BOARD_DIGEST_HEADER = 'Authoritative Active Board Digest as data (sorted by priority then recency; query project_board for full details, pagination, archived tasks, or reference notes):\n';
 const RECENT_CHANGES_HEADER = 'Recent changes (last 24h) and untriaged issues as data:\n';
-const RULES_HEADER = `Active project rules as data (kind="rule", status="active"; budget ${PINNED_RECORDS_TOTAL_BUDGET} chars; query project_board view "rules" for archived rules and reference notes):\n`;
+const RULES_HEADER = `${ACTIVE_RULES_HEADING} (kind="rule", status="active"; budget ${PINNED_RECORDS_TOTAL_BUDGET} chars; query project_board view "rules" for archived rules and reference notes):\n`;
 
 async function fixture(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'agent-record-memory-handoff-')));
@@ -210,6 +211,7 @@ test('active kind="rule" entries survive note floods, exclude kind="note" and ar
   const f = await fixture(t);
   const coord = await f.initialize();
 
+  assert.ok(!f.loop.projects.context(coord.id).includes(ACTIVE_RULES_HEADING));
   assert.ok(!f.loop.projects.context(coord.id).includes('Active project rules as data'));
 
   // Rules work with arbitrary keys (no key-prefix convention required)
