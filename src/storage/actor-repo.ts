@@ -2,11 +2,18 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import {
+  CURRENT_TOOL_CONTRACT_VERSION,
   requestSchema,
   taskCompletionSchema,
+  workerAssignmentStatusSchema,
+  workerAuthorizationSchema,
+  workerCompletionOutcomeSchema,
   type PendingRequest,
   type Task,
   type TaskCompletionLedger,
+  type WorkerAssignmentStatus,
+  type WorkerAuthorization,
+  type WorkerCompletionOutcome,
 } from '../domain.js';
 import {
   executionProfileSchema,
@@ -57,6 +64,8 @@ const actorRowSchema = z.object({
   issue_id: z.string().nullable(),
   business_task_id: z.string().nullable(),
   predecessor_actor_id: z.string().nullable(),
+  superseded_by_actor_id: z.string().nullable(),
+  authorization_json: z.string().nullable(),
   execution_backend: z.enum(['codex', 'agy']).nullable(),
   execution_model: z.string().nullable(),
   execution_effort: z.enum(['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh']).nullable(),
@@ -74,7 +83,8 @@ const actorRowSchema = z.object({
   last_counted_turn_id: z.string().nullable(),
   delivered_instructions_hash: z.string().nullable(),
   last_final_summary: z.string().nullable(),
-  completion_state: z.enum(['open', 'delivered', 'terminated']),
+  tool_contract_version: z.number(),
+  completion_state: workerAssignmentStatusSchema,
   recovery_attempts: z.number(),
   recovery_next_attempt_at: z.number().nullable(),
   recovery_last_error: z.string().nullable(),
@@ -106,11 +116,12 @@ const completionRowSchema = z.object({
   project_id: z.string(),
   caller_actor_id: z.string(),
   request_id: z.string(),
-  outcome: z.enum(['delivered', 'terminated']),
+  outcome: workerCompletionOutcomeSchema,
   summary: z.string(),
   delivery_references_json: z.string(),
   inbox_watermark_seq: z.number(),
   retained_pending_input_ids_json: z.string(),
+  superseded_by_actor_id: z.string().nullable(),
   completed_at: z.number(),
 });
 
@@ -285,6 +296,7 @@ export interface CreateWorkerInput {
   issueId?: string | null;
   businessTaskId?: string | null;
   predecessorActorId?: string | null;
+  authorization?: WorkerAuthorization | null;
   createdAt?: number;
 }
 
@@ -482,9 +494,19 @@ export class ActorRepository {
       INSERT INTO actors (
         id, project_id, source_id, role, context_directory, skill_path,
         lifecycle_status, execution_status, reason, coordinator_prompt,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, 'coordinator', ?, ?, 'pending', 'unbound', NULL, ?, ?, ?)
-    `).run(input.id, input.projectId, input.sourceId, input.contextDirectory, input.skillPath, input.prompt, now, now);
+        tool_contract_version, completion_state, created_at, updated_at
+      ) VALUES (?, ?, ?, 'coordinator', ?, ?, 'pending', 'unbound', NULL, ?, ?, 'active', ?, ?)
+    `).run(
+      input.id,
+      input.projectId,
+      input.sourceId,
+      input.contextDirectory,
+      input.skillPath,
+      input.prompt,
+      CURRENT_TOOL_CONTRACT_VERSION,
+      now,
+      now,
+    );
     this.updateThreadIndex(input.id, null);
     return this.task(input.id);
   }
@@ -492,24 +514,64 @@ export class ActorRepository {
   createWorker(input: CreateWorkerInput): Task {
     const now = input.createdAt ?? Date.now();
     const trimmedTitle = input.displayTitle?.trim() || null;
+    const authorizationJson = input.authorization !== undefined && input.authorization !== null
+      ? JSON.stringify(workerAuthorizationSchema.parse(input.authorization))
+      : null;
     this.db.prepare(`
       INSERT INTO actors (
         id, project_id, source_id, role, context_directory, skill_path,
         lifecycle_status, execution_status, reason,
         display_title, delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
-        issue_id, business_task_id, predecessor_actor_id,
+        issue_id, business_task_id, predecessor_actor_id, authorization_json,
         execution_backend, execution_model, execution_effort, execution_node,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, 'worker', ?, ?, 'pending', 'unbound', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        tool_contract_version, completion_state, created_at, updated_at
+      ) VALUES (?, ?, ?, 'worker', ?, ?, 'pending', 'unbound', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
     `).run(
       input.id, input.projectId, input.sourceId, input.contextDirectory, input.skillPath,
       trimmedTitle, input.prompt, input.dispatchedAt, input.dispatchRequestId, input.dispatchedByActorId,
-      input.issueId ?? null, input.businessTaskId ?? null, input.predecessorActorId ?? null,
+      input.issueId ?? null, input.businessTaskId ?? null, input.predecessorActorId ?? null, authorizationJson,
       input.execution.backend, input.execution.model, input.execution.reasoningEffort, normalizeExecutionNode(input.execution.node),
-      now, now,
+      CURRENT_TOOL_CONTRACT_VERSION, now, now,
     );
     this.updateThreadIndex(input.id, null);
     return this.task(input.id);
+  }
+
+  toolContractVersion(actorId: string): number {
+    const row = this.db.prepare('SELECT tool_contract_version FROM actors WHERE id = ?').get(actorId) as
+      | { tool_contract_version?: unknown }
+      | undefined;
+    if (!row || typeof row.tool_contract_version !== 'number') throw new Error(`Unknown task ${actorId}`);
+    return row.tool_contract_version;
+  }
+
+  setToolContractVersion(actorId: string, version: number): void {
+    if (!Number.isInteger(version) || version < 1) {
+      throw new Error(`Invalid tool contract version: ${version}`);
+    }
+    this.db.prepare('UPDATE actors SET tool_contract_version = ? WHERE id = ?').run(version, actorId);
+  }
+
+  workerAuthorization(actorId: string): WorkerAuthorization | null {
+    if (!this.db.isAvailable()) return null;
+    const row = this.db.prepare('SELECT authorization_json FROM actors WHERE id = ?').get(actorId) as
+      | { authorization_json?: unknown }
+      | undefined;
+    if (!row || typeof row.authorization_json !== 'string') return null;
+    return workerAuthorizationSchema.parse(JSON.parse(row.authorization_json));
+  }
+
+  allWorkerAuthorizations(): Map<string, WorkerAuthorization> {
+    const map = new Map<string, WorkerAuthorization>();
+    if (!this.db.isAvailable()) return map;
+    const rows = this.db.prepare('SELECT id, authorization_json FROM actors WHERE authorization_json IS NOT NULL').all() as Array<{
+      id: string;
+      authorization_json: string;
+    }>;
+    for (const row of rows) {
+      map.set(row.id, workerAuthorizationSchema.parse(JSON.parse(row.authorization_json)));
+    }
+    return map;
   }
 
   coordinatorReasoningEffort(actorId: string): ReasoningEffort | null {
@@ -995,9 +1057,10 @@ export class ActorRepository {
           session_turn_count = 0,
           last_counted_turn_id = NULL,
           execution_status = 'completed',
+          tool_contract_version = ?,
           updated_at = ?
         WHERE id = ? AND role = 'coordinator'
-      `).run(nextGen, nextGen, now, actorId);
+      `).run(nextGen, nextGen, CURRENT_TOOL_CONTRACT_VERSION, now, actorId);
       this.updateThreadIndex(actorId, null);
       return nextGen;
     });
@@ -1093,6 +1156,7 @@ export class ActorRepository {
             execution_node = ?,
             execution_status = 'unbound',
             lifecycle_status = 'paused',
+            tool_contract_version = ?,
             reason = ?,
             recovery_attempts = 0,
             recovery_next_attempt_at = NULL,
@@ -1107,6 +1171,7 @@ export class ActorRepository {
           input.toProfile.model,
           input.toProfile.reasoningEffort,
           normalizeExecutionNode(input.toProfile.node),
+          CURRENT_TOOL_CONTRACT_VERSION,
           input.reason ?? 'Execution backend migrated; awaiting explicit resume',
           input.now,
           input.actorId,
@@ -1125,6 +1190,7 @@ export class ActorRepository {
             last_counted_turn_id = NULL,
             execution_status = 'unbound',
             lifecycle_status = 'paused',
+            tool_contract_version = ?,
             reason = ?,
             recovery_attempts = 0,
             recovery_next_attempt_at = NULL,
@@ -1135,6 +1201,7 @@ export class ActorRepository {
           WHERE id = ? AND role = 'coordinator'
         `).run(
           nextGen,
+          CURRENT_TOOL_CONTRACT_VERSION,
           input.reason ?? 'Execution backend migrated; awaiting explicit resume',
           input.now,
           input.actorId,
@@ -1176,13 +1243,34 @@ export class ActorRepository {
 
   readCompletion(actorId: string): TaskCompletionLedger {
     if (!this.db.isAvailable()) {
-      return { taskId: actorId, projectId: null, lifecycle: { kind: 'open' }, completionHistory: [], predecessorTaskId: null };
+      return {
+        taskId: actorId,
+        projectId: null,
+        lifecycle: { kind: 'active' },
+        completionHistory: [],
+        predecessorTaskId: null,
+        supersededByTaskId: null,
+      };
     }
-    const actorRaw = this.db.prepare('SELECT project_id, completion_state, predecessor_actor_id FROM actors WHERE id = ?').get(actorId) as
-      | { project_id: string; completion_state: 'open' | 'delivered' | 'terminated'; predecessor_actor_id: string | null }
+    const actorRaw = this.db.prepare(
+      'SELECT project_id, completion_state, predecessor_actor_id, superseded_by_actor_id FROM actors WHERE id = ?',
+    ).get(actorId) as
+      | {
+        project_id: string;
+        completion_state: WorkerAssignmentStatus;
+        predecessor_actor_id: string | null;
+        superseded_by_actor_id: string | null;
+      }
       | undefined;
     if (!actorRaw) {
-      return { taskId: actorId, projectId: null, lifecycle: { kind: 'open' }, completionHistory: [], predecessorTaskId: null };
+      return {
+        taskId: actorId,
+        projectId: null,
+        lifecycle: { kind: 'active' },
+        completionHistory: [],
+        predecessorTaskId: null,
+        supersededByTaskId: null,
+      };
     }
     const rows = this.db.prepare('SELECT * FROM actor_completions WHERE actor_id = ? ORDER BY completed_at ASC, rowid ASC')
       .all(actorId)
@@ -1196,11 +1284,12 @@ export class ActorRepository {
       operationId: row.operation_id,
       inboxSequence: row.inbox_watermark_seq,
       pendingInputIds: z.array(z.string()).parse(JSON.parse(row.retained_pending_input_ids_json)),
+      supersededByTaskId: row.superseded_by_actor_id,
       requestId: row.request_id,
       callerId: row.caller_actor_id,
     }));
     const latest = history.at(-1);
-    const lifecycle = actorRaw.completion_state !== 'open' && latest
+    const lifecycle = actorRaw.completion_state !== 'active' && latest
       ? {
         kind: 'completed' as const,
         outcome: latest.outcome,
@@ -1210,25 +1299,30 @@ export class ActorRepository {
         operationId: latest.operationId,
         inboxSequence: latest.inboxSequence,
         pendingInputIds: latest.pendingInputIds,
+        supersededByTaskId: latest.supersededByTaskId ?? actorRaw.superseded_by_actor_id,
       }
-      : { kind: 'open' as const };
+      : { kind: 'active' as const };
     return taskCompletionSchema.parse({
       taskId: actorId,
       projectId: history.length ? actorRaw.project_id : null,
       lifecycle,
       completionHistory: history,
       predecessorTaskId: actorRaw.predecessor_actor_id,
+      supersededByTaskId: actorRaw.superseded_by_actor_id,
     });
   }
 
   allCompletions(): Map<string, TaskCompletionLedger> {
     const result = new Map<string, TaskCompletionLedger>();
     if (!this.db.isAvailable()) return result;
-    const actorRows = this.db.prepare('SELECT id, project_id, completion_state, predecessor_actor_id FROM actors').all() as Array<{
+    const actorRows = this.db.prepare(
+      'SELECT id, project_id, completion_state, predecessor_actor_id, superseded_by_actor_id FROM actors',
+    ).all() as Array<{
       id: string;
       project_id: string;
-      completion_state: 'open' | 'delivered' | 'terminated';
+      completion_state: WorkerAssignmentStatus;
       predecessor_actor_id: string | null;
+      superseded_by_actor_id: string | null;
     }>;
     const historyByActor = new Map<string, TaskCompletionLedger['completionHistory']>();
     const completionRows = this.db.prepare('SELECT * FROM actor_completions ORDER BY actor_id ASC, completed_at ASC, rowid ASC').all() as Array<{
@@ -1237,11 +1331,12 @@ export class ActorRepository {
       project_id: string;
       caller_actor_id: string;
       request_id: string;
-      outcome: 'delivered' | 'terminated';
+      outcome: WorkerCompletionOutcome;
       summary: string;
       delivery_references_json: string;
       inbox_watermark_seq: number;
       retained_pending_input_ids_json: string;
+      superseded_by_actor_id: string | null;
       completed_at: number;
     }>;
     for (const row of completionRows) {
@@ -1254,6 +1349,7 @@ export class ActorRepository {
         operationId: row.operation_id,
         inboxSequence: row.inbox_watermark_seq,
         pendingInputIds: JSON.parse(row.retained_pending_input_ids_json) as string[],
+        supersededByTaskId: row.superseded_by_actor_id,
         requestId: row.request_id,
         callerId: row.caller_actor_id,
       };
@@ -1264,7 +1360,7 @@ export class ActorRepository {
     for (const actor of actorRows) {
       const history = historyByActor.get(actor.id) ?? [];
       const latest = history.at(-1);
-      const lifecycle = actor.completion_state !== 'open' && latest
+      const lifecycle = actor.completion_state !== 'active' && latest
         ? {
           kind: 'completed' as const,
           outcome: latest.outcome,
@@ -1274,14 +1370,16 @@ export class ActorRepository {
           operationId: latest.operationId,
           inboxSequence: latest.inboxSequence,
           pendingInputIds: latest.pendingInputIds,
+          supersededByTaskId: latest.supersededByTaskId ?? actor.superseded_by_actor_id,
         }
-        : { kind: 'open' as const };
+        : { kind: 'active' as const };
       result.set(actor.id, {
         taskId: actor.id,
         projectId: history.length ? actor.project_id : null,
         lifecycle,
         completionHistory: history,
         predecessorTaskId: actor.predecessor_actor_id,
+        supersededByTaskId: actor.superseded_by_actor_id,
       });
     }
     return result;
@@ -1290,18 +1388,19 @@ export class ActorRepository {
   isCompleted(actorId: string): boolean {
     if (!this.db.isAvailable()) return false;
     const row = this.db.prepare('SELECT completion_state FROM actors WHERE id = ?').get(actorId) as { completion_state?: unknown } | undefined;
-    return row?.completion_state === 'delivered' || row?.completion_state === 'terminated';
+    return typeof row?.completion_state === 'string' && row.completion_state !== 'active';
   }
 
-  isBusinessTaskHistorical(actorId: string): boolean {
+  isBusinessTaskClosed(actorId: string): boolean {
     if (!this.db.isAvailable()) return false;
     return this.db.prepare(
-      "SELECT 1 FROM actors a JOIN business_tasks b ON b.id = a.business_task_id WHERE a.id = ? AND b.lifecycle_kind = 'historical' LIMIT 1",
+      "SELECT 1 FROM actors a JOIN business_tasks b ON b.id = a.business_task_id WHERE a.id = ? AND b.declared_status = 'closed' LIMIT 1",
     ).get(actorId) !== undefined;
   }
 
   reopenCompletion(actorId: string): void {
-    this.db.prepare("UPDATE actors SET completion_state = 'open', updated_at = ? WHERE id = ?").run(Date.now(), actorId);
+    this.db.prepare("UPDATE actors SET completion_state = 'active', superseded_by_actor_id = NULL, updated_at = ? WHERE id = ?")
+      .run(Date.now(), actorId);
   }
 
   pauseActorOffline(actorId: string, reason = 'Operator paused'): { actorId: string; status: Task['status']; heldInputs: number; reason: string } {
@@ -1345,11 +1444,12 @@ export class ActorRepository {
     callerId: string;
     projectId: string;
     requestId: string;
-    outcome: 'delivered' | 'terminated';
+    outcome: WorkerCompletionOutcome;
     summary: string;
     deliveryReferences: string[];
     inboxSequence: number;
     pendingInputIds: string[];
+    supersededByActorId?: string | null;
     at?: number;
     operationId?: string;
   }): { operationId: string; taskId: string } {
@@ -1360,13 +1460,21 @@ export class ActorRepository {
       if (!actor) throw new Error(`Unknown task ${input.taskId}`);
       if (actor.project_id !== input.projectId) throw new Error('Task project identity changed');
       if (actor.role !== 'worker') throw new Error('Only workers can be completed');
+      const supersededByActorId = input.outcome === 'superseded'
+        ? (input.supersededByActorId ?? null)
+        : null;
       const existingRaw = this.db.prepare(
         'SELECT * FROM actor_completions WHERE actor_id = ? AND caller_actor_id = ? AND request_id = ?',
       ).get(input.taskId, input.callerId, input.requestId);
       if (existingRaw) {
         const existing = completionRowSchema.parse(existingRaw);
         const existingRefs = z.array(z.string()).parse(JSON.parse(existing.delivery_references_json));
-        if (existing.outcome !== input.outcome || existing.summary !== input.summary || !isDeepStrictEqual(existingRefs, input.deliveryReferences)) {
+        if (
+          existing.outcome !== input.outcome
+          || existing.summary !== input.summary
+          || existing.superseded_by_actor_id !== supersededByActorId
+          || !isDeepStrictEqual(existingRefs, input.deliveryReferences)
+        ) {
           throw new Error('Completion request has different content');
         }
         return { operationId: existing.operation_id, taskId: input.taskId };
@@ -1377,8 +1485,8 @@ export class ActorRepository {
         INSERT INTO actor_completions (
           operation_id, actor_id, project_id, caller_actor_id, request_id,
           outcome, summary, delivery_references_json, inbox_watermark_seq,
-          retained_pending_input_ids_json, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          retained_pending_input_ids_json, superseded_by_actor_id, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(
         operationId,
         input.taskId,
@@ -1390,10 +1498,11 @@ export class ActorRepository {
         JSON.stringify(input.deliveryReferences),
         input.inboxSequence,
         JSON.stringify(input.pendingInputIds),
+        supersededByActorId,
         at,
       );
-      this.db.prepare('UPDATE actors SET completion_state = ?, updated_at = ? WHERE id = ?')
-        .run(input.outcome, at, input.taskId);
+      this.db.prepare('UPDATE actors SET completion_state = ?, superseded_by_actor_id = ?, updated_at = ? WHERE id = ?')
+        .run(input.outcome, supersededByActorId, at, input.taskId);
       return { operationId, taskId: input.taskId };
     });
   }

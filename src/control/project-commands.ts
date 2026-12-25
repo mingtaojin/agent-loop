@@ -5,26 +5,32 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import type { Config } from '../config.js';
 import {
+  CURRENT_TOOL_CONTRACT_VERSION,
   businessSourceSchema,
   businessTaskIdSchema,
-  currentRecords,
+  closureOutcomeLabel,
+  deriveBusinessTaskState,
   isContinuationProvenance,
-  manualBusinessSource,
   matchSource,
-  projectView,
-  sameBusinessSource,
   type BusinessSource,
-  type BusinessSourceSelector,
   type BusinessTask,
+  type BusinessTaskClosureOutcome,
   type DecisionResolution,
+  type DerivedBusinessTaskState,
   type InputProvenance,
   type ProjectConfig,
   type ProjectDecision,
+  type ProjectRecord,
   type ProjectState,
   type Source,
   type SourceComment,
   type Task,
   type TaskCompletionLedger,
+  type WatchdogStatusSource,
+  type WorkerAssignmentStatus,
+  type WorkerAuthorization,
+  type WorkerSignalSnapshot,
+  type WorkerSlotStatusSource,
 } from '../domain.js';
 import {
   DEFAULT_EXECUTION_NODE,
@@ -38,14 +44,18 @@ import {
 import type { TurnIdentity } from '../ports.js';
 import type { ControlPlaneStore, Inbox } from '../storage/index.js';
 import {
-  coordinatorActionSchema,
   coordinatorToolCallSchema,
-  workerActionSchema,
   workerToolCallSchema,
   type AgentMessageArgs,
-  type CoordinatorAction,
-  type ProjectAction,
-  type ProjectToolCall,
+  type BusinessTaskSourceInput,
+  type CoordinatorProjectBoardArgs,
+  type GroupMessageArgs,
+  type ManageBusinessTaskArgs,
+  type ManageDecisionArgs,
+  type ManageProjectRuleArgs,
+  type ManageReminderArgs,
+  type ManageWorkerArgs,
+  type WorkerProjectBoardArgs,
 } from '../tools.js';
 import { groupGeneration } from './group-manager.js';
 import { KeyedLaneQueue } from './lanes.js';
@@ -59,92 +69,58 @@ const reminderId = (projectId: string, taskId: string, requestId: string) =>
   stableId(JSON.stringify(['reminder', projectId, taskId, requestId]));
 
 export const RECORD_TEXT_LIMIT = 2_000;
-export const DYNAMIC_RECORDS_LIMIT = 8;
-export const DYNAMIC_RECENCY_RESERVE = 2;
 export const PINNED_RECORDS_TOTAL_BUDGET = 8_000;
 export const PINNED_RECORDS_MAX_SERIALIZED_CHARS = 12_000;
 export const PINNED_RECORDS_MAX_COUNT = 32;
 export const PINNED_OMITTED_KEYS_LIMIT = 32;
 export const PINNED_DISPLAY_KEY_LIMIT = 128;
-export const HANDOFF_MAX_BUSINESS_TASKS = 20;
-export const HANDOFF_MAX_WORKERS_PER_TASK = 10;
-export const HANDOFF_MAX_OPEN_DECISIONS = 20;
-export const HANDOFF_MAX_PINNED_KEYS = 50;
+export const ACTIVE_BOARD_DIGEST_LIMIT = 25;
+export const RECENT_CHANGES_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const RECENT_CHANGES_LIMIT = 10;
 export const HANDOFF_TITLE_LIMIT = 160;
+const DIGEST_NOTE_LIMIT = 240;
 
-const PINNED_RECORD_KEY_PATTERN = /^(?:rule|policy|pin):/i;
-const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const boundedDisplayKey = (key: string) => (key.length > PINNED_DISPLAY_KEY_LIMIT ? `${key.slice(0, PINNED_DISPLAY_KEY_LIMIT)}…` : key);
-const singleLineTitle = (value: string) => value.replace(/\s+/g, ' ').trim().slice(0, HANDOFF_TITLE_LIMIT);
+const boundedDisplayKey = (key: string) =>
+  (key.length > PINNED_DISPLAY_KEY_LIMIT ? `${key.slice(0, PINNED_DISPLAY_KEY_LIMIT)}…` : key);
+const singleLineBounded = (value: string, maxLength: number) => {
+  const normalized = value.replace(/\s+/g, ' ').trim();
+  return normalized.length > maxLength ? `${normalized.slice(0, maxLength - 1)}…` : normalized;
+};
 
-type ProjectRecord = ProjectState['records'][number];
+export class ProjectCommandConflictError extends Error {
+  constructor(message: string, readonly details?: Record<string, unknown>) {
+    super(message);
+    this.name = 'ProjectCommandConflictError';
+  }
+}
 
-export interface ContextRecordEntry {
+export interface ProjectRuntimeSignals {
+  watchdog?: WatchdogStatusSource;
+  workerSlots?: WorkerSlotStatusSource;
+}
+
+export interface ProjectCallOptions {
+  expectedBusinessTaskVersion?: number;
+}
+
+export interface ContextRuleEntry {
   key: string;
   scope: ProjectRecord['scope'];
   text: string;
   truncated: boolean;
 }
 
-export interface HotRecordsSelection {
-  pinned: ContextRecordEntry[];
-  pinnedBudgetChars: number;
-  omittedPinnedCount: number;
-  omittedPinnedKeys: string[];
-  omittedPinnedMore: number;
-  allPinnedKeys: string[];
-  pinnedTotalCount: number;
-  dynamic: ContextRecordEntry[];
+export interface ActiveRulesSelection {
+  rules: ContextRuleEntry[];
+  budgetChars: number;
+  omittedCount: number;
+  omittedKeys: string[];
+  omittedMore: number;
+  allKeys: string[];
+  totalCount: number;
 }
 
-export interface RotationHandoffWorkerSummary {
-  taskId: string;
-  status: Task['status'];
-  executionStatus: Task['executionStatus'];
-  completion: 'open' | 'delivered' | 'terminated';
-  node: string;
-}
-
-export interface RotationHandoffBusinessTask {
-  id: BusinessTask['id'];
-  title: string;
-  status: 'active';
-  version: number;
-  workers: RotationHandoffWorkerSummary[];
-  workersTruncated?: true;
-}
-
-export interface RotationHandoffDecision {
-  id: ProjectDecision['id'];
-  title: string;
-  businessTaskId: BusinessTask['id'] | null;
-}
-
-export interface RotationHandoffSnapshot {
-  generation: number;
-  activeBusinessTasks: RotationHandoffBusinessTask[];
-  totalActiveBusinessTasks: number;
-  activeBusinessTasksTruncated: boolean;
-  openDecisions: RotationHandoffDecision[];
-  totalOpenDecisions: number;
-  openDecisionsTruncated: boolean;
-  pinnedRuleKeys: string[];
-  loadedPinnedRuleCount: number;
-  totalPinnedRules: number;
-  pinnedRulesTruncated: boolean;
-  scheduledReminderCount: number;
-  authoritativeNote: string;
-}
-
-export function isPinnedRecordKey(key: string): boolean {
-  return PINNED_RECORD_KEY_PATTERN.test(key.trim());
-}
-
-function isPinnedBucketRecord(record: ProjectRecord): boolean {
-  return (record.scope?.kind === 'project' || record.scope?.kind === 'coordinator') && isPinnedRecordKey(record.key);
-}
-
-function toContextRecordEntry(record: ProjectRecord): ContextRecordEntry {
+function toContextRuleEntry(record: ProjectRecord): ContextRuleEntry {
   return {
     key: record.key,
     scope: record.scope,
@@ -153,94 +129,48 @@ function toContextRecordEntry(record: ProjectRecord): ContextRecordEntry {
   };
 }
 
-export function selectHotRecords(
-  records: readonly ProjectRecord[],
-  activeBusinessTasks: readonly BusinessTask[] = [],
-): HotRecordsSelection {
-  const latest = currentRecords([...records]);
-  const pinnedCandidates: ProjectRecord[] = [];
-  const dynamicCandidates: ProjectRecord[] = [];
-  for (const record of latest) {
-    if (isPinnedBucketRecord(record)) pinnedCandidates.push(record);
-    else dynamicCandidates.push(record);
-  }
+export function selectActiveRules(rules: readonly ProjectRecord[]): ActiveRulesSelection {
+  const candidates = rules
+    .filter(record => record.kind === 'rule' && record.status === 'active')
+    .sort((a, b) => a.version - b.version);
 
-  const selectedPinnedReversed: ContextRecordEntry[] = [];
-  const omittedPinnedReversed: ProjectRecord[] = [];
+  const selectedReversed: ContextRuleEntry[] = [];
+  const omittedReversed: ProjectRecord[] = [];
   let usedChars = 0;
   let usedSerializedChars = 2;
-  for (let i = pinnedCandidates.length - 1; i >= 0; i -= 1) {
-    const record = pinnedCandidates[i]!;
-    const entry = toContextRecordEntry(record);
-    const serializedLen = JSON.stringify(entry).length + (selectedPinnedReversed.length > 0 ? 1 : 0);
-    if (omittedPinnedReversed.length === 0
-      && selectedPinnedReversed.length < PINNED_RECORDS_MAX_COUNT
+
+  for (let i = candidates.length - 1; i >= 0; i -= 1) {
+    const record = candidates[i]!;
+    const entry = toContextRuleEntry(record);
+    const serializedLen = JSON.stringify(entry).length + (selectedReversed.length > 0 ? 1 : 0);
+    if (
+      omittedReversed.length === 0
+      && selectedReversed.length < PINNED_RECORDS_MAX_COUNT
       && usedChars + entry.text.length <= PINNED_RECORDS_TOTAL_BUDGET
-      && usedSerializedChars + serializedLen <= PINNED_RECORDS_MAX_SERIALIZED_CHARS) {
-      selectedPinnedReversed.push(entry);
+      && usedSerializedChars + serializedLen <= PINNED_RECORDS_MAX_SERIALIZED_CHARS
+    ) {
+      selectedReversed.push(entry);
       usedChars += entry.text.length;
       usedSerializedChars += serializedLen;
     } else {
-      omittedPinnedReversed.push(record);
+      omittedReversed.push(record);
     }
   }
-  const pinned = selectedPinnedReversed.reverse();
-  const omitted = omittedPinnedReversed.reverse();
-  const omittedPinnedCount = omitted.length;
-  const omittedPinnedKeys = omitted.slice(-PINNED_OMITTED_KEYS_LIMIT).map(record => boundedDisplayKey(record.key));
-  const omittedPinnedMore = Math.max(0, omittedPinnedCount - omittedPinnedKeys.length);
 
-  let selectedDynamic: ProjectRecord[];
-  if (activeBusinessTasks.length > 0 && dynamicCandidates.length > DYNAMIC_RECORDS_LIMIT) {
-    const reserveCount = Math.min(DYNAMIC_RECENCY_RESERVE, DYNAMIC_RECORDS_LIMIT);
-    const reservedRecent = dynamicCandidates.slice(-reserveCount);
-    const earlierCandidates = dynamicCandidates.slice(0, dynamicCandidates.length - reserveCount);
-    const remainingCapacity = DYNAMIC_RECORDS_LIMIT - reservedRecent.length;
-
-    const activeBusinessIds = new Set<string>();
-    const activeWorkerIds = new Set<string>();
-    const activeGoalKeys = new Set<string>();
-    const activeIssueIds = new Set<string>();
-    for (const businessTask of activeBusinessTasks) {
-      activeBusinessIds.add(businessTask.id);
-      for (const workerId of businessTask.workerTaskIds) activeWorkerIds.add(workerId);
-      if (businessTask.source.kind === 'coordinator-goal') activeGoalKeys.add(businessTask.source.key);
-      else if (businessTask.source.kind === 'issue') activeIssueIds.add(businessTask.source.issueId);
-    }
-    const idTokens = [...activeBusinessIds, ...activeWorkerIds];
-    const issueMatchers = [...activeIssueIds].map(issueId => new RegExp(`${escapeRegExp(issueId)}(?!\\d)`));
-    const activeMatched: ProjectRecord[] = [];
-    const otherDynamic: ProjectRecord[] = [];
-    for (const record of earlierCandidates) {
-      const visibleText = record.text.slice(0, RECORD_TEXT_LIMIT);
-      const matched = activeGoalKeys.has(record.key)
-        || (record.scope?.kind === 'task' && activeWorkerIds.has(record.scope.taskId))
-        || idTokens.some(token => record.key.includes(token) || visibleText.includes(token))
-        || issueMatchers.some(matcher => matcher.test(record.key) || matcher.test(visibleText));
-      if (matched) activeMatched.push(record);
-      else otherDynamic.push(record);
-    }
-    let earlierSelected: ProjectRecord[];
-    if (activeMatched.length >= remainingCapacity) {
-      earlierSelected = activeMatched.slice(-remainingCapacity);
-    } else {
-      const fillerSlots = remainingCapacity - activeMatched.length;
-      earlierSelected = [...activeMatched, ...otherDynamic.slice(-fillerSlots)];
-    }
-    selectedDynamic = [...earlierSelected, ...reservedRecent].sort((a, b) => a.version - b.version);
-  } else {
-    selectedDynamic = dynamicCandidates.slice(-DYNAMIC_RECORDS_LIMIT);
-  }
+  const selected = selectedReversed.reverse();
+  const omitted = omittedReversed.reverse();
+  const omittedCount = omitted.length;
+  const omittedKeys = omitted.slice(-PINNED_OMITTED_KEYS_LIMIT).map(record => boundedDisplayKey(record.key));
+  const omittedMore = Math.max(0, omittedCount - omittedKeys.length);
 
   return {
-    pinned,
-    pinnedBudgetChars: PINNED_RECORDS_TOTAL_BUDGET,
-    omittedPinnedCount,
-    omittedPinnedKeys,
-    omittedPinnedMore,
-    allPinnedKeys: pinnedCandidates.map(record => boundedDisplayKey(record.key)),
-    pinnedTotalCount: pinnedCandidates.length,
-    dynamic: selectedDynamic.map(toContextRecordEntry),
+    rules: selected,
+    budgetChars: PINNED_RECORDS_TOTAL_BUDGET,
+    omittedCount,
+    omittedKeys,
+    omittedMore,
+    allKeys: candidates.map(record => boundedDisplayKey(record.key)),
+    totalCount: candidates.length,
   };
 }
 
@@ -253,6 +183,55 @@ function formatDecisionFeishuNotice(decision: ProjectDecision): string {
   return [`【待决策】${decision.title}`, decision.summary, '可选方案：', ...options].join('\n');
 }
 
+function workerDisplayTitle(task: Task): string {
+  if (task.source.kind === 'dispatch' && task.source.title) {
+    return singleLineBounded(task.source.title, HANDOFF_TITLE_LIMIT);
+  }
+  return singleLineBounded(task.source.prompt, HANDOFF_TITLE_LIMIT);
+}
+
+function assignmentStatusFromLedger(ledger: TaskCompletionLedger): WorkerAssignmentStatus {
+  return ledger.lifecycle.kind === 'completed' ? ledger.lifecycle.outcome : 'active';
+}
+
+function paginate<T>(items: readonly T[], offset: number, limit: number) {
+  const pageItems = items.slice(offset, offset + limit);
+  return {
+    offset,
+    limit,
+    total: items.length,
+    items: pageItems,
+    nextOffset: offset + limit < items.length ? offset + limit : null,
+  };
+}
+
+function isoTimeMs(iso: string): number {
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+interface CloseBusinessTaskAtomicResult {
+  businessTask: BusinessTask;
+  autoFinishedWorkerIds: string[];
+  dismissedDecisionIds: string[];
+  unblockedTaskIds: BusinessTask['id'][];
+}
+
+interface DerivedTaskProjection {
+  businessTask: BusinessTask;
+  derived: DerivedBusinessTaskState;
+  lastActivityAt: number;
+  workerRows: Array<{
+    task: Task;
+    assignmentStatus: WorkerAssignmentStatus;
+    completion: TaskCompletionLedger;
+    pendingRequest: { id: string; kind: Task['requests'][number]['kind']; prompt: string; observedAt: number } | null;
+    watchdog: ReturnType<WatchdogStatusSource['get']>;
+    slotQueued: ReturnType<WorkerSlotStatusSource['queuedFor']>;
+  }>;
+  openDecisions: ProjectDecision[];
+}
+
 export interface ProjectCommandHost {
   verifyGroup(taskId: string): Promise<void>;
 }
@@ -260,6 +239,7 @@ export interface ProjectCommandHost {
 export class ProjectCommandService {
   coordinatorTurnLimit = 64;
   private readonly projectLanes = new KeyedLaneQueue();
+  private runtimeSignals: ProjectRuntimeSignals = {};
   private closing = false;
 
   constructor(
@@ -267,6 +247,10 @@ export class ProjectCommandService {
     private readonly store: ControlPlaneStore,
     private readonly host: ProjectCommandHost,
   ) {}
+
+  bindRuntimeSignals(signals: ProjectRuntimeSignals): void {
+    this.runtimeSignals = { ...this.runtimeSignals, ...signals };
+  }
 
   private get configs(): ProjectConfig[] { return this.settings.projects; }
   projectConfig(projectId: string): ProjectConfig | null { return this.configs.find(item => item.id === projectId) ?? null; }
@@ -335,7 +319,7 @@ export class ProjectCommandService {
         if (existing.directory !== canonicalDirectory) throw new Error(`Project directory identity changed: ${config.id}`);
         return;
       }
-      const prompt = [`Coordinate project ${config.name}.`, 'Read project status and follow your coordinator instructions.', config.instructions.trim()].filter(Boolean).join(' ');
+      const prompt = [`Coordinate project ${config.name}.`, 'Read project board and follow your coordinator instructions.', config.instructions.trim()].filter(Boolean).join(' ');
       const sourceId = `project:${config.id}:coordinator`;
       const canonical = { ...config, directory: canonicalDirectory };
       this.store.transaction(() => {
@@ -447,175 +431,441 @@ export class ProjectCommandService {
     return `\nProject shared context:\n${sharedContext}\n\nProject role: ${descriptor.role}. Project: ${descriptor.projectId}. Your taskId: ${descriptor.taskId}. Coordinator taskId: ${descriptor.coordinatorTaskId}. Directory: ${descriptor.directory}. Repositories: ${descriptor.repositories.join(', ')}.`;
   }
 
-  private buildRotationHandoffSnapshot(
-    generation: number,
-    activeBusinessTasks: readonly BusinessTask[],
+  private buildTitleMap(tasks: readonly BusinessTask[]): Map<string, string> {
+    const map = new Map<string, string>();
+    for (const bt of tasks) {
+      map.set(bt.id, bt.title);
+    }
+    for (const bt of tasks) {
+      for (const dep of bt.dependencies) {
+        if (!map.has(dep.dependsOnTaskId)) {
+          const depTask = this.store.projects.findBusinessTask(dep.dependsOnTaskId);
+          if (depTask) map.set(dep.dependsOnTaskId, depTask.title);
+        }
+      }
+    }
+    return map;
+  }
+
+  private deriveTaskProjections(
+    projectId: string,
+    tasks: readonly BusinessTask[],
     openDecisions: readonly ProjectDecision[],
-    hotRecords: HotRecordsSelection,
-    scheduledReminderCount: number,
-  ): RotationHandoffSnapshot {
-    const selectedBusinessTasks = [...activeBusinessTasks]
-      .reverse()
-      .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt)
-      .slice(0, HANDOFF_MAX_BUSINESS_TASKS);
-    const workerIds = selectedBusinessTasks.flatMap(bt => bt.workerTaskIds.slice(0, HANDOFF_MAX_WORKERS_PER_TASK));
-    const workersById = this.store.actors.tasksByIds(workerIds);
-    const handoffBusinessTasks: RotationHandoffBusinessTask[] = selectedBusinessTasks.map(bt => {
-      const sliceIds = bt.workerTaskIds.slice(0, HANDOFF_MAX_WORKERS_PER_TASK);
-      const workers: RotationHandoffWorkerSummary[] = [];
-      for (const workerId of sliceIds) {
+    titleById: ReadonlyMap<string, string>,
+  ): DerivedTaskProjection[] {
+    if (tasks.length === 0) return [];
+    const allWorkerIds = [...new Set(tasks.flatMap(bt => bt.workerTaskIds))];
+    const workersById = this.store.actors.tasksByIds(allWorkerIds);
+    const completionsByActor = allWorkerIds.length > 0 ? this.store.actors.allCompletions() : new Map<string, TaskCompletionLedger>();
+    const alertCounts = allWorkerIds.length > 0 ? this.store.mailbox.actorDeliveryAlertCounts() : new Map();
+    const nextReminders = allWorkerIds.length > 0 ? this.store.mailbox.nextScheduledRemindersByActor() : new Map();
+    const observedAtByActor = allWorkerIds.length > 0 ? this.store.actors.pendingRequestObservedAtByActor() : new Map<string, Map<string, number>>();
+
+    const openDecisionsByTask = new Map<string, ProjectDecision[]>();
+    for (const decision of openDecisions) {
+      if (!decision.businessTaskId) continue;
+      const list = openDecisionsByTask.get(decision.businessTaskId);
+      if (list) list.push(decision);
+      else openDecisionsByTask.set(decision.businessTaskId, [decision]);
+    }
+
+    return tasks.map(bt => {
+      const taskOpenDecisions = openDecisionsByTask.get(bt.id) ?? [];
+      const workerSnapshots: WorkerSignalSnapshot[] = [];
+      const workerRows: DerivedTaskProjection['workerRows'] = [];
+
+      for (const workerId of bt.workerTaskIds) {
         const worker = workersById.get(workerId);
         if (!worker) continue;
-        const ledger = this.store.actors.readCompletion(worker.id);
-        const completion = ledger.lifecycle.kind === 'completed' ? ledger.lifecycle.outcome : 'open';
-        workers.push({
+        const completion = completionsByActor.get(workerId) ?? this.store.actors.readCompletion(workerId);
+        const assignmentStatus = assignmentStatusFromLedger(completion);
+        const completedAt = completion.lifecycle.kind === 'completed' ? completion.lifecycle.at : null;
+        const reqTimes = observedAtByActor.get(workerId);
+        let earliestReq: { id: string; kind: Task['requests'][number]['kind']; prompt: string; observedAt: number } | null = null;
+        for (const req of worker.requests) {
+          const observedAt = reqTimes?.get(`${req.connectionEpoch}:${req.id}`) ?? worker.updatedAt;
+          if (!earliestReq || observedAt < earliestReq.observedAt) {
+            earliestReq = { id: req.id, kind: req.kind, prompt: req.prompt, observedAt };
+          }
+        }
+        const alerts = alertCounts.get(workerId);
+        const watchdog = this.runtimeSignals.watchdog?.get(workerId) ?? null;
+        const slotQueued = this.runtimeSignals.workerSlots?.queuedFor(workerId) ?? null;
+        const nextReminder = nextReminders.get(workerId) ?? null;
+
+        workerSnapshots.push({
           taskId: worker.id,
-          status: worker.status,
+          assignmentStatus,
+          runtimeStatus: worker.status,
           executionStatus: worker.executionStatus,
+          pendingRequest: earliestReq
+            ? { kind: earliestReq.kind, prompt: earliestReq.prompt, observedAt: earliestReq.observedAt }
+            : null,
+          uncertainBarrierCount: alerts?.uncertainBarrierCount ?? 0,
+          oldestUncertainBarrierAt: alerts?.oldestUncertainBarrierAt ?? null,
+          watchdog,
+          slotQueued,
+          nextReminder,
+          reason: worker.reason,
+          recoveryAttempts: worker.recovery.attempts,
+          recoveryLastError: worker.recovery.lastError,
+          updatedAt: worker.updatedAt,
+          completedAt,
+        });
+
+        workerRows.push({
+          task: worker,
+          assignmentStatus,
           completion,
-          node: normalizeExecutionNode(worker.workerExecution?.profile.node ?? worker.threadNode),
+          pendingRequest: earliestReq,
+          watchdog,
+          slotQueued,
         });
       }
+
+      const activeDependencies = bt.dependencies
+        .filter(dep => dep.satisfiedAt === null)
+        .map(dep => {
+          const title = titleById.get(dep.dependsOnTaskId);
+          return title !== undefined ? { taskId: dep.dependsOnTaskId, title } : { taskId: dep.dependsOnTaskId };
+        });
+
+      const derived = deriveBusinessTaskState({
+        declaredStatus: bt.declaredStatus,
+        statusNote: bt.statusNote,
+        closureOutcome: bt.closureOutcome,
+        summary: bt.summary,
+        statusUpdatedAt: bt.statusUpdatedAt,
+        createdAt: bt.createdAt,
+        updatedAt: bt.updatedAt,
+        activeDependencies,
+        workers: workerSnapshots,
+        openDecisions: taskOpenDecisions.map(d => ({ id: d.id, title: d.title, createdAt: d.createdAt })),
+      });
+
+      let lastActivityAt = Math.max(bt.updatedAt, bt.statusUpdatedAt);
+      for (const row of workerRows) {
+        if (row.task.updatedAt > lastActivityAt) lastActivityAt = row.task.updatedAt;
+      }
+      for (const decision of taskOpenDecisions) {
+        if (decision.updatedAt > lastActivityAt) lastActivityAt = decision.updatedAt;
+      }
+
       return {
-        id: bt.id,
-        title: singleLineTitle(bt.title),
-        status: 'active',
-        version: bt.version,
-        workers,
-        ...(bt.workerTaskIds.length > HANDOFF_MAX_WORKERS_PER_TASK ? { workersTruncated: true as const } : {}),
+        businessTask: bt,
+        derived,
+        lastActivityAt,
+        workerRows,
+        openDecisions: taskOpenDecisions,
       };
     });
-    const pinnedRuleKeys = hotRecords.allPinnedKeys.length > HANDOFF_MAX_PINNED_KEYS
-      ? hotRecords.allPinnedKeys.slice(-HANDOFF_MAX_PINNED_KEYS)
-      : hotRecords.allPinnedKeys;
-    const recentOpenDecisions = openDecisions.slice(-HANDOFF_MAX_OPEN_DECISIONS);
-    return {
-      generation,
-      activeBusinessTasks: handoffBusinessTasks,
-      totalActiveBusinessTasks: activeBusinessTasks.length,
-      activeBusinessTasksTruncated: activeBusinessTasks.length > HANDOFF_MAX_BUSINESS_TASKS,
-      openDecisions: recentOpenDecisions.map(decision => ({
-        id: decision.id,
-        title: singleLineTitle(decision.title),
-        businessTaskId: decision.businessTaskId,
-      })),
-      totalOpenDecisions: openDecisions.length,
-      openDecisionsTruncated: openDecisions.length > HANDOFF_MAX_OPEN_DECISIONS,
-      pinnedRuleKeys,
-      loadedPinnedRuleCount: hotRecords.pinned.length,
-      totalPinnedRules: hotRecords.pinnedTotalCount,
-      pinnedRulesTruncated: hotRecords.pinnedTotalCount > HANDOFF_MAX_PINNED_KEYS,
-      scheduledReminderCount,
-      authoritativeNote: 'Authoritative database snapshot at rotated session start. Query status for complete details.',
-    };
+  }
+
+  private sortActiveProjections(projections: DerivedTaskProjection[]): DerivedTaskProjection[] {
+    return projections.sort((a, b) =>
+      (a.derived.priorityOrder - b.derived.priorityOrder)
+      || (b.lastActivityAt - a.lastActivityAt)
+      || a.businessTask.id.localeCompare(b.businessTask.id),
+    );
+  }
+
+  private formatWorkerSlots() {
+    const slots = this.runtimeSignals.workerSlots?.snapshot() ?? [];
+    return slots.map(slot => ({
+      routeKey: slot.routeKey,
+      limit: slot.limit,
+      runningCount: slot.runningTaskIds.length,
+      reservedCount: slot.reservedTaskIds.length,
+      queuedCount: slot.queued.length,
+      runningTaskIds: slot.runningTaskIds,
+      queuedTaskIds: slot.queued.map(item => item.taskId),
+    }));
   }
 
   context(taskId: string): string {
     const member = this.store.actors.membership(taskId);
     if (!member) return '';
-    const state = this.store.projects.project(member.projectId);
-    if (!state) throw new Error('Project unavailable');
-    const visible = projectView(state, taskId).records;
-    const records = member.role === 'coordinator'
-      ? visible.filter(record => record.scope?.kind === 'project' || record.scope?.kind === 'coordinator'
-        || (record.scope?.kind === 'task' && record.scope.taskId === taskId))
-      : visible;
-    const latestRecords = currentRecords(records);
-    const hasDynamicOverflow = latestRecords.filter(record => !isPinnedBucketRecord(record)).length > DYNAMIC_RECORDS_LIMIT;
-    const completion = this.store.actors.readCompletion(taskId);
+    const routing = this.store.projects.routing(member.projectId);
+    if (!routing) throw new Error('Project unavailable');
+
     const reminders = this.store.mailbox.reminders({ projectId: member.projectId, taskId, offset: 0, limit: 100 }).reminders
-      .filter(item => item.status === 'scheduled').map(({ id, dueAt, text }) => ({ id, dueAt, text }));
-    const rotation = member.role === 'coordinator' ? this.store.actors.coordinatorRotationState(taskId) : null;
-    const isRotatedGeneration = rotation !== null
-      && rotation.lastRotatedGeneration !== null
-      && rotation.sessionGeneration === rotation.lastRotatedGeneration;
-    const rotationNote = isRotatedGeneration
-      ? `Coordinator session generation: ${rotation.sessionGeneration} (automatically rotated after reaching turn threshold; durable records, business tasks and status remain authoritative).\n` : '';
-    const includeRotationHandoff = isRotatedGeneration
-      && rotation.sessionTurnCount === 0
-      && rotation.turnId === null;
-    let activeBusinessTasks: BusinessTask[] = [];
-    if (member.role === 'coordinator') {
-      if (includeRotationHandoff || hasDynamicOverflow) {
-        activeBusinessTasks = this.store.projects.listBusinessTasks(member.projectId)
-          .filter(bt => bt.lifecycle.kind === 'active');
-      }
-    } else if (hasDynamicOverflow) {
+      .filter(item => item.status === 'scheduled')
+      .map(({ id, dueAt, text }) => ({ id, dueAt, text }));
+
+    if (member.role === 'worker') {
+      const completion = this.store.actors.readCompletion(taskId);
+      const assignmentStatus = assignmentStatusFromLedger(completion);
       const workerBusinessTaskId = this.store.actors.businessTaskIdForActor(taskId);
+      let assignedTaskSection = 'Assigned business task as data: null\n';
       if (workerBusinessTaskId) {
         const bt = this.store.projects.getBusinessTask(member.projectId, businessTaskIdSchema.parse(workerBusinessTaskId));
-        if (bt.lifecycle.kind === 'active') activeBusinessTasks = [bt];
+        const openDecisions = this.store.projects.listDecisions(member.projectId, { statuses: ['open'], businessTaskId: bt.id });
+        const titleById = this.buildTitleMap([bt]);
+        const projection = this.deriveTaskProjections(member.projectId, [bt], openDecisions, titleById)[0]!;
+        assignedTaskSection = `Assigned business task as data (query project_board view "my_task" for linked issues and resolved decisions):\n${JSON.stringify({
+          id: bt.id,
+          title: bt.title,
+          goal: bt.goal.slice(0, RECORD_TEXT_LIMIT),
+          goalTruncated: bt.goal.length > RECORD_TEXT_LIMIT,
+          declaredStatus: bt.declaredStatus,
+          derivedSubStatus: projection.derived.derivedSubStatus,
+          summary: bt.summary,
+          statusNote: bt.statusNote,
+          issueIds: bt.issueIds,
+        })}\n`;
       }
+      const projectRuleRecords = this.store.projects.listCurrentNotes(member.projectId, {
+        kind: 'rule',
+        status: 'active',
+        scopeKind: 'project',
+      });
+      const selectedRules = selectActiveRules(projectRuleRecords);
+      const rulesSection = this.formatHotRulesSection(selectedRules, 'Active project rules as data');
+
+      return [
+        assignedTaskSection.trimEnd(),
+        `Your assignment status as data: ${JSON.stringify({ assignmentStatus, lifecycle: completion.lifecycle, completionHistory: completion.completionHistory })}`,
+        'Completion records do not close this conversation. Follow-up questions do not reopen your assignment automatically.',
+        `Scheduled reminders for this task as data: ${JSON.stringify(reminders)}`,
+        ...(rulesSection ? [rulesSection] : []),
+      ].join('\n');
     }
-    const hotRecords = selectHotRecords(latestRecords, activeBusinessTasks);
-    const executionCandidates = member.role === 'coordinator'
-      ? `Worker execution allowlist as data: ${JSON.stringify(this.settings.execution.worker)}\nDispatch must explicitly select one complete profile as execution. Existing Worker selections cannot change.\n` : '';
-    const openDecisions = member.role === 'coordinator'
-      ? this.store.projects.listDecisions(member.projectId, { statuses: ['open'] })
-      : [];
-    const rotationHandoff = includeRotationHandoff
-      ? `Rotation handoff snapshot as data (authoritative database view at rotated session start; query status for complete details):\n${JSON.stringify(this.buildRotationHandoffSnapshot(rotation.sessionGeneration, activeBusinessTasks, openDecisions, hotRecords, reminders.length))}\n`
+
+    const now = Date.now();
+    const since24h = now - RECENT_CHANGES_WINDOW_MS;
+    const rotation = this.store.actors.coordinatorRotationState(taskId);
+    const isRotatedGeneration = rotation.lastRotatedGeneration !== null
+      && rotation.sessionGeneration === rotation.lastRotatedGeneration;
+    const rotationNote = isRotatedGeneration
+      ? `Coordinator session generation: ${rotation.sessionGeneration} (rotated session; the Active Board Digest and rules below are authoritative from the database).\n`
       : '';
-    const decisionContext = member.role === 'coordinator'
-      ? `Open human decisions awaiting user reply as data: ${JSON.stringify(openDecisions.map(d => ({
+
+    const activeTasks = this.store.projects.listBusinessTasks(member.projectId, { statuses: ['open', 'waiting', 'blocked'] });
+    const openDecisions = this.store.projects.listDecisions(member.projectId, { statuses: ['open'] });
+    const titleById = this.buildTitleMap(activeTasks);
+    const sortedProjections = this.sortActiveProjections(
+      this.deriveTaskProjections(member.projectId, activeTasks, openDecisions, titleById),
+    );
+    const digestItems = sortedProjections.slice(0, ACTIVE_BOARD_DIGEST_LIMIT).map(proj => {
+      const bt = proj.businessTask;
+      return {
+        id: bt.id,
+        title: singleLineBounded(bt.title, HANDOFF_TITLE_LIMIT),
+        declaredStatus: bt.declaredStatus,
+        derivedSubStatus: proj.derived.derivedSubStatus,
+        supervisoryBucket: proj.derived.supervisoryBucket,
+        subStatus: proj.derived.subStatus,
+        subLabel: proj.derived.subLabel,
+        needsDecision: proj.derived.needsDecision,
+        hasExecutionAnomaly: proj.derived.hasExecutionAnomaly,
+        ...(proj.derived.anomalySummary ? { anomalySummary: singleLineBounded(proj.derived.anomalySummary, DIGEST_NOTE_LIMIT) } : {}),
+        ...(bt.summary ? { summary: singleLineBounded(bt.summary, DIGEST_NOTE_LIMIT) } : {}),
+        ...(bt.statusNote ? { statusNote: singleLineBounded(bt.statusNote, DIGEST_NOTE_LIMIT) } : {}),
+        ...(bt.issueIds.length ? { issueIds: bt.issueIds } : {}),
+        ...(bt.dependencies.some(d => d.satisfiedAt === null)
+          ? {
+              activeDependencies: bt.dependencies
+                .filter(d => d.satisfiedAt === null)
+                .map(d => ({ id: d.dependsOnTaskId, title: titleById.get(d.dependsOnTaskId) ?? null })),
+            }
+          : {}),
+        activeWorkerCount: proj.derived.activeWorkerCount,
+        runningWorkerCount: proj.derived.runningWorkerCount,
+        workers: proj.workerRows.map(w => ({
+          taskId: w.task.id,
+          assignmentStatus: w.assignmentStatus,
+          runtimeStatus: w.task.status,
+          executionStatus: w.task.executionStatus,
+          node: normalizeExecutionNode(w.task.workerExecution?.profile.node ?? w.task.threadNode),
+        })),
+        ...(proj.openDecisions.length ? { openDecisionIds: proj.openDecisions.map(d => d.id) } : {}),
+        version: bt.version,
+        updatedAt: bt.updatedAt,
+      };
+    });
+
+    const boardDigest = {
+      totalActiveTasks: sortedProjections.length,
+      shownCount: digestItems.length,
+      truncated: sortedProjections.length > ACTIVE_BOARD_DIGEST_LIMIT,
+      ...(sortedProjections.length > ACTIVE_BOARD_DIGEST_LIMIT
+        ? { omittedActiveTaskCount: sortedProjections.length - ACTIVE_BOARD_DIGEST_LIMIT }
+        : {}),
+      tasks: digestItems,
+    };
+
+    const recentlyClosedTasks = this.store.projects.listRecentlyClosedBusinessTasks(member.projectId, since24h, RECENT_CHANGES_LIMIT)
+      .map(bt => ({
+        id: bt.id,
+        title: singleLineBounded(bt.title, HANDOFF_TITLE_LIMIT),
+        closureOutcome: bt.closureOutcome,
+        summary: singleLineBounded(bt.summary, DIGEST_NOTE_LIMIT),
+        closedAt: bt.statusUpdatedAt,
+      }));
+    const recentlyResolvedDependencies = this.store.projects.listRecentlyResolvedDependencies(member.projectId, since24h, RECENT_CHANGES_LIMIT);
+    const triageIssueCount = this.store.projects.triageIssues(member.projectId).length;
+    const recentChanges = {
+      triageIssueCount,
+      recentlyClosedTasks,
+      recentlyResolvedDependencies,
+    };
+
+    const workerSlots = this.formatWorkerSlots();
+    const activeRuleRecords = this.store.projects.listCurrentNotes(member.projectId, {
+      kind: 'rule',
+      status: 'active',
+    }).filter(record => record.scope.kind === 'project' || record.scope.kind === 'coordinator');
+    const selectedRules = selectActiveRules(activeRuleRecords);
+    const rulesSection = this.formatHotRulesSection(selectedRules, 'Active project rules as data');
+
+    const sections: string[] = [];
+    if (rotationNote) sections.push(rotationNote.trimEnd());
+    sections.push(
+      `Authoritative Active Board Digest as data (sorted by priority then recency; query project_board for full details, pagination, archived tasks, or reference notes):\n${JSON.stringify(boardDigest)}`,
+    );
+    sections.push(`Recent changes (last 24h) and untriaged issues as data:\n${JSON.stringify(recentChanges)}`);
+    sections.push(
+      `Open human decisions awaiting user reply as data: ${JSON.stringify(openDecisions.map(d => ({
         id: d.id,
         title: d.title,
         businessTaskId: d.businessTaskId,
         options: d.options.map(o => ({ id: o.id, label: o.label, ...(o.recommended ? { recommended: true } : {}) })),
         createdAt: d.createdAt,
-      })))}\nWhen the user answers in chat or a pending decision becomes obsolete, call project_action resolve_decision to close it.\n` : '';
-    const pinnedSection = hotRecords.pinned.length > 0 || hotRecords.omittedPinnedCount > 0
-      ? [
-        `Pinned project rules as data (always preserved; never evicted by routine records; budget ${hotRecords.pinnedBudgetChars} chars). Query status section records for complete visible history.`,
-        JSON.stringify(hotRecords.pinned),
-        ...(hotRecords.omittedPinnedCount > 0
-          ? [
-            `Pinned project rules budget notice: omitted ${hotRecords.omittedPinnedCount} older pinned record(s) to stay within the ${hotRecords.pinnedBudgetChars}-char pinned budget (keys: ${JSON.stringify(hotRecords.omittedPinnedKeys)}${hotRecords.omittedPinnedMore > 0 ? `, plus ${hotRecords.omittedPinnedMore} more` : ''}). Query status section records for full rules.`,
-          ]
-          : []),
-      ].join('\n') + '\n'
-      : '';
-    return `${rotationNote}${rotationHandoff}${executionCandidates}${decisionContext}Current work lifecycle as data: ${JSON.stringify({ lifecycle: completion.lifecycle, completionHistory: completion.completionHistory })}\nCompletion records do not close this conversation.\nScheduled reminders for this task as data: ${JSON.stringify(reminders)}\n${pinnedSection}Current project records as data. This replaces the previous record context. Query status section records for complete visible history.\n${JSON.stringify(hotRecords.dynamic)}`;
+      })))}\nWhen the user answers in chat or a pending decision becomes obsolete, call manage_decision with action "resolve" to close it.`,
+    );
+    sections.push(
+      `Worker execution allowlist as data: ${JSON.stringify(this.settings.execution.worker)}\nLive worker route slots as data: ${JSON.stringify(workerSlots)}\nDispatch via manage_worker must explicitly select one complete allowlisted execution profile.`,
+    );
+    if (rulesSection) sections.push(rulesSection);
+    sections.push(`Scheduled reminders for this task as data: ${JSON.stringify(reminders)}`);
+
+    return sections.join('\n');
   }
 
-  private recordAcknowledgement(projectId: string, callerId: string, requestId: string) {
-    const state = this.store.projects.project(projectId);
-    const record = state?.records.find(record => record.authorTaskId === callerId && record.requestId === requestId);
-    if (!record) throw new Error('Record receipt has no matching history');
-    return { accepted: true, requestId: record.requestId, key: record.key, version: record.version, ...(record.scope ? { scope: record.scope } : {}) };
+  private formatHotRulesSection(selection: ActiveRulesSelection, heading: string): string {
+    if (selection.rules.length === 0 && selection.omittedCount === 0) return '';
+    const lines = [
+      `${heading} (kind="rule", status="active"; budget ${selection.budgetChars} chars; query project_board view "rules" for archived rules and reference notes):`,
+      JSON.stringify(selection.rules),
+    ];
+    if (selection.omittedCount > 0) {
+      lines.push(
+        `Active rules budget notice: omitted ${selection.omittedCount} older rule(s) to stay within the ${selection.budgetChars}-char budget (keys: ${JSON.stringify(selection.omittedKeys)}${selection.omittedMore > 0 ? `, plus ${selection.omittedMore} more` : ''}). Query project_board view "rules" for all rules.`,
+      );
+    }
+    return lines.join('\n');
   }
 
-  async call(callerId: string, raw: unknown, assertActive?: () => void, identity?: TurnIdentity): Promise<unknown> {
+  async call(
+    callerId: string,
+    raw: unknown,
+    assertActive?: () => void,
+    _identity?: TurnIdentity,
+    options?: ProjectCallOptions,
+  ): Promise<unknown> {
     if (this.closing) throw new Error('Project runtime is stopping');
     assertActive?.();
     const member = this.store.actors.membership(callerId);
     if (!member || !this.config(callerId)) throw new Error('Task is not bound to an enabled project');
+
     const call = (member.role === 'coordinator' ? coordinatorToolCallSchema : workerToolCallSchema).parse(raw);
-    if (call.tool === 'project_action') return this.action(callerId, call.arguments, assertActive, identity);
-    let verifiedGroup: { chatId: string | null; generation: number } | null = null;
-    const precheck = this.store.projects.receipt(member.projectId, callerId, call.arguments.requestId);
-    if (call.tool === 'send_group_message' && precheck?.status !== 'committed') {
-      verifiedGroup = { chatId: this.store.actors.task(callerId).chatId, generation: groupGeneration(this.store, callerId) };
-      await this.host.verifyGroup(callerId);
-      assertActive?.();
+
+    if (call.tool === 'project_board') {
+      return member.role === 'coordinator'
+        ? this.coordinatorProjectBoard(member.projectId, callerId, call.arguments as CoordinatorProjectBoardArgs)
+        : this.workerProjectBoard(member.projectId, callerId, call.arguments as WorkerProjectBoardArgs);
     }
+
+    const requestId = call.arguments.requestId;
+    let verifiedGroup: { chatId: string | null; generation: number } | null = null;
+    if (call.tool === 'send_group_message') {
+      const precheck = this.store.projects.receipt(member.projectId, callerId, requestId);
+      if (precheck?.status !== 'committed') {
+        verifiedGroup = { chatId: this.store.actors.task(callerId).chatId, generation: groupGeneration(this.store, callerId) };
+        await this.host.verifyGroup(callerId);
+        assertActive?.();
+      }
+    }
+
     return this.projectLanes.run(member.projectId, async () => {
       assertActive?.();
       const fingerprint = hash(JSON.stringify(call));
-      const old = this.store.projects.receipt(member.projectId, callerId, call.arguments.requestId);
-      if (old && old.fingerprint !== fingerprint) throw new Error('Project request ID already has different content');
-      if (old?.status === 'committed') return this.messageReceipt(old.value);
-      if (call.tool === 'send_group_message' && (!verifiedGroup || verifiedGroup.chatId !== this.store.actors.task(callerId).chatId
-        || verifiedGroup.generation !== groupGeneration(this.store, callerId))) {
-        throw new Error('Task group binding changed');
+      const old = this.store.projects.receipt(member.projectId, callerId, requestId);
+      if (old && old.fingerprint !== fingerprint) {
+        throw new ProjectCommandConflictError('Project request ID already has different content');
       }
+      if (old?.status === 'committed') {
+        if (call.tool === 'send_agent_message' || call.tool === 'send_group_message') {
+          return this.messageReceipt(old.value);
+        }
+        if (call.tool === 'manage_reminder') {
+          const targetId = call.arguments.action === 'schedule'
+            ? reminderId(member.projectId, callerId, call.arguments.requestId)
+            : call.arguments.reminderId;
+          const current = this.store.mailbox.reminder({
+            projectId: member.projectId,
+            taskId: callerId,
+            reminderId: targetId,
+          });
+          if (!current) throw new Error('Reminder receipt has no matching reminder');
+          return { accepted: true, reminder: current };
+        }
+        return old.value;
+      }
+
+      if (call.tool === 'send_group_message') {
+        if (
+          !verifiedGroup
+          || verifiedGroup.chatId !== this.store.actors.task(callerId).chatId
+          || verifiedGroup.generation !== groupGeneration(this.store, callerId)
+        ) {
+          throw new Error('Task group binding changed');
+        }
+      }
+
       return this.store.transaction(() => {
         assertActive?.();
-        const receipt = call.tool === 'send_agent_message'
-          ? this.acceptAgentMessage(callerId, member, call.arguments)
-          : this.acceptGroupMessage(callerId, member, call.arguments);
-        this.store.projects.saveReceipt(member.projectId, callerId, call.arguments.requestId, fingerprint, receipt, call.tool, null);
-        return this.messageReceipt(receipt);
+        switch (call.tool) {
+          case 'send_agent_message': {
+            const receipt = this.acceptAgentMessage(callerId, member, call.arguments);
+            this.store.projects.saveReceipt(member.projectId, callerId, requestId, fingerprint, receipt, 'send_agent_message', null);
+            return this.messageReceipt(receipt);
+          }
+          case 'send_group_message': {
+            const receipt = this.acceptGroupMessage(callerId, member, call.arguments);
+            this.store.projects.saveReceipt(member.projectId, callerId, requestId, fingerprint, receipt, 'send_group_message', null);
+            return this.messageReceipt(receipt);
+          }
+          case 'manage_reminder': {
+            const result = this.handleManageReminder(callerId, member.projectId, call.arguments);
+            this.store.projects.saveReceipt(member.projectId, callerId, requestId, fingerprint, result, 'manage_reminder', call.arguments.action);
+            return result;
+          }
+          case 'manage_business_task': {
+            const result = this.handleManageBusinessTask(callerId, member.projectId, call.arguments, options?.expectedBusinessTaskVersion);
+            this.store.projects.saveReceipt(member.projectId, callerId, requestId, fingerprint, result, 'manage_business_task', call.arguments.action);
+            return result;
+          }
+          case 'manage_worker': {
+            const result = this.handleManageWorker(callerId, member.projectId, call.arguments);
+            this.store.projects.saveReceipt(member.projectId, callerId, requestId, fingerprint, result, 'manage_worker', call.arguments.action);
+            return result;
+          }
+          case 'manage_decision': {
+            const result = this.handleManageDecision(callerId, member.projectId, call.arguments);
+            this.store.projects.saveReceipt(member.projectId, callerId, requestId, fingerprint, result, 'manage_decision', call.arguments.action);
+            return result;
+          }
+          case 'manage_project_rule': {
+            const result = this.handleManageProjectRule(callerId, member.projectId, call.arguments);
+            this.store.projects.saveReceipt(member.projectId, callerId, requestId, fingerprint, result, 'manage_project_rule', call.arguments.action);
+            return result;
+          }
+          default: {
+            const exhaustive: never = call;
+            return exhaustive;
+          }
+        }
       });
     });
   }
@@ -654,7 +904,7 @@ export class ProjectCommandService {
   private acceptGroupMessage(
     callerId: string,
     member: { projectId: string; role: 'coordinator' | 'worker' },
-    args: Extract<ProjectToolCall, { tool: 'send_group_message' }>['arguments'],
+    args: GroupMessageArgs,
   ) {
     if (member.role !== 'coordinator') throw new Error('Only the coordinator can send group messages');
     const task = this.store.actors.task(callerId);
@@ -683,443 +933,1135 @@ export class ProjectCommandService {
     };
   }
 
-  async action(callerId: string, raw: unknown, assertActive?: () => void, _identity?: TurnIdentity): Promise<unknown> {
-    if (this.closing) throw new Error('Project runtime is stopping');
-    assertActive?.();
-    const member = this.store.actors.membership(callerId);
-    if (!member || !this.config(callerId)) throw new Error('Task is not bound to an enabled project');
-    const action = (member.role === 'coordinator' ? coordinatorActionSchema : workerActionSchema).parse(raw);
-    if (action.action === 'status') return this.status(member.projectId, callerId, action);
-    const perform = async () => {
-      assertActive?.();
-      const fingerprint = hash(JSON.stringify(action));
-      const old = this.store.projects.receipt(member.projectId, callerId, action.requestId);
-      if (old && old.fingerprint !== fingerprint) {
-        throw new Error('Project request ID already has different content');
+  private handleManageReminder(callerId: string, projectId: string, args: ManageReminderArgs) {
+    const owner = { projectId, taskId: callerId };
+    const reminder = args.action === 'schedule'
+      ? this.store.mailbox.scheduleReminder({
+          ...owner,
+          id: reminderId(projectId, callerId, args.requestId),
+          requestId: args.requestId,
+          dueAt: args.dueAt,
+          text: args.text,
+          createdAt: Date.now(),
+          status: 'scheduled',
+        })
+      : this.store.mailbox.cancelReminder({ ...owner, reminderId: args.reminderId }, Date.now());
+    return { accepted: true, reminder };
+  }
+
+  private resolveBusinessSource(state: ProjectState, input: BusinessTaskSourceInput, now: number): BusinessSource {
+    switch (input.kind) {
+      case 'manual':
+        return businessSourceSchema.parse({ kind: 'manual', createdAt: now });
+      case 'issue': {
+        const issue = state.issues.find(item => item.id === input.issueId);
+        if (!issue) throw new Error(`Tracked project issue "${input.issueId}" does not exist in project "${state.id}"`);
+        return businessSourceSchema.parse({
+          kind: 'issue',
+          issueId: issue.id,
+          repository: issue.repository,
+          number: issue.number,
+          url: issue.url,
+          title: issue.title,
+        });
       }
-      if (old?.status === 'committed') {
-        if (action.action === 'schedule_reminder' || action.action === 'cancel_reminder') {
-          const current = this.store.mailbox.reminder({
-            projectId: member.projectId, taskId: callerId,
-            reminderId: action.action === 'schedule_reminder' ? reminderId(member.projectId, callerId, action.requestId) : action.reminderId,
-          });
-          if (!current) throw new Error('Reminder receipt has no matching reminder');
-          return { accepted: true, reminder: current };
+      case 'user_input': {
+        const inbox = this.store.mailbox.input(state.coordinatorTaskId, input.inputId);
+        if (
+          !inbox
+          || inbox.status === 'dropped'
+          || inbox.requestId !== null
+          || inbox.origin !== 'user'
+          || inbox.provenance.kind !== 'user'
+          || inbox.provenance.message.id !== inbox.id
+          || inbox.provenance.message.senderId !== this.settings.feishu.userOpenId
+        ) {
+          throw new Error('user_input source requires an available verified owner input in coordinator inbox');
         }
-        if (action.action === 'record') return this.recordAcknowledgement(member.projectId, callerId, action.requestId);
-        return old.value;
-      }
-      if (action.action === 'schedule_reminder' || action.action === 'cancel_reminder') {
-        return this.store.transaction(() => {
-          const owner = { projectId: member.projectId, taskId: callerId };
-          const reminder = action.action === 'schedule_reminder'
-            ? this.store.mailbox.scheduleReminder({
-              ...owner, id: reminderId(member.projectId, callerId, action.requestId), requestId: action.requestId,
-              dueAt: action.dueAt, text: action.text, createdAt: Date.now(), status: 'scheduled',
-            })
-            : this.store.mailbox.cancelReminder({ ...owner, reminderId: action.reminderId }, Date.now());
-          const result = { accepted: true, reminder };
-          this.store.projects.saveReceipt(member.projectId, callerId, action.requestId, fingerprint, result, 'project_action', action.action);
-          return result;
+        const msg = inbox.provenance.message;
+        return businessSourceSchema.parse({
+          kind: 'user_input',
+          messageId: msg.id,
+          chatId: msg.chatId || 'dashboard',
+          senderId: msg.senderId,
+          text: msg.text,
+          ...(msg.attachments.length > 0 ? { attachments: msg.attachments } : {}),
+          createdAt: msg.createdAt,
         });
       }
-      if (action.action === 'set_business_task_lifecycle') {
-        return this.store.transaction(() => {
-          if (member.role !== 'coordinator') throw new Error('Only the coordinator can manage business tasks');
-          const state = this.store.projects.project(member.projectId);
-          if (!state) throw new Error('Project unavailable');
-          const businessTask = this.store.projects.setBusinessTaskLifecycle(state.id, action.businessTaskId, action.expectedVersion, action.lifecycle, callerId);
-          const result = { businessTask };
-          this.store.projects.saveReceipt(state.id, callerId, action.requestId, fingerprint, result, 'project_action', action.action);
-          return result;
+      case 'worker_report': {
+        const inbox = this.store.mailbox.input(state.coordinatorTaskId, input.inputId);
+        if (!inbox || inbox.status === 'dropped' || inbox.requestId !== null) {
+          throw new Error('worker_report source requires an available worker message in coordinator inbox');
+        }
+        const provenance = inbox.provenance;
+        if (
+          provenance.kind !== 'agent_message'
+          || provenance.projectId !== state.id
+          || provenance.toTaskId !== state.coordinatorTaskId
+          || !state.members.some(m => m.taskId === provenance.fromTaskId && m.role === 'worker')
+        ) {
+          throw new Error('worker_report source requires an available worker message in coordinator inbox');
+        }
+        return businessSourceSchema.parse({
+          kind: 'worker_report',
+          coordinatorTaskId: state.coordinatorTaskId,
+          inputId: inbox.id,
+          fromTaskId: provenance.fromTaskId,
+          text: inbox.message.text,
+          createdAt: inbox.message.createdAt,
         });
       }
-      if (action.action === 'dispatch' && (action.businessTaskId || action.source)) {
-        if (member.role !== 'coordinator') throw new Error('Only the coordinator can dispatch workers');
-        return this.dispatchBusiness(callerId, member.projectId, action, fingerprint);
+      default: {
+        const exhaustive: never = input;
+        return exhaustive;
       }
-      if (action.action === 'dispatch') {
-        const prepared = this.prepareDirectDispatch(callerId, member, action);
-        this.store.projects.recordIntent(member.projectId, callerId, action.requestId, 'project_action', action.action, fingerprint);
-        const result = this.commitDirectDispatch(callerId, member.projectId, action, prepared);
-        this.store.projects.saveReceipt(member.projectId, callerId, action.requestId, fingerprint, result, 'project_action', action.action);
-        return result;
+    }
+  }
+
+  private validateWorkerAuthorization(state: ProjectState, auth: WorkerAuthorization): void {
+    if (auth.kind === 'decision') {
+      const decision = this.store.projects.findDecision(auth.decisionId);
+      if (!decision || decision.projectId !== state.id || decision.status !== 'resolved') {
+        throw new Error('Worker authorization decision must belong to this project and be resolved');
       }
-      return this.store.transaction(() => {
-        const result = this.performLocal(callerId, member, action);
-        this.store.projects.saveReceipt(member.projectId, callerId, action.requestId, fingerprint, result, 'project_action', action.action);
-        return result;
-      });
+      return;
+    }
+    const inbox = this.store.mailbox.input(state.coordinatorTaskId, auth.messageId);
+    if (
+      !inbox
+      || inbox.status === 'dropped'
+      || inbox.origin !== 'user'
+      || inbox.provenance.kind !== 'user'
+      || inbox.provenance.message.chatType !== 'group'
+      || inbox.provenance.message.senderId !== this.settings.feishu.userOpenId
+      || inbox.provenance.message.senderId !== auth.senderId
+    ) {
+      throw new Error('Worker authorization user_message must match a verified owner input in coordinator inbox');
+    }
+    const savedChatId = inbox.provenance.message.chatId;
+    const chatMatches = savedChatId === auth.chatId || (savedChatId === '' && auth.chatId === 'dashboard');
+    if (!chatMatches) {
+      throw new Error('Worker authorization user_message chatId does not match the saved owner input');
+    }
+  }
+
+  private closeBusinessTaskAtomic(input: {
+    projectId: string;
+    coordinatorTaskId: string;
+    callerId: string;
+    businessTaskId: BusinessTask['id'];
+    outcome: BusinessTaskClosureOutcome;
+    summary: string;
+    deliverables?: readonly string[];
+    addDeliverables?: readonly string[];
+    autoFinishWorkers: boolean;
+    dismissOpenDecisionsReason?: string;
+    requestId: string;
+    expectedVersion?: number;
+    now: number;
+  }): CloseBusinessTaskAtomicResult {
+    const task = this.store.projects.getBusinessTask(input.projectId, input.businessTaskId);
+    if (input.expectedVersion !== undefined && task.version !== input.expectedVersion) {
+      throw new ProjectCommandConflictError('Business task version conflict');
+    }
+    if (task.declaredStatus === 'closed') {
+      throw new ProjectCommandConflictError('Business task is already closed');
+    }
+
+    const workersById = this.store.actors.tasksByIds(task.workerTaskIds);
+    const blockingWorkerIds: string[] = [];
+    const activeWorkerIds: string[] = [];
+
+    for (const workerId of task.workerTaskIds) {
+      const worker = workersById.get(workerId);
+      if (!worker) continue;
+      const hasPendingApprovals = this.store.outbox.approvals(workerId).some(
+        approval => approval.status === 'pending' || approval.status === 'processing' || approval.status === 'uncertain',
+      );
+      if (
+        worker.status === 'running'
+        || worker.executionStatus === 'running'
+        || worker.requests.length > 0
+        || hasPendingApprovals
+      ) {
+        blockingWorkerIds.push(workerId);
+      } else if (!this.store.actors.isCompleted(workerId)) {
+        activeWorkerIds.push(workerId);
+      }
+    }
+
+    if (blockingWorkerIds.length > 0) {
+      throw new ProjectCommandConflictError(
+        `Cannot close business task while workers are still running or have pending requests/approvals: ${blockingWorkerIds.join(', ')}`,
+        { blockingWorkerIds },
+      );
+    }
+
+    if (activeWorkerIds.length > 0 && !input.autoFinishWorkers) {
+      throw new ProjectCommandConflictError(
+        `Cannot close business task while active workers remain unfinished (finish them first or pass autoFinishWorkers: true): ${activeWorkerIds.join(', ')}`,
+        { activeWorkerIds },
+      );
+    }
+
+    const autoFinishedWorkerIds: string[] = [];
+    if (activeWorkerIds.length > 0 && input.autoFinishWorkers) {
+      const autoOutcome = input.outcome === 'delivered' ? 'delivered' : 'terminated';
+      const autoSummary = `随业务任务关闭自动收口：${input.summary}`;
+      for (const workerId of activeWorkerIds) {
+        this.store.actors.recordCompletion({
+          taskId: workerId,
+          callerId: input.callerId,
+          projectId: input.projectId,
+          requestId: `auto-close:${input.requestId}:${workerId}`,
+          outcome: autoOutcome,
+          summary: autoSummary,
+          deliveryReferences: [],
+          inboxSequence: this.store.mailbox.inputSequence(workerId),
+          pendingInputIds: this.store.mailbox.pendingForActor(workerId)
+            .filter(item => isContinuationProvenance(item.provenance))
+            .map(item => item.id),
+          at: input.now,
+        });
+        autoFinishedWorkerIds.push(workerId);
+      }
+    }
+
+    const openDecisions = this.store.projects.listDecisions(input.projectId, {
+      statuses: ['open'],
+      businessTaskId: task.id,
+    });
+    if (openDecisions.length > 0 && !input.dismissOpenDecisionsReason) {
+      const openDecisionIds = openDecisions.map(d => d.id);
+      throw new ProjectCommandConflictError(
+        `Cannot close business task while open human decisions exist (resolve them first or pass dismissOpenDecisionsReason): ${openDecisionIds.join(', ')}`,
+        { openDecisionIds },
+      );
+    }
+
+    const dismissedDecisionIds: string[] = [];
+    if (openDecisions.length > 0 && input.dismissOpenDecisionsReason) {
+      for (const decision of openDecisions) {
+        this.store.projects.resolveDecision({
+          projectId: input.projectId,
+          decisionId: decision.id,
+          resolution: {
+            kind: 'dismissed',
+            channel: 'coordinator',
+            reason: input.dismissOpenDecisionsReason,
+            actor: input.callerId,
+            at: input.now,
+          },
+          responseIdempotencyKey: `auto-close:${input.requestId}:${decision.id}`,
+          now: input.now,
+        });
+        dismissedDecisionIds.push(decision.id);
+      }
+    }
+
+    const closed = this.store.projects.closeBusinessTask({
+      projectId: input.projectId,
+      businessTaskId: task.id,
+      authorTaskId: input.callerId,
+      outcome: input.outcome,
+      summary: input.summary,
+      ...(input.deliverables !== undefined ? { deliverables: input.deliverables } : {}),
+      ...(input.addDeliverables !== undefined ? { addDeliverables: input.addDeliverables } : {}),
+      requestId: input.requestId,
+      ...(input.expectedVersion !== undefined ? { expectedVersion: input.expectedVersion } : {}),
+      now: input.now,
+    });
+
+    const coordinator = this.store.actors.task(input.coordinatorTaskId);
+    const outcomeText = closureOutcomeLabel(input.outcome);
+    for (const notice of closed.unblockedTasks) {
+      const dep = notice.waitingTask;
+      const eventId = `dep-resolved:${dep.id}:${closed.businessTask.id}:${closed.businessTask.version}`;
+      const text = [
+        `等待前置依赖已解除：前置业务任务「${closed.businessTask.title}」(${closed.businessTask.id}) 已关闭（${outcomeText}）。`,
+        `关闭摘要：${closed.businessTask.summary}`,
+        `下游业务任务「${dep.title}」(${dep.id}) 的全部前置依赖（${notice.resolvedDependsOnTaskIds.join(', ')}）均已满足，已自动恢复为 open（awaiting_coordinator）。`,
+      ].join('\n');
+      this.store.mailbox.receive(
+        input.coordinatorTaskId,
+        {
+          id: eventId,
+          chatId: coordinator.chatId ?? '',
+          senderId: 'runtime:project',
+          chatType: 'group',
+          text,
+          attachments: [],
+          createdAt: input.now,
+        },
+        'source',
+        {
+          kind: 'agent',
+          projectId: input.projectId,
+          taskId: input.coordinatorTaskId,
+          eventId,
+          category: 'dependency_resolved',
+        },
+      );
+    }
+
+    return {
+      businessTask: closed.businessTask,
+      autoFinishedWorkerIds,
+      dismissedDecisionIds,
+      unblockedTaskIds: closed.unblockedTasks.map(item => item.waitingTask.id),
     };
-    return this.projectLanes.run(member.projectId, perform);
   }
 
-  private businessSource(state: ProjectState, selector: BusinessSourceSelector): BusinessSource {
-    if (selector.kind === 'issue') {
-      const issue = state.issues.find(item => item.id === selector.issueId);
-      if (!issue) throw new Error('Issue is not owned by this project');
-      return businessSourceSchema.parse({ kind: 'issue', issueId: issue.id, repository: issue.repository, number: issue.number, url: issue.url, title: issue.title });
-    }
-    if (selector.kind === 'project-record') {
-      const record = state.records.find(item => item.version === selector.version && (selector.key === undefined || item.key === selector.key));
-      if (!record || record.authorTaskId !== state.coordinatorTaskId) throw new Error('Goal requires an exact coordinator-authored project record');
-      return businessSourceSchema.parse({
-        kind: 'coordinator-goal', coordinatorTaskId: state.coordinatorTaskId, version: record.version,
-        key: record.key, text: record.text, createdAt: record.createdAt,
-      });
-    }
-    const input = this.store.mailbox.input(state.coordinatorTaskId, selector.inputId);
-    if (!input || input.status === 'dropped' || input.requestId !== null) throw new Error('Business source requires an available original coordinator input');
-    const provenance = input.provenance;
-    if (provenance.kind === 'user' && input.origin === 'user' && provenance.message.id === input.id
-      && provenance.message.senderId === this.settings.feishu.userOpenId) {
-      return manualBusinessSource(provenance.message);
-    }
-    if (provenance.kind === 'agent_message' && provenance.projectId === state.id && provenance.toTaskId === state.coordinatorTaskId
-      && state.members.some(member => member.taskId === provenance.fromTaskId && member.role === 'worker')) {
-      return businessSourceSchema.parse({
-        kind: 'received-goal', coordinatorTaskId: state.coordinatorTaskId, inputId: input.id,
-        fromTaskId: provenance.fromTaskId, text: input.message.text, createdAt: input.message.createdAt,
-      });
-    }
-    throw new Error('Input is not an original user request or a coordinator-received goal; use the original issue or project record');
-  }
-
-  private dispatchBusiness(
+  private handleManageBusinessTask(
     callerId: string,
     projectId: string,
-    action: Extract<CoordinatorAction, { action: 'dispatch' }>,
-    fingerprint: string,
-  ): unknown {
-    if (!action.businessTaskId && !action.source) throw new Error('Business task source or ID is required');
+    args: ManageBusinessTaskArgs,
+    expectedVersion?: number,
+  ) {
     const state = this.store.projects.project(projectId);
     if (!state) throw new Error('Project unavailable');
-    const resolvedSource = action.source ? this.businessSource(state, action.source) : undefined;
-    const existingById = action.businessTaskId ? this.store.projects.getBusinessTask(projectId, action.businessTaskId) : undefined;
-    if (existingById && resolvedSource && !sameBusinessSource(existingById.source, resolvedSource)) {
-      throw new Error('Business task conflicts with supplied source');
+    const now = Date.now();
+
+    switch (args.action) {
+      case 'create': {
+        const source = this.resolveBusinessSource(state, args.source, now);
+        const created = this.store.projects.createBusinessTask({
+          projectId,
+          coordinatorTaskId: callerId,
+          title: args.title,
+          ...(args.goal !== undefined ? { goal: args.goal } : {}),
+          status: args.status,
+          ...(args.statusNote !== undefined ? { statusNote: args.statusNote } : {}),
+          ...(args.summary !== undefined ? { summary: args.summary } : {}),
+          ...(args.deliverables !== undefined ? { deliverables: args.deliverables } : {}),
+          ...(args.issueIds !== undefined ? { issueIds: args.issueIds } : {}),
+          ...(args.waitForTaskIds !== undefined ? { waitForTaskIds: args.waitForTaskIds } : {}),
+          source,
+          requestId: args.requestId,
+          now,
+        });
+        return {
+          businessTask: created.businessTask,
+          ...(created.existingTasksForIssues.length > 0 ? { existingTasksForIssues: created.existingTasksForIssues } : {}),
+        };
+      }
+      case 'update': {
+        const current = this.store.projects.getBusinessTask(projectId, args.businessTaskId);
+        if (expectedVersion !== undefined && current.version !== expectedVersion) {
+          throw new ProjectCommandConflictError('Business task version conflict');
+        }
+        if (current.declaredStatus === 'closed') {
+          throw new ProjectCommandConflictError('Business task is closed; explicitly reopen it first');
+        }
+        const businessTask = this.store.projects.updateBusinessTask({
+          projectId,
+          businessTaskId: args.businessTaskId,
+          authorTaskId: callerId,
+          requestId: args.requestId,
+          ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+          ...(args.title !== undefined ? { title: args.title } : {}),
+          ...(args.goal !== undefined ? { goal: args.goal } : {}),
+          ...(args.status !== undefined ? { status: args.status } : {}),
+          ...(args.statusNote !== undefined ? { statusNote: args.statusNote } : {}),
+          ...(args.summary !== undefined ? { summary: args.summary } : {}),
+          ...(args.deliverables !== undefined ? { deliverables: args.deliverables } : {}),
+          ...(args.addDeliverables !== undefined ? { addDeliverables: args.addDeliverables } : {}),
+          ...(args.issueIds !== undefined ? { issueIds: args.issueIds } : {}),
+          ...(args.addIssueIds !== undefined ? { addIssueIds: args.addIssueIds } : {}),
+          ...(args.waitForTaskIds !== undefined ? { waitForTaskIds: args.waitForTaskIds } : {}),
+          now,
+        });
+        return { businessTask };
+      }
+      case 'close': {
+        return this.closeBusinessTaskAtomic({
+          projectId,
+          coordinatorTaskId: state.coordinatorTaskId,
+          callerId,
+          businessTaskId: args.businessTaskId,
+          outcome: args.outcome,
+          summary: args.summary,
+          ...(args.deliverables !== undefined ? { deliverables: args.deliverables } : {}),
+          ...(args.addDeliverables !== undefined ? { addDeliverables: args.addDeliverables } : {}),
+          autoFinishWorkers: args.autoFinishWorkers,
+          ...(args.dismissOpenDecisionsReason !== undefined ? { dismissOpenDecisionsReason: args.dismissOpenDecisionsReason } : {}),
+          requestId: args.requestId,
+          ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+          now,
+        });
+      }
+      case 'reopen': {
+        const current = this.store.projects.getBusinessTask(projectId, args.businessTaskId);
+        if (expectedVersion !== undefined && current.version !== expectedVersion) {
+          throw new ProjectCommandConflictError('Business task version conflict');
+        }
+        if (current.declaredStatus !== 'closed') {
+          throw new ProjectCommandConflictError('Business task is not closed');
+        }
+        const businessTask = this.store.projects.reopenBusinessTask({
+          projectId,
+          businessTaskId: args.businessTaskId,
+          authorTaskId: callerId,
+          summary: args.summary,
+          status: args.status,
+          ...(args.statusNote !== undefined ? { statusNote: args.statusNote } : {}),
+          ...(args.waitForTaskIds !== undefined ? { waitForTaskIds: args.waitForTaskIds } : {}),
+          requestId: args.requestId,
+          ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+          now,
+        });
+        return { businessTask };
+      }
+      default: {
+        const exhaustive: never = args;
+        return exhaustive;
+      }
     }
-    const existingBySource = resolvedSource
-      ? this.store.projects.listBusinessTasks(projectId).find(item => sameBusinessSource(item.source, resolvedSource))
-      : undefined;
-    const candidateBusiness = existingById ?? existingBySource;
-    if (candidateBusiness && candidateBusiness.lifecycle.kind !== 'active') {
-      throw new Error('Business task is historical; explicitly reopen it first');
-    }
-    const targetSource = existingById?.source ?? resolvedSource!;
-    const issueId = targetSource.kind === 'issue' ? targetSource.issueId : undefined;
-    if (action.issueId !== undefined && action.issueId !== issueId) throw new Error('Issue conflicts with business task source');
-    const execution = this.workerExecutionProfile(action.execution);
-    const predecessor = action.predecessorTaskId ? this.store.actors.readCompletion(action.predecessorTaskId) : undefined;
-    if (predecessor && (!state.members.some(member => member.taskId === predecessor.taskId && member.role === 'worker') || predecessor.lifecycle.kind !== 'completed')) {
-      throw new Error('Predecessor must be a completed Worker in this project');
-    }
-    const sourceId = `project:${projectId}:dispatch:${callerId}:${action.requestId}`;
-    const existing = this.store.actors.taskForSource(sourceId);
-    if (existing) {
-      throw new Error('Dispatch conflicts with an accepted task');
-    }
-    const workerId = stableId(sourceId);
-    return this.store.transaction(() => {
-      const business = action.businessTaskId
-        ? this.store.projects.getBusinessTask(projectId, action.businessTaskId)
-        : this.store.projects.createBusinessTask(projectId, callerId, targetSource);
-      if (business.lifecycle.kind !== 'active') throw new Error('Business task is historical; explicitly reopen it first');
-      const now = Date.now();
-      const task = this.store.actors.createWorker({
-        id: workerId,
-        projectId,
-        sourceId,
-        prompt: action.prompt,
-        displayTitle: action.title ?? null,
-        dispatchedAt: now,
-        dispatchRequestId: action.requestId,
-        dispatchedByActorId: callerId,
-        contextDirectory: join(this.settings.dataDir, 'tasks', workerId),
-        skillPath: this.settings.engineering?.skillPath ?? null,
-        execution,
-        issueId: issueId ?? null,
-        businessTaskId: business.id,
-        predecessorActorId: predecessor?.taskId ?? null,
-        createdAt: now,
-      });
-      this.store.projects.assignBusinessTask(projectId, business.id, task.id, callerId);
-      this.enqueue(
-        task.id,
-        'initial',
-        action.prompt + (predecessor ? `\nCompleted predecessor ${predecessor.taskId}: ${JSON.stringify(predecessor.lifecycle)}.` : ''),
-        { kind: 'agent', projectId, taskId: callerId, eventId: action.requestId, category: 'delegation' },
-      );
-      const result = { taskId: task.id, businessTaskId: business.id };
-      this.store.projects.saveReceipt(projectId, callerId, action.requestId, fingerprint, result, 'project_action', 'dispatch');
-      return result;
-    });
   }
 
-  private status(projectId: string, callerId: string, action: Extract<ProjectAction, { action: 'status' }>): unknown {
-    const saved = this.store.projects.project(projectId);
-    if (!saved) throw new Error('Project unavailable');
-    const state = projectView(saved, callerId);
-    const offset = action.offset ?? 0, limit = action.limit ?? 20, section = action.section ?? 'overview';
-    const tasks = state.members.map(member => {
-      const task = this.store.actors.task(member.taskId);
-      return {
-        ...member, completion: this.store.actors.readCompletion(task.id), status: task.status, executionStatus: task.executionStatus, reason: task.reason,
-        chatId: task.chatId, threadId: task.threadId, threadBackend: task.threadBackend ?? null, threadNode: task.threadNode ?? null, execution: this.executionProfile(task.id),
-        ...(task.workerExecution ? { executionSource: task.workerExecution.source } : {}),
-        requests: task.requests.map(request => ({ id: request.id, kind: request.kind, prompt: request.prompt })),
-        outputs: this.store.outbox.outputs(task.id).slice(-3).map(output => ({ id: output.id, text: output.text.slice(0, 4000), truncated: output.text.length > 4000, status: output.status })),
-      };
-    });
-    const allDecisions = this.store.projects.listDecisions(projectId);
-    const visibleDecisions = callerId === state.coordinatorTaskId
-      ? allDecisions
-      : (() => {
-        const ownedBusinessIds = new Set(
-          this.store.projects.listBusinessTasks(projectId)
-            .filter(task => task.workerTaskIds.includes(callerId))
-            .map(task => task.id),
+  private handleManageWorker(callerId: string, projectId: string, args: ManageWorkerArgs) {
+    const state = this.store.projects.project(projectId);
+    if (!state) throw new Error('Project unavailable');
+    const now = Date.now();
+
+    switch (args.action) {
+      case 'dispatch': {
+        const execution = this.workerExecutionProfile(args.execution);
+        if (args.authorization !== undefined) {
+          this.validateWorkerAuthorization(state, args.authorization);
+        }
+
+        let predecessor: TaskCompletionLedger | undefined;
+        if (args.predecessorWorkerId) {
+          const prevMember = this.store.actors.membership(args.predecessorWorkerId);
+          predecessor = this.store.actors.readCompletion(args.predecessorWorkerId);
+          if (!prevMember || prevMember.projectId !== projectId || prevMember.role !== 'worker' || predecessor.lifecycle.kind !== 'completed') {
+            throw new Error('predecessorWorkerId must refer to a completed Worker in this project');
+          }
+        }
+
+        let supersededTask: Task | undefined;
+        let supersededLastSummary: string | null = null;
+        if (args.supersedeWorkerId) {
+          const targetMember = this.store.actors.membership(args.supersedeWorkerId);
+          if (!targetMember || targetMember.projectId !== projectId || targetMember.role !== 'worker') {
+            throw new Error('supersedeWorkerId must refer to a Worker in this project');
+          }
+          const targetBusinessTaskId = this.store.actors.businessTaskIdForActor(args.supersedeWorkerId);
+          if (!args.businessTaskId || targetBusinessTaskId !== args.businessTaskId) {
+            throw new Error('supersedeWorkerId must belong to the same businessTaskId');
+          }
+          if (this.store.actors.isCompleted(args.supersedeWorkerId)) {
+            throw new ProjectCommandConflictError('supersedeWorkerId is already finished; use predecessorWorkerId to reference a completed worker');
+          }
+          supersededTask = this.store.actors.task(args.supersedeWorkerId);
+          supersededLastSummary = this.store.actors.lastFinalSummary(args.supersedeWorkerId);
+        }
+
+        let business: BusinessTask;
+        let existingTasksForIssues: ReturnType<ControlPlaneStore['projects']['createBusinessTask']>['existingTasksForIssues'] = [];
+        if (args.businessTaskId !== undefined) {
+          business = this.store.projects.getBusinessTask(projectId, args.businessTaskId);
+          if (business.declaredStatus === 'closed') {
+            throw new ProjectCommandConflictError('Business task is closed; explicitly reopen it first');
+          }
+        } else if (args.newTask !== undefined) {
+          const source = this.resolveBusinessSource(state, args.newTask.source, now);
+          const created = this.store.projects.createBusinessTask({
+            projectId,
+            coordinatorTaskId: callerId,
+            title: args.newTask.title,
+            ...(args.newTask.goal !== undefined ? { goal: args.newTask.goal } : {}),
+            status: 'open',
+            ...(args.newTask.summary !== undefined ? { summary: args.newTask.summary } : {}),
+            ...(args.newTask.issueIds !== undefined ? { issueIds: args.newTask.issueIds } : {}),
+            source,
+            requestId: args.requestId,
+            now,
+          });
+          business = created.businessTask;
+          existingTasksForIssues = created.existingTasksForIssues;
+        } else {
+          throw new Error('Provide exactly one of businessTaskId or newTask');
+        }
+
+        const sourceId = `project:${projectId}:dispatch:${callerId}:${args.requestId}`;
+        if (this.store.actors.taskForSource(sourceId)) {
+          throw new ProjectCommandConflictError('Dispatch conflicts with an accepted task');
+        }
+
+        const workerId = stableId(sourceId);
+        const linkedIssueId = business.source.kind === 'issue'
+          ? business.source.issueId
+          : (business.issueIds.length === 1 ? business.issueIds[0]! : null);
+
+        const task = this.store.actors.createWorker({
+          id: workerId,
+          projectId,
+          sourceId,
+          prompt: args.prompt,
+          displayTitle: args.title,
+          dispatchedAt: now,
+          dispatchRequestId: args.requestId,
+          dispatchedByActorId: callerId,
+          contextDirectory: join(this.settings.dataDir, 'tasks', workerId),
+          skillPath: this.settings.engineering?.skillPath ?? null,
+          execution,
+          issueId: linkedIssueId,
+          businessTaskId: business.id,
+          predecessorActorId: args.predecessorWorkerId ?? args.supersedeWorkerId ?? null,
+          authorization: args.authorization ?? null,
+          createdAt: now,
+        });
+
+        this.store.projects.assignBusinessTask(projectId, business.id, task.id, callerId, { requestId: args.requestId, now });
+
+        if (args.supersedeWorkerId && supersededTask) {
+          this.store.actors.recordCompletion({
+            taskId: args.supersedeWorkerId,
+            callerId,
+            projectId,
+            requestId: `supersede:${args.requestId}:${args.supersedeWorkerId}`,
+            outcome: 'superseded',
+            summary: `由新执行者 ${task.id}（${args.title}）接替`,
+            deliveryReferences: [],
+            inboxSequence: this.store.mailbox.inputSequence(args.supersedeWorkerId),
+            pendingInputIds: this.store.mailbox.pendingForActor(args.supersedeWorkerId)
+              .filter(item => isContinuationProvenance(item.provenance))
+              .map(item => item.id),
+            supersededByActorId: task.id,
+            at: now,
+          });
+        }
+
+        const promptParts = [args.prompt];
+        if (args.supersedeWorkerId && supersededTask) {
+          promptParts.push(
+            `Superseded prior worker ${args.supersedeWorkerId} on business task ${business.id}: ${JSON.stringify({
+              status: supersededTask.status,
+              executionStatus: supersededTask.executionStatus,
+              reason: supersededTask.reason,
+              lastFinalSummary: supersededLastSummary,
+            })}.`,
+          );
+        }
+        if (predecessor) {
+          promptParts.push(`Completed predecessor ${predecessor.taskId}: ${JSON.stringify(predecessor.lifecycle)}.`);
+        }
+
+        this.enqueue(
+          task.id,
+          'initial',
+          promptParts.join('\n'),
+          { kind: 'agent', projectId, taskId: callerId, eventId: args.requestId, category: 'delegation' },
         );
-        return allDecisions.filter(decision => decision.businessTaskId !== null && ownedBusinessIds.has(decision.businessTaskId));
-      })();
-    const openDecisions = visibleDecisions.filter(decision => decision.status === 'open');
-    const counts = {
-      tasks: tasks.length,
-      issues: state.issues.length,
-      comments: state.comments.length,
-      records: state.records.length,
-      openDecisions: openDecisions.length,
-    };
-    const identity = {
-      ...(callerId === state.coordinatorTaskId ? { workerExecutionProfiles: this.settings.execution.worker } : {}),
-      id: state.id, name: state.name, directory: this.directoryForTask(callerId, state.id, state.directory), coordinatorTaskId: state.coordinatorTaskId, version: state.version, counts,
-    };
-    const page = <T>(items: T[]) => ({
-      ...identity, section, offset, items: items.slice(offset, offset + limit),
-      nextOffset: offset + limit < items.length ? offset + limit : null,
-    });
-    if (section === 'decisions') return page(visibleDecisions);
-    if (section === 'business_tasks') {
-      const business = this.store.projects.listBusinessTasks(projectId);
-      if (callerId === state.coordinatorTaskId) return page(business);
-      return page(business.filter(task => task.workerTaskIds.includes(callerId)).map(task => ({
-        id: task.id, projectId: task.projectId, coordinatorTaskId: task.coordinatorTaskId,
-        lifecycle: { kind: task.lifecycle.kind, ...(task.lifecycle.kind === 'historical' ? { outcome: task.lifecycle.outcome } : {}), at: task.lifecycle.at },
-        version: task.version, workerTaskIds: [callerId],
-      })));
+
+        return {
+          taskId: task.id,
+          businessTaskId: business.id,
+          ...(args.supersedeWorkerId ? { supersededWorkerId: args.supersedeWorkerId } : {}),
+          ...(existingTasksForIssues.length > 0 ? { existingTasksForIssues } : {}),
+        };
+      }
+      case 'finish': {
+        const target = this.store.actors.membership(args.workerTaskId);
+        if (!target || target.projectId !== projectId || target.role !== 'worker') {
+          throw new Error('Target is not a worker in this project');
+        }
+        const completion = this.store.actors.recordCompletion({
+          taskId: args.workerTaskId,
+          callerId,
+          projectId,
+          requestId: args.requestId,
+          outcome: args.outcome,
+          summary: args.summary,
+          deliveryReferences: args.deliverables,
+          inboxSequence: this.store.mailbox.inputSequence(args.workerTaskId),
+          pendingInputIds: this.store.mailbox.pendingForActor(args.workerTaskId)
+            .filter(input => isContinuationProvenance(input.provenance))
+            .map(item => item.id),
+          at: now,
+        });
+
+        if (args.taskUpdate) {
+          const btId = this.store.actors.businessTaskIdForActor(args.workerTaskId);
+          if (!btId) throw new Error('Worker is not assigned to a business task');
+          const parsedBtId = businessTaskIdSchema.parse(btId);
+          const currentBt = this.store.projects.getBusinessTask(projectId, parsedBtId);
+          if (currentBt.declaredStatus === 'closed') {
+            throw new ProjectCommandConflictError('Business task is closed; explicitly reopen it first');
+          }
+          const businessTask = this.store.projects.updateBusinessTask({
+            projectId,
+            businessTaskId: parsedBtId,
+            authorTaskId: callerId,
+            requestId: args.requestId,
+            ...(args.taskUpdate.status !== undefined ? { status: args.taskUpdate.status } : {}),
+            ...(args.taskUpdate.summary !== undefined ? { summary: args.taskUpdate.summary } : {}),
+            ...(args.taskUpdate.statusNote !== undefined ? { statusNote: args.taskUpdate.statusNote } : {}),
+            ...(args.taskUpdate.addDeliverables !== undefined ? { addDeliverables: args.taskUpdate.addDeliverables } : {}),
+            ...(args.taskUpdate.waitForTaskIds !== undefined ? { waitForTaskIds: args.taskUpdate.waitForTaskIds } : {}),
+            now,
+          });
+          return { completion, businessTask };
+        }
+
+        if (args.closeTask) {
+          const btId = this.store.actors.businessTaskIdForActor(args.workerTaskId);
+          if (!btId) throw new Error('Worker is not assigned to a business task');
+          const closed = this.closeBusinessTaskAtomic({
+            projectId,
+            coordinatorTaskId: state.coordinatorTaskId,
+            callerId,
+            businessTaskId: businessTaskIdSchema.parse(btId),
+            outcome: args.closeTask.outcome,
+            summary: args.closeTask.summary ?? args.summary,
+            ...(args.closeTask.deliverables !== undefined ? { deliverables: args.closeTask.deliverables } : {}),
+            ...(args.closeTask.addDeliverables !== undefined ? { addDeliverables: args.closeTask.addDeliverables } : {}),
+            autoFinishWorkers: args.closeTask.autoFinishWorkers,
+            ...(args.closeTask.dismissOpenDecisionsReason !== undefined
+              ? { dismissOpenDecisionsReason: args.closeTask.dismissOpenDecisionsReason }
+              : {}),
+            requestId: args.requestId,
+            now,
+          });
+          return {
+            completion,
+            businessTask: closed.businessTask,
+            autoFinishedWorkerIds: closed.autoFinishedWorkerIds,
+            dismissedDecisionIds: closed.dismissedDecisionIds,
+            unblockedTaskIds: closed.unblockedTaskIds,
+          };
+        }
+
+        return { completion };
+      }
+      case 'reopen': {
+        const target = this.store.actors.membership(args.workerTaskId);
+        if (!target || target.projectId !== projectId || target.role !== 'worker') {
+          throw new Error('Target is not a worker in this project');
+        }
+        const btId = this.store.actors.businessTaskIdForActor(args.workerTaskId);
+        if (!btId) {
+          throw new ProjectCommandConflictError('Worker has no owning business task and cannot be reopened');
+        }
+        const parsedBtId = businessTaskIdSchema.parse(btId);
+        const bt = this.store.projects.getBusinessTask(projectId, parsedBtId);
+        if (bt.declaredStatus === 'closed') {
+          throw new ProjectCommandConflictError('Cannot reopen worker because its business task is closed; reopen the business task first');
+        }
+        if (!this.store.actors.isCompleted(args.workerTaskId)) {
+          throw new ProjectCommandConflictError('Worker assignment is already active');
+        }
+        this.store.actors.reopenCompletion(args.workerTaskId);
+        const businessTask = this.store.projects.recordBusinessTaskEvent({
+          projectId,
+          businessTaskId: parsedBtId,
+          kind: 'updated',
+          authorTaskId: callerId,
+          workerTaskId: args.workerTaskId,
+          summary: args.reason,
+          requestId: args.requestId,
+          payload: { reopenedWorkerTaskId: args.workerTaskId, reason: args.reason },
+          now,
+        });
+        return {
+          workerTaskId: args.workerTaskId,
+          assignmentStatus: 'active' as const,
+          businessTask,
+        };
+      }
+      default: {
+        const exhaustive: never = args;
+        return exhaustive;
+      }
     }
-    if (section === 'messages') return page(this.messages(saved, callerId));
-    if (section === 'tasks') return page(tasks);
-    if (section === 'issues') return page(state.issues);
-    if (section === 'comments') return page(state.comments);
-    if (section === 'records') return page(state.records);
-    return {
-      ...identity,
-      members: state.members.slice(offset, offset + limit),
-      tasks: tasks.slice(offset, offset + limit),
-      issues: state.issues.slice(offset, offset + limit).map(issue => ({ id: issue.id, repository: issue.repository, number: issue.number, title: issue.title, state: issue.state, url: issue.url })),
-      records: currentRecords(state.records).slice(-limit).map(record => ({ ...record, text: record.text.slice(0, RECORD_TEXT_LIMIT), truncated: record.text.length > RECORD_TEXT_LIMIT })),
-      ...(callerId === state.coordinatorTaskId ? {
-        decisions: openDecisions.slice(offset, offset + limit).map(decision => ({
-          id: decision.id,
-          title: decision.title,
-          businessTaskId: decision.businessTaskId,
-          status: decision.status,
-          options: decision.options.map(option => ({ id: option.id, label: option.label, ...(option.recommended ? { recommended: true } : {}) })),
-          createdAt: decision.createdAt,
-        })),
-      } : {}),
-      nextOffset: offset + limit < Math.max(tasks.length, state.issues.length) ? offset + limit : null,
-      history: 'Use section issues, comments, records, tasks, messages, business_tasks or decisions with offset and limit.',
-    };
   }
 
-  private messages(state: ProjectState, callerId: string): unknown[] {
+  private handleManageDecision(callerId: string, projectId: string, args: ManageDecisionArgs) {
+    if (args.action === 'request') {
+      const decision = this.store.projects.createDecision({
+        projectId,
+        coordinatorTaskId: callerId,
+        businessTaskId: args.businessTaskId ?? null,
+        requestId: args.requestId,
+        title: args.title,
+        summary: args.summary,
+        options: args.options,
+      });
+      const coordinatorTask = this.store.actors.task(callerId);
+      let mirrored = false;
+      if (args.mirrorToFeishu && coordinatorTask.chatId) {
+        this.store.outbox.enqueue(callerId, formatDecisionFeishuNotice(decision), `decision-request:${decision.id}`);
+        mirrored = true;
+      }
+      return { accepted: true, decision, mirrored };
+    }
+
+    if (args.outcome === 'dismissed' && args.selectedOptionId !== undefined) {
+      throw new Error('Dismissed decision cannot specify selectedOptionId');
+    }
+    const at = Date.now();
+    const resolution: DecisionResolution = args.outcome === 'resolved'
+      ? {
+          kind: 'resolved',
+          channel: 'coordinator',
+          ...(args.selectedOptionId !== undefined ? { selectedOptionId: args.selectedOptionId } : {}),
+          note: args.note,
+          actor: callerId,
+          at,
+        }
+      : {
+          kind: 'dismissed',
+          channel: 'coordinator',
+          reason: args.note,
+          actor: callerId,
+          at,
+        };
+    const { decision } = this.store.projects.resolveDecision({
+      projectId,
+      decisionId: args.decisionId,
+      resolution,
+      responseIdempotencyKey: `coord:${args.requestId}`,
+      now: at,
+    });
+    return { accepted: true, decision };
+  }
+
+  private handleManageProjectRule(callerId: string, projectId: string, args: ManageProjectRuleArgs) {
+    const now = Date.now();
+    if (args.action === 'upsert') {
+      const record = this.store.projects.upsertProjectNote(projectId, {
+        requestId: args.requestId,
+        authorTaskId: callerId,
+        key: args.key,
+        kind: args.kind,
+        scope: args.scope,
+        text: args.text,
+        now,
+      });
+      return { accepted: true, record };
+    }
+    const record = this.store.projects.archiveProjectNote(projectId, {
+      requestId: args.requestId,
+      authorTaskId: callerId,
+      key: args.key,
+      scope: args.scope,
+      ...(args.reason !== undefined ? { reason: args.reason } : {}),
+      now,
+    });
+    return { accepted: true, record };
+  }
+
+  private coordinatorProjectBoard(projectId: string, callerId: string, args: CoordinatorProjectBoardArgs): unknown {
+    const state = this.store.projects.project(projectId);
+    if (!state) throw new Error('Project unavailable');
+    const identity = {
+      projectId: state.id,
+      projectName: state.name,
+      directory: this.directoryForTask(callerId, state.id, state.directory),
+      coordinatorTaskId: state.coordinatorTaskId,
+      view: args.view,
+    };
+
+    switch (args.view) {
+      case 'active': {
+        const now = Date.now();
+        const since24h = now - RECENT_CHANGES_WINDOW_MS;
+        const activeTasks = this.store.projects.listBusinessTasks(projectId, { statuses: ['open', 'waiting', 'blocked'] });
+        const openDecisions = this.store.projects.listDecisions(projectId, { statuses: ['open'] });
+        const titleById = this.buildTitleMap(activeTasks);
+        const sorted = this.sortActiveProjections(
+          this.deriveTaskProjections(projectId, activeTasks, openDecisions, titleById),
+        );
+        const items = sorted.map(proj => {
+          const bt = proj.businessTask;
+          return {
+            id: bt.id,
+            title: bt.title,
+            goal: bt.goal,
+            declaredStatus: bt.declaredStatus,
+            derivedSubStatus: proj.derived.derivedSubStatus,
+            supervisoryBucket: proj.derived.supervisoryBucket,
+            subStatus: proj.derived.subStatus,
+            subLabel: proj.derived.subLabel,
+            needsDecision: proj.derived.needsDecision,
+            hasExecutionAnomaly: proj.derived.hasExecutionAnomaly,
+            anomalySummary: proj.derived.anomalySummary,
+            summary: bt.summary,
+            statusNote: bt.statusNote,
+            deliverables: bt.deliverables,
+            issueIds: bt.issueIds,
+            activeDependencies: bt.dependencies
+              .filter(dep => dep.satisfiedAt === null)
+              .map(dep => ({
+                dependsOnTaskId: dep.dependsOnTaskId,
+                title: titleById.get(dep.dependsOnTaskId) ?? null,
+                createdAt: dep.createdAt,
+              })),
+            workers: proj.workerRows.map(row => ({
+              taskId: row.task.id,
+              title: workerDisplayTitle(row.task),
+              runtimeStatus: row.task.status,
+              executionStatus: row.task.executionStatus,
+              assignmentStatus: row.assignmentStatus,
+              node: normalizeExecutionNode(row.task.workerExecution?.profile.node ?? row.task.threadNode),
+              model: row.task.workerExecution?.profile.model ?? null,
+              pendingRequest: row.pendingRequest,
+              watchdog: row.watchdog,
+            })),
+            openDecisions: proj.openDecisions.map(d => ({
+              id: d.id,
+              title: d.title,
+              options: d.options.map(o => ({ id: o.id, label: o.label, ...(o.recommended ? { recommended: true } : {}) })),
+              createdAt: d.createdAt,
+            })),
+            version: bt.version,
+            updatedAt: bt.updatedAt,
+          };
+        });
+        const activeRuleKeys = [...new Set(
+          this.store.projects.listCurrentNotes(projectId, { kind: 'rule', status: 'active' }).map(r => r.key),
+        )];
+        const recentlyClosedTasks = this.store.projects.listRecentlyClosedBusinessTasks(projectId, since24h, RECENT_CHANGES_LIMIT)
+          .map(bt => ({
+            id: bt.id,
+            title: bt.title,
+            closureOutcome: bt.closureOutcome,
+            summary: bt.summary,
+            deliverables: bt.deliverables,
+            closedAt: bt.statusUpdatedAt,
+          }));
+        const recentlyResolvedDependencies = this.store.projects.listRecentlyResolvedDependencies(projectId, since24h, RECENT_CHANGES_LIMIT);
+        const triageIssueCount = this.store.projects.triageIssues(projectId).length;
+        const projectLevelOpenDecisions = openDecisions
+          .filter(d => d.businessTaskId === null)
+          .map(d => ({
+            id: d.id,
+            title: d.title,
+            summary: d.summary,
+            options: d.options,
+            createdAt: d.createdAt,
+          }));
+
+        return {
+          ...identity,
+          ...paginate(items, args.offset, args.limit),
+          projectLevelOpenDecisions,
+          workerSlots: this.formatWorkerSlots(),
+          workerExecutionProfiles: this.settings.execution.worker,
+          activeRuleKeys,
+          triageIssueCount,
+          recentlyClosedTasks,
+          recentlyResolvedDependencies,
+        };
+      }
+      case 'triage_issues': {
+        const issues = this.store.projects.triageIssues(projectId);
+        return {
+          ...identity,
+          ...paginate(issues, args.offset, args.limit),
+        };
+      }
+      case 'task_detail': {
+        const bt = this.store.projects.getBusinessTask(projectId, args.businessTaskId!);
+        const allDecisions = this.store.projects.listDecisions(projectId, { businessTaskId: bt.id });
+        const openDecisions = allDecisions.filter(d => d.status === 'open');
+        const titleById = this.buildTitleMap([bt]);
+        const projection = this.deriveTaskProjections(projectId, [bt], openDecisions, titleById)[0]!;
+        const issueById = new Map(state.issues.map(issue => [issue.id, issue]));
+        const linkedIssues = bt.issueIds.flatMap(id => {
+          const found = issueById.get(id);
+          return found ? [found] : [];
+        });
+
+        const enrichDependency = (dep: BusinessTask['dependencies'][number]) => {
+          const target = this.store.projects.findBusinessTask(dep.dependsOnTaskId);
+          return {
+            dependsOnTaskId: dep.dependsOnTaskId,
+            title: target?.title ?? null,
+            declaredStatus: target?.declaredStatus ?? null,
+            closureOutcome: target?.closureOutcome ?? null,
+            createdAt: dep.createdAt,
+            satisfiedAt: dep.satisfiedAt,
+          };
+        };
+        const activeDependencies = bt.dependencies.filter(dep => dep.satisfiedAt === null).map(enrichDependency);
+        const historicalDependencies = bt.dependencies.filter(dep => dep.satisfiedAt !== null).map(enrichDependency);
+
+        const workers = projection.workerRows.map(row => ({
+          taskId: row.task.id,
+          title: workerDisplayTitle(row.task),
+          runtimeStatus: row.task.status,
+          executionStatus: row.task.executionStatus,
+          reason: row.task.reason,
+          assignmentStatus: row.assignmentStatus,
+          completion: row.completion,
+          authorization: this.store.actors.workerAuthorization(row.task.id),
+          node: normalizeExecutionNode(row.task.workerExecution?.profile.node ?? row.task.threadNode),
+          model: row.task.workerExecution?.profile.model ?? null,
+          execution: this.executionProfile(row.task.id),
+          ...(row.task.workerExecution ? { executionSource: row.task.workerExecution.source } : {}),
+          requests: row.task.requests.map(request => ({ id: request.id, kind: request.kind, prompt: request.prompt })),
+          watchdog: row.watchdog,
+          slotQueued: row.slotQueued,
+          lastFinalSummary: this.store.actors.lastFinalSummary(row.task.id),
+          outputs: this.store.outbox.outputs(row.task.id).slice(-5).map(output => ({
+            id: output.id,
+            kind: output.kind,
+            text: output.text.slice(0, 4000),
+            truncated: output.text.length > 4000,
+            status: output.status,
+            createdAt: output.created_at,
+          })),
+        }));
+
+        return {
+          ...identity,
+          businessTask: bt,
+          derived: projection.derived,
+          linkedIssues,
+          activeDependencies,
+          historicalDependencies,
+          workers,
+          decisions: allDecisions,
+          history: bt.history,
+        };
+      }
+      case 'archived': {
+        const closedTasks = this.store.projects.listBusinessTasks(projectId, {
+          statuses: ['closed'],
+          ...(args.closureOutcome !== undefined ? { closureOutcome: args.closureOutcome } : {}),
+          ...(args.query !== undefined ? { query: args.query } : {}),
+          orderBy: 'closed_desc',
+        }).map(bt => ({
+          id: bt.id,
+          title: bt.title,
+          goal: bt.goal,
+          declaredStatus: bt.declaredStatus,
+          closureOutcome: bt.closureOutcome,
+          closureLabel: bt.closureOutcome ? closureOutcomeLabel(bt.closureOutcome) : null,
+          summary: bt.summary,
+          deliverables: bt.deliverables,
+          issueIds: bt.issueIds,
+          workerTaskIds: bt.workerTaskIds,
+          closedAt: bt.statusUpdatedAt,
+          version: bt.version,
+          updatedAt: bt.updatedAt,
+        }));
+        return {
+          ...identity,
+          ...paginate(closedTasks, args.offset, args.limit),
+        };
+      }
+      case 'issues': {
+        const query = args.query?.trim().toLowerCase();
+        const indexed = state.issues.map((issue, idx) => ({ issue, idx }));
+        const filtered = query
+          ? indexed.filter(({ issue }) =>
+              issue.title.toLowerCase().includes(query)
+              || issue.body.toLowerCase().includes(query)
+              || issue.repository.toLowerCase().includes(query)
+              || issue.id.toLowerCase().includes(query)
+              || `#${issue.number}`.includes(query)
+              || issue.labels.some(label => label.toLowerCase().includes(query)),
+            )
+          : indexed;
+        filtered.sort((a, b) => (isoTimeMs(b.issue.updatedAt) - isoTimeMs(a.issue.updatedAt)) || (b.idx - a.idx));
+        return {
+          ...identity,
+          ...paginate(filtered.map(item => item.issue), args.offset, args.limit),
+        };
+      }
+      case 'comments': {
+        const indexed = state.comments.map((comment, idx) => ({ comment, idx }));
+        indexed.sort((a, b) => (isoTimeMs(b.comment.updatedAt) - isoTimeMs(a.comment.updatedAt)) || (b.idx - a.idx));
+        return {
+          ...identity,
+          ...paginate(indexed.map(item => item.comment), args.offset, args.limit),
+        };
+      }
+      case 'messages': {
+        const msgs = this.messagesNewestFirst(state, callerId);
+        return {
+          ...identity,
+          ...paginate(msgs, args.offset, args.limit),
+        };
+      }
+      case 'rules': {
+        const rules = this.store.projects.listCurrentNotes(projectId, {
+          ...(args.kind !== undefined ? { kind: args.kind } : {}),
+          status: args.status,
+          ...(args.scope !== undefined ? { scopeKind: args.scope } : {}),
+          ...(args.query !== undefined ? { query: args.query } : {}),
+        });
+        return {
+          ...identity,
+          ...paginate(rules, args.offset, args.limit),
+        };
+      }
+      default: {
+        const exhaustive: never = args.view;
+        return exhaustive;
+      }
+    }
+  }
+
+  private workerProjectBoard(projectId: string, callerId: string, args: WorkerProjectBoardArgs): unknown {
+    const state = this.store.projects.project(projectId);
+    if (!state) throw new Error('Project unavailable');
+    const caller = state.members.find(m => m.taskId === callerId);
+    if (!caller) throw new Error('Task does not belong to this project');
+    const identity = {
+      projectId: state.id,
+      projectName: state.name,
+      directory: this.directoryForTask(callerId, state.id, state.directory),
+      coordinatorTaskId: state.coordinatorTaskId,
+      view: args.view,
+    };
+
+    const workerBusinessTaskId = this.store.actors.businessTaskIdForActor(callerId);
+    const assignedTask = workerBusinessTaskId
+      ? this.store.projects.getBusinessTask(projectId, businessTaskIdSchema.parse(workerBusinessTaskId))
+      : null;
+
+    const visibleIssueIds = new Set<string>(assignedTask?.issueIds ?? []);
+    if (caller.issueId) visibleIssueIds.add(caller.issueId);
+
+    switch (args.view) {
+      case 'my_task': {
+        const completion = this.store.actors.readCompletion(callerId);
+        const assignmentStatus = assignmentStatusFromLedger(completion);
+        const projectRules = this.store.projects.listCurrentNotes(projectId, {
+          kind: 'rule',
+          status: 'active',
+          scopeKind: 'project',
+        });
+        if (!assignedTask) {
+          return {
+            ...identity,
+            businessTask: null,
+            linkedIssues: [],
+            resolvedDecisions: [],
+            myAssignment: { taskId: callerId, assignmentStatus, completion },
+            projectRules,
+          };
+        }
+        const openDecisions = this.store.projects.listDecisions(projectId, { statuses: ['open'], businessTaskId: assignedTask.id });
+        const titleById = this.buildTitleMap([assignedTask]);
+        const projection = this.deriveTaskProjections(projectId, [assignedTask], openDecisions, titleById)[0]!;
+        const linkedIssues = state.issues.filter(issue => visibleIssueIds.has(issue.id));
+        const resolvedDecisions = this.store.projects.listDecisions(projectId, {
+          statuses: ['resolved'],
+          businessTaskId: assignedTask.id,
+        });
+        return {
+          ...identity,
+          businessTask: {
+            id: assignedTask.id,
+            title: assignedTask.title,
+            goal: assignedTask.goal,
+            declaredStatus: assignedTask.declaredStatus,
+            derivedSubStatus: projection.derived.derivedSubStatus,
+            summary: assignedTask.summary,
+            statusNote: assignedTask.statusNote,
+            deliverables: assignedTask.deliverables,
+            issueIds: assignedTask.issueIds,
+            version: assignedTask.version,
+            updatedAt: assignedTask.updatedAt,
+          },
+          linkedIssues,
+          resolvedDecisions,
+          myAssignment: { taskId: callerId, assignmentStatus, completion },
+          projectRules,
+        };
+      }
+      case 'issues': {
+        const visible = state.issues
+          .filter(issue => visibleIssueIds.has(issue.id))
+          .map((issue, idx) => ({ issue, idx }))
+          .sort((a, b) => (isoTimeMs(b.issue.updatedAt) - isoTimeMs(a.issue.updatedAt)) || (b.idx - a.idx))
+          .map(item => item.issue);
+        return {
+          ...identity,
+          ...paginate(visible, args.offset, args.limit),
+        };
+      }
+      case 'comments': {
+        const visible = state.comments
+          .filter(comment => visibleIssueIds.has(comment.sourceId))
+          .map((comment, idx) => ({ comment, idx }))
+          .sort((a, b) => (isoTimeMs(b.comment.updatedAt) - isoTimeMs(a.comment.updatedAt)) || (b.idx - a.idx))
+          .map(item => item.comment);
+        return {
+          ...identity,
+          ...paginate(visible, args.offset, args.limit),
+        };
+      }
+      case 'messages': {
+        const msgs = this.messagesNewestFirst(state, callerId);
+        return {
+          ...identity,
+          ...paginate(msgs, args.offset, args.limit),
+        };
+      }
+      default: {
+        const exhaustive: never = args.view;
+        return exhaustive;
+      }
+    }
+  }
+
+  private messagesNewestFirst(state: ProjectState, callerId: string): unknown[] {
     const visible = (from: string, to: string) => callerId === state.coordinatorTaskId || callerId === from || callerId === to;
-    const messages: unknown[] = [];
+    const items: Array<{ createdAt: number; seq: number; entry: Record<string, unknown> }> = [];
+
     for (const member of state.members) {
       for (const input of this.store.mailbox.inputs(member.taskId)) {
         const origin = input.provenance;
         const from = origin.kind === 'agent_message' ? origin.fromTaskId : origin.kind === 'agent' ? origin.taskId : null;
         if (!from || !visible(from, member.taskId)) continue;
-        messages.push({
-          kind: 'agent', inputId: input.id, fromTaskId: from, toTaskId: member.taskId,
-          text: input.message.text, status: input.status, error: input.error, origin,
+        items.push({
+          createdAt: input.message.createdAt,
+          seq: input.seq,
+          entry: {
+            kind: 'agent',
+            inputId: input.id,
+            fromTaskId: from,
+            toTaskId: member.taskId,
+            text: input.message.text,
+            status: input.status,
+            error: input.error,
+            createdAt: input.message.createdAt,
+            origin,
+          },
         });
       }
       if (callerId !== state.coordinatorTaskId && callerId !== member.taskId) continue;
       for (const output of this.store.outbox.outputs(member.taskId)) {
         const delivery = this.store.outbox.groupMessage(output.id);
-        if (delivery) messages.push({
-          kind: 'group', outputId: output.id, fromTaskId: member.taskId, chatId: delivery.chat_id,
-          text: output.text, status: output.status, error: output.error, messageId: delivery.message_id,
+        if (!delivery) continue;
+        items.push({
+          createdAt: output.created_at,
+          seq: output.seq,
+          entry: {
+            kind: 'group',
+            outputId: output.id,
+            fromTaskId: member.taskId,
+            chatId: delivery.chat_id,
+            text: output.text,
+            status: output.status,
+            error: output.error,
+            messageId: delivery.message_id,
+            createdAt: output.created_at,
+          },
         });
       }
     }
-    return messages;
-  }
 
-  private prepareDirectDispatch(
-    callerId: string,
-    member: { projectId: string; role: 'coordinator' | 'worker' },
-    action: Extract<CoordinatorAction, { action: 'dispatch' }>,
-  ): { kind: 'existing'; taskId: string } | { kind: 'create'; sourceId: string; execution: ExecutionProfile; predecessor?: TaskCompletionLedger } {
-    if (member.role !== 'coordinator') throw new Error('Only the coordinator can dispatch workers');
-    const state = this.store.projects.project(member.projectId);
-    if (!state) throw new Error('Project unavailable');
-    if (action.issueId && !state.issues.some(issue => issue.id === action.issueId)) throw new Error('Issue is not owned by this project');
-    const config = this.config(callerId);
-    if (!config) throw new Error('Project configuration unavailable');
-    let predecessor: TaskCompletionLedger | undefined;
-    if (action.predecessorTaskId) {
-      const previous = this.store.actors.membership(action.predecessorTaskId);
-      predecessor = this.store.actors.readCompletion(action.predecessorTaskId);
-      if (!previous || previous.projectId !== state.id || predecessor.lifecycle.kind !== 'completed') {
-        throw new Error('Predecessor must be a completed task in this project');
-      }
-    }
-    const existingMember = action.issueId ? state.members.find(candidate => candidate.issueId === action.issueId && candidate.role === 'worker') : undefined;
-    if (existingMember) {
-      const original = this.store.actors.task(existingMember.taskId).workerExecution;
-      if (!original || !sameExecutionProfile(original.profile, action.execution)) throw new Error('An existing Worker execution identity cannot change');
-      return { kind: 'existing', taskId: existingMember.taskId };
-    }
-    const sourceId = `project:${member.projectId}:dispatch:${callerId}:${action.requestId}`;
-    const existing = this.store.actors.taskForSource(sourceId);
-    if (existing) {
-      const saved = state.members.find(item => item.taskId === existing.id);
-      if (existing.source.kind !== 'dispatch' || existing.source.prompt !== action.prompt || (existing.source.title ?? undefined) !== action.title || saved?.role !== action.role || saved.issueId !== action.issueId
-        || !existing.workerExecution || !sameExecutionProfile(existing.workerExecution.profile, action.execution)) {
-        throw new Error('Dispatch conflicts with an accepted task');
-      }
-      return { kind: 'existing', taskId: existing.id };
-    }
-    const execution = this.workerExecutionProfile(action.execution);
-    return { kind: 'create', sourceId, execution, ...(predecessor ? { predecessor } : {}) };
-  }
-
-  private commitDirectDispatch(
-    callerId: string,
-    projectId: string,
-    action: Extract<CoordinatorAction, { action: 'dispatch' }>,
-    prepared: ReturnType<ProjectCommandService['prepareDirectDispatch']>,
-  ): { taskId: string } {
-    if (prepared.kind === 'existing') return { taskId: prepared.taskId };
-    const workerId = randomUUID();
-    const now = Date.now();
-    this.store.transaction(() => {
-      const task = this.store.actors.createWorker({
-        id: workerId,
-        projectId,
-        sourceId: prepared.sourceId,
-        prompt: action.prompt,
-        displayTitle: action.title ?? null,
-        dispatchedAt: now,
-        dispatchRequestId: action.requestId,
-        dispatchedByActorId: callerId,
-        contextDirectory: join(this.settings.dataDir, 'tasks', workerId),
-        skillPath: this.settings.engineering?.skillPath ?? null,
-        execution: prepared.execution,
-        issueId: action.issueId ?? null,
-        businessTaskId: null,
-        predecessorActorId: prepared.predecessor?.taskId ?? null,
-        createdAt: now,
-      });
-      this.enqueue(
-        task.id,
-        'initial',
-        action.prompt + (prepared.predecessor ? `\nCompleted predecessor ${prepared.predecessor.taskId}: ${JSON.stringify(prepared.predecessor.lifecycle)}.` : ''),
-        { kind: 'agent', projectId, taskId: callerId, eventId: action.requestId, category: 'delegation' },
-      );
-    });
-    return { taskId: workerId };
-  }
-
-  private performLocal(
-    callerId: string,
-    member: { projectId: string; role: 'coordinator' | 'worker' },
-    action: Extract<ProjectAction, { action: 'complete_task' | 'record' | 'request_decision' | 'resolve_decision' }>,
-  ): unknown {
-    const state = this.store.projects.project(member.projectId);
-    if (!state) throw new Error('Project unavailable');
-    switch (action.action) {
-      case 'complete_task': {
-        if (member.role !== 'coordinator') throw new Error('Only the coordinator can complete tasks');
-        const target = this.store.actors.membership(action.taskId);
-        if (!target || target.projectId !== state.id || target.role === 'coordinator') throw new Error('Target is not a worker in this project');
-        return this.store.actors.recordCompletion({
-          taskId: action.taskId,
-          callerId,
-          projectId: state.id,
-          requestId: action.requestId,
-          outcome: action.outcome,
-          summary: action.summary,
-          deliveryReferences: action.deliveryReferences,
-          inboxSequence: this.store.mailbox.inputSequence(action.taskId),
-          pendingInputIds: this.store.mailbox.pendingForActor(action.taskId)
-            .filter(input => isContinuationProvenance(input.provenance))
-            .map(item => item.id),
-        });
-      }
-      case 'request_decision': {
-        if (member.role !== 'coordinator') throw new Error('Only the coordinator can manage human decisions');
-        const decision = this.store.projects.createDecision({
-          projectId: state.id,
-          coordinatorTaskId: callerId,
-          businessTaskId: action.businessTaskId ?? null,
-          requestId: action.requestId,
-          title: action.title,
-          summary: action.summary,
-          options: action.options,
-        });
-        const coordinatorTask = this.store.actors.task(callerId);
-        let mirrored = false;
-        if (action.mirrorToFeishu && coordinatorTask.chatId) {
-          this.store.outbox.enqueue(callerId, formatDecisionFeishuNotice(decision), `decision-request:${decision.id}`);
-          mirrored = true;
-        }
-        return { accepted: true, decision, mirrored };
-      }
-      case 'resolve_decision': {
-        if (member.role !== 'coordinator') throw new Error('Only the coordinator can manage human decisions');
-        if (action.outcome === 'dismissed' && action.selectedOptionId !== undefined) {
-          throw new Error('Dismissed decision cannot specify selectedOptionId');
-        }
-        const at = Date.now();
-        const resolution: DecisionResolution = action.outcome === 'resolved'
-          ? {
-            kind: 'resolved',
-            channel: 'coordinator',
-            ...(action.selectedOptionId !== undefined ? { selectedOptionId: action.selectedOptionId } : {}),
-            note: action.note,
-            actor: callerId,
-            at,
-          }
-          : {
-            kind: 'dismissed',
-            channel: 'coordinator',
-            reason: action.note,
-            actor: callerId,
-            at,
-          };
-        const { decision } = this.store.projects.resolveDecision({
-          projectId: state.id,
-          decisionId: action.decisionId,
-          resolution,
-          responseIdempotencyKey: `coord:${action.requestId}`,
-          now: at,
-        });
-        return { accepted: true, decision };
-      }
-      case 'record': {
-        this.store.projects.record(state.id, {
-          requestId: action.requestId, key: action.key, text: action.text,
-          expectedVersion: action.expectedVersion, authorTaskId: callerId, ...(action.scope ? { scope: action.scope } : {}),
-        });
-        return this.recordAcknowledgement(state.id, callerId, action.requestId);
-      }
-      default: { const exhaustive: never = action; return exhaustive; }
-    }
+    items.sort((a, b) => (b.createdAt - a.createdAt) || (b.seq - a.seq));
+    return items.map(item => item.entry);
   }
 
   recordCompletedTurn(taskId: string, turnId: string | null): void {
@@ -1132,7 +2074,8 @@ export class ProjectCommandService {
       || this.store.outbox.approvals(task.id).some(item => ['pending', 'processing', 'uncertain'].includes(item.status))
       || this.store.mailbox.hasInputs(task.id, { statuses: ['pending', 'delivering', 'uncertain', 'held'] })) return false;
     const completedTurns = this.store.actors.coordinatorTurnCount(task.id);
-    if (completedTurns < this.coordinatorTurnLimit) return false;
+    const contractOutdated = this.store.actors.toolContractVersion(task.id) < CURRENT_TOOL_CONTRACT_VERSION;
+    if (completedTurns < this.coordinatorTurnLimit && !contractOutdated) return false;
     const archivedThreadId = task.threadId;
     if (!task.threadBackend || !isSupportedExecutionBackend(task.threadBackend)) {
       throw new Error(`Thread ${archivedThreadId} on task ${task.id} is missing persisted threadBackend`);

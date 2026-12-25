@@ -1,14 +1,15 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import {
+  businessChangeKindSchema,
   businessChangeSchema,
-  businessLifecycleChangeSchema,
-  businessSourceIdentity,
   businessSourceSchema,
+  businessTaskClosureOutcomeSchema,
+  businessTaskDeclaredStatusSchema,
   businessTaskIdSchema,
+  businessTaskOpenStatusSchema,
   businessTaskSchema,
-  businessTaskTitle,
   decisionIdSchema,
   decisionResolutionSchema,
   decisionStatusSchema,
@@ -17,23 +18,35 @@ import {
   ledgerSourceSchema,
   projectConfigSchema,
   projectDecisionSchema,
+  projectNoteKindSchema,
+  projectNoteStatusSchema,
   projectStateSchema,
-  recordRequestSchema,
-  sameBusinessSource,
+  recordSchema,
+  recordScopeSchema,
   sourceSchema,
+  textSchema,
   type BusinessSource,
   type BusinessTask,
+  type BusinessTaskChange,
+  type BusinessTaskClosureOutcome,
+  type BusinessTaskDeclaredStatus,
+  type BusinessTaskDependency,
+  type BusinessTaskOpenStatus,
   type DecisionOption,
   type DecisionResolution,
   type DecisionStatus,
   type ProjectConfig,
   type ProjectDecision,
+  type ProjectNoteKind,
+  type ProjectNoteStatus,
+  type ProjectRecord,
   type ProjectRouting,
   type ProjectState,
+  type RecordScope,
   type Source,
   type SourceComment,
 } from '../domain.js';
-import type { HostToolName } from '../tools.js';
+import { hostToolNames, type HostToolName } from '../tools.js';
 import type { ActorRepository } from './actor-repo.js';
 import type { ControlPlaneDatabase } from './database.js';
 
@@ -48,6 +61,22 @@ const issueFingerprint = (source: Source) => digest({
 
 const commentFingerprint = (comment: SourceComment) => digest({ ...comment, updatedAt: undefined });
 const older = (incoming: string, current: string) => Date.parse(incoming) < Date.parse(current);
+
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
+function uniqueStrings(values: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of values) {
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
 
 const projectRowSchema = z.object({
   id: z.string(),
@@ -113,15 +142,19 @@ const recordRowSchema = z.object({
   scope_kind: z.enum(['project', 'coordinator', 'task']),
   scope_actor_id: z.string().nullable(),
   record_key: z.string(),
+  kind: projectNoteKindSchema,
+  status: projectNoteStatusSchema,
   text: z.string(),
   created_at: z.number(),
 });
+
+const receiptToolNameSchema = z.enum(['project_action', ...hostToolNames]);
 
 const receiptRowSchema = z.object({
   project_id: z.string(),
   caller_actor_id: z.string(),
   request_id: z.string(),
-  tool_name: z.enum(['project_action', 'send_agent_message', 'send_group_message']),
+  tool_name: receiptToolNameSchema,
   action_name: z.string().nullable(),
   fingerprint: z.string(),
   status: z.enum(['intent', 'committed']),
@@ -135,14 +168,16 @@ const businessTaskRowSchema = z.object({
   project_id: z.string(),
   coordinator_actor_id: z.string(),
   title: z.string(),
-  source_kind: z.enum(['issue', 'manual', 'received-goal', 'coordinator-goal']),
-  source_identity: z.string(),
+  goal: z.string(),
+  source_kind: z.enum(['issue', 'user_input', 'worker_report', 'manual']),
   source_json: z.string(),
-  lifecycle_kind: z.enum(['active', 'historical']),
-  lifecycle_outcome: z.enum(['delivered', 'terminated']).nullable(),
-  lifecycle_summary: z.string(),
-  lifecycle_at: z.number(),
-  lifecycle_author_actor_id: z.string(),
+  declared_status: businessTaskDeclaredStatusSchema,
+  status_note: z.string(),
+  closure_outcome: businessTaskClosureOutcomeSchema.nullable(),
+  summary: z.string(),
+  deliverables_json: z.string(),
+  status_updated_at: z.number(),
+  status_author_actor_id: z.string(),
   version: z.number(),
   created_at: z.number(),
   updated_at: z.number(),
@@ -151,13 +186,22 @@ const businessTaskRowSchema = z.object({
 const businessEventRowSchema = z.object({
   business_task_id: z.string(),
   version: z.number(),
-  event_kind: z.enum(['created', 'assigned', 'lifecycle']),
+  event_kind: businessChangeKindSchema,
   worker_actor_id: z.string().nullable(),
-  lifecycle_kind: z.enum(['active', 'historical']).nullable(),
-  lifecycle_outcome: z.enum(['delivered', 'terminated']).nullable(),
-  lifecycle_summary: z.string().nullable(),
+  declared_status: businessTaskDeclaredStatusSchema.nullable(),
+  closure_outcome: businessTaskClosureOutcomeSchema.nullable(),
+  summary: z.string().nullable(),
+  request_id: z.string().nullable(),
+  payload_json: z.string(),
   author_actor_id: z.string(),
   at: z.number(),
+});
+
+const businessTaskDependencyRowSchema = z.object({
+  business_task_id: z.string(),
+  depends_on_task_id: z.string(),
+  created_at: z.number(),
+  satisfied_at: z.number().nullable(),
 });
 
 const decisionRowSchema = z.object({
@@ -176,7 +220,147 @@ const decisionRowSchema = z.object({
   updated_at: z.number(),
 });
 
-const recordInputSchema = recordRequestSchema.extend({ authorTaskId: idSchema });
+export interface CreateBusinessTaskInput {
+  projectId: string;
+  coordinatorTaskId: string;
+  title: string;
+  goal?: string;
+  status?: BusinessTaskOpenStatus;
+  statusNote?: string;
+  summary?: string;
+  deliverables?: readonly string[];
+  issueIds?: readonly string[];
+  waitForTaskIds?: readonly BusinessTask['id'][];
+  source: BusinessSource;
+  requestId?: string | null;
+  now?: number;
+}
+
+export interface ExistingTasksForIssue {
+  issueId: string;
+  tasks: Array<{
+    id: BusinessTask['id'];
+    title: string;
+    declaredStatus: BusinessTaskOpenStatus;
+  }>;
+}
+
+export interface CreateBusinessTaskResult {
+  businessTask: BusinessTask;
+  existingTasksForIssues: ExistingTasksForIssue[];
+}
+
+export interface UpdateBusinessTaskInput {
+  projectId: string;
+  businessTaskId: BusinessTask['id'];
+  authorTaskId: string;
+  requestId?: string | null;
+  expectedVersion?: number;
+  title?: string;
+  goal?: string;
+  status?: BusinessTaskOpenStatus;
+  statusNote?: string;
+  summary?: string;
+  deliverables?: readonly string[];
+  addDeliverables?: readonly string[];
+  issueIds?: readonly string[];
+  addIssueIds?: readonly string[];
+  waitForTaskIds?: readonly BusinessTask['id'][];
+  now?: number;
+}
+
+export interface CloseBusinessTaskInput {
+  projectId: string;
+  businessTaskId: BusinessTask['id'];
+  authorTaskId: string;
+  outcome: BusinessTaskClosureOutcome;
+  summary: string;
+  deliverables?: readonly string[];
+  addDeliverables?: readonly string[];
+  requestId?: string | null;
+  expectedVersion?: number;
+  now?: number;
+}
+
+export interface ResolvedDependencyNotice {
+  waitingTask: BusinessTask;
+  resolvedDependsOnTaskIds: BusinessTask['id'][];
+}
+
+export interface CloseBusinessTaskResult {
+  businessTask: BusinessTask;
+  unblockedTasks: ResolvedDependencyNotice[];
+}
+
+export interface ReopenBusinessTaskInput {
+  projectId: string;
+  businessTaskId: BusinessTask['id'];
+  authorTaskId: string;
+  summary: string;
+  status?: BusinessTaskOpenStatus;
+  statusNote?: string;
+  waitForTaskIds?: readonly BusinessTask['id'][];
+  requestId?: string | null;
+  expectedVersion?: number;
+  now?: number;
+}
+
+export interface RecordBusinessTaskEventInput {
+  projectId: string;
+  businessTaskId: BusinessTask['id'];
+  kind: BusinessTaskChange['kind'];
+  authorTaskId: string;
+  workerTaskId?: string | null;
+  declaredStatus?: BusinessTaskDeclaredStatus | null;
+  closureOutcome?: BusinessTaskClosureOutcome | null;
+  summary?: string | null;
+  requestId?: string | null;
+  payload?: Record<string, unknown>;
+  now?: number;
+}
+
+export interface ListBusinessTasksFilter {
+  statuses?: readonly BusinessTaskDeclaredStatus[];
+  closureOutcome?: BusinessTaskClosureOutcome;
+  query?: string;
+  closedAfter?: number;
+  orderBy?: 'created_asc' | 'updated_desc' | 'closed_desc';
+}
+
+export interface RecentlyResolvedDependency {
+  businessTaskId: BusinessTask['id'];
+  businessTaskTitle: string;
+  summary: string | null;
+  at: number;
+  payload: Record<string, unknown>;
+}
+
+export interface UpsertProjectNoteInput {
+  requestId: string;
+  authorTaskId: string;
+  key: string;
+  kind: ProjectNoteKind;
+  scope: RecordScope;
+  text: string;
+  now?: number;
+}
+
+export interface ArchiveProjectNoteInput {
+  requestId: string;
+  authorTaskId: string;
+  key: string;
+  scope: RecordScope;
+  reason?: string;
+  now?: number;
+}
+
+export interface ListCurrentNotesFilter {
+  kind?: ProjectNoteKind;
+  status?: ProjectNoteStatus;
+  scopeKind?: RecordScope['kind'];
+  scopeTaskId?: string;
+  query?: string;
+}
 
 export interface CreateDecisionInput {
   projectId: string;
@@ -252,6 +436,23 @@ function hydrateComment(row: z.infer<typeof commentRowSchema>): SourceComment {
   };
 }
 
+function hydrateRecord(row: z.infer<typeof recordRowSchema>): ProjectRecord {
+  const scope: RecordScope = row.scope_kind === 'task'
+    ? { kind: 'task', taskId: row.scope_actor_id! }
+    : { kind: row.scope_kind };
+  return recordSchema.parse({
+    requestId: row.request_id,
+    key: row.record_key,
+    kind: row.kind,
+    status: row.status,
+    text: row.text,
+    version: row.version,
+    authorTaskId: row.author_actor_id,
+    createdAt: row.created_at,
+    scope,
+  });
+}
+
 function hydrateDecision(row: z.infer<typeof decisionRowSchema>): ProjectDecision {
   return projectDecisionSchema.parse({
     id: row.id,
@@ -279,6 +480,14 @@ function sameResolutionPayload(existing: DecisionResolution | null, incoming: De
     return existing.reason === incoming.reason;
   }
   return false;
+}
+
+function parseJsonObject(raw: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(raw);
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    return parsed as Record<string, unknown>;
+  }
+  return {};
 }
 
 export class ProjectRepository {
@@ -408,6 +617,26 @@ export class ProjectRepository {
     };
   }
 
+  triageIssues(projectId: string): Source[] {
+    if (!this.db.isAvailable()) return [];
+    const id = idSchema.parse(projectId);
+    const rows = this.db.prepare(`
+      SELECT pi.*
+      FROM project_issues pi
+      WHERE pi.project_id = ?
+        AND pi.match_status = 'tracked'
+        AND pi.state = 'open'
+        AND NOT EXISTS (
+          SELECT 1
+          FROM business_task_issues bti
+          WHERE bti.project_id = pi.project_id
+            AND bti.issue_id = pi.issue_id
+        )
+      ORDER BY pi.last_seen_at DESC, pi.rowid DESC
+    `).all(id);
+    return rows.map(raw => hydrateIssue(issueRowSchema.parse(raw)));
+  }
+
   activeTrackedIssues(projectId: string): ActiveTrackedIssue[] {
     if (!this.db.isAvailable()) return [];
     const id = idSchema.parse(projectId);
@@ -417,13 +646,23 @@ export class ProjectRepository {
       WHERE pi.project_id = ?
         AND pi.match_status = 'tracked'
         AND pi.state = 'open'
-        AND NOT EXISTS (
-          SELECT 1
-          FROM business_tasks bt
-          WHERE bt.project_id = pi.project_id
-            AND bt.source_kind = 'issue'
-            AND bt.source_identity = json_array('issue', pi.issue_id)
-            AND bt.lifecycle_kind = 'historical'
+        AND NOT (
+          EXISTS (
+            SELECT 1
+            FROM business_task_issues bti
+            JOIN business_tasks bt ON bt.id = bti.business_task_id
+            WHERE bti.project_id = pi.project_id
+              AND bti.issue_id = pi.issue_id
+              AND bt.declared_status = 'closed'
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM business_task_issues bti
+            JOIN business_tasks bt ON bt.id = bti.business_task_id
+            WHERE bti.project_id = pi.project_id
+              AND bti.issue_id = pi.issue_id
+              AND bt.declared_status != 'closed'
+          )
         )
       ORDER BY pi.first_seen_at ASC, pi.rowid ASC
     `).all(id) as { issue_id: string; repository: string; number: number; updated_at: string }[];
@@ -452,21 +691,7 @@ export class ProjectRepository {
     ).all(id).map(raw => hydrateComment(commentRowSchema.parse(raw)));
     const records = this.db.prepare(
       'SELECT * FROM project_records WHERE project_id = ? ORDER BY version ASC',
-    ).all(id).map(raw => {
-      const row = recordRowSchema.parse(raw);
-      const scope = row.scope_kind === 'task'
-        ? { kind: 'task' as const, taskId: row.scope_actor_id! }
-        : { kind: row.scope_kind };
-      return {
-        requestId: row.request_id,
-        key: row.record_key,
-        text: row.text,
-        version: row.version,
-        authorTaskId: row.author_actor_id,
-        createdAt: row.created_at,
-        scope,
-      };
-    });
+    ).all(id).map(raw => hydrateRecord(recordRowSchema.parse(raw)));
     return projectStateSchema.parse({
       id: project.id,
       name: project.name,
@@ -686,51 +911,187 @@ export class ProjectRepository {
     return member;
   }
 
-  record(projectId: string, input: z.infer<typeof recordInputSchema>): ProjectState {
-    const request = recordInputSchema.parse(input);
-    const member = this.requireMember(projectId, request.authorTaskId);
-    const scope = request.scope ?? (member.role === 'coordinator' ? { kind: 'coordinator' as const } : { kind: 'task' as const, taskId: request.authorTaskId });
+  upsertProjectNote(projectId: string, input: UpsertProjectNoteInput): ProjectRecord {
+    const requestId = idSchema.parse(input.requestId);
+    const authorTaskId = idSchema.parse(input.authorTaskId);
+    const key = idSchema.parse(input.key);
+    const kind = projectNoteKindSchema.parse(input.kind);
+    const scope = recordScopeSchema.parse(input.scope);
+    const text = textSchema.parse(input.text);
+    const member = this.requireMember(projectId, authorTaskId);
     if (scope.kind === 'task') this.requireMember(projectId, scope.taskId);
-    if (member.role !== 'coordinator' && (scope.kind !== 'task' || scope.taskId !== request.authorTaskId)) {
-      throw new Error('Only the coordinator can publish project records or route records to another task');
+    if (member.role !== 'coordinator' && (scope.kind !== 'task' || scope.taskId !== authorTaskId)) {
+      throw new Error('Only the coordinator can publish project or coordinator rules/notes');
     }
-    const existingRaw = this.db.prepare(
-      'SELECT * FROM project_records WHERE project_id = ? AND author_actor_id = ? AND request_id = ?',
-    ).get(projectId, request.authorTaskId, request.requestId);
-    if (existingRaw) {
-      const existing = recordRowSchema.parse(existingRaw);
-      const existingScope = existing.scope_kind === 'task'
-        ? { kind: 'task' as const, taskId: existing.scope_actor_id! }
-        : { kind: existing.scope_kind };
-      if (existing.record_key !== request.key || existing.text !== request.text || existing.version !== request.expectedVersion + 1
-        || !isDeepStrictEqual(existingScope, scope)) {
-        throw new Error('Project record request conflicts with existing history');
+
+    return this.db.transaction(() => {
+      const existingRaw = this.db.prepare(
+        'SELECT * FROM project_records WHERE project_id = ? AND author_actor_id = ? AND request_id = ?',
+      ).get(projectId, authorTaskId, requestId);
+      if (existingRaw) {
+        const existing = hydrateRecord(recordRowSchema.parse(existingRaw));
+        if (
+          existing.key !== key
+          || existing.kind !== kind
+          || existing.status !== 'active'
+          || existing.text !== text
+          || !isDeepStrictEqual(existing.scope, scope)
+        ) {
+          throw new Error('Project record request conflicts with existing history');
+        }
+        return existing;
       }
-      return this.project(projectId)!;
+
+      const currentVersion = Number(
+        (this.db.prepare('SELECT COALESCE(MAX(version), 0) AS v FROM project_records WHERE project_id = ?').get(projectId) as { v: number }).v,
+      );
+      const nextVersion = currentVersion + 1;
+      const now = input.now ?? Date.now();
+      this.db.prepare(`
+        INSERT INTO project_records (
+          project_id, version, request_id, author_actor_id, scope_kind, scope_actor_id,
+          record_key, kind, status, text, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+      `).run(
+        projectId,
+        nextVersion,
+        requestId,
+        authorTaskId,
+        scope.kind,
+        scope.kind === 'task' ? scope.taskId : null,
+        key,
+        kind,
+        text,
+        now,
+      );
+      const insertedRaw = this.db.prepare('SELECT * FROM project_records WHERE project_id = ? AND version = ?').get(projectId, nextVersion);
+      return hydrateRecord(recordRowSchema.parse(insertedRaw));
+    });
+  }
+
+  archiveProjectNote(projectId: string, input: ArchiveProjectNoteInput): ProjectRecord {
+    const requestId = idSchema.parse(input.requestId);
+    const authorTaskId = idSchema.parse(input.authorTaskId);
+    const key = idSchema.parse(input.key);
+    const scope = recordScopeSchema.parse(input.scope);
+    const reason = input.reason?.trim() || undefined;
+    const member = this.requireMember(projectId, authorTaskId);
+    if (scope.kind === 'task') this.requireMember(projectId, scope.taskId);
+    if (member.role !== 'coordinator' && (scope.kind !== 'task' || scope.taskId !== authorTaskId)) {
+      throw new Error('Only the coordinator can archive project or coordinator rules/notes');
     }
-    const currentVersion = Number(
-      (this.db.prepare('SELECT COALESCE(MAX(version), 0) AS v FROM project_records WHERE project_id = ?').get(projectId) as { v: number }).v,
-    );
-    if (request.expectedVersion !== currentVersion) {
-      throw new Error(`Project record version conflict: expected ${request.expectedVersion}, current ${currentVersion}`);
+
+    return this.db.transaction(() => {
+      const existingRaw = this.db.prepare(
+        'SELECT * FROM project_records WHERE project_id = ? AND author_actor_id = ? AND request_id = ?',
+      ).get(projectId, authorTaskId, requestId);
+      if (existingRaw) {
+        const existing = hydrateRecord(recordRowSchema.parse(existingRaw));
+        const reasonMatches = reason === undefined || existing.text.includes(`[归档原因] ${reason}`);
+        if (
+          existing.key !== key
+          || existing.status !== 'archived'
+          || !isDeepStrictEqual(existing.scope, scope)
+          || !reasonMatches
+        ) {
+          throw new Error('Project archive request conflicts with existing history');
+        }
+        return existing;
+      }
+
+      const scopeActorId = scope.kind === 'task' ? scope.taskId : null;
+      const latestRaw = this.db.prepare(`
+        SELECT *
+        FROM project_records
+        WHERE project_id = ?
+          AND scope_kind = ?
+          AND scope_actor_id IS ?
+          AND record_key = ?
+        ORDER BY version DESC
+        LIMIT 1
+      `).get(projectId, scope.kind, scopeActorId, key);
+      if (!latestRaw) {
+        throw new Error(`Project rule/note "${key}" does not exist in scope "${scope.kind}"`);
+      }
+      const latest = hydrateRecord(recordRowSchema.parse(latestRaw));
+      if (latest.status === 'archived') {
+        throw new Error(`Project rule/note "${key}" is already archived`);
+      }
+
+      const archivedText = reason
+        ? `${latest.text}\n\n[归档原因] ${reason}`.slice(0, 131_072)
+        : latest.text;
+      const currentVersion = Number(
+        (this.db.prepare('SELECT COALESCE(MAX(version), 0) AS v FROM project_records WHERE project_id = ?').get(projectId) as { v: number }).v,
+      );
+      const nextVersion = currentVersion + 1;
+      const now = input.now ?? Date.now();
+      this.db.prepare(`
+        INSERT INTO project_records (
+          project_id, version, request_id, author_actor_id, scope_kind, scope_actor_id,
+          record_key, kind, status, text, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'archived', ?, ?)
+      `).run(
+        projectId,
+        nextVersion,
+        requestId,
+        authorTaskId,
+        scope.kind,
+        scopeActorId,
+        key,
+        latest.kind,
+        archivedText,
+        now,
+      );
+      const insertedRaw = this.db.prepare('SELECT * FROM project_records WHERE project_id = ? AND version = ?').get(projectId, nextVersion);
+      return hydrateRecord(recordRowSchema.parse(insertedRaw));
+    });
+  }
+
+  listCurrentNotes(projectId: string, filter?: ListCurrentNotesFilter): ProjectRecord[] {
+    if (!this.db.isAvailable()) return [];
+    const id = idSchema.parse(projectId);
+    const clauses: string[] = [];
+    const params: (string | number)[] = [id];
+
+    if (filter?.kind !== undefined) {
+      clauses.push('r.kind = ?');
+      params.push(filter.kind);
     }
-    const nextVersion = currentVersion + 1;
-    this.db.prepare(`
-      INSERT INTO project_records (
-        project_id, version, request_id, author_actor_id, scope_kind, scope_actor_id, record_key, text, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      projectId,
-      nextVersion,
-      request.requestId,
-      request.authorTaskId,
-      scope.kind,
-      scope.kind === 'task' ? scope.taskId : null,
-      request.key,
-      request.text,
-      Date.now(),
-    );
-    return this.project(projectId)!;
+    if (filter?.status !== undefined) {
+      clauses.push('r.status = ?');
+      params.push(filter.status);
+    }
+    if (filter?.scopeKind !== undefined) {
+      clauses.push('r.scope_kind = ?');
+      params.push(filter.scopeKind);
+    }
+    if (filter?.scopeTaskId !== undefined) {
+      clauses.push('r.scope_actor_id = ?');
+      params.push(filter.scopeTaskId);
+    }
+    if (filter?.query?.trim()) {
+      const pattern = `%${escapeLikePattern(filter.query.trim().toLowerCase())}%`;
+      clauses.push("(LOWER(r.record_key) LIKE ? ESCAPE '\\' OR LOWER(r.text) LIKE ? ESCAPE '\\')");
+      params.push(pattern, pattern);
+    }
+
+    const whereExtra = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db.prepare(`
+      SELECT r.*
+      FROM project_records r
+      INNER JOIN (
+        SELECT project_id, scope_kind, COALESCE(scope_actor_id, '') AS scope_actor_norm, record_key, MAX(version) AS max_ver
+        FROM project_records
+        WHERE project_id = ?
+        GROUP BY project_id, scope_kind, COALESCE(scope_actor_id, ''), record_key
+      ) latest
+        ON latest.project_id = r.project_id
+       AND latest.max_ver = r.version
+      ${whereExtra}
+      ORDER BY r.version DESC
+    `).all(...params);
+    return rows.map(raw => hydrateRecord(recordRowSchema.parse(raw)));
   }
 
   receipt(projectId: string, callerActorId: string, requestId: string): ActionReceipt | null {
@@ -776,7 +1137,7 @@ export class ProjectRepository {
     requestId: string,
     fingerprint: string,
     value: unknown,
-    toolName: HostToolName = 'project_action',
+    toolName: HostToolName,
     actionName: string | null = null,
   ): void {
     this.requireMember(projectId, callerActorId);
@@ -805,101 +1166,277 @@ export class ProjectRepository {
     `).run(projectId, callerActorId, requestId, toolName, actionName, fingerprint, serialized, now, now);
   }
 
-  private parseBusinessEventRow(raw: unknown): BusinessTask['history'][number] {
-    const ev = raw as {
-      business_task_id: string;
-      version: number;
-      event_kind: 'created' | 'assigned' | 'lifecycle';
-      worker_actor_id: string | null;
-      lifecycle_kind: 'active' | 'historical' | null;
-      lifecycle_outcome: 'delivered' | 'terminated' | null;
-      lifecycle_summary: string | null;
-      author_actor_id: string;
-      at: number;
+  private parseBusinessEventRow(raw: unknown): BusinessTaskChange {
+    const ev = businessEventRowSchema.parse(raw);
+    return businessChangeSchema.parse({
+      version: ev.version,
+      kind: ev.event_kind,
+      workerTaskId: ev.worker_actor_id,
+      declaredStatus: ev.declared_status,
+      closureOutcome: ev.closure_outcome,
+      summary: ev.summary,
+      requestId: ev.request_id,
+      payload: parseJsonObject(ev.payload_json),
+      authorTaskId: ev.author_actor_id,
+      at: ev.at,
+    });
+  }
+
+  private parseBusinessDependencyRow(raw: unknown): BusinessTaskDependency {
+    const dep = businessTaskDependencyRowSchema.parse(raw);
+    return {
+      dependsOnTaskId: businessTaskIdSchema.parse(dep.depends_on_task_id),
+      createdAt: dep.created_at,
+      satisfiedAt: dep.satisfied_at,
     };
-    if (ev.event_kind === 'created') {
-      return { kind: 'created', version: 1, at: ev.at, authorTaskId: ev.author_actor_id };
-    }
-    if (ev.event_kind === 'assigned') {
-      return { kind: 'assigned', version: ev.version, taskId: ev.worker_actor_id!, at: ev.at, authorTaskId: ev.author_actor_id };
-    }
-    const lifecycle = ev.lifecycle_kind === 'historical'
-      ? { kind: 'historical' as const, outcome: ev.lifecycle_outcome!, summary: ev.lifecycle_summary!, at: ev.at, authorTaskId: ev.author_actor_id }
-      : { kind: 'active' as const, summary: ev.lifecycle_summary!, at: ev.at, authorTaskId: ev.author_actor_id };
-    return { kind: 'lifecycle', version: ev.version, lifecycle, at: ev.at, authorTaskId: ev.author_actor_id };
   }
 
   private hydrateBusinessTask(
     row: z.infer<typeof businessTaskRowSchema>,
-    prefetchedEvents?: BusinessTask['history'],
+    prefetched?: {
+      events?: BusinessTaskChange[];
+      issueIds?: string[];
+      dependencies?: BusinessTaskDependency[];
+    },
   ): BusinessTask {
-    const events = prefetchedEvents ?? this.db.prepare(
+    const events = prefetched?.events ?? this.db.prepare(
       'SELECT * FROM business_task_events WHERE business_task_id = ? ORDER BY version ASC',
-    ).all(row.id).map(raw => this.parseBusinessEventRow(businessEventRowSchema.parse(raw)));
-    const workerTaskIds = events.flatMap(ev => ev.kind === 'assigned' ? [ev.taskId] : []);
-    const lifecycle = row.lifecycle_kind === 'historical'
-      ? { kind: 'historical' as const, outcome: row.lifecycle_outcome!, summary: row.lifecycle_summary, at: row.lifecycle_at, authorTaskId: row.lifecycle_author_actor_id }
-      : { kind: 'active' as const, summary: row.lifecycle_summary, at: row.lifecycle_at, authorTaskId: row.lifecycle_author_actor_id };
-    return {
-      id: row.id as BusinessTask['id'],
+    ).all(row.id).map(raw => this.parseBusinessEventRow(raw));
+
+    const issueIds = prefetched?.issueIds ?? (this.db.prepare(
+      'SELECT issue_id FROM business_task_issues WHERE business_task_id = ? ORDER BY created_at ASC, issue_id ASC',
+    ).all(row.id) as Array<{ issue_id: string }>).map(item => item.issue_id);
+
+    const dependencies = prefetched?.dependencies ?? this.db.prepare(
+      'SELECT * FROM business_task_dependencies WHERE business_task_id = ? ORDER BY created_at ASC, depends_on_task_id ASC',
+    ).all(row.id).map(raw => this.parseBusinessDependencyRow(raw));
+
+    const workerTaskIds = uniqueStrings(
+      events.flatMap(ev => ev.kind === 'assigned' && ev.workerTaskId ? [ev.workerTaskId] : []),
+    );
+    const deliverables = z.array(textSchema).parse(JSON.parse(row.deliverables_json));
+
+    return businessTaskSchema.parse({
+      id: row.id,
       projectId: row.project_id,
       coordinatorTaskId: row.coordinator_actor_id,
       title: row.title,
-      source: JSON.parse(row.source_json) as BusinessSource,
+      goal: row.goal,
+      source: businessSourceSchema.parse(JSON.parse(row.source_json)),
+      declaredStatus: row.declared_status,
+      statusNote: row.status_note,
+      closureOutcome: row.closure_outcome,
+      summary: row.summary,
+      deliverables,
+      issueIds,
+      dependencies,
       workerTaskIds,
-      lifecycle,
+      statusUpdatedAt: row.status_updated_at,
+      statusAuthorTaskId: row.status_author_actor_id,
       version: row.version,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       history: events,
-    };
+    });
   }
 
-  listBusinessTasks(projectId: string): BusinessTask[] {
-    if (!this.db.isAvailable()) return [];
-    const taskRows = this.db.prepare('SELECT * FROM business_tasks WHERE project_id = ? ORDER BY created_at ASC, rowid ASC')
-      .all(projectId) as z.infer<typeof businessTaskRowSchema>[];
+  private hydrateBusinessTasksBatch(taskRows: readonly z.infer<typeof businessTaskRowSchema>[]): BusinessTask[] {
     if (!taskRows.length) return [];
-    const eventRows = this.db.prepare(`
-      SELECT e.*
-      FROM business_task_events e
-      JOIN business_tasks b ON b.id = e.business_task_id
-      WHERE b.project_id = ?
-      ORDER BY e.business_task_id ASC, e.version ASC
-    `).all(projectId) as Array<{ business_task_id: string }>;
-    const eventsByTask = new Map<string, BusinessTask['history']>();
+    const ids = taskRows.map(row => row.id);
+    const placeholders = ids.map(() => '?').join(', ');
+
+    const eventRows = this.db.prepare(
+      `SELECT * FROM business_task_events WHERE business_task_id IN (${placeholders}) ORDER BY business_task_id ASC, version ASC`,
+    ).all(...ids) as Array<{ business_task_id: string }>;
+    const eventsByTask = new Map<string, BusinessTaskChange[]>();
     for (const raw of eventRows) {
       const parsed = this.parseBusinessEventRow(raw);
       const list = eventsByTask.get(raw.business_task_id);
       if (list) list.push(parsed);
       else eventsByTask.set(raw.business_task_id, [parsed]);
     }
-    return taskRows.map(row => this.hydrateBusinessTask(row, eventsByTask.get(row.id) ?? []));
+
+    const issueRows = this.db.prepare(
+      `SELECT business_task_id, issue_id FROM business_task_issues WHERE business_task_id IN (${placeholders}) ORDER BY business_task_id ASC, created_at ASC, issue_id ASC`,
+    ).all(...ids) as Array<{ business_task_id: string; issue_id: string }>;
+    const issuesByTask = new Map<string, string[]>();
+    for (const row of issueRows) {
+      const list = issuesByTask.get(row.business_task_id);
+      if (list) list.push(row.issue_id);
+      else issuesByTask.set(row.business_task_id, [row.issue_id]);
+    }
+
+    const depRows = this.db.prepare(
+      `SELECT * FROM business_task_dependencies WHERE business_task_id IN (${placeholders}) ORDER BY business_task_id ASC, created_at ASC, depends_on_task_id ASC`,
+    ).all(...ids) as Array<{ business_task_id: string }>;
+    const depsByTask = new Map<string, BusinessTaskDependency[]>();
+    for (const raw of depRows) {
+      const parsed = this.parseBusinessDependencyRow(raw);
+      const list = depsByTask.get(raw.business_task_id);
+      if (list) list.push(parsed);
+      else depsByTask.set(raw.business_task_id, [parsed]);
+    }
+
+    return taskRows.map(row => this.hydrateBusinessTask(row, {
+      events: eventsByTask.get(row.id) ?? [],
+      issueIds: issuesByTask.get(row.id) ?? [],
+      dependencies: depsByTask.get(row.id) ?? [],
+    }));
+  }
+
+  private assertIssuesExist(projectId: string, issueIds: readonly string[]): void {
+    if (!issueIds.length) return;
+    const stmt = this.db.prepare('SELECT 1 FROM project_issues WHERE project_id = ? AND issue_id = ? LIMIT 1');
+    for (const issueId of issueIds) {
+      if (stmt.get(projectId, issueId) === undefined) {
+        throw new Error(`Tracked project issue "${issueId}" does not exist in project "${projectId}"`);
+      }
+    }
+  }
+
+  private assertDependenciesValid(
+    projectId: string,
+    businessTaskId: BusinessTask['id'] | null,
+    waitForTaskIds: readonly BusinessTask['id'][],
+  ): void {
+    if (!waitForTaskIds.length) return;
+    const targetStmt = this.db.prepare(
+      'SELECT id, declared_status FROM business_tasks WHERE project_id = ? AND id = ?',
+    );
+    for (const depId of waitForTaskIds) {
+      if (businessTaskId !== null && depId === businessTaskId) {
+        throw new Error('A business task cannot wait on itself');
+      }
+      const target = targetStmt.get(projectId, depId) as
+        | { id: string; declared_status: BusinessTaskDeclaredStatus }
+        | undefined;
+      if (!target) {
+        throw new Error(`Dependency business task "${depId}" does not exist in project "${projectId}"`);
+      }
+      if (target.declared_status === 'closed') {
+        throw new Error(`Dependency business task "${depId}" is already closed`);
+      }
+    }
+
+    if (businessTaskId === null) return;
+
+    const outgoingStmt = this.db.prepare(
+      'SELECT depends_on_task_id FROM business_task_dependencies WHERE business_task_id = ? AND satisfied_at IS NULL',
+    );
+    const visited = new Set<string>();
+    const queue: string[] = [...waitForTaskIds];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (current === businessTaskId) {
+        throw new Error('Circular wait dependency detected between business tasks');
+      }
+      if (visited.has(current)) continue;
+      visited.add(current);
+      const nextRows = outgoingStmt.all(current) as Array<{ depends_on_task_id: string }>;
+      for (const next of nextRows) {
+        if (next.depends_on_task_id === businessTaskId) {
+          throw new Error('Circular wait dependency detected between business tasks');
+        }
+        if (!visited.has(next.depends_on_task_id)) {
+          queue.push(next.depends_on_task_id);
+        }
+      }
+    }
+  }
+
+  listBusinessTasks(projectId: string, filter?: ListBusinessTasksFilter): BusinessTask[] {
+    if (!this.db.isAvailable()) return [];
+    const conditions = ['project_id = ?'];
+    const params: (string | number)[] = [idSchema.parse(projectId)];
+
+    if (filter?.statuses !== undefined) {
+      if (filter.statuses.length === 0) return [];
+      conditions.push(`declared_status IN (${filter.statuses.map(() => '?').join(', ')})`);
+      params.push(...filter.statuses);
+    }
+    if (filter?.closureOutcome !== undefined) {
+      conditions.push('closure_outcome = ?');
+      params.push(filter.closureOutcome);
+    }
+    if (filter?.closedAfter !== undefined) {
+      conditions.push("declared_status = 'closed' AND status_updated_at >= ?");
+      params.push(filter.closedAfter);
+    }
+    if (filter?.query?.trim()) {
+      const pattern = `%${escapeLikePattern(filter.query.trim().toLowerCase())}%`;
+      conditions.push(
+        "(LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(goal) LIKE ? ESCAPE '\\' OR LOWER(summary) LIKE ? ESCAPE '\\' OR LOWER(status_note) LIKE ? ESCAPE '\\')",
+      );
+      params.push(pattern, pattern, pattern, pattern);
+    }
+
+    const orderBy = filter?.orderBy === 'updated_desc'
+      ? 'ORDER BY updated_at DESC, id ASC'
+      : filter?.orderBy === 'closed_desc'
+        ? 'ORDER BY status_updated_at DESC, updated_at DESC, id ASC'
+        : 'ORDER BY created_at ASC, rowid ASC';
+
+    const taskRows = this.db.prepare(
+      `SELECT * FROM business_tasks WHERE ${conditions.join(' AND ')} ${orderBy}`,
+    ).all(...params).map(raw => businessTaskRowSchema.parse(raw));
+
+    return this.hydrateBusinessTasksBatch(taskRows);
   }
 
   listAllBusinessTasksByProject(): Map<string, BusinessTask[]> {
     const grouped = new Map<string, BusinessTask[]>();
     if (!this.db.isAvailable()) return grouped;
     const taskRows = this.db.prepare('SELECT * FROM business_tasks ORDER BY created_at ASC, rowid ASC')
-      .all() as z.infer<typeof businessTaskRowSchema>[];
-    if (!taskRows.length) return grouped;
-    const eventRows = this.db.prepare(
-      'SELECT * FROM business_task_events ORDER BY business_task_id ASC, version ASC',
-    ).all() as Array<{ business_task_id: string }>;
-    const eventsByTask = new Map<string, BusinessTask['history']>();
-    for (const raw of eventRows) {
-      const parsed = this.parseBusinessEventRow(raw);
-      const list = eventsByTask.get(raw.business_task_id);
-      if (list) list.push(parsed);
-      else eventsByTask.set(raw.business_task_id, [parsed]);
-    }
-    for (const row of taskRows) {
-      const task = this.hydrateBusinessTask(row, eventsByTask.get(row.id) ?? []);
+      .all()
+      .map(raw => businessTaskRowSchema.parse(raw));
+    const hydrated = this.hydrateBusinessTasksBatch(taskRows);
+    for (const task of hydrated) {
       const list = grouped.get(task.projectId);
       if (list) list.push(task);
       else grouped.set(task.projectId, [task]);
     }
     return grouped;
+  }
+
+  listRecentlyClosedBusinessTasks(projectId: string, sinceMs: number, limit = 10): BusinessTask[] {
+    if (!this.db.isAvailable() || limit <= 0) return [];
+    const taskRows = this.db.prepare(`
+      SELECT *
+      FROM business_tasks
+      WHERE project_id = ?
+        AND declared_status = 'closed'
+        AND status_updated_at >= ?
+      ORDER BY status_updated_at DESC, updated_at DESC, id ASC
+      LIMIT ?
+    `).all(idSchema.parse(projectId), sinceMs, limit).map(raw => businessTaskRowSchema.parse(raw));
+    return this.hydrateBusinessTasksBatch(taskRows);
+  }
+
+  listRecentlyResolvedDependencies(projectId: string, sinceMs: number, limit = 10): RecentlyResolvedDependency[] {
+    if (!this.db.isAvailable() || limit <= 0) return [];
+    const rows = this.db.prepare(`
+      SELECT e.business_task_id, b.title AS business_task_title, e.summary, e.at, e.payload_json
+      FROM business_task_events e
+      JOIN business_tasks b ON b.id = e.business_task_id
+      WHERE b.project_id = ?
+        AND e.event_kind = 'dependency_resolved'
+        AND e.at >= ?
+      ORDER BY e.at DESC, e.version DESC
+      LIMIT ?
+    `).all(idSchema.parse(projectId), sinceMs, limit) as Array<{
+      business_task_id: string;
+      business_task_title: string;
+      summary: string | null;
+      at: number;
+      payload_json: string;
+    }>;
+    return rows.map(row => ({
+      businessTaskId: businessTaskIdSchema.parse(row.business_task_id),
+      businessTaskTitle: row.business_task_title,
+      summary: row.summary,
+      at: row.at,
+      payload: parseJsonObject(row.payload_json),
+    }));
   }
 
   getBusinessTask(projectId: string, businessTaskId: BusinessTask['id']): BusinessTask {
@@ -914,84 +1451,656 @@ export class ProjectRepository {
     return raw ? this.hydrateBusinessTask(businessTaskRowSchema.parse(raw)) : null;
   }
 
-  createBusinessTask(projectId: string, coordinatorTaskId: string, source: BusinessSource): BusinessTask {
-    const identity = JSON.stringify(businessSourceIdentity(source));
-    const existingRaw = this.db.prepare('SELECT * FROM business_tasks WHERE project_id = ? AND source_identity = ?')
-      .get(projectId, identity);
-    if (existingRaw) {
-      const existing = this.hydrateBusinessTask(businessTaskRowSchema.parse(existingRaw));
-      if (sameBusinessSource(existing.source, source)) return existing;
+  createBusinessTask(input: CreateBusinessTaskInput): CreateBusinessTaskResult {
+    const projectId = idSchema.parse(input.projectId);
+    const coordinatorTaskId = idSchema.parse(input.coordinatorTaskId);
+    const title = z.string().trim().min(1).max(200).parse(input.title);
+    const goal = z.string().max(131_072).parse(input.goal ?? '');
+    const status = businessTaskOpenStatusSchema.parse(input.status ?? 'open');
+    const statusNote = z.string().max(16_384).parse(input.statusNote ?? '');
+    const summary = z.string().max(16_384).parse(input.summary ?? '');
+    const deliverables = uniqueStrings(z.array(textSchema).max(200).parse(input.deliverables ?? []));
+    const source = businessSourceSchema.parse(input.source);
+    const rawIssueIds = [...(input.issueIds ?? [])];
+    if (source.kind === 'issue') rawIssueIds.push(source.issueId);
+    const issueIds = uniqueStrings(z.array(idSchema).max(100).parse(rawIssueIds));
+    const waitForTaskIds = uniqueStrings(
+      z.array(businessTaskIdSchema).max(50).parse(input.waitForTaskIds ?? []),
+    ) as BusinessTask['id'][];
+
+    if ((status === 'waiting' || status === 'blocked') && statusNote.trim().length === 0) {
+      throw new Error(`statusNote is required when creating a business task with status "${status}"`);
     }
-    const at = Date.now();
-    const title = businessTaskTitle(source);
-    const id = `business:${createHash('sha256').update(JSON.stringify([projectId, ...businessSourceIdentity(source)])).digest('hex')}` as BusinessTask['id'];
-    this.db.transaction(() => {
+    if (waitForTaskIds.length > 0 && status !== 'waiting') {
+      throw new Error('waitForTaskIds can only be set when business task status is "waiting"');
+    }
+
+    return this.db.transaction(() => {
+      this.assertIssuesExist(projectId, issueIds);
+      this.assertDependenciesValid(projectId, null, waitForTaskIds);
+
+      const existingTasksForIssues: ExistingTasksForIssue[] = [];
+      if (issueIds.length > 0) {
+        const existingIssueTasksStmt = this.db.prepare(`
+          SELECT bt.id, bt.title, bt.declared_status
+          FROM business_task_issues bti
+          JOIN business_tasks bt ON bt.id = bti.business_task_id
+          WHERE bti.project_id = ?
+            AND bti.issue_id = ?
+            AND bt.declared_status != 'closed'
+          ORDER BY bt.updated_at DESC, bt.id ASC
+        `);
+        for (const issueId of issueIds) {
+          const rows = existingIssueTasksStmt.all(projectId, issueId) as Array<{
+            id: string;
+            title: string;
+            declared_status: BusinessTaskOpenStatus;
+          }>;
+          if (rows.length > 0) {
+            existingTasksForIssues.push({
+              issueId,
+              tasks: rows.map(row => ({
+                id: businessTaskIdSchema.parse(row.id),
+                title: row.title,
+                declaredStatus: row.declared_status,
+              })),
+            });
+          }
+        }
+      }
+
+      const now = input.now ?? Date.now();
+      const id = businessTaskIdSchema.parse(`business:${randomUUID()}`);
+      const effectiveStatusNote = status === 'open' ? '' : statusNote;
+
       this.db.prepare(`
         INSERT INTO business_tasks (
-          id, project_id, coordinator_actor_id, title, source_kind, source_identity, source_json,
-          lifecycle_kind, lifecycle_outcome, lifecycle_summary, lifecycle_at, lifecycle_author_actor_id,
-          version, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', NULL, 'Registered by coordinator', ?, ?, 1, ?, ?)
-      `).run(id, projectId, coordinatorTaskId, title, source.kind, identity, JSON.stringify(source), at, coordinatorTaskId, at, at);
+          id, project_id, coordinator_actor_id, title, goal, source_kind, source_json,
+          declared_status, status_note, closure_outcome, summary, deliverables_json,
+          status_updated_at, status_author_actor_id, version, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 1, ?, ?)
+      `).run(
+        id,
+        projectId,
+        coordinatorTaskId,
+        title,
+        goal,
+        source.kind,
+        JSON.stringify(source),
+        status,
+        effectiveStatusNote,
+        summary,
+        JSON.stringify(deliverables),
+        now,
+        coordinatorTaskId,
+        now,
+        now,
+      );
+
+      if (issueIds.length > 0) {
+        const insertIssue = this.db.prepare(
+          'INSERT INTO business_task_issues (project_id, business_task_id, issue_id, created_at) VALUES (?, ?, ?, ?)',
+        );
+        for (const issueId of issueIds) {
+          insertIssue.run(projectId, id, issueId, now);
+        }
+      }
+
+      if (waitForTaskIds.length > 0) {
+        const insertDep = this.db.prepare(
+          'INSERT INTO business_task_dependencies (business_task_id, depends_on_task_id, created_at, satisfied_at) VALUES (?, ?, ?, NULL)',
+        );
+        for (const depId of waitForTaskIds) {
+          insertDep.run(id, depId, now);
+        }
+      }
+
       this.db.prepare(`
         INSERT INTO business_task_events (
-          business_task_id, version, event_kind, worker_actor_id, lifecycle_kind, lifecycle_outcome, lifecycle_summary, author_actor_id, at
-        ) VALUES (?, 1, 'created', NULL, NULL, NULL, NULL, ?, ?)
-      `).run(id, coordinatorTaskId, at);
+          business_task_id, version, event_kind, worker_actor_id,
+          declared_status, closure_outcome, summary, request_id, payload_json,
+          author_actor_id, at
+        ) VALUES (?, 1, 'created', NULL, ?, NULL, ?, ?, ?, ?, ?)
+      `).run(
+        id,
+        status,
+        summary || null,
+        input.requestId ?? null,
+        JSON.stringify({
+          title,
+          status,
+          ...(effectiveStatusNote ? { statusNote: effectiveStatusNote } : {}),
+          ...(issueIds.length ? { issueIds } : {}),
+          ...(waitForTaskIds.length ? { waitForTaskIds } : {}),
+        }),
+        coordinatorTaskId,
+        now,
+      );
+
+      return {
+        businessTask: this.getBusinessTask(projectId, id),
+        existingTasksForIssues,
+      };
     });
-    return this.getBusinessTask(projectId, id);
   }
 
-  assignBusinessTask(projectId: string, businessTaskId: BusinessTask['id'], workerTaskId: string, authorTaskId: string): BusinessTask {
-    const task = this.getBusinessTask(projectId, businessTaskId);
-    const assignedRow = this.db.prepare('SELECT business_task_id FROM actors WHERE id = ?').get(workerTaskId) as
-      | { business_task_id: string | null }
-      | undefined;
-    if (assignedRow?.business_task_id && assignedRow.business_task_id !== task.id) {
-      throw new Error('Worker is already assigned to another business task');
+  updateBusinessTask(input: UpdateBusinessTaskInput): BusinessTask {
+    const projectId = idSchema.parse(input.projectId);
+    const authorTaskId = idSchema.parse(input.authorTaskId);
+    if (input.deliverables !== undefined && input.addDeliverables !== undefined) {
+      throw new Error('Specify either deliverables or addDeliverables, not both');
     }
-    if (task.workerTaskIds.includes(workerTaskId)) return task;
-    if (task.lifecycle.kind !== 'active') throw new Error('Business task is historical; explicitly reopen it first');
-    const at = Date.now();
-    const nextVersion = task.version + 1;
-    this.db.transaction(() => {
-      this.actors.assignBusinessTask(workerTaskId, task.id);
-      this.db.prepare('UPDATE business_tasks SET version = ?, updated_at = ? WHERE id = ?').run(nextVersion, at, task.id);
-      this.db.prepare(`
-        INSERT INTO business_task_events (
-          business_task_id, version, event_kind, worker_actor_id, lifecycle_kind, lifecycle_outcome, lifecycle_summary, author_actor_id, at
-        ) VALUES (?, ?, 'assigned', ?, NULL, NULL, NULL, ?, ?)
-      `).run(task.id, nextVersion, workerTaskId, authorTaskId, at);
-    });
-    return this.getBusinessTask(projectId, task.id);
-  }
+    if (input.issueIds !== undefined && input.addIssueIds !== undefined) {
+      throw new Error('Specify either issueIds or addIssueIds, not both');
+    }
 
-  setBusinessTaskLifecycle(
-    projectId: string,
-    businessTaskId: BusinessTask['id'],
-    expectedVersion: number,
-    change: z.infer<typeof businessLifecycleChangeSchema>,
-    authorTaskId: string,
-  ): BusinessTask {
-    const task = this.getBusinessTask(projectId, businessTaskId);
-    if (task.version !== expectedVersion) throw new Error('Business task version conflict');
-    const at = Date.now();
-    const nextVersion = task.version + 1;
-    const outcome = change.kind === 'historical' ? change.outcome : null;
-    this.db.transaction(() => {
+    return this.db.transaction(() => {
+      const task = this.getBusinessTask(projectId, input.businessTaskId);
+      if (input.expectedVersion !== undefined && task.version !== input.expectedVersion) {
+        throw new Error('Business task version conflict');
+      }
+      if (task.declaredStatus === 'closed') {
+        throw new Error('Business task is closed; explicitly reopen it first');
+      }
+
+      const nextTitle = input.title !== undefined
+        ? z.string().trim().min(1).max(200).parse(input.title)
+        : task.title;
+      const nextGoal = input.goal !== undefined
+        ? z.string().max(131_072).parse(input.goal)
+        : task.goal;
+      const nextStatus: BusinessTaskOpenStatus = input.status !== undefined
+        ? businessTaskOpenStatusSchema.parse(input.status)
+        : task.declaredStatus;
+
+      let nextStatusNote: string;
+      if (input.statusNote !== undefined) {
+        nextStatusNote = z.string().max(16_384).parse(input.statusNote);
+      } else if (nextStatus === 'open' && task.declaredStatus !== 'open') {
+        nextStatusNote = '';
+      } else {
+        nextStatusNote = task.statusNote;
+      }
+
+      if ((nextStatus === 'waiting' || nextStatus === 'blocked') && nextStatusNote.trim().length === 0) {
+        throw new Error(`statusNote is required when business task status is "${nextStatus}"`);
+      }
+
+      const nextSummary = input.summary !== undefined
+        ? z.string().max(16_384).parse(input.summary)
+        : task.summary;
+
+      let nextDeliverables = task.deliverables;
+      if (input.deliverables !== undefined) {
+        nextDeliverables = uniqueStrings(z.array(textSchema).max(200).parse(input.deliverables));
+      } else if (input.addDeliverables !== undefined) {
+        const added = z.array(textSchema).max(200).parse(input.addDeliverables);
+        nextDeliverables = uniqueStrings([...task.deliverables, ...added]);
+        if (nextDeliverables.length > 200) {
+          throw new Error('Deliverables limit (200) exceeded');
+        }
+      }
+
+      let nextIssueIds: string[] | null = null;
+      if (input.issueIds !== undefined) {
+        nextIssueIds = uniqueStrings(z.array(idSchema).max(100).parse(input.issueIds));
+      } else if (input.addIssueIds !== undefined) {
+        const added = z.array(idSchema).max(100).parse(input.addIssueIds);
+        nextIssueIds = uniqueStrings([...task.issueIds, ...added]);
+      }
+
+      if (nextIssueIds !== null) {
+        this.assertIssuesExist(projectId, nextIssueIds);
+      }
+
+      const nextWaitForTaskIds = input.waitForTaskIds !== undefined
+        ? uniqueStrings(z.array(businessTaskIdSchema).max(50).parse(input.waitForTaskIds)) as BusinessTask['id'][]
+        : null;
+
+      if (nextWaitForTaskIds !== null) {
+        if (nextWaitForTaskIds.length > 0 && nextStatus !== 'waiting') {
+          throw new Error('waitForTaskIds can only be set when effective status is "waiting"');
+        }
+        this.assertDependenciesValid(projectId, task.id, nextWaitForTaskIds);
+      }
+
+      const now = input.now ?? Date.now();
+      const statusChanged = nextStatus !== task.declaredStatus || nextStatusNote !== task.statusNote;
+      const nextStatusUpdatedAt = statusChanged ? now : task.statusUpdatedAt;
+      const nextStatusAuthor = statusChanged ? authorTaskId : task.statusAuthorTaskId;
+      const nextVersion = task.version + 1;
+
       this.db.prepare(`
         UPDATE business_tasks
-        SET lifecycle_kind = ?, lifecycle_outcome = ?, lifecycle_summary = ?,
-            lifecycle_at = ?, lifecycle_author_actor_id = ?, version = ?, updated_at = ?
+        SET title = ?, goal = ?, declared_status = ?, status_note = ?,
+            summary = ?, deliverables_json = ?, status_updated_at = ?,
+            status_author_actor_id = ?, version = ?, updated_at = ?
         WHERE id = ?
-      `).run(change.kind, outcome, change.summary, at, authorTaskId, nextVersion, at, task.id);
+      `).run(
+        nextTitle,
+        nextGoal,
+        nextStatus,
+        nextStatusNote,
+        nextSummary,
+        JSON.stringify(nextDeliverables),
+        nextStatusUpdatedAt,
+        nextStatusAuthor,
+        nextVersion,
+        now,
+        task.id,
+      );
+
+      if (nextIssueIds !== null) {
+        const nextSet = new Set(nextIssueIds);
+        const currentSet = new Set(task.issueIds);
+        const deleteIssue = this.db.prepare('DELETE FROM business_task_issues WHERE business_task_id = ? AND issue_id = ?');
+        for (const oldIssueId of currentSet) {
+          if (!nextSet.has(oldIssueId)) {
+            deleteIssue.run(task.id, oldIssueId);
+          }
+        }
+        const insertIssue = this.db.prepare(
+          'INSERT OR IGNORE INTO business_task_issues (project_id, business_task_id, issue_id, created_at) VALUES (?, ?, ?, ?)',
+        );
+        for (const issueId of nextIssueIds) {
+          if (!currentSet.has(issueId)) {
+            insertIssue.run(projectId, task.id, issueId, now);
+          }
+        }
+      }
+
+      if (nextWaitForTaskIds !== null) {
+        this.db.prepare('DELETE FROM business_task_dependencies WHERE business_task_id = ? AND satisfied_at IS NULL').run(task.id);
+        const upsertDep = this.db.prepare(`
+          INSERT INTO business_task_dependencies (business_task_id, depends_on_task_id, created_at, satisfied_at)
+          VALUES (?, ?, ?, NULL)
+          ON CONFLICT(business_task_id, depends_on_task_id) DO UPDATE SET
+            created_at = excluded.created_at,
+            satisfied_at = NULL
+        `);
+        for (const depId of nextWaitForTaskIds) {
+          upsertDep.run(task.id, depId, now);
+        }
+      } else if (task.declaredStatus === 'waiting' && nextStatus !== 'waiting') {
+        this.db.prepare('DELETE FROM business_task_dependencies WHERE business_task_id = ? AND satisfied_at IS NULL').run(task.id);
+      }
+
+      const payload: Record<string, unknown> = {};
+      if (nextTitle !== task.title) payload.title = nextTitle;
+      if (nextGoal !== task.goal) payload.goalUpdated = true;
+      if (nextStatus !== task.declaredStatus) payload.status = { from: task.declaredStatus, to: nextStatus };
+      if (nextStatusNote !== task.statusNote) payload.statusNote = nextStatusNote;
+      if (nextSummary !== task.summary) payload.summary = nextSummary;
+      if (!isDeepStrictEqual(nextDeliverables, task.deliverables)) payload.deliverables = nextDeliverables;
+      if (nextIssueIds !== null && !isDeepStrictEqual(nextIssueIds, task.issueIds)) payload.issueIds = nextIssueIds;
+      if (nextWaitForTaskIds !== null) payload.waitForTaskIds = nextWaitForTaskIds;
+
       this.db.prepare(`
         INSERT INTO business_task_events (
-          business_task_id, version, event_kind, worker_actor_id, lifecycle_kind, lifecycle_outcome, lifecycle_summary, author_actor_id, at
-        ) VALUES (?, ?, 'lifecycle', NULL, ?, ?, ?, ?, ?)
-      `).run(task.id, nextVersion, change.kind, outcome, change.summary, authorTaskId, at);
+          business_task_id, version, event_kind, worker_actor_id,
+          declared_status, closure_outcome, summary, request_id, payload_json,
+          author_actor_id, at
+        ) VALUES (?, ?, 'updated', NULL, ?, NULL, ?, ?, ?, ?, ?)
+      `).run(
+        task.id,
+        nextVersion,
+        nextStatus,
+        nextSummary || null,
+        input.requestId ?? null,
+        JSON.stringify(payload),
+        authorTaskId,
+        now,
+      );
+
+      return this.getBusinessTask(projectId, task.id);
     });
-    return this.getBusinessTask(projectId, task.id);
+  }
+
+  closeBusinessTask(input: CloseBusinessTaskInput): CloseBusinessTaskResult {
+    const projectId = idSchema.parse(input.projectId);
+    const authorTaskId = idSchema.parse(input.authorTaskId);
+    const outcome = businessTaskClosureOutcomeSchema.parse(input.outcome);
+    const summary = z.string().trim().min(1).max(16_384).parse(input.summary);
+    if (input.deliverables !== undefined && input.addDeliverables !== undefined) {
+      throw new Error('Specify either deliverables or addDeliverables, not both');
+    }
+
+    return this.db.transaction(() => {
+      const task = this.getBusinessTask(projectId, input.businessTaskId);
+      if (input.expectedVersion !== undefined && task.version !== input.expectedVersion) {
+        throw new Error('Business task version conflict');
+      }
+      if (task.declaredStatus === 'closed') {
+        throw new Error('Business task is already closed');
+      }
+
+      let nextDeliverables = task.deliverables;
+      if (input.deliverables !== undefined) {
+        nextDeliverables = uniqueStrings(z.array(textSchema).max(200).parse(input.deliverables));
+      } else if (input.addDeliverables !== undefined) {
+        const added = z.array(textSchema).max(200).parse(input.addDeliverables);
+        nextDeliverables = uniqueStrings([...task.deliverables, ...added]);
+        if (nextDeliverables.length > 200) {
+          throw new Error('Deliverables limit (200) exceeded');
+        }
+      }
+
+      const now = input.now ?? Date.now();
+      const nextVersion = task.version + 1;
+
+      this.db.prepare(`
+        UPDATE business_tasks
+        SET declared_status = 'closed',
+            status_note = '',
+            closure_outcome = ?,
+            summary = ?,
+            deliverables_json = ?,
+            status_updated_at = ?,
+            status_author_actor_id = ?,
+            version = ?,
+            updated_at = ?
+        WHERE id = ?
+      `).run(
+        outcome,
+        summary,
+        JSON.stringify(nextDeliverables),
+        now,
+        authorTaskId,
+        nextVersion,
+        now,
+        task.id,
+      );
+
+      this.db.prepare('DELETE FROM business_task_dependencies WHERE business_task_id = ? AND satisfied_at IS NULL').run(task.id);
+
+      this.db.prepare(`
+        INSERT INTO business_task_events (
+          business_task_id, version, event_kind, worker_actor_id,
+          declared_status, closure_outcome, summary, request_id, payload_json,
+          author_actor_id, at
+        ) VALUES (?, ?, 'closed', NULL, 'closed', ?, ?, ?, ?, ?, ?)
+      `).run(
+        task.id,
+        nextVersion,
+        outcome,
+        summary,
+        input.requestId ?? null,
+        JSON.stringify({ outcome, deliverables: nextDeliverables }),
+        authorTaskId,
+        now,
+      );
+
+      const downstreamRows = this.db.prepare(
+        'SELECT DISTINCT business_task_id FROM business_task_dependencies WHERE depends_on_task_id = ? AND satisfied_at IS NULL',
+      ).all(task.id) as Array<{ business_task_id: string }>;
+
+      const unblockedTasks: ResolvedDependencyNotice[] = [];
+      if (downstreamRows.length > 0) {
+        this.db.prepare(
+          'UPDATE business_task_dependencies SET satisfied_at = ? WHERE depends_on_task_id = ? AND satisfied_at IS NULL',
+        ).run(now, task.id);
+
+        const remainingStmt = this.db.prepare(
+          'SELECT COUNT(*) AS count FROM business_task_dependencies WHERE business_task_id = ? AND satisfied_at IS NULL',
+        );
+        const satisfiedDepsStmt = this.db.prepare(
+          'SELECT depends_on_task_id FROM business_task_dependencies WHERE business_task_id = ? AND satisfied_at IS NOT NULL ORDER BY created_at ASC',
+        );
+
+        for (const downstream of downstreamRows) {
+          const waitingId = businessTaskIdSchema.parse(downstream.business_task_id);
+          const remaining = Number((remainingStmt.get(waitingId) as { count: number }).count);
+          if (remaining > 0) continue;
+
+          const waitingRow = this.db.prepare(
+            'SELECT id, project_id, declared_status, version FROM business_tasks WHERE id = ?',
+          ).get(waitingId) as { id: string; project_id: string; declared_status: BusinessTaskDeclaredStatus; version: number } | undefined;
+          if (!waitingRow || waitingRow.project_id !== projectId || waitingRow.declared_status !== 'waiting') continue;
+
+          const resolvedDependsOnTaskIds = (satisfiedDepsStmt.all(waitingId) as Array<{ depends_on_task_id: string }>)
+            .map(item => businessTaskIdSchema.parse(item.depends_on_task_id));
+          const waitingNextVersion = waitingRow.version + 1;
+          const resolutionSummary = `前置任务「${task.title}」已关闭，等待条件全部满足，自动恢复为开放`;
+
+          this.db.prepare(`
+            UPDATE business_tasks
+            SET declared_status = 'open',
+                status_note = '',
+                status_updated_at = ?,
+                status_author_actor_id = ?,
+                version = ?,
+                updated_at = ?
+            WHERE id = ?
+          `).run(now, authorTaskId, waitingNextVersion, now, waitingId);
+
+          this.db.prepare(`
+            INSERT INTO business_task_events (
+              business_task_id, version, event_kind, worker_actor_id,
+              declared_status, closure_outcome, summary, request_id, payload_json,
+              author_actor_id, at
+            ) VALUES (?, ?, 'dependency_resolved', NULL, 'open', NULL, ?, ?, ?, ?, ?)
+          `).run(
+            waitingId,
+            waitingNextVersion,
+            resolutionSummary,
+            input.requestId ?? null,
+            JSON.stringify({
+              closedTaskId: task.id,
+              closedTaskTitle: task.title,
+              resolvedDependsOnTaskIds,
+            }),
+            authorTaskId,
+            now,
+          );
+
+          unblockedTasks.push({
+            waitingTask: this.getBusinessTask(projectId, waitingId),
+            resolvedDependsOnTaskIds,
+          });
+        }
+      }
+
+      return {
+        businessTask: this.getBusinessTask(projectId, task.id),
+        unblockedTasks,
+      };
+    });
+  }
+
+  reopenBusinessTask(input: ReopenBusinessTaskInput): BusinessTask {
+    const projectId = idSchema.parse(input.projectId);
+    const authorTaskId = idSchema.parse(input.authorTaskId);
+    const status = businessTaskOpenStatusSchema.parse(input.status ?? 'open');
+    const summary = z.string().trim().min(1).max(16_384).parse(input.summary);
+    const statusNote = z.string().max(16_384).parse(input.statusNote ?? '');
+    const waitForTaskIds = uniqueStrings(
+      z.array(businessTaskIdSchema).max(50).parse(input.waitForTaskIds ?? []),
+    ) as BusinessTask['id'][];
+
+    if ((status === 'waiting' || status === 'blocked') && statusNote.trim().length === 0) {
+      throw new Error(`statusNote is required when reopening a business task to status "${status}"`);
+    }
+    if (waitForTaskIds.length > 0 && status !== 'waiting') {
+      throw new Error('waitForTaskIds can only be set when reopening to status "waiting"');
+    }
+
+    return this.db.transaction(() => {
+      const task = this.getBusinessTask(projectId, input.businessTaskId);
+      if (input.expectedVersion !== undefined && task.version !== input.expectedVersion) {
+        throw new Error('Business task version conflict');
+      }
+      if (task.declaredStatus !== 'closed') {
+        throw new Error('Business task is not closed');
+      }
+
+      this.assertDependenciesValid(projectId, task.id, waitForTaskIds);
+
+      const now = input.now ?? Date.now();
+      const nextVersion = task.version + 1;
+      const effectiveStatusNote = status === 'open' ? '' : statusNote;
+
+      this.db.prepare(`
+        UPDATE business_tasks
+        SET declared_status = ?,
+            status_note = ?,
+            closure_outcome = NULL,
+            summary = ?,
+            status_updated_at = ?,
+            status_author_actor_id = ?,
+            version = ?,
+            updated_at = ?
+        WHERE id = ?
+      `).run(
+        status,
+        effectiveStatusNote,
+        summary,
+        now,
+        authorTaskId,
+        nextVersion,
+        now,
+        task.id,
+      );
+
+      this.db.prepare('DELETE FROM business_task_dependencies WHERE business_task_id = ? AND satisfied_at IS NULL').run(task.id);
+      if (waitForTaskIds.length > 0) {
+        const upsertDep = this.db.prepare(`
+          INSERT INTO business_task_dependencies (business_task_id, depends_on_task_id, created_at, satisfied_at)
+          VALUES (?, ?, ?, NULL)
+          ON CONFLICT(business_task_id, depends_on_task_id) DO UPDATE SET
+            created_at = excluded.created_at,
+            satisfied_at = NULL
+        `);
+        for (const depId of waitForTaskIds) {
+          upsertDep.run(task.id, depId, now);
+        }
+      }
+
+      this.db.prepare(`
+        INSERT INTO business_task_events (
+          business_task_id, version, event_kind, worker_actor_id,
+          declared_status, closure_outcome, summary, request_id, payload_json,
+          author_actor_id, at
+        ) VALUES (?, ?, 'reopened', NULL, ?, NULL, ?, ?, ?, ?, ?)
+      `).run(
+        task.id,
+        nextVersion,
+        status,
+        summary,
+        input.requestId ?? null,
+        JSON.stringify({
+          status,
+          ...(effectiveStatusNote ? { statusNote: effectiveStatusNote } : {}),
+          ...(waitForTaskIds.length ? { waitForTaskIds } : {}),
+        }),
+        authorTaskId,
+        now,
+      );
+
+      return this.getBusinessTask(projectId, task.id);
+    });
+  }
+
+  assignBusinessTask(
+    projectId: string,
+    businessTaskId: BusinessTask['id'],
+    workerTaskId: string,
+    authorTaskId: string,
+    options?: { requestId?: string | null; now?: number },
+  ): BusinessTask {
+    return this.db.transaction(() => {
+      const task = this.getBusinessTask(projectId, businessTaskId);
+      const assignedRow = this.db.prepare('SELECT business_task_id FROM actors WHERE id = ?').get(workerTaskId) as
+        | { business_task_id: string | null }
+        | undefined;
+      if (assignedRow?.business_task_id && assignedRow.business_task_id !== task.id) {
+        throw new Error('Worker is already assigned to another business task');
+      }
+      if (task.workerTaskIds.includes(workerTaskId)) return task;
+      if (task.declaredStatus === 'closed') {
+        throw new Error('Business task is closed; explicitly reopen it first');
+      }
+
+      const now = options?.now ?? Date.now();
+      const nextVersion = task.version + 1;
+      const wasWaiting = task.declaredStatus === 'waiting';
+      const clearedDeps = wasWaiting
+        ? task.dependencies.filter(dep => dep.satisfiedAt === null).map(dep => dep.dependsOnTaskId)
+        : [];
+
+      this.actors.assignBusinessTask(workerTaskId, task.id);
+
+      if (wasWaiting) {
+        this.db.prepare(`
+          UPDATE business_tasks
+          SET declared_status = 'open',
+              status_note = '',
+              status_updated_at = ?,
+              status_author_actor_id = ?,
+              version = ?,
+              updated_at = ?
+          WHERE id = ?
+        `).run(now, authorTaskId, nextVersion, now, task.id);
+        this.db.prepare('DELETE FROM business_task_dependencies WHERE business_task_id = ? AND satisfied_at IS NULL').run(task.id);
+      } else {
+        this.db.prepare('UPDATE business_tasks SET version = ?, updated_at = ? WHERE id = ?').run(nextVersion, now, task.id);
+      }
+
+      this.db.prepare(`
+        INSERT INTO business_task_events (
+          business_task_id, version, event_kind, worker_actor_id,
+          declared_status, closure_outcome, summary, request_id, payload_json,
+          author_actor_id, at
+        ) VALUES (?, ?, 'assigned', ?, ?, NULL, NULL, ?, ?, ?, ?)
+      `).run(
+        task.id,
+        nextVersion,
+        workerTaskId,
+        wasWaiting ? 'open' : null,
+        options?.requestId ?? null,
+        JSON.stringify(wasWaiting
+          ? { transitionedFromWaiting: true, clearedWaitForTaskIds: clearedDeps }
+          : {}),
+        authorTaskId,
+        now,
+      );
+
+      return this.getBusinessTask(projectId, task.id);
+    });
+  }
+
+  recordBusinessTaskEvent(input: RecordBusinessTaskEventInput): BusinessTask {
+    const projectId = idSchema.parse(input.projectId);
+    const kind = businessChangeKindSchema.parse(input.kind);
+    const authorTaskId = idSchema.parse(input.authorTaskId);
+
+    return this.db.transaction(() => {
+      const task = this.getBusinessTask(projectId, input.businessTaskId);
+      const now = input.now ?? Date.now();
+      const nextVersion = task.version + 1;
+
+      this.db.prepare('UPDATE business_tasks SET version = ?, updated_at = ? WHERE id = ?').run(nextVersion, now, task.id);
+      this.db.prepare(`
+        INSERT INTO business_task_events (
+          business_task_id, version, event_kind, worker_actor_id,
+          declared_status, closure_outcome, summary, request_id, payload_json,
+          author_actor_id, at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        task.id,
+        nextVersion,
+        kind,
+        input.workerTaskId ?? null,
+        input.declaredStatus ?? null,
+        input.closureOutcome ?? null,
+        input.summary ?? null,
+        input.requestId ?? null,
+        JSON.stringify(input.payload ?? {}),
+        authorTaskId,
+        now,
+      );
+
+      return this.getBusinessTask(projectId, task.id);
+    });
   }
 
   createDecision(input: CreateDecisionInput): ProjectDecision {

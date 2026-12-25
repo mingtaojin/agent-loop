@@ -498,6 +498,7 @@ code {
 .pill.info { background: var(--sig-info-bg); border-color: var(--sig-info-border); color: var(--sig-info-fg); }
 .pill.ok { background: var(--sig-ok-bg); border-color: var(--sig-ok-border); color: var(--sig-ok); }
 .pill.calm { background: var(--bg-hover); border-color: var(--border-hairline); color: var(--fg-muted); }
+.pill.superseded { background: var(--bg-hover); border-color: var(--border-hairline); border-style: dashed; color: var(--fg-faint); }
 
 .unit-tag {
   display: inline-flex;
@@ -1301,6 +1302,40 @@ body.is-col-resizing {
   flex-direction: column;
   gap: 5px;
 }
+.prior-row.is-superseded {
+  opacity: 0.72;
+  border-style: dashed;
+}
+.overview-note-strip {
+  padding: 7px 11px;
+  border-radius: 7px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-hairline);
+  font-size: 12px;
+  color: var(--fg-secondary);
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  line-height: 1.5;
+}
+.overview-note-strip.tone-err {
+  border-color: var(--sig-err-border);
+  background: var(--sig-err-bg);
+  color: var(--sig-err-fg);
+}
+.overview-note-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--fg-muted);
+  background: var(--bg-surface-2);
+  padding: 1px 6px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+.overview-note-strip.tone-err .overview-note-label {
+  color: var(--sig-err-fg);
+  background: rgba(238, 118, 110, 0.14);
+}
 .prior-row-top {
   display: flex;
   align-items: center;
@@ -1419,6 +1454,32 @@ body.is-col-resizing {
   font-size: 11.5px;
   color: var(--fg-muted);
   line-height: 1.5;
+}
+.manual-outcome-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.manual-outcome-btn {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--fg-secondary);
+  font-size: 12px;
+  transition: all 0.12s ease;
+}
+.manual-outcome-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--fg-primary);
+}
+.manual-outcome-btn.active {
+  background: var(--sig-info-bg);
+  border-color: var(--sig-info-border);
+  color: var(--sig-info-fg);
+  font-weight: 600;
 }
 
 .sec-card {

@@ -9,7 +9,7 @@ import {
   deriveActorPlanView,
   deriveActorSupervisory,
   deriveBusinessRollup,
-  deriveBusinessSupervisory,
+  deriveBusinessSupervisoryState,
   deriveCleanActorTitle,
   deriveDecisionSummary,
   RETIRED_BINDING_ERROR_LIST,
@@ -27,8 +27,13 @@ import {
   type SupervisoryStatus,
 } from './view-model.js';
 import {
+  closureOutcomeLabel,
+  declaredStatusLabel,
   presentTaskSource,
   type BusinessTask,
+  type BusinessTaskClosureOutcome,
+  type BusinessTaskDeclaredStatus,
+  type BusinessTaskDerivedSubStatus,
   type PendingRequest,
   type ProjectDecision,
   type ProjectState,
@@ -36,7 +41,10 @@ import {
   type TaskCompletionLedger,
   type WatchdogStallState,
   type WatchdogStatusSource,
+  type WorkerAssignmentStatus,
+  type WorkerCompletionOutcome,
   type WorkerRouteSlotInfo,
+  type WorkerSignalSnapshot,
   type WorkerSlotQueuedInfo,
   type WorkerSlotStatusSource,
 } from '../domain.js';
@@ -420,7 +428,8 @@ export interface BusinessWorkerRow {
   role: 'worker';
   status: Task['status'];
   executionStatus: Task['executionStatus'];
-  formalCompletion: 'open' | 'delivered' | 'terminated';
+  formalCompletion: WorkerAssignmentStatus;
+  supersededByTaskId?: string | null;
   summary: { kind: DashboardWorkSummary['kind']; source: string; text: string; at: number | null };
   updatedAt: number;
   threadNode?: string | null;
@@ -432,12 +441,29 @@ export interface BusinessWorkerRow {
   decisionSummary: DecisionSummary;
 }
 
+export interface BusinessTaskDependencyView {
+  taskId: BusinessTask['id'];
+  title: string;
+  declaredStatus: BusinessTaskDeclaredStatus;
+  satisfiedAt: number | null;
+}
+
 export interface BusinessTaskCard {
   id: BusinessTask['id'];
   projectId: string;
   title: string;
+  goal: string;
   source: BusinessTask['source'];
-  lifecycle: BusinessTask['lifecycle'];
+  declaredStatus: BusinessTaskDeclaredStatus;
+  derivedSubStatus: BusinessTaskDerivedSubStatus | null;
+  statusNote: string;
+  closureOutcome: BusinessTaskClosureOutcome | null;
+  summary: string;
+  deliverables: string[];
+  issueIds: string[];
+  dependencies: BusinessTaskDependencyView[];
+  statusUpdatedAt: number;
+  statusAuthorTaskId: string;
   version: number;
   owner: { taskId: string; title: string };
   project: Pick<ProjectDashboard, 'id' | 'name' | 'directory'>;
@@ -446,7 +472,7 @@ export interface BusinessTaskCard {
   counts: {
     taskStatus: Record<Task['status'], number>;
     executionStatus: Record<Task['executionStatus'], number>;
-    formalCompletion: Record<BusinessWorkerRow['formalCompletion'], number>;
+    formalCompletion: Record<WorkerAssignmentStatus, number>;
   };
   rollup: BusinessRollupView;
   supervisory: SupervisoryStateView;
@@ -464,16 +490,24 @@ export interface DashboardOverview {
 }
 
 const compactText = (value: string) => value.length > 240 ? value.slice(0, 240) + '…' : value;
-function businessWorker(task: ProjectTaskCard): BusinessWorkerRow {
+function businessWorker(task: ProjectTaskCard, supersededByTaskId: string | null = null): BusinessWorkerRow {
   const work = task.workSummary;
   const summary: BusinessWorkerRow['summary'] = work.kind === 'event'
     ? { kind: work.kind, source: '最近可见事件 · ' + work.event.label, text: compactText(work.event.text), at: work.event.createdAt }
     : work.kind === 'waiting'
       ? { kind: work.kind, source: '等待或阻塞原因', text: compactText(work.text), at: null }
       : { kind: work.kind, source: '无可用记录', text: '', at: null };
+  const formalCompletion: WorkerAssignmentStatus = task.lifecycle.kind === 'completed'
+    ? task.lifecycle.outcome
+    : 'active';
+  const resolvedSupersededBy = task.lifecycle.kind === 'completed'
+    ? (task.lifecycle.supersededByTaskId ?? supersededByTaskId)
+    : supersededByTaskId;
   return {
     id: task.id, title: compactText(task.title), displayTitle: task.displayTitle, role: 'worker', status: task.status, executionStatus: task.executionStatus,
-    formalCompletion: task.lifecycle.kind === 'completed' ? task.lifecycle.outcome : 'open', summary, updatedAt: task.updatedAt,
+    formalCompletion,
+    ...(resolvedSupersededBy ? { supersededByTaskId: resolvedSupersededBy } : {}),
+    summary, updatedAt: task.updatedAt,
     threadNode: task.threadNode, execution: task.execution, watchdog: task.watchdog, currentPlan: task.currentPlan, operational: task.operational,
     supervisory: task.supervisory, decisionSummary: task.decisionSummary,
   };
@@ -756,12 +790,13 @@ const RECEIPT_LIMIT = 10;
 const MILESTONE_LIMIT = 80;
 
 const BLOCKED_SUBSTATUS_ORDER: Readonly<Record<string, number>> = {
-  uncertain_barrier: 6,
-  failed: 5,
-  watchdog_interrupted: 4,
-  watchdog_hard_stall: 3,
-  paused: 2,
-  watchdog_warn_stall: 1,
+  uncertain_barrier: 7,
+  failed: 6,
+  watchdog_interrupted: 5,
+  watchdog_hard_stall: 4,
+  paused: 3,
+  watchdog_warn_stall: 2,
+  declared_blocked: 1,
 };
 
 function receiptMailboxStage(status: Inbox['status']): { label: string; tone: WorkbenchReceiptItem['tone'] } {
@@ -1254,6 +1289,10 @@ export class ProjectDashboardReader {
       latestTaskRecords?: ReadonlyMap<string, { key: string; text: string; createdAt: number }>;
       latestWorkerReports?: ReadonlyMap<string, { text: string; createdAt: number }>;
       lastFinalSummaries?: ReadonlyMap<string, { text: string; updatedAt: number }>;
+      businessById?: ReadonlyMap<string, BusinessTask>;
+      oldestUncertainBarrierAt?: ReadonlyMap<string, number>;
+      pendingRequestObservedAt?: ReadonlyMap<string, ReadonlyMap<string, number>>;
+      slotQueuedByActor?: ReadonlyMap<string, WorkerSlotQueuedInfo>;
     },
   ): BusinessTaskCard {
     const workerCards: ProjectTaskCard[] = [];
@@ -1263,48 +1302,107 @@ export class ProjectDashboardReader {
         throw new Error('Inconsistent business task Worker assignment');
       }
       workerCards.push(task);
-      return businessWorker(task);
+      const supersededByTaskId = extras?.completions?.get(id)?.supersededByTaskId ?? null;
+      return businessWorker(task, supersededByTaskId);
     });
     const counts: BusinessTaskCard['counts'] = {
       taskStatus: { pending: 0, running: 0, idle: 0, paused: 0, failed: 0 },
       executionStatus: { unbound: 0, idle: 0, running: 0, completed: 0, interrupted: 0, failed: 0, unknown: 0 },
-      formalCompletion: { open: 0, delivered: 0, terminated: 0 },
+      formalCompletion: { active: 0, delivered: 0, superseded: 0, terminated: 0 },
     };
     for (const worker of workers) {
       counts.taskStatus[worker.status]++;
       counts.executionStatus[worker.executionStatus]++;
       counts.formalCompletion[worker.formalCompletion]++;
     }
-    const rollup = deriveBusinessRollup(business.lifecycle, workers.map(worker => worker.operational), openDecisions.length);
+    const rollup = deriveBusinessRollup(
+      {
+        declaredStatus: business.declaredStatus,
+        closureOutcome: business.closureOutcome,
+        statusNote: business.statusNote,
+        summary: business.summary,
+      },
+      workers.map(worker => worker.operational),
+      openDecisions.length,
+    );
+
+    const dependencies: BusinessTaskDependencyView[] = business.dependencies.map(dep => {
+      const target = extras?.businessById?.get(dep.dependsOnTaskId)
+        ?? this.store.projects.findBusinessTask(dep.dependsOnTaskId);
+      return {
+        taskId: dep.dependsOnTaskId,
+        title: target?.title ?? dep.dependsOnTaskId,
+        declaredStatus: target?.declaredStatus ?? 'open',
+        satisfiedAt: dep.satisfiedAt,
+      };
+    });
+    const activeDependencies = dependencies
+      .filter(dep => dep.satisfiedAt === null)
+      .map(dep => ({ taskId: dep.taskId, title: dep.title }));
+
     let latestWorkerCompletedAt: number | null = null;
     let latestCompletionSummary: string | null = null;
     let latestCompletionRefCount = 0;
-    for (const w of workerCards) {
+    const workerSnapshots: WorkerSignalSnapshot[] = workerCards.map(w => {
       const comp = extras?.completions?.get(w.id)?.lifecycle ?? w.lifecycle;
-      if (comp.kind === 'completed') {
+      const assignmentStatus: WorkerAssignmentStatus = comp.kind === 'completed' ? comp.outcome : 'active';
+      const completedAt = comp.kind === 'completed' ? comp.at : null;
+      if (comp.kind === 'completed' && comp.outcome !== 'superseded') {
         latestCompletionRefCount += comp.deliveryReferences.length;
         if (latestWorkerCompletedAt === null || comp.at >= latestWorkerCompletedAt) {
           latestWorkerCompletedAt = comp.at;
           if (comp.summary.trim()) latestCompletionSummary = comp.summary;
         }
       }
-    }
-    const supervisory = deriveBusinessSupervisory({
-      lifecycle: business.lifecycle,
-      workerViews: workerCards.map(worker => worker.supervisory),
-      openDecisions,
-      latestWorkerCompletedAt,
-      createdAt: business.createdAt,
-      updatedAt: business.updatedAt,
+      const req = w.pendingRequests[0] ?? null;
+      const observedMap = extras?.pendingRequestObservedAt?.get(w.id) ?? null;
+      const observedAt = req
+        ? (observedMap?.get(`${req.connectionEpoch}:${req.id}`) ?? w.supervisory.agingSinceAt ?? w.updatedAt)
+        : null;
+      const oldestBarrier = extras?.oldestUncertainBarrierAt?.get(w.id)
+        ?? (w.uncertainBarrierCount > 0 ? w.supervisory.agingSinceAt : null);
+      const slotQueued = extras?.slotQueuedByActor?.get(w.id) ?? this.workerSlots?.queuedFor(w.id) ?? null;
+      return {
+        taskId: w.id,
+        assignmentStatus,
+        runtimeStatus: w.status,
+        executionStatus: w.executionStatus,
+        pendingRequest: req ? { kind: req.kind, prompt: req.prompt, observedAt: observedAt ?? w.updatedAt } : null,
+        uncertainBarrierCount: w.uncertainBarrierCount,
+        oldestUncertainBarrierAt: oldestBarrier,
+        watchdog: w.watchdog,
+        slotQueued,
+        nextReminder: w.nextReminder,
+        reason: w.reason,
+        recoveryAttempts: w.recovery.attempts,
+        recoveryLastError: w.recovery.lastError,
+        updatedAt: w.updatedAt,
+        completedAt,
+      };
     });
 
+    const { derived, supervisory } = deriveBusinessSupervisoryState({
+      declaredStatus: business.declaredStatus,
+      statusNote: business.statusNote,
+      closureOutcome: business.closureOutcome,
+      summary: business.summary,
+      statusUpdatedAt: business.statusUpdatedAt,
+      createdAt: business.createdAt,
+      updatedAt: business.updatedAt,
+      activeDependencies,
+      workers: workerSnapshots,
+      openDecisions,
+    });
+
+    const activeWorkerCards = workerCards.filter(w => w.lifecycle.kind !== 'completed');
     const sortedOpenDecisions = openDecisions.slice().sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
     const oldestDecision = sortedOpenDecisions[0] ?? null;
-    const activeReqWorker = workerCards.find(w => w.pendingRequests.length > 0) ?? null;
+    const activeReqWorker = activeWorkerCards.find(w => w.pendingRequests.length > 0) ?? null;
     const firstReq = activeReqWorker?.pendingRequests[0] ?? null;
 
     let bestPlan: ActorPlanView | null = null;
-    for (const w of workerCards) {
+    const planPool = activeWorkerCards.length > 0 ? activeWorkerCards : workerCards.filter(w => !(w.lifecycle.kind === 'completed' && w.lifecycle.outcome === 'superseded'));
+    for (const w of planPool) {
       if (!w.currentPlan) continue;
       if (!bestPlan || w.currentPlan.updatedAt > bestPlan.updatedAt) bestPlan = w.currentPlan;
     }
@@ -1313,6 +1411,7 @@ export class ProjectDashboardReader {
     let latestWorkerReport: { text: string; createdAt: number } | null = null;
     let lastFinalSummary: { text: string; updatedAt: number } | null = null;
     for (const w of workerCards) {
+      if (w.lifecycle.kind === 'completed' && w.lifecycle.outcome === 'superseded') continue;
       const rec = extras?.latestTaskRecords?.get(w.id);
       if (rec && (!latestTaskRecord || rec.createdAt > latestTaskRecord.createdAt)) latestTaskRecord = rec;
       const rep = extras?.latestWorkerReports?.get(w.id);
@@ -1323,13 +1422,19 @@ export class ProjectDashboardReader {
 
     const decisionSummary = deriveDecisionSummary({
       supervisory,
+      declaredStatus: business.declaredStatus,
+      closureOutcome: business.closureOutcome,
+      statusNote: business.statusNote,
+      businessSummary: business.summary,
+      statusUpdatedAt: business.statusUpdatedAt,
+      activeDependencyTitles: activeDependencies.map(dep => dep.title),
       openDecisionTitle: oldestDecision?.title ?? null,
       openDecisionAt: oldestDecision?.createdAt ?? null,
       nativeRequestKind: firstReq?.kind ?? null,
       nativeRequestPrompt: firstReq?.prompt ?? null,
       nativeRequestAt: activeReqWorker?.supervisory.agingSinceAt ?? null,
-      archiveSummary: business.lifecycle.kind === 'historical' ? business.lifecycle.summary : null,
-      archiveAt: business.lifecycle.kind === 'historical' ? business.lifecycle.at : null,
+      archiveSummary: business.declaredStatus === 'closed' ? business.summary : null,
+      archiveAt: business.declaredStatus === 'closed' ? business.statusUpdatedAt : null,
       latestCompletionSummary,
       latestCompletionRefCount,
       latestCompletionAt: latestWorkerCompletedAt,
@@ -1344,8 +1449,18 @@ export class ProjectDashboardReader {
       id: business.id,
       projectId: project.id,
       title: business.title,
+      goal: business.goal,
       source: business.source,
-      lifecycle: business.lifecycle,
+      declaredStatus: business.declaredStatus,
+      derivedSubStatus: derived.derivedSubStatus,
+      statusNote: business.statusNote,
+      closureOutcome: business.closureOutcome,
+      summary: business.summary,
+      deliverables: [...business.deliverables],
+      issueIds: [...business.issueIds],
+      dependencies,
+      statusUpdatedAt: business.statusUpdatedAt,
+      statusAuthorTaskId: business.statusAuthorTaskId,
       version: business.version,
       owner: {
         taskId: project.coordinatorTaskId,
@@ -1435,7 +1550,9 @@ export class ProjectDashboardReader {
       isBlocking: request.isBlocking,
     }));
     const sourceUrl = params.issue?.url ?? source.url;
-    const formalCompletion = params.completion.lifecycle.kind === 'completed' ? params.completion.lifecycle.outcome : 'open';
+    const formalCompletion: WorkerAssignmentStatus = params.completion.lifecycle.kind === 'completed'
+      ? params.completion.lifecycle.outcome
+      : 'active';
     const completedAt = params.completion.lifecycle.kind === 'completed' ? params.completion.lifecycle.at : null;
     const operational = deriveActorOperational({
       role: params.role,
@@ -1555,8 +1672,13 @@ export class ProjectDashboardReader {
     const persistedPlanRaw = task.threadId !== null ? (context.latestPlans.get(task.id) ?? null) : null;
     const persistedPlan = persistedPlanRaw && persistedPlanRaw.threadId === task.threadId ? persistedPlanRaw : null;
     const planEvent = selectLatestPlanEvent(livePlan, persistedPlan);
-    const completion = context.completions.get(task.id) ?? {
-      taskId: task.id, projectId: null, lifecycle: { kind: 'open' as const }, completionHistory: [], predecessorTaskId: null,
+    const completion: TaskCompletionLedger = context.completions.get(task.id) ?? {
+      taskId: task.id,
+      projectId: null,
+      lifecycle: { kind: 'active' as const },
+      completionHistory: [],
+      predecessorTaskId: null,
+      supersededByTaskId: null,
     };
     const interruptCards = context.interruptCards.get(task.id) ?? [];
     const scheduledReminder = context.nextReminders.get(task.id) ?? null;
@@ -1799,6 +1921,7 @@ export class ProjectDashboardReader {
       const workerCards = biz.workers
         .map(row => byTask.get(row.id))
         .filter((card): card is ProjectTaskCard => card !== undefined);
+      const activeWorkerCards = workerCards.filter(w => w.lifecycle.kind !== 'completed');
       const coord = coordinatorByProject.get(biz.projectId) ?? null;
       const feishuBound = Boolean(coord?.chatId);
       const sortedDecisions = biz.openDecisions.slice().sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
@@ -1807,7 +1930,7 @@ export class ProjectDashboardReader {
       let primaryWorker: ProjectTaskCard | null = null;
 
       if (biz.supervisory.status === 'needs_decision') {
-        const reqWorkers = workerCards
+        const reqWorkers = activeWorkerCards
           .filter(w => w.pendingRequests.length > 0)
           .sort((a, b) => (a.supervisory.agingSinceAt ?? Infinity) - (b.supervisory.agingSinceAt ?? Infinity));
         const oldestReqWorker = reqWorkers[0] ?? null;
@@ -1838,7 +1961,7 @@ export class ProjectDashboardReader {
           );
         }
       } else if (biz.supervisory.status === 'blocked') {
-        const blockedWorkers = workerCards
+        const blockedWorkers = activeWorkerCards
           .filter(w => w.supervisory.status === 'blocked')
           .sort((a, b) =>
             ((BLOCKED_SUBSTATUS_ORDER[b.supervisory.subStatus] ?? 0) - (BLOCKED_SUBSTATUS_ORDER[a.supervisory.subStatus] ?? 0))
@@ -1852,19 +1975,23 @@ export class ProjectDashboardReader {
       }
 
       if (!primaryWorker) {
-        primaryWorker = workerCards
+        const preferredPool = activeWorkerCards.length > 0
+          ? activeWorkerCards
+          : workerCards.filter(w => !(w.lifecycle.kind === 'completed' && w.lifecycle.outcome === 'superseded'));
+        const pool = preferredPool.length > 0 ? preferredPool : workerCards;
+        primaryWorker = pool
           .slice()
           .sort((a, b) => b.supervisory.rank - a.supervisory.rank || b.updatedAt - a.updatedAt)[0] ?? null;
       }
 
-      const activeWorkerCount = workerCards.filter(w => w.supervisory.status === 'in_progress').length;
+      const activeWorkerCount = activeWorkerCards.filter(w => w.supervisory.status === 'in_progress').length;
       const sourceLabel = biz.source.kind === 'issue'
         ? `GitHub #${biz.source.number}`
-        : biz.source.kind === 'manual'
-          ? '飞书/手动'
-          : biz.source.kind === 'received-goal'
-            ? '收到目标'
-            : '协调者目标';
+        : biz.source.kind === 'user_input'
+          ? '用户输入'
+          : biz.source.kind === 'worker_report'
+            ? '执行者回报'
+            : '手动建档';
       const sourceUrl = biz.source.kind === 'issue' ? biz.source.url : null;
 
       items.push({
@@ -2146,6 +2273,10 @@ export class ProjectDashboardReader {
     }));
     const byTask = new Map(projected.map(task => [task.id, task]));
     const businessByProject = this.store.projects.listAllBusinessTasksByProject();
+    const businessById = new Map<string, BusinessTask>();
+    for (const list of businessByProject.values()) {
+      for (const task of list) businessById.set(task.id, task);
+    }
     const businessTasks = projects.flatMap(project =>
       (businessByProject.get(project.id) ?? []).map(business =>
         this.buildBusinessTaskCard(
@@ -2158,6 +2289,10 @@ export class ProjectDashboardReader {
             latestTaskRecords: context.latestTaskRecords,
             latestWorkerReports: context.latestWorkerReports,
             lastFinalSummaries: context.lastFinalSummaries,
+            businessById,
+            oldestUncertainBarrierAt: context.oldestUncertainBarrierAt,
+            pendingRequestObservedAt: context.pendingRequestObservedAt,
+            slotQueuedByActor: context.slotQueuedByActor,
           },
         ),
       ),
@@ -2557,7 +2692,7 @@ export class ProjectDashboardReader {
     const seen = new Set<string>();
     const pushCompleted = (
       id: string,
-      outcome: 'delivered' | 'terminated',
+      outcome: WorkerCompletionOutcome,
       summary: string,
       refs: string[],
       completedAt: number,
@@ -2565,14 +2700,24 @@ export class ProjectDashboardReader {
       const dedupeKey = JSON.stringify([completedAt, outcome, summary]);
       if (seen.has(dedupeKey)) return;
       seen.add(dedupeKey);
+      const badge = outcome === 'delivered'
+        ? '执行者完工'
+        : outcome === 'superseded'
+          ? '执行者已被替代'
+          : '执行者终止';
+      const fallbackText = outcome === 'delivered'
+        ? '已正式完工交付'
+        : outcome === 'superseded'
+          ? '已被后续执行者替代'
+          : '已终止执行';
       target.push({
         id,
         kind: 'delivery',
-        badge: outcome === 'delivered' ? '执行者完工' : '执行者终止',
+        badge,
         tone: outcome === 'delivered' ? 'info' : 'calm',
         actorId: card.id,
         actorTitle: card.displayTitle,
-        text: boundedDashboardText(summary || (outcome === 'delivered' ? '已正式完工交付' : '已终止执行')),
+        text: boundedDashboardText(summary || fallbackText),
         ...(refs.length > 0 ? { references: refs } : {}),
         createdAt: completedAt,
       });
@@ -2673,7 +2818,8 @@ export class ProjectDashboardReader {
           createdAt: change.at,
         });
       } else if (change.kind === 'assigned') {
-        const workerTitle = titles.resolve(change.taskId) ?? change.taskId;
+        const workerId = change.workerTaskId ?? '';
+        const workerTitle = workerId ? (titles.resolve(workerId) ?? workerId) : '未知执行者';
         items.push({
           id: `ms:biz:${business.id}:v${change.version}`,
           kind: 'lifecycle',
@@ -2684,21 +2830,52 @@ export class ProjectDashboardReader {
           text: `指派执行者：${workerTitle}`,
           createdAt: change.at,
         });
-      } else {
-        const outcomeLabel = change.lifecycle.kind === 'historical'
-          ? (change.lifecycle.outcome === 'delivered' ? '确认交付' : '终止归档')
-          : '重新激活';
-        const tone: SupervisoryMilestone['tone'] = change.lifecycle.kind === 'historical'
-          ? (change.lifecycle.outcome === 'delivered' ? 'ok' : 'calm')
-          : 'info';
+      } else if (change.kind === 'closed') {
+        const outcome = change.closureOutcome ?? 'delivered';
+        const outcomeLabel = closureOutcomeLabel(outcome);
         items.push({
           id: `ms:biz:${business.id}:v${change.version}`,
           kind: 'lifecycle',
           badge: outcomeLabel,
+          tone: outcome === 'delivered' ? 'ok' : 'calm',
+          actorId: change.authorTaskId,
+          actorTitle: authorTitle,
+          text: boundedDashboardText(change.summary || outcomeLabel),
+          createdAt: change.at,
+        });
+      } else if (change.kind === 'reopened') {
+        items.push({
+          id: `ms:biz:${business.id}:v${change.version}`,
+          kind: 'lifecycle',
+          badge: '重新打开',
+          tone: 'info',
+          actorId: change.authorTaskId,
+          actorTitle: authorTitle,
+          text: boundedDashboardText(change.summary || '任务已重新打开'),
+          createdAt: change.at,
+        });
+      } else if (change.kind === 'dependency_resolved') {
+        items.push({
+          id: `ms:biz:${business.id}:v${change.version}`,
+          kind: 'lifecycle',
+          badge: '前置依赖就绪',
+          tone: 'info',
+          actorId: change.authorTaskId,
+          actorTitle: authorTitle,
+          text: boundedDashboardText(change.summary || '前置依赖任务均已关闭，自动恢复为开放状态'),
+          createdAt: change.at,
+        });
+      } else {
+        const statusText = change.declaredStatus ? declaredStatusLabel(change.declaredStatus) : '状态更新';
+        const tone: SupervisoryMilestone['tone'] = change.declaredStatus === 'blocked' ? 'err' : 'calm';
+        items.push({
+          id: `ms:biz:${business.id}:v${change.version}`,
+          kind: 'lifecycle',
+          badge: change.declaredStatus ? `状态：${statusText}` : '任务更新',
           tone,
           actorId: change.authorTaskId,
           actorTitle: authorTitle,
-          text: boundedDashboardText(change.lifecycle.summary || outcomeLabel),
+          text: boundedDashboardText(change.summary || statusText),
           createdAt: change.at,
         });
       }
@@ -2900,7 +3077,7 @@ export class ProjectDashboardReader {
     const refIds = new Set<string>([business.coordinatorTaskId, ...business.workerTaskIds]);
     for (const change of business.history) {
       refIds.add(change.authorTaskId);
-      if (change.kind === 'assigned') refIds.add(change.taskId);
+      if (change.kind === 'assigned' && change.workerTaskId) refIds.add(change.workerTaskId);
     }
     titles.prefetch(refIds);
 
@@ -2912,15 +3089,24 @@ export class ProjectDashboardReader {
         label = '创建业务任务';
         text = business.title;
       } else if (change.kind === 'assigned') {
-        const workerTitle = titles.resolve(change.taskId) ?? change.taskId;
+        const workerId = change.workerTaskId ?? '';
+        const workerTitle = workerId ? (titles.resolve(workerId) ?? workerId) : '未知执行者';
         label = '指派 Worker';
-        text = `${workerTitle} (${change.taskId})`;
+        text = workerId ? `${workerTitle} (${workerId})` : workerTitle;
+      } else if (change.kind === 'closed') {
+        const outcomeLabel = closureOutcomeLabel(change.closureOutcome ?? 'delivered');
+        label = '任务结单';
+        text = change.summary ? `${outcomeLabel} · ${change.summary}` : outcomeLabel;
+      } else if (change.kind === 'reopened') {
+        label = '重新打开';
+        text = change.summary || '任务已重新打开';
+      } else if (change.kind === 'dependency_resolved') {
+        label = '前置依赖就绪';
+        text = change.summary || '前置依赖任务均已关闭，自动恢复为开放状态';
       } else {
-        label = '状态变更';
-        const stateText = change.lifecycle.kind === 'historical'
-          ? (change.lifecycle.outcome === 'delivered' ? '已交付' : '已终止')
-          : '激活';
-        text = `${stateText} · ${change.lifecycle.summary}`;
+        const statusText = change.declaredStatus ? declaredStatusLabel(change.declaredStatus) : '更新';
+        label = '任务更新';
+        text = change.summary ? `${statusText} · ${change.summary}` : statusText;
       }
       timeline.push({
         id: `biz:${business.id}:v${change.version}`,
@@ -3002,13 +3188,13 @@ export class ProjectDashboardReader {
       });
     };
 
-    const manualSourceMessageId = business.source.kind === 'manual' ? business.source.messageId : null;
-    const receivedGoalInputId = business.source.kind === 'received-goal' ? business.source.inputId : null;
+    const userInputMessageId = business.source.kind === 'user_input' ? business.source.messageId : null;
+    const workerReportInputId = business.source.kind === 'worker_report' ? business.source.inputId : null;
     const coordinatorInputs = this.store.mailbox.coordinatorBusinessUserInputs(
       business.coordinatorTaskId,
       business.id,
-      manualSourceMessageId,
-      receivedGoalInputId,
+      userInputMessageId,
+      workerReportInputId,
     );
     for (const item of coordinatorInputs) pushUserInput(item);
 
@@ -3067,7 +3253,7 @@ export class ProjectDashboardReader {
         && (
           isActiveWorker
           || (
-            business.lifecycle.kind === 'active'
+            business.declaredStatus !== 'closed'
             && workerTask.status !== 'paused'
             && workerTask.status !== 'failed'
             && hasExecutedTurn

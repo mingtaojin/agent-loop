@@ -6,7 +6,15 @@ import { hostname, networkInterfaces } from 'node:os';
 import { gzipSync } from 'node:zlib';
 import { z } from 'zod';
 import { ControlPlaneStore, type DiagnosticEntry, type RuntimeHeartbeat } from '../storage/index.js';
-import { businessLifecycleChangeSchema, errorMessage, idSchema, type WatchdogStatusSource, type WorkerSlotStatusSource } from '../domain.js';
+import {
+  businessTaskClosureOutcomeSchema,
+  businessTaskOpenStatusSchema,
+  errorMessage,
+  idSchema,
+  textSchema,
+  type WatchdogStatusSource,
+  type WorkerSlotStatusSource,
+} from '../domain.js';
 import { reasoningEffortSchema, type ExecutionProfile } from '../execution.js';
 import { WorkbenchCommandError, type WorkbenchCommands } from './commands.js';
 import { LiveExecution } from './live-execution.js';
@@ -68,6 +76,30 @@ const controlBodySchema = z.strictObject({
   reason: z.string().max(1_024).optional(),
   idempotencyKey: idempotencyKeySchema.optional(),
 });
+
+const nonEmptyLifecycleSummarySchema = z.string().max(16_384).refine(value => value.trim().length > 0, '摘要不能为空');
+
+const closeBusinessLifecycleSchema = z.strictObject({
+  kind: z.literal('close'),
+  outcome: businessTaskClosureOutcomeSchema,
+  summary: nonEmptyLifecycleSummarySchema,
+  deliverables: z.array(textSchema).max(200).optional(),
+  addDeliverables: z.array(textSchema).max(200).optional(),
+  autoFinishWorkers: z.boolean().default(false),
+  dismissOpenDecisionsReason: z.string().max(4_096).refine(value => value.trim().length > 0, '作废未决决策理由不能为空').optional(),
+});
+
+const reopenBusinessLifecycleSchema = z.strictObject({
+  kind: z.literal('reopen'),
+  status: businessTaskOpenStatusSchema.optional(),
+  summary: nonEmptyLifecycleSummarySchema,
+  statusNote: z.string().max(16_384).optional(),
+});
+
+const businessLifecycleChangeSchema = z.discriminatedUnion('kind', [
+  closeBusinessLifecycleSchema,
+  reopenBusinessLifecycleSchema,
+]);
 
 const businessLifecycleBodySchema = z.strictObject({
   expectedVersion: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),

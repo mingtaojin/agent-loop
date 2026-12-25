@@ -1,4 +1,4 @@
-import type { BusinessTask, ProjectDecision, Task } from '../domain.js';
+import type { BusinessTask, BusinessTaskClosureOutcome, BusinessTaskOpenStatus, ProjectDecision, Task } from '../domain.js';
 import type { ReasoningEffort } from '../execution.js';
 import type { DashboardExecutionIdentity } from './reader.js';
 
@@ -57,8 +57,21 @@ export interface WorkbenchControlResult {
 }
 
 export type WorkbenchBusinessLifecycleChange =
-  | { kind: 'historical'; outcome: 'delivered' | 'terminated'; summary: string }
-  | { kind: 'active'; summary: string };
+  | {
+      kind: 'close';
+      outcome: BusinessTaskClosureOutcome;
+      summary: string;
+      deliverables?: string[];
+      addDeliverables?: string[];
+      autoFinishWorkers?: boolean;
+      dismissOpenDecisionsReason?: string;
+    }
+  | {
+      kind: 'reopen';
+      status?: BusinessTaskOpenStatus;
+      summary: string;
+      statusNote?: string;
+    };
 
 export interface WorkbenchBusinessLifecycleInput {
   businessTaskId: string;

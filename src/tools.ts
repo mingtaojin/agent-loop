@@ -1,138 +1,26 @@
 import { z } from 'zod';
 import {
-  businessLifecycleChangeSchema,
-  businessSourceSelectorSchema,
+  businessTaskClosureOutcomeSchema,
   businessTaskIdSchema,
+  businessTaskOpenStatusSchema,
   decisionIdSchema,
   decisionOptionSchema,
   epochMillisecondsSchema,
   idSchema,
+  projectNoteKindSchema,
+  projectNoteStatusSchema,
   projectRoleSchema,
-  recordRequestSchema,
   recordScopeSchema,
   textSchema,
   versionSchema,
+  workerAuthorizationSchema,
+  workerFinishOutcomeSchema,
   type ProjectRole,
   type RecordScope,
 } from './domain.js';
 import { executionProfileSchema } from './execution.js';
 
-export { idSchema, projectRoleSchema, recordRequestSchema, recordScopeSchema, textSchema, versionSchema, type ProjectRole, type RecordScope };
-
-const workerRecordScopeSchema = z.strictObject({
-  kind: z.literal('task'),
-  taskId: idSchema.describe('Your own Worker taskId.'),
-});
-
-const statusSectionSchema = z.enum(['overview', 'issues', 'comments', 'records', 'tasks', 'messages', 'business_tasks', 'decisions'])
-  .describe('Status partition to query. Use business_tasks for business task versions, decisions for structured human decisions, messages for actual delivery state, or records/tasks/issues/comments for paginated history.');
-const sharedActionSchemas = [
-  z.strictObject({
-    action: z.literal('status'),
-    section: statusSectionSchema.optional(),
-    offset: versionSchema.describe('Zero-based pagination offset.').optional(),
-    limit: z.number().int().min(1).max(100).describe('Maximum items to return (1-100).').optional(),
-  }).describe('Query project state, active tasks, business tasks, delivery receipts, or records.'),
-  z.strictObject({
-    action: z.literal('schedule_reminder'),
-    requestId: idSchema.describe('Stable idempotency key for this reminder.'),
-    dueAt: epochMillisecondsSchema.describe('Epoch timestamp in milliseconds when the one-shot self-wakeup reminder should fire.'),
-    text: textSchema.describe('Reminder payload delivered back to your mailbox when due.'),
-  }).describe('Schedule a one-shot self-wakeup reminder.'),
-  z.strictObject({
-    action: z.literal('cancel_reminder'),
-    requestId: idSchema.describe('Stable idempotency key for this cancellation.'),
-    reminderId: idSchema.describe('Scheduled reminder ID from current context.'),
-  }).describe('Cancel a previously scheduled self-wakeup reminder.'),
-] as const;
-
-export const workerActionSchema = z.discriminatedUnion('action', [
-  ...sharedActionSchemas,
-  z.strictObject({
-    action: z.literal('record'),
-    requestId: idSchema.describe('Stable idempotency key.'),
-    key: idSchema.describe('Logical record key.'),
-    text: textSchema.describe('Durable factual note or decision.'),
-    expectedVersion: versionSchema.describe('Current project record version for optimistic concurrency control.'),
-    scope: workerRecordScopeSchema.describe('Task-scoped record target (defaults to your own task).').optional(),
-  }).describe('Append a durable task-scoped record.'),
-]);
-
-const dispatchActionSchema = z.strictObject({
-  action: z.literal('dispatch'),
-  requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
-  title: z.string().trim().min(1).max(120).optional().describe('Concise human-readable goal title for this Worker assignment (recommended under 40 chars), shown directly in the workbench instead of truncating the raw prompt.'),
-  prompt: textSchema.describe('Self-contained delegation brief: goal, necessary background, scope and prohibitions, existing decisions, verifiable acceptance criteria, and delivery expectations.'),
-  source: businessSourceSelectorSchema.describe('Original source selector (input, issue, or coordinator-authored project-record) to atomically register or reuse a business task.').optional(),
-  businessTaskId: businessTaskIdSchema.describe('Existing active business task ID to attach a follow-up Worker to.').optional(),
-  predecessorTaskId: idSchema.describe('Completed Worker taskId whose verified handoff precedes this Worker.').optional(),
-  issueId: idSchema.describe('Tracked project issueId; must agree with source when both are supplied.').optional(),
-  role: z.literal('worker').default('worker'),
-  execution: executionProfileSchema.describe('One complete execution profile chosen from the coordinator runtime worker allowlist.'),
-}).describe('Dispatch a new Worker and optionally register or link a business task atomically.');
-
-const setBusinessTaskLifecycleActionSchema = z.strictObject({
-  action: z.literal('set_business_task_lifecycle'),
-  requestId: idSchema.describe('Stable idempotency key.'),
-  businessTaskId: businessTaskIdSchema.describe('Target business task ID from status section business_tasks.'),
-  expectedVersion: versionSchema.describe('Current business task version for optimistic concurrency control.'),
-  lifecycle: businessLifecycleChangeSchema.describe('Target lifecycle: archive as historical (delivered/terminated) or reopen as active. Lead summary with a concise 1-2 sentence conclusion and key verification evidence for human acceptance review.'),
-}).describe('Explicitly archive or reopen a business task lifecycle.');
-
-const completeTaskActionSchema = z.strictObject({
-  action: z.literal('complete_task'),
-  requestId: idSchema.describe('Stable idempotency key.'),
-  taskId: idSchema.describe('Owned Worker taskId to mark completed.'),
-  outcome: z.enum(['delivered', 'terminated']).describe('Completion outcome for the Worker assignment.'),
-  summary: textSchema.describe('Concise 1-2 sentence verified conclusion and key evidence shown directly to the human owner for acceptance review.'),
-  deliveryReferences: z.array(textSchema).describe('Verifiable delivery references such as artifact paths, commits, or PR links.'),
-}).describe('Record formal completion for an owned Worker without deleting files.');
-
-const requestDecisionActionSchema = z.strictObject({
-  action: z.literal('request_decision'),
-  requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
-  title: z.string().trim().min(1).max(240).describe('Concise decision question shown to the user.'),
-  summary: textSchema.describe('Self-contained decision brief: background, impact/risks, tradeoffs across options, and recommendation rationale so the owner can decide without reading logs.'),
-  options: z.array(decisionOptionSchema).min(1).max(6).refine(
-    opts => new Set(opts.map(o => o.id)).size === opts.length,
-    'Duplicate decision option id',
-  ).describe('1 to 6 selectable options with unique ids; include concise option description and mark recommended when appropriate.'),
-  businessTaskId: businessTaskIdSchema.describe('Related business task ID (provide whenever this decision belongs to a specific business task).').optional(),
-  mirrorToFeishu: z.boolean().default(true).describe('Whether to mirror the decision notice to the project Feishu group.'),
-}).describe('Register a self-contained structured human decision awaiting user confirmation and optionally mirror it to Feishu.');
-
-const resolveDecisionActionSchema = z.strictObject({
-  action: z.literal('resolve_decision'),
-  requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
-  decisionId: decisionIdSchema.describe('Target open decision ID.'),
-  outcome: z.enum(['resolved', 'dismissed']).describe('Close outcome: resolved with user reply or dismissed as obsolete.'),
-  selectedOptionId: idSchema.describe('Selected option ID when outcome is resolved.').optional(),
-  note: z.string().trim().min(1).max(16_384).describe('Resolution note or dismissal reason.'),
-}).describe('Close an open human decision when answered via Feishu group or no longer needed (decisions answered on the workbench are already closed automatically).');
-
-export const coordinatorActionSchema = z.discriminatedUnion('action', [
-  ...sharedActionSchemas,
-  dispatchActionSchema,
-  setBusinessTaskLifecycleActionSchema,
-  completeTaskActionSchema,
-  requestDecisionActionSchema,
-  resolveDecisionActionSchema,
-  recordRequestSchema.extend({ action: z.literal('record') }).describe('Append a durable project, coordinator, or task-scoped record.'),
-]);
-
-export const projectActionSchema = z.discriminatedUnion('action', [
-  ...sharedActionSchemas,
-  dispatchActionSchema,
-  setBusinessTaskLifecycleActionSchema,
-  completeTaskActionSchema,
-  requestDecisionActionSchema,
-  resolveDecisionActionSchema,
-  recordRequestSchema.extend({ action: z.literal('record') }),
-]);
-
-export type WorkerAction = z.infer<typeof workerActionSchema>;
-export type CoordinatorAction = z.infer<typeof coordinatorActionSchema>;
-export type ProjectAction = z.infer<typeof projectActionSchema>;
+export { idSchema, projectRoleSchema, recordScopeSchema, textSchema, versionSchema, type ProjectRole, type RecordScope };
 
 export const agentMessageMaxChars = 1_500;
 const agentMessageTextSchema = z.string()
@@ -156,29 +44,427 @@ export const groupMessageSchema = z.strictObject({
   text: textSchema.describe('Visible message text for people in your currently bound project group.'),
 });
 
+export const manageReminderArgsSchema = z.discriminatedUnion('action', [
+  z.strictObject({
+    action: z.literal('schedule'),
+    requestId: idSchema.describe('Stable idempotency key for this reminder.'),
+    dueAt: epochMillisecondsSchema.describe('Epoch timestamp in milliseconds when the one-shot self-wakeup reminder should fire.'),
+    text: textSchema.describe('Reminder payload delivered back to your mailbox when due.'),
+  }).describe('Schedule a one-shot self-wakeup reminder.'),
+  z.strictObject({
+    action: z.literal('cancel'),
+    requestId: idSchema.describe('Stable idempotency key for this cancellation.'),
+    reminderId: idSchema.describe('Scheduled reminder ID from current context.'),
+  }).describe('Cancel a previously scheduled self-wakeup reminder.'),
+]);
+
+export const coordinatorProjectBoardArgsSchema = z.strictObject({
+  view: z.enum(['active', 'triage_issues', 'task_detail', 'archived', 'issues', 'comments', 'messages', 'rules'])
+    .default('active')
+    .describe('Read-only board view to query. Defaults to "active".'),
+  businessTaskId: businessTaskIdSchema.describe('Target business task ID (required when view is "task_detail").').optional(),
+  closureOutcome: businessTaskClosureOutcomeSchema.describe('Optional closure outcome filter when view is "archived".').optional(),
+  query: z.string().trim().min(1).max(200).describe('Optional keyword filter for views "archived", "issues", or "rules".').optional(),
+  kind: projectNoteKindSchema.describe('Optional kind filter ("rule" or "note") when view is "rules".').optional(),
+  status: projectNoteStatusSchema.default('active').describe('Optional status filter ("active" or "archived", default "active") when view is "rules".'),
+  scope: z.enum(['project', 'coordinator', 'task']).describe('Optional scope filter when view is "rules".').optional(),
+  offset: versionSchema.default(0).describe('Zero-based pagination offset (default 0).'),
+  limit: z.number().int().min(1).max(100).default(20).describe('Maximum items to return (1-100, default 20).'),
+}).superRefine((value, ctx) => {
+  if (value.view === 'task_detail' && !value.businessTaskId) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['businessTaskId'],
+      message: 'businessTaskId is required when view is "task_detail"',
+    });
+  }
+});
+
+export const workerProjectBoardArgsSchema = z.strictObject({
+  view: z.enum(['my_task', 'issues', 'comments', 'messages'])
+    .default('my_task')
+    .describe('Read-only view to query. Defaults to "my_task".'),
+  offset: versionSchema.default(0).describe('Zero-based pagination offset (default 0).'),
+  limit: z.number().int().min(1).max(100).default(20).describe('Maximum items to return (1-100, default 20).'),
+});
+
+export const projectBoardArgsSchema = z.union([
+  coordinatorProjectBoardArgsSchema,
+  workerProjectBoardArgsSchema,
+]);
+
+export const businessTaskSourceInputSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('issue'),
+    issueId: idSchema.describe('Tracked project GitHub issueId.'),
+  }),
+  z.strictObject({
+    kind: z.literal('user_input'),
+    inputId: idSchema.describe('Coordinator inbox user message inputId.'),
+  }),
+  z.strictObject({
+    kind: z.literal('worker_report'),
+    inputId: idSchema.describe('Coordinator inbox worker report inputId.'),
+  }),
+  z.strictObject({
+    kind: z.literal('manual'),
+  }),
+]);
+
+const createBusinessTaskActionSchema = z.strictObject({
+  action: z.literal('create'),
+  requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
+  title: z.string().trim().min(1).max(200).describe('Concise, human-readable business task title (1-200 chars).'),
+  goal: z.string().max(131_072).describe('Optional objective, scope, and acceptance criteria.').optional(),
+  status: businessTaskOpenStatusSchema.default('open').describe('Initial declared status ("open", "waiting", or "blocked"). Defaults to "open".'),
+  statusNote: z.string().max(16_384).describe('Required when status is "waiting" or "blocked": explains what is being waited on or blocking progress.').optional(),
+  summary: z.string().max(16_384).describe('Optional one-sentence current progress summary for the owner.').optional(),
+  deliverables: z.array(textSchema).max(200).describe('Optional initial deliverables list (branches, PRs, report paths, verification results).').optional(),
+  issueIds: z.array(idSchema).max(100).describe('Optional tracked project GitHub issueIds referenced by this task (many-to-many).').optional(),
+  waitForTaskIds: z.array(businessTaskIdSchema).max(50).describe('Optional business task IDs that must close before this task resumes (valid only when status is "waiting").').optional(),
+  source: businessTaskSourceInputSchema.default({ kind: 'manual' }).describe('Provenance record for this task (not unique identity). Defaults to manual.'),
+}).superRefine((value, ctx) => {
+  if ((value.status === 'waiting' || value.status === 'blocked') && !value.statusNote?.trim()) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['statusNote'],
+      message: `statusNote is required when status is "${value.status}"`,
+    });
+  }
+  if ((value.waitForTaskIds?.length ?? 0) > 0 && value.status !== 'waiting') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['waitForTaskIds'],
+      message: 'waitForTaskIds can only be set when status is "waiting"',
+    });
+  }
+}).describe('Create a new business task.');
+
+const updateBusinessTaskActionSchema = z.strictObject({
+  action: z.literal('update'),
+  requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
+  businessTaskId: businessTaskIdSchema.describe('Target non-closed business task ID.'),
+  title: z.string().trim().min(1).max(200).describe('Updated business task title.').optional(),
+  goal: z.string().max(131_072).describe('Updated objective and acceptance scope.').optional(),
+  status: businessTaskOpenStatusSchema.describe('Updated declared status ("open", "waiting", or "blocked").').optional(),
+  statusNote: z.string().max(16_384).describe('Required when effective status is "waiting" or "blocked".').optional(),
+  summary: z.string().max(16_384).describe('Updated one-sentence progress summary for the owner.').optional(),
+  deliverables: z.array(textSchema).max(200).describe('Replace full deliverables list (mutually exclusive with addDeliverables).').optional(),
+  addDeliverables: z.array(textSchema).max(200).describe('Append unique items to deliverables (mutually exclusive with deliverables).').optional(),
+  issueIds: z.array(idSchema).max(100).describe('Replace referenced issueIds list (mutually exclusive with addIssueIds).').optional(),
+  addIssueIds: z.array(idSchema).max(100).describe('Append unique tracked issueIds (mutually exclusive with issueIds).').optional(),
+  waitForTaskIds: z.array(businessTaskIdSchema).max(50).describe('Replace active prerequisite business task IDs (non-empty requires effective status "waiting"; must not create cycles).').optional(),
+}).superRefine((value, ctx) => {
+  if (value.deliverables !== undefined && value.addDeliverables !== undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['addDeliverables'],
+      message: 'Specify either deliverables or addDeliverables, not both',
+    });
+  }
+  if (value.issueIds !== undefined && value.addIssueIds !== undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['addIssueIds'],
+      message: 'Specify either issueIds or addIssueIds, not both',
+    });
+  }
+  if ((value.status === 'waiting' || value.status === 'blocked') && value.statusNote !== undefined && !value.statusNote.trim()) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['statusNote'],
+      message: `statusNote must be non-empty when status is "${value.status}"`,
+    });
+  }
+  if ((value.waitForTaskIds?.length ?? 0) > 0 && value.status !== undefined && value.status !== 'waiting') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['waitForTaskIds'],
+      message: 'waitForTaskIds can only be set when status is "waiting"',
+    });
+  }
+}).describe('Update a non-closed business task.');
+
+const closeBusinessTaskActionSchema = z.strictObject({
+  action: z.literal('close'),
+  requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
+  businessTaskId: businessTaskIdSchema.describe('Target business task ID to close.'),
+  outcome: businessTaskClosureOutcomeSchema.describe('Required closure outcome: delivered, handed_off, not_needed, or abandoned.'),
+  summary: z.string().trim().min(1).max(16_384).describe('Required concise closure conclusion and verification evidence for the owner.'),
+  deliverables: z.array(textSchema).max(200).describe('Replace final deliverables list (mutually exclusive with addDeliverables).').optional(),
+  addDeliverables: z.array(textSchema).max(200).describe('Append unique final deliverables (mutually exclusive with deliverables).').optional(),
+  autoFinishWorkers: z.boolean().default(false).describe('When true, atomically finish stopped active workers under this task; running or approval-pending workers still block closure.'),
+  dismissOpenDecisionsReason: z.string().trim().min(1).max(4_096).describe('When provided, atomically dismiss open human decisions bound to this task with this reason.').optional(),
+}).superRefine((value, ctx) => {
+  if (value.deliverables !== undefined && value.addDeliverables !== undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['addDeliverables'],
+      message: 'Specify either deliverables or addDeliverables, not both',
+    });
+  }
+}).describe('Close a business task with strict consistency checks.');
+
+const reopenBusinessTaskActionSchema = z.strictObject({
+  action: z.literal('reopen'),
+  requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
+  businessTaskId: businessTaskIdSchema.describe('Target closed business task ID to reopen.'),
+  status: businessTaskOpenStatusSchema.default('open').describe('Target declared status after reopening ("open", "waiting", or "blocked"). Defaults to "open".'),
+  summary: z.string().trim().min(1).max(16_384).describe('Required reason for reopening the business task.'),
+  statusNote: z.string().max(16_384).describe('Required when status is "waiting" or "blocked".').optional(),
+  waitForTaskIds: z.array(businessTaskIdSchema).max(50).describe('Optional prerequisite business task IDs (valid only when status is "waiting").').optional(),
+}).superRefine((value, ctx) => {
+  if ((value.status === 'waiting' || value.status === 'blocked') && !value.statusNote?.trim()) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['statusNote'],
+      message: `statusNote is required when status is "${value.status}"`,
+    });
+  }
+  if ((value.waitForTaskIds?.length ?? 0) > 0 && value.status !== 'waiting') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['waitForTaskIds'],
+      message: 'waitForTaskIds can only be set when status is "waiting"',
+    });
+  }
+}).describe('Explicitly reopen a closed business task.');
+
+export const manageBusinessTaskArgsSchema = z.discriminatedUnion('action', [
+  createBusinessTaskActionSchema,
+  updateBusinessTaskActionSchema,
+  closeBusinessTaskActionSchema,
+  reopenBusinessTaskActionSchema,
+]);
+
+const dispatchNewTaskSchema = z.strictObject({
+  title: z.string().trim().min(1).max(200).describe('Concise title for the newly created business task (1-200 chars).'),
+  goal: z.string().max(131_072).describe('Optional objective and acceptance scope.').optional(),
+  summary: z.string().max(16_384).describe('Optional initial one-sentence summary.').optional(),
+  issueIds: z.array(idSchema).max(100).describe('Optional tracked project GitHub issueIds referenced by this task.').optional(),
+  source: businessTaskSourceInputSchema.default({ kind: 'manual' }).describe('Provenance record for the new business task. Defaults to manual.'),
+});
+
+const dispatchWorkerActionSchema = z.strictObject({
+  action: z.literal('dispatch'),
+  requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
+  title: z.string().trim().min(1).max(120).describe('Concise human-readable goal title for this Worker assignment (1-120 chars).'),
+  prompt: textSchema.describe('Self-contained delegation brief: goal, necessary background, scope and prohibitions, existing decisions, verifiable acceptance criteria, and delivery expectations.'),
+  execution: executionProfileSchema.describe('One complete execution profile chosen from the coordinator runtime worker allowlist.'),
+  businessTaskId: businessTaskIdSchema.describe('Existing non-closed business task ID to attach this Worker to (provide exactly one of businessTaskId or newTask).').optional(),
+  newTask: dispatchNewTaskSchema.describe('Create a new open business task atomically for this Worker (provide exactly one of businessTaskId or newTask).').optional(),
+  supersedeWorkerId: idSchema.describe('Optional existing worker taskId in the SAME business task to atomically mark superseded and hand off from.').optional(),
+  predecessorWorkerId: idSchema.describe('Optional completed worker taskId in this project whose completion summary is passed as handoff context without changing its status.').optional(),
+  authorization: workerAuthorizationSchema.describe('Optional explicit authorization reference (resolved decision or verified user message) recorded on the worker assignment.').optional(),
+}).superRefine((value, ctx) => {
+  const hasExisting = value.businessTaskId !== undefined;
+  const hasNew = value.newTask !== undefined;
+  if (hasExisting === hasNew) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['businessTaskId'],
+      message: 'Provide exactly one of businessTaskId or newTask',
+    });
+  }
+  if (value.supersedeWorkerId !== undefined && hasNew) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['supersedeWorkerId'],
+      message: 'supersedeWorkerId requires businessTaskId (cannot supersede a worker while creating a brand-new task)',
+    });
+  }
+  if (
+    value.supersedeWorkerId !== undefined
+    && value.predecessorWorkerId !== undefined
+    && value.supersedeWorkerId === value.predecessorWorkerId
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['predecessorWorkerId'],
+      message: 'supersedeWorkerId and predecessorWorkerId must refer to different workers',
+    });
+  }
+}).describe('Dispatch a new Worker attached to an existing or atomically created business task.');
+
+const finishWorkerTaskUpdateSchema = z.strictObject({
+  status: businessTaskOpenStatusSchema.describe('Updated business task status ("open", "waiting", or "blocked").').optional(),
+  summary: z.string().max(16_384).describe('Updated business task summary.').optional(),
+  statusNote: z.string().max(16_384).describe('Required when status is "waiting" or "blocked".').optional(),
+  addDeliverables: z.array(textSchema).max(200).describe('Optional deliverables to append to the business task.').optional(),
+  waitForTaskIds: z.array(businessTaskIdSchema).max(50).describe('Optional prerequisite business task IDs (non-empty requires effective status "waiting").').optional(),
+}).superRefine((value, ctx) => {
+  if ((value.status === 'waiting' || value.status === 'blocked') && value.statusNote !== undefined && !value.statusNote.trim()) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['statusNote'],
+      message: `statusNote must be non-empty when status is "${value.status}"`,
+    });
+  }
+  if ((value.waitForTaskIds?.length ?? 0) > 0 && value.status !== undefined && value.status !== 'waiting') {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['waitForTaskIds'],
+      message: 'waitForTaskIds can only be set when status is "waiting"',
+    });
+  }
+});
+
+const finishWorkerCloseTaskSchema = z.strictObject({
+  outcome: businessTaskClosureOutcomeSchema.describe('Closure outcome for the owning business task.'),
+  summary: z.string().trim().min(1).max(16_384).describe('Optional closure summary (defaults to the worker finish summary).').optional(),
+  deliverables: z.array(textSchema).max(200).describe('Replace final deliverables list (mutually exclusive with addDeliverables).').optional(),
+  addDeliverables: z.array(textSchema).max(200).describe('Append unique final deliverables (mutually exclusive with deliverables).').optional(),
+  autoFinishWorkers: z.boolean().default(false).describe('When true, also auto-finish any other stopped active workers on the same business task.'),
+  dismissOpenDecisionsReason: z.string().trim().min(1).max(4_096).describe('When provided, dismiss open decisions bound to the business task with this reason.').optional(),
+}).superRefine((value, ctx) => {
+  if (value.deliverables !== undefined && value.addDeliverables !== undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['addDeliverables'],
+      message: 'Specify either deliverables or addDeliverables, not both',
+    });
+  }
+});
+
+const finishWorkerActionSchema = z.strictObject({
+  action: z.literal('finish'),
+  requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
+  workerTaskId: idSchema.describe('Owned Worker taskId to mark finished.'),
+  outcome: workerFinishOutcomeSchema.describe('Formal worker assignment outcome: "delivered" or "terminated".'),
+  summary: z.string().trim().min(1).max(16_384).describe('Concise 1-2 sentence verified conclusion and key evidence.'),
+  deliverables: z.array(textSchema).max(200).default([]).describe('Verifiable delivery references such as artifact paths, commits, or PR links.'),
+  taskUpdate: finishWorkerTaskUpdateSchema.describe('Optional atomic update to the owning business task (mutually exclusive with closeTask).').optional(),
+  closeTask: finishWorkerCloseTaskSchema.describe('Optional atomic closure of the owning business task after finishing this worker (mutually exclusive with taskUpdate).').optional(),
+}).superRefine((value, ctx) => {
+  if (value.taskUpdate !== undefined && value.closeTask !== undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['closeTask'],
+      message: 'Specify at most one of taskUpdate or closeTask',
+    });
+  }
+}).describe('Finish an owned Worker assignment and optionally update or close its business task atomically.');
+
+const reopenWorkerActionSchema = z.strictObject({
+  action: z.literal('reopen'),
+  requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
+  workerTaskId: idSchema.describe('Owned Worker taskId to explicitly reopen back to active.'),
+  reason: z.string().trim().min(1).max(4_096).describe('Required reason for explicitly reopening the finished worker.'),
+}).describe('Explicitly reopen a finished Worker assignment (only allowed when its business task is not closed).');
+
+export const manageWorkerArgsSchema = z.discriminatedUnion('action', [
+  dispatchWorkerActionSchema,
+  finishWorkerActionSchema,
+  reopenWorkerActionSchema,
+]);
+
+export const manageDecisionArgsSchema = z.discriminatedUnion('action', [
+  z.strictObject({
+    action: z.literal('request'),
+    requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
+    title: z.string().trim().min(1).max(240).describe('Concise decision question shown to the owner (recommended <= 80 chars).'),
+    summary: textSchema.describe('Self-contained decision brief: background, impact/risks, tradeoffs across options, and recommendation rationale so the owner can decide without reading logs.'),
+    options: z.array(decisionOptionSchema).min(1).max(6).refine(
+      opts => new Set(opts.map(o => o.id)).size === opts.length,
+      'Duplicate decision option id',
+    ).describe('1 to 6 selectable options with unique ids; include concise option description and mark recommended when appropriate.'),
+    businessTaskId: businessTaskIdSchema.describe('Related business task ID (provide whenever this decision belongs to a specific business task).').optional(),
+    mirrorToFeishu: z.boolean().default(true).describe('Whether to mirror the decision notice to the project Feishu group.'),
+  }).describe('Register a self-contained structured human decision awaiting owner confirmation.'),
+  z.strictObject({
+    action: z.literal('resolve'),
+    requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
+    decisionId: decisionIdSchema.describe('Target open decision ID.'),
+    outcome: z.enum(['resolved', 'dismissed']).describe('Close outcome: resolved with user reply or dismissed as obsolete.'),
+    selectedOptionId: idSchema.describe('Selected option ID when outcome is resolved.').optional(),
+    note: z.string().trim().min(1).max(16_384).describe('Resolution note or dismissal reason.'),
+  }).describe('Close an open human decision when answered via Feishu group or no longer needed.'),
+]);
+
+export const projectRuleScopeSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('project') }),
+  z.strictObject({ kind: z.literal('coordinator') }),
+]);
+
+export const manageProjectRuleArgsSchema = z.discriminatedUnion('action', [
+  z.strictObject({
+    action: z.literal('upsert'),
+    requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
+    key: idSchema.describe('Logical rule or note key.'),
+    kind: projectNoteKindSchema.describe('"rule" for persistent policies injected into hot context, or "note" for on-demand reference notes.'),
+    scope: projectRuleScopeSchema.describe('Visibility scope: "project" (visible to coordinator and workers) or "coordinator" (coordinator-only).'),
+    text: textSchema.describe('Durable rule or note content.'),
+  }).describe('Create or overwrite a project rule or reference note by key without global version locking.'),
+  z.strictObject({
+    action: z.literal('archive'),
+    requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
+    key: idSchema.describe('Existing rule or note key to archive.'),
+    scope: projectRuleScopeSchema.describe('Scope of the existing rule or note.'),
+    reason: z.string().trim().min(1).max(4_096).describe('Optional reason for archiving this rule or note.').optional(),
+  }).describe('Archive an outdated rule or note so it exits hot context while retaining version history.'),
+]);
+
 export const workerToolCallSchema = z.discriminatedUnion('tool', [
-  z.strictObject({ tool: z.literal('project_action'), arguments: workerActionSchema }),
   z.strictObject({ tool: z.literal('send_agent_message'), arguments: agentMessageSchema }),
+  z.strictObject({ tool: z.literal('manage_reminder'), arguments: manageReminderArgsSchema }),
+  z.strictObject({ tool: z.literal('project_board'), arguments: workerProjectBoardArgsSchema }),
 ]);
 
 export const coordinatorToolCallSchema = z.discriminatedUnion('tool', [
-  z.strictObject({ tool: z.literal('project_action'), arguments: coordinatorActionSchema }),
   z.strictObject({ tool: z.literal('send_agent_message'), arguments: agentMessageSchema }),
   z.strictObject({ tool: z.literal('send_group_message'), arguments: groupMessageSchema }),
+  z.strictObject({ tool: z.literal('manage_reminder'), arguments: manageReminderArgsSchema }),
+  z.strictObject({ tool: z.literal('project_board'), arguments: coordinatorProjectBoardArgsSchema }),
+  z.strictObject({ tool: z.literal('manage_business_task'), arguments: manageBusinessTaskArgsSchema }),
+  z.strictObject({ tool: z.literal('manage_worker'), arguments: manageWorkerArgsSchema }),
+  z.strictObject({ tool: z.literal('manage_decision'), arguments: manageDecisionArgsSchema }),
+  z.strictObject({ tool: z.literal('manage_project_rule'), arguments: manageProjectRuleArgsSchema }),
 ]);
 
 export const projectToolCallSchema = z.discriminatedUnion('tool', [
-  z.strictObject({ tool: z.literal('project_action'), arguments: projectActionSchema }),
   z.strictObject({ tool: z.literal('send_agent_message'), arguments: agentMessageSchema }),
   z.strictObject({ tool: z.literal('send_group_message'), arguments: groupMessageSchema }),
+  z.strictObject({ tool: z.literal('manage_reminder'), arguments: manageReminderArgsSchema }),
+  z.strictObject({ tool: z.literal('project_board'), arguments: projectBoardArgsSchema }),
+  z.strictObject({ tool: z.literal('manage_business_task'), arguments: manageBusinessTaskArgsSchema }),
+  z.strictObject({ tool: z.literal('manage_worker'), arguments: manageWorkerArgsSchema }),
+  z.strictObject({ tool: z.literal('manage_decision'), arguments: manageDecisionArgsSchema }),
+  z.strictObject({ tool: z.literal('manage_project_rule'), arguments: manageProjectRuleArgsSchema }),
 ]);
 
-export type ProjectToolCall = z.infer<typeof projectToolCallSchema>;
 export type AgentMessageArgs = z.infer<typeof agentMessageSchema>;
 export type GroupMessageArgs = z.infer<typeof groupMessageSchema>;
+export type ManageReminderArgs = z.infer<typeof manageReminderArgsSchema>;
+export type CoordinatorProjectBoardArgs = z.infer<typeof coordinatorProjectBoardArgsSchema>;
+export type WorkerProjectBoardArgs = z.infer<typeof workerProjectBoardArgsSchema>;
+export type ProjectBoardArgs = z.infer<typeof projectBoardArgsSchema>;
+export type BusinessTaskSourceInput = z.infer<typeof businessTaskSourceInputSchema>;
+export type ManageBusinessTaskArgs = z.infer<typeof manageBusinessTaskArgsSchema>;
+export type ManageWorkerArgs = z.infer<typeof manageWorkerArgsSchema>;
+export type ManageDecisionArgs = z.infer<typeof manageDecisionArgsSchema>;
+export type ProjectRuleScope = z.infer<typeof projectRuleScopeSchema>;
+export type ManageProjectRuleArgs = z.infer<typeof manageProjectRuleArgsSchema>;
+export type WorkerToolCall = z.infer<typeof workerToolCallSchema>;
+export type CoordinatorToolCall = z.infer<typeof coordinatorToolCallSchema>;
+export type ProjectToolCall = z.infer<typeof projectToolCallSchema>;
 
-export const coordinatorHostToolNames = ['project_action', 'send_agent_message', 'send_group_message'] as const;
-export const workerHostToolNames = ['project_action', 'send_agent_message'] as const;
+export const coordinatorHostToolNames = [
+  'send_agent_message',
+  'send_group_message',
+  'manage_reminder',
+  'project_board',
+  'manage_business_task',
+  'manage_worker',
+  'manage_decision',
+  'manage_project_rule',
+] as const;
+
+export const workerHostToolNames = [
+  'send_agent_message',
+  'manage_reminder',
+  'project_board',
+] as const;
+
 export const hostToolNames = coordinatorHostToolNames;
 export type CoordinatorHostToolName = typeof coordinatorHostToolNames[number];
 export type WorkerHostToolName = typeof workerHostToolNames[number];
@@ -191,30 +477,30 @@ export function isHostToolNameForRole(role: ProjectRole, name: string): name is 
   return role === 'coordinator' ? coordinatorHostToolNameSet.has(name) : workerHostToolNameSet.has(name);
 }
 
-export const projectActionDescriptions: Record<ProjectRole, string> = {
-  coordinator: 'Query project status, dispatch a Worker with optional business task source, update business task lifecycle, complete a task, request and resolve structured human decisions, record project facts, or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
-  worker: 'Query your visible project status, record task facts, or schedule and cancel self-wakeup reminders. Keep requestId stable for identical retries. This tool grants no additional engineering permissions.',
+const coordinatorToolDescriptions: Readonly<Record<CoordinatorHostToolName, string>> = {
+  send_agent_message: `Send a concise structured summary (target 300-500 chars, hard limit ${agentMessageMaxChars} chars) and optional factual references to one of your Workers for explicit instructions, decisions, scope changes, or answers to blockers—never repeat long known checklists or send bare acknowledgements. Write lengthy materials to a file and reference its path. taskId is the recipient Worker. Delivery is durable and starts promptly, without waiting for your turn to end. Returns the original input ID and its current delivery state. Keep requestId stable for identical retries.`,
+  send_group_message: 'Send text for people to your currently bound project group. This does not deliver an Agent input. Coordinator replies to users require this tool. Returns the original output ID and its current delivery state. Keep requestId stable for identical retries.',
+  manage_reminder: 'Schedule or cancel a one-shot self-wakeup reminder delivered back to your mailbox when due. Keep requestId stable for identical retries.',
+  project_board: 'Read-only query over authoritative project state: active board, untriaged open GitHub issues, single business task detail, archived tasks, issues, comments, message delivery receipts, or rules/notes. Grants no write permissions.',
+  manage_business_task: 'Create, update, close, or reopen business tasks—the single authoritative work unit. Maintain explicit title, goal, declared status (open/waiting/blocked/closed), waiting/blocking statusNote, prerequisite waitForTaskIds, summary, deliverables, and linked GitHub issueIds. Keep requestId stable for identical retries.',
+  manage_worker: 'Dispatch, finish, or explicitly reopen Worker assignments. Every dispatched Worker must belong to an existing or atomically created business task, may atomically supersede a prior Worker on the same task, and finishing a Worker can atomically update or close its business task. Keep requestId stable for identical retries.',
+  manage_decision: 'Request or resolve structured human decisions awaiting owner confirmation and optional Feishu group mirroring. Bind decisions to a businessTaskId whenever applicable and keep titles concise. Keep requestId stable for identical retries.',
+  manage_project_rule: 'Upsert or archive persistent project rules (injected into hot context) and reference notes (queried on demand) by key without global version locking. Do not use rules/notes to duplicate active task ledgers. Keep requestId stable for identical retries.',
 };
 
-export const messageToolDescriptions: {
-  coordinator: Record<Exclude<CoordinatorHostToolName, 'project_action'>, string>;
-  worker: Record<Exclude<WorkerHostToolName, 'project_action'>, string>;
-} = {
-  coordinator: {
-    send_agent_message: `Send a concise structured summary (target 300-500 chars, hard limit ${agentMessageMaxChars} chars) and optional factual references to one of your Workers for explicit instructions, decisions, scope changes, or answers to blockers—never repeat long known checklists or send bare acknowledgements. Write lengthy materials to a file and reference its path. taskId is the recipient Worker. Delivery is durable and starts promptly, without waiting for your turn to end. Returns the original input ID and its current delivery state. Keep requestId stable for identical retries.`,
-    send_group_message: 'Send text for people to your currently bound project group. This does not deliver an Agent input. Coordinator replies to users require this tool. Returns the original output ID and its current delivery state. Keep requestId stable for identical retries.',
-  },
-  worker: {
-    send_agent_message: `Send a concise structured summary (target 300-500 chars, hard limit ${agentMessageMaxChars} chars) and optional factual references to your project coordinator for completed deliverables, blockers, decisions, or scope changes—never paste full reports/logs or send bare acknowledgements. Write detailed reports to an artifact file and reference its path. taskId must be your coordinator taskId. Delivery is durable and starts promptly, without waiting for your turn to end. Returns the original input ID and its current delivery state. Keep requestId stable for identical retries.`,
-  },
+const workerToolDescriptions: Readonly<Record<WorkerHostToolName, string>> = {
+  send_agent_message: `Send a concise structured summary (target 300-500 chars, hard limit ${agentMessageMaxChars} chars) and optional factual references to your project coordinator for completed deliverables, blockers, decisions, or scope changes—never paste full reports/logs or send bare acknowledgements. Write detailed reports to an artifact file and reference its path. taskId must be your coordinator taskId. Delivery is durable and starts promptly, without waiting for your turn to end. Returns the original input ID and its current delivery state. Keep requestId stable for identical retries.`,
+  manage_reminder: 'Schedule or cancel your own one-shot self-wakeup reminder delivered back to your mailbox when due. Keep requestId stable for identical retries.',
+  project_board: 'Read-only view of your assigned business task (title, goal, status, summary, linked issues, resolved decisions, project-scoped rules) as well as your visible issues, comments, and message receipts. Grants no write permissions.',
 };
 
 export function toolDescription(role: 'coordinator', tool: CoordinatorHostToolName): string;
 export function toolDescription(role: 'worker', tool: WorkerHostToolName): string;
 export function toolDescription(role: ProjectRole, tool: HostToolName): string;
 export function toolDescription(role: ProjectRole, tool: HostToolName): string {
-  if (tool === 'project_action') return projectActionDescriptions[role];
-  if (role === 'coordinator') return messageToolDescriptions.coordinator[tool];
-  if (tool === 'send_agent_message') return messageToolDescriptions.worker.send_agent_message;
+  if (role === 'coordinator') return coordinatorToolDescriptions[tool];
+  if (tool === 'send_agent_message' || tool === 'manage_reminder' || tool === 'project_board') {
+    return workerToolDescriptions[tool];
+  }
   throw new Error(`Unsupported host tool "${tool}" for role "${role}"`);
 }

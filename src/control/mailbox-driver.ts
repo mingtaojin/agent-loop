@@ -2,7 +2,7 @@ import { constants } from 'node:fs';
 import { access, mkdir, readFile, rename, rm, stat } from 'node:fs/promises';
 import { basename, extname, join, resolve } from 'node:path';
 import type { Config, MailboxBatchConfig } from '../config.js';
-import { errorMessage, isCleanCreationError, RejectedInputError, TurnChangedError, type AgentInput, type ExecutionSnapshot, type ProjectDecision, type ProjectRole, type Task } from '../domain.js';
+import { CURRENT_TOOL_CONTRACT_VERSION, errorMessage, isCleanCreationError, RejectedInputError, TurnChangedError, type AgentInput, type ExecutionSnapshot, type ProjectDecision, type ProjectRole, type Task } from '../domain.js';
 import { remoteAttachmentPath } from '../execution.js';
 import type { FeishuPort, RemoteFilesPort, RunningActivity } from '../ports.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
@@ -189,7 +189,10 @@ export class MailboxDriver {
       this.executionRouter.registerThreadBackend(task.threadId, backend, node);
       this.store.transaction(() => {
         persist(task);
-        if (createdThread && task.threadId) this.prompts.markInstructionsDelivered(task.id, sha256Hex(instructions));
+        if (task.threadId) {
+          if (createdThread) this.prompts.markInstructionsDelivered(task.id, sha256Hex(instructions));
+          this.store.actors.setToolContractVersion(task.id, CURRENT_TOOL_CONTRACT_VERSION);
+        }
       });
     }
     return true;

@@ -1,0 +1,836 @@
+import { z } from 'zod';
+import { isWorkerSlotQueuedReason } from './execution.js';
+
+export const CURRENT_TOOL_CONTRACT_VERSION = 2;
+
+export const idSchema = z.string().min(1).max(512)
+  .refine(value => value.trim().length > 0 && !/[\u0000-\u001f\u007f]/u.test(value), 'Invalid identifier');
+export const textSchema = z.string().max(131_072).refine(value => value.trim().length > 0, 'Text must not be blank');
+export const versionSchema = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+export const epochMillisecondsSchema = z.number().int().min(-8_640_000_000_000_000).max(8_640_000_000_000_000);
+
+const businessIdSchema = z.string().min(1).max(512);
+const nonEmptyBusinessTextSchema = z.string().trim().min(1).max(131_072);
+
+export const attachmentSchema = z.object({
+  key: z.string(),
+  name: z.string(),
+  kind: z.enum(['image', 'file']),
+});
+export type Attachment = z.infer<typeof attachmentSchema>;
+
+export const recordScopeSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('project') }),
+  z.strictObject({ kind: z.literal('task'), taskId: idSchema }),
+  z.strictObject({ kind: z.literal('coordinator') }),
+]);
+export type RecordScope = z.infer<typeof recordScopeSchema>;
+
+export const businessTaskIdSchema = z.string().min(1).max(512).brand<'BusinessTaskId'>();
+export type BusinessTaskId = z.infer<typeof businessTaskIdSchema>;
+
+export const decisionIdSchema = z.string().min(1).max(512).brand<'DecisionId'>();
+export type DecisionId = z.infer<typeof decisionIdSchema>;
+
+export const businessTaskDeclaredStatusSchema = z.enum(['open', 'waiting', 'blocked', 'closed']);
+export type BusinessTaskDeclaredStatus = z.infer<typeof businessTaskDeclaredStatusSchema>;
+
+export const businessTaskOpenStatusSchema = z.enum(['open', 'waiting', 'blocked']);
+export type BusinessTaskOpenStatus = z.infer<typeof businessTaskOpenStatusSchema>;
+
+export const businessTaskClosureOutcomeSchema = z.enum(['delivered', 'handed_off', 'not_needed', 'abandoned']);
+export type BusinessTaskClosureOutcome = z.infer<typeof businessTaskClosureOutcomeSchema>;
+
+export const businessTaskDerivedSubStatusSchema = z.enum(['in_progress', 'awaiting_coordinator', 'pending_dispatch']);
+export type BusinessTaskDerivedSubStatus = z.infer<typeof businessTaskDerivedSubStatusSchema>;
+
+export const workerAssignmentStatusSchema = z.enum(['active', 'delivered', 'superseded', 'terminated']);
+export type WorkerAssignmentStatus = z.infer<typeof workerAssignmentStatusSchema>;
+
+export const workerFinishOutcomeSchema = z.enum(['delivered', 'terminated']);
+export type WorkerFinishOutcome = z.infer<typeof workerFinishOutcomeSchema>;
+
+export const workerCompletionOutcomeSchema = z.enum(['delivered', 'superseded', 'terminated']);
+export type WorkerCompletionOutcome = z.infer<typeof workerCompletionOutcomeSchema>;
+
+export const projectNoteKindSchema = z.enum(['rule', 'note']);
+export type ProjectNoteKind = z.infer<typeof projectNoteKindSchema>;
+
+export const projectNoteStatusSchema = z.enum(['active', 'archived']);
+export type ProjectNoteStatus = z.infer<typeof projectNoteStatusSchema>;
+
+export const BUSINESS_TASK_CLOSURE_OUTCOME_LABELS: Readonly<Record<BusinessTaskClosureOutcome, string>> = {
+  delivered: '已交付',
+  handed_off: '已转交',
+  not_needed: '无需处理',
+  abandoned: '已放弃',
+};
+
+export const BUSINESS_TASK_DECLARED_STATUS_LABELS: Readonly<Record<BusinessTaskDeclaredStatus, string>> = {
+  open: '开放',
+  waiting: '等待中',
+  blocked: '已阻塞',
+  closed: '已关闭',
+};
+
+export const BUSINESS_TASK_DERIVED_SUB_STATUS_LABELS: Readonly<Record<BusinessTaskDerivedSubStatus, string>> = {
+  in_progress: '推进中',
+  awaiting_coordinator: '待协调者推进',
+  pending_dispatch: '待派发',
+};
+
+export const WORKER_ASSIGNMENT_STATUS_LABELS: Readonly<Record<WorkerAssignmentStatus, string>> = {
+  active: '在用',
+  delivered: '已交付',
+  superseded: '已被替代',
+  terminated: '已终止',
+};
+
+export function closureOutcomeLabel(outcome: BusinessTaskClosureOutcome): string {
+  return BUSINESS_TASK_CLOSURE_OUTCOME_LABELS[outcome];
+}
+
+export function declaredStatusLabel(status: BusinessTaskDeclaredStatus): string {
+  return BUSINESS_TASK_DECLARED_STATUS_LABELS[status];
+}
+
+export function derivedSubStatusLabel(subStatus: BusinessTaskDerivedSubStatus): string {
+  return BUSINESS_TASK_DERIVED_SUB_STATUS_LABELS[subStatus];
+}
+
+export function workerAssignmentStatusLabel(status: WorkerAssignmentStatus): string {
+  return WORKER_ASSIGNMENT_STATUS_LABELS[status];
+}
+
+export const businessSourceSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('issue'),
+    issueId: businessIdSchema,
+    repository: businessIdSchema,
+    number: z.number().int().positive(),
+    url: z.string(),
+    title: nonEmptyBusinessTextSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('user_input'),
+    messageId: businessIdSchema,
+    chatId: businessIdSchema,
+    senderId: businessIdSchema,
+    text: z.string().max(131_072),
+    attachments: z.array(attachmentSchema).optional(),
+    createdAt: epochMillisecondsSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('worker_report'),
+    coordinatorTaskId: businessIdSchema,
+    inputId: businessIdSchema,
+    fromTaskId: businessIdSchema,
+    text: nonEmptyBusinessTextSchema,
+    createdAt: epochMillisecondsSchema,
+  }),
+  z.strictObject({
+    kind: z.literal('manual'),
+    createdAt: epochMillisecondsSchema,
+  }),
+]);
+export type BusinessSource = z.infer<typeof businessSourceSchema>;
+
+export const workerAuthorizationSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('decision'), decisionId: decisionIdSchema }),
+  z.strictObject({ kind: z.literal('user_message'), messageId: idSchema, chatId: idSchema, senderId: idSchema }),
+]);
+export type WorkerAuthorization = z.infer<typeof workerAuthorizationSchema>;
+
+export const businessTaskDependencySchema = z.strictObject({
+  dependsOnTaskId: businessTaskIdSchema,
+  createdAt: epochMillisecondsSchema,
+  satisfiedAt: epochMillisecondsSchema.nullable(),
+});
+export type BusinessTaskDependency = z.infer<typeof businessTaskDependencySchema>;
+
+export const businessChangeKindSchema = z.enum([
+  'created',
+  'updated',
+  'assigned',
+  'closed',
+  'reopened',
+  'dependency_resolved',
+]);
+export type BusinessChangeKind = z.infer<typeof businessChangeKindSchema>;
+
+export const businessChangeSchema = z.strictObject({
+  version: z.number().int().positive(),
+  kind: businessChangeKindSchema,
+  workerTaskId: businessIdSchema.nullable(),
+  declaredStatus: businessTaskDeclaredStatusSchema.nullable(),
+  closureOutcome: businessTaskClosureOutcomeSchema.nullable(),
+  summary: z.string().nullable(),
+  requestId: z.string().nullable(),
+  payload: z.record(z.string(), z.unknown()).default({}),
+  authorTaskId: businessIdSchema,
+  at: epochMillisecondsSchema,
+});
+export type BusinessTaskChange = z.infer<typeof businessChangeSchema>;
+
+export const businessTaskSchema = z.strictObject({
+  id: businessTaskIdSchema,
+  projectId: businessIdSchema,
+  coordinatorTaskId: businessIdSchema,
+  title: z.string().trim().min(1).max(200),
+  goal: z.string().max(131_072),
+  source: businessSourceSchema,
+  declaredStatus: businessTaskDeclaredStatusSchema,
+  statusNote: z.string().max(16_384),
+  closureOutcome: businessTaskClosureOutcomeSchema.nullable(),
+  summary: z.string().max(16_384),
+  deliverables: z.array(textSchema).max(200),
+  issueIds: z.array(businessIdSchema),
+  dependencies: z.array(businessTaskDependencySchema),
+  workerTaskIds: z.array(businessIdSchema),
+  statusUpdatedAt: epochMillisecondsSchema,
+  statusAuthorTaskId: businessIdSchema,
+  version: z.number().int().positive(),
+  createdAt: epochMillisecondsSchema,
+  updatedAt: epochMillisecondsSchema,
+  history: z.array(businessChangeSchema),
+}).superRefine((task, ctx) => {
+  if (task.declaredStatus === 'closed') {
+    if (task.closureOutcome === null) {
+      ctx.addIssue({ code: 'custom', path: ['closureOutcome'], message: 'Closed business task requires closureOutcome' });
+    }
+    if (task.summary.trim().length === 0) {
+      ctx.addIssue({ code: 'custom', path: ['summary'], message: 'Closed business task requires non-empty summary' });
+    }
+  } else {
+    if (task.closureOutcome !== null) {
+      ctx.addIssue({ code: 'custom', path: ['closureOutcome'], message: 'Non-closed business task must not have closureOutcome' });
+    }
+    if ((task.declaredStatus === 'waiting' || task.declaredStatus === 'blocked') && task.statusNote.trim().length === 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['statusNote'],
+        message: `Business task with status "${task.declaredStatus}" requires non-empty statusNote`,
+      });
+    }
+  }
+});
+export type BusinessTask = z.infer<typeof businessTaskSchema>;
+
+const completionSchema = z.strictObject({
+  kind: z.literal('completed'),
+  outcome: workerCompletionOutcomeSchema,
+  summary: z.string(),
+  deliveryReferences: z.array(z.string()),
+  at: z.number(),
+  operationId: z.string(),
+  inboxSequence: z.number().int().nonnegative().default(0),
+  pendingInputIds: z.array(z.string()).default([]),
+  supersededByTaskId: z.string().nullable().optional(),
+});
+
+const completionRecordSchema = completionSchema.extend({
+  requestId: z.string(),
+  callerId: z.string(),
+});
+
+export const taskCompletionSchema = z.strictObject({
+  taskId: z.string(),
+  projectId: z.string().nullable(),
+  lifecycle: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('active') }),
+    completionSchema,
+  ]),
+  completionHistory: z.array(completionRecordSchema).default([]),
+  predecessorTaskId: z.string().nullable(),
+  supersededByTaskId: z.string().nullable(),
+});
+export type TaskCompletionLedger = z.infer<typeof taskCompletionSchema>;
+
+export const recordSchema = z.strictObject({
+  requestId: idSchema,
+  key: idSchema,
+  kind: projectNoteKindSchema,
+  status: projectNoteStatusSchema,
+  text: textSchema,
+  version: versionSchema.refine(value => value > 0),
+  authorTaskId: idSchema,
+  createdAt: versionSchema,
+  scope: recordScopeSchema,
+});
+export type ProjectRecord = z.infer<typeof recordSchema>;
+
+export type ActorRuntimeStatus = 'pending' | 'running' | 'idle' | 'paused' | 'failed';
+export type ActorExecutionStatus = 'unbound' | 'idle' | 'running' | 'completed' | 'interrupted' | 'failed' | 'unknown';
+export type WorkerPendingRequestKind = 'question' | 'approval' | 'permissions' | 'unsupported';
+
+export type WatchdogStallKind = 'inactivity' | 'stuck_tool';
+export type WatchdogStallLevel = 'warn' | 'hard_warn' | 'interrupted';
+
+export interface WatchdogStuckTool {
+  itemId: string;
+  label: string;
+  text: string;
+  startedAt: number;
+}
+
+export interface WatchdogStallState {
+  taskId: string;
+  threadId: string;
+  turnId: string;
+  kind: WatchdogStallKind;
+  level: WatchdogStallLevel;
+  sinceAt: number;
+  lastActivityAt: number;
+  detectedAt: number;
+  idleMs: number;
+  stuckTool: WatchdogStuckTool | null;
+  interruptedAt: number | null;
+  message: string;
+}
+
+export interface WorkerSlotQueuedInfo {
+  readonly taskId: string;
+  readonly routeKey: string;
+  readonly priority: 'user_followup' | 'normal';
+  readonly queuedAt: number;
+  readonly activeCount: number;
+  readonly limit: number;
+}
+
+export interface WorkerSignalSnapshot {
+  readonly taskId: string;
+  readonly assignmentStatus: WorkerAssignmentStatus;
+  readonly runtimeStatus: ActorRuntimeStatus;
+  readonly executionStatus: ActorExecutionStatus;
+  readonly pendingRequest: {
+    readonly kind: WorkerPendingRequestKind;
+    readonly prompt: string;
+    readonly observedAt: number;
+  } | null;
+  readonly uncertainBarrierCount: number;
+  readonly oldestUncertainBarrierAt: number | null;
+  readonly watchdog: WatchdogStallState | null;
+  readonly slotQueued: WorkerSlotQueuedInfo | null;
+  readonly nextReminder: { readonly dueAt: number; readonly text: string } | null;
+  readonly reason: string | null;
+  readonly recoveryAttempts: number;
+  readonly recoveryLastError: string | null;
+  readonly updatedAt: number;
+  readonly completedAt: number | null;
+}
+
+export interface DeriveBusinessTaskStateInput {
+  readonly declaredStatus: BusinessTaskDeclaredStatus;
+  readonly statusNote: string;
+  readonly closureOutcome: BusinessTaskClosureOutcome | null;
+  readonly summary: string;
+  readonly statusUpdatedAt: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly activeDependencies: readonly { readonly taskId: BusinessTaskId; readonly title?: string }[];
+  readonly workers: readonly WorkerSignalSnapshot[];
+  readonly openDecisions: readonly { readonly id: DecisionId; readonly title: string; readonly createdAt: number }[];
+}
+
+export type BusinessSupervisoryBucket =
+  | 'needs_decision'
+  | 'blocked'
+  | 'in_progress'
+  | 'queued_waiting'
+  | 'archived';
+
+export type BusinessSupervisoryTone = 'warn' | 'err' | 'info' | 'calm';
+
+export type DerivedBusinessSubStatus =
+  | 'decision'
+  | 'approval'
+  | 'permissions'
+  | 'question'
+  | 'native_request'
+  | 'uncertain_barrier'
+  | 'failed'
+  | 'watchdog_interrupted'
+  | 'watchdog_hard_stall'
+  | 'paused'
+  | 'watchdog_warn_stall'
+  | 'declared_blocked'
+  | 'running'
+  | 'slot_queued'
+  | 'starting'
+  | 'scheduled_wakeup'
+  | 'waiting'
+  | 'awaiting_coordinator'
+  | 'pending_dispatch'
+  | BusinessTaskClosureOutcome;
+
+export interface DerivedBusinessTaskState {
+  readonly declaredStatus: BusinessTaskDeclaredStatus;
+  readonly derivedSubStatus: BusinessTaskDerivedSubStatus | null;
+  readonly needsDecision: boolean;
+  readonly hasExecutionAnomaly: boolean;
+  readonly anomalySummary: string | null;
+  readonly activeWorkerCount: number;
+  readonly runningWorkerCount: number;
+  readonly supervisoryBucket: BusinessSupervisoryBucket;
+  readonly subStatus: DerivedBusinessSubStatus;
+  readonly subLabel: string;
+  readonly tone: BusinessSupervisoryTone;
+  readonly rank: 1 | 2 | 3 | 4 | 5;
+  readonly priorityOrder: 1 | 2 | 3 | 4 | 5 | 6;
+  readonly requiresTriage: boolean;
+  readonly agingSinceAt: number | null;
+  readonly detail: string | null;
+}
+
+interface ActiveWorkerAnomaly {
+  readonly severity: number;
+  readonly subStatus:
+    | 'uncertain_barrier'
+    | 'failed'
+    | 'watchdog_interrupted'
+    | 'watchdog_hard_stall'
+    | 'paused'
+    | 'watchdog_warn_stall';
+  readonly subLabel: string;
+  readonly tone: BusinessSupervisoryTone;
+  readonly requiresTriage: boolean;
+  readonly agingSinceAt: number;
+  readonly detail: string;
+}
+
+function formatDurationShort(ms: number): string {
+  const safeMs = Math.max(0, Math.floor(ms));
+  if (safeMs < 60_000) return `${Math.max(1, Math.floor(safeMs / 1_000))}s`;
+  const totalMinutes = Math.floor(safeMs / 60_000);
+  if (totalMinutes < 60) return `${totalMinutes}m`;
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  return minutes > 0 ? `${hours}h${minutes}m` : `${hours}h`;
+}
+
+function formatWatchdogDetail(watchdog: WatchdogStallState, durationText: string): string {
+  if (watchdog.stuckTool) {
+    const cmd = watchdog.stuckTool.text ? ` (${watchdog.stuckTool.text})` : '';
+    return `工具「${watchdog.stuckTool.label}」${cmd} 已持续 ${durationText} 未结束 · ${watchdog.message}`;
+  }
+  return watchdog.message || `已连续 ${durationText} 无任何活动`;
+}
+
+function formatReminderClock(epochMs: number): string {
+  const date = new Date(epochMs);
+  if (Number.isNaN(date.getTime())) return '';
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+function isActiveWorkerInProgress(worker: WorkerSignalSnapshot): boolean {
+  return worker.runtimeStatus === 'running'
+    || worker.executionStatus === 'running'
+    || worker.runtimeStatus === 'pending'
+    || worker.slotQueued !== null
+    || isWorkerSlotQueuedReason(worker.reason)
+    || worker.nextReminder !== null;
+}
+
+function detectWorkerAnomaly(worker: WorkerSignalSnapshot): ActiveWorkerAnomaly | null {
+  const trimmedReason = worker.reason?.trim() ?? '';
+  if (worker.uncertainBarrierCount > 0) {
+    return {
+      severity: 80,
+      subStatus: 'uncertain_barrier',
+      subLabel: '投递屏障',
+      tone: 'err',
+      requiresTriage: true,
+      agingSinceAt: worker.oldestUncertainBarrierAt ?? worker.updatedAt,
+      detail: `存在 ${worker.uncertainBarrierCount} 条未确认投递屏障，已暂停后续输入投递防重复副作用`,
+    };
+  }
+  if (worker.runtimeStatus === 'failed' || worker.executionStatus === 'failed') {
+    return {
+      severity: 78,
+      subStatus: 'failed',
+      subLabel: worker.recoveryAttempts > 0 ? `失败 · 重试 ${worker.recoveryAttempts} 次` : '执行失败',
+      tone: 'err',
+      requiresTriage: true,
+      agingSinceAt: worker.updatedAt,
+      detail: worker.recoveryLastError?.trim() || trimmedReason || '执行异常，已停止自动恢复',
+    };
+  }
+  if (worker.watchdog?.level === 'interrupted') {
+    return {
+      severity: 76,
+      subStatus: 'watchdog_interrupted',
+      subLabel: '超时已中断',
+      tone: 'err',
+      requiresTriage: true,
+      agingSinceAt: worker.watchdog.interruptedAt ?? worker.watchdog.detectedAt ?? worker.updatedAt,
+      detail: worker.watchdog.message,
+    };
+  }
+  if (worker.watchdog?.level === 'hard_warn') {
+    const dur = formatDurationShort(worker.watchdog.idleMs);
+    return {
+      severity: 74,
+      subStatus: 'watchdog_hard_stall',
+      subLabel: `严重卡顿 · ${dur}`,
+      tone: 'err',
+      requiresTriage: true,
+      agingSinceAt: worker.watchdog.sinceAt,
+      detail: formatWatchdogDetail(worker.watchdog, dur),
+    };
+  }
+  if (worker.runtimeStatus === 'paused') {
+    return {
+      severity: 72,
+      subStatus: 'paused',
+      subLabel: '已暂停',
+      tone: 'err',
+      requiresTriage: true,
+      agingSinceAt: worker.updatedAt,
+      detail: trimmedReason || '执行者已人工暂停，待手动恢复运行',
+    };
+  }
+  if (worker.watchdog?.level === 'warn') {
+    const dur = formatDurationShort(worker.watchdog.idleMs);
+    return {
+      severity: 65,
+      subStatus: 'watchdog_warn_stall',
+      subLabel: `疑似卡顿 · ${dur}`,
+      tone: 'warn',
+      requiresTriage: false,
+      agingSinceAt: worker.watchdog.sinceAt,
+      detail: formatWatchdogDetail(worker.watchdog, dur),
+    };
+  }
+  return null;
+}
+
+function nativeRequestView(kind: WorkerPendingRequestKind): {
+  subStatus: 'approval' | 'permissions' | 'question' | 'native_request';
+  subLabel: string;
+} {
+  switch (kind) {
+    case 'approval': return { subStatus: 'approval', subLabel: '执行审批' };
+    case 'permissions': return { subStatus: 'permissions', subLabel: '权限确认' };
+    case 'question': return { subStatus: 'question', subLabel: '等待回答' };
+    case 'unsupported': return { subStatus: 'native_request', subLabel: '待处理请求' };
+    default: {
+      const exhaustive: never = kind;
+      return exhaustive;
+    }
+  }
+}
+
+export function deriveBusinessTaskState(input: DeriveBusinessTaskStateInput): DerivedBusinessTaskState {
+  const activeWorkers = input.workers.filter(worker => worker.assignmentStatus === 'active');
+  const runningWorkers = activeWorkers.filter(
+    worker => worker.runtimeStatus === 'running' || worker.executionStatus === 'running',
+  );
+
+  if (input.declaredStatus === 'closed') {
+    const outcome: BusinessTaskClosureOutcome = input.closureOutcome ?? 'delivered';
+    return {
+      declaredStatus: 'closed',
+      derivedSubStatus: null,
+      needsDecision: false,
+      hasExecutionAnomaly: false,
+      anomalySummary: null,
+      activeWorkerCount: activeWorkers.length,
+      runningWorkerCount: runningWorkers.length,
+      supervisoryBucket: 'archived',
+      subStatus: outcome,
+      subLabel: closureOutcomeLabel(outcome),
+      tone: 'calm',
+      rank: 1,
+      priorityOrder: 6,
+      requiresTriage: false,
+      agingSinceAt: input.statusUpdatedAt,
+      detail: input.summary || null,
+    };
+  }
+
+  let derivedSubStatus: BusinessTaskDerivedSubStatus | null = null;
+  if (input.declaredStatus === 'open') {
+    if (input.workers.length === 0) {
+      derivedSubStatus = 'pending_dispatch';
+    } else if (activeWorkers.some(isActiveWorkerInProgress)) {
+      derivedSubStatus = 'in_progress';
+    } else {
+      derivedSubStatus = 'awaiting_coordinator';
+    }
+  }
+
+  const workerRequests = activeWorkers.flatMap(worker => worker.pendingRequest ? [worker.pendingRequest] : []);
+  const needsDecision = input.openDecisions.length > 0 || workerRequests.length > 0;
+
+  const anomalies = activeWorkers
+    .map(detectWorkerAnomaly)
+    .filter((anomaly): anomaly is ActiveWorkerAnomaly => anomaly !== null)
+    .sort((a, b) => (b.severity - a.severity) || (a.agingSinceAt - b.agingSinceAt));
+  const topAnomaly = anomalies[0] ?? null;
+  const hasExecutionAnomaly = topAnomaly !== null;
+  const anomalySummary = topAnomaly ? `${topAnomaly.subLabel}：${topAnomaly.detail}` : null;
+
+  if (needsDecision) {
+    const oldestDecision = input.openDecisions.length > 0
+      ? input.openDecisions.reduce((best, cur) => (cur.createdAt < best.createdAt ? cur : best), input.openDecisions[0]!)
+      : null;
+    const oldestRequest = workerRequests.length > 0
+      ? workerRequests.reduce((best, cur) => (cur.observedAt < best.observedAt ? cur : best), workerRequests[0]!)
+      : null;
+    const totalPendingCount = input.openDecisions.length + workerRequests.length;
+
+    if (oldestDecision && (!oldestRequest || oldestDecision.createdAt <= oldestRequest.observedAt)) {
+      return {
+        declaredStatus: input.declaredStatus,
+        derivedSubStatus,
+        needsDecision,
+        hasExecutionAnomaly,
+        anomalySummary,
+        activeWorkerCount: activeWorkers.length,
+        runningWorkerCount: runningWorkers.length,
+        supervisoryBucket: 'needs_decision',
+        subStatus: 'decision',
+        subLabel: totalPendingCount > 1 ? `待拍板 (${totalPendingCount})` : '待你拍板',
+        tone: 'warn',
+        rank: 5,
+        priorityOrder: 1,
+        requiresTriage: true,
+        agingSinceAt: oldestDecision.createdAt,
+        detail: oldestDecision.title,
+      };
+    }
+
+    const req = oldestRequest!;
+    const reqView = nativeRequestView(req.kind);
+    return {
+      declaredStatus: input.declaredStatus,
+      derivedSubStatus,
+      needsDecision,
+      hasExecutionAnomaly,
+      anomalySummary,
+      activeWorkerCount: activeWorkers.length,
+      runningWorkerCount: runningWorkers.length,
+      supervisoryBucket: 'needs_decision',
+      subStatus: reqView.subStatus,
+      subLabel: reqView.subLabel,
+      tone: 'warn',
+      rank: 5,
+      priorityOrder: 1,
+      requiresTriage: true,
+      agingSinceAt: req.observedAt,
+      detail: req.prompt,
+    };
+  }
+
+  if (topAnomaly) {
+    return {
+      declaredStatus: input.declaredStatus,
+      derivedSubStatus,
+      needsDecision,
+      hasExecutionAnomaly,
+      anomalySummary,
+      activeWorkerCount: activeWorkers.length,
+      runningWorkerCount: runningWorkers.length,
+      supervisoryBucket: 'blocked',
+      subStatus: topAnomaly.subStatus,
+      subLabel: topAnomaly.subLabel,
+      tone: topAnomaly.tone,
+      rank: 4,
+      priorityOrder: 2,
+      requiresTriage: topAnomaly.requiresTriage,
+      agingSinceAt: topAnomaly.agingSinceAt,
+      detail: topAnomaly.detail,
+    };
+  }
+
+  if (input.declaredStatus === 'blocked') {
+    return {
+      declaredStatus: 'blocked',
+      derivedSubStatus: null,
+      needsDecision,
+      hasExecutionAnomaly,
+      anomalySummary,
+      activeWorkerCount: activeWorkers.length,
+      runningWorkerCount: runningWorkers.length,
+      supervisoryBucket: 'blocked',
+      subStatus: 'declared_blocked',
+      subLabel: '已阻塞',
+      tone: 'err',
+      rank: 4,
+      priorityOrder: 2,
+      requiresTriage: true,
+      agingSinceAt: input.statusUpdatedAt,
+      detail: input.statusNote || null,
+    };
+  }
+
+  if (input.declaredStatus === 'open' && derivedSubStatus === 'in_progress') {
+    if (runningWorkers.length > 0) {
+      return {
+        declaredStatus: 'open',
+        derivedSubStatus,
+        needsDecision,
+        hasExecutionAnomaly,
+        anomalySummary,
+        activeWorkerCount: activeWorkers.length,
+        runningWorkerCount: runningWorkers.length,
+        supervisoryBucket: 'in_progress',
+        subStatus: 'running',
+        subLabel: runningWorkers.length > 1 ? `推进中 · ${runningWorkers.length} 执行者` : '推进中',
+        tone: 'calm',
+        rank: 3,
+        priorityOrder: 3,
+        requiresTriage: false,
+        agingSinceAt: null,
+        detail: null,
+      };
+    }
+
+    const slotQueuedWorker = activeWorkers.find(worker => worker.slotQueued !== null || isWorkerSlotQueuedReason(worker.reason));
+    if (slotQueuedWorker) {
+      const q = slotQueuedWorker.slotQueued;
+      const detail = q
+        ? `排队等待 ${q.routeKey} 并发槽位（${q.activeCount}/${q.limit}${q.priority === 'user_followup' ? ' · 追问优先' : ''}）`
+        : (slotQueuedWorker.reason?.trim() || '排队等待节点并发槽位');
+      return {
+        declaredStatus: 'open',
+        derivedSubStatus,
+        needsDecision,
+        hasExecutionAnomaly,
+        anomalySummary,
+        activeWorkerCount: activeWorkers.length,
+        runningWorkerCount: 0,
+        supervisoryBucket: 'in_progress',
+        subStatus: 'slot_queued',
+        subLabel: '排队等槽位',
+        tone: 'calm',
+        rank: 3,
+        priorityOrder: 3,
+        requiresTriage: false,
+        agingSinceAt: q?.queuedAt ?? slotQueuedWorker.updatedAt,
+        detail,
+      };
+    }
+
+    const pendingStartWorker = activeWorkers.find(worker => worker.runtimeStatus === 'pending');
+    if (pendingStartWorker) {
+      return {
+        declaredStatus: 'open',
+        derivedSubStatus,
+        needsDecision,
+        hasExecutionAnomaly,
+        anomalySummary,
+        activeWorkerCount: activeWorkers.length,
+        runningWorkerCount: 0,
+        supervisoryBucket: 'in_progress',
+        subStatus: 'starting',
+        subLabel: '启动中',
+        tone: 'calm',
+        rank: 3,
+        priorityOrder: 3,
+        requiresTriage: false,
+        agingSinceAt: pendingStartWorker.updatedAt,
+        detail: '已委派执行者，等待首次启动运行',
+      };
+    }
+
+    const reminderWorker = activeWorkers
+      .filter((worker): worker is WorkerSignalSnapshot & { nextReminder: NonNullable<WorkerSignalSnapshot['nextReminder']> } => worker.nextReminder !== null)
+      .sort((a, b) => a.nextReminder.dueAt - b.nextReminder.dueAt)[0];
+    const clock = reminderWorker ? formatReminderClock(reminderWorker.nextReminder.dueAt) : '';
+    return {
+      declaredStatus: 'open',
+      derivedSubStatus,
+      needsDecision,
+      hasExecutionAnomaly,
+      anomalySummary,
+      activeWorkerCount: activeWorkers.length,
+      runningWorkerCount: 0,
+      supervisoryBucket: 'in_progress',
+      subStatus: 'scheduled_wakeup',
+      subLabel: clock ? `定时唤醒 ${clock}` : '定时唤醒',
+      tone: 'calm',
+      rank: 3,
+      priorityOrder: 3,
+      requiresTriage: false,
+      agingSinceAt: null,
+      detail: reminderWorker
+        ? `${clock ? `定时 ${clock} · ` : ''}${reminderWorker.nextReminder.text.replace(/\s+/g, ' ').trim().slice(0, 120)}`
+        : null,
+    };
+  }
+
+  if (input.declaredStatus === 'waiting') {
+    const depNames = input.activeDependencies
+      .map(dep => dep.title?.trim() || dep.taskId)
+      .filter(Boolean);
+    const detail = input.statusNote.trim()
+      || (depNames.length > 0 ? `等待前置任务：${depNames.join('、')}` : null);
+    return {
+      declaredStatus: 'waiting',
+      derivedSubStatus: null,
+      needsDecision,
+      hasExecutionAnomaly,
+      anomalySummary,
+      activeWorkerCount: activeWorkers.length,
+      runningWorkerCount: runningWorkers.length,
+      supervisoryBucket: 'queued_waiting',
+      subStatus: 'waiting',
+      subLabel: '等待中',
+      tone: 'calm',
+      rank: 2,
+      priorityOrder: 5,
+      requiresTriage: false,
+      agingSinceAt: input.statusUpdatedAt,
+      detail,
+    };
+  }
+
+  if (derivedSubStatus === 'awaiting_coordinator') {
+    const latestWorkerAt = input.workers.reduce<number | null>((best, worker) => {
+      const candidate = worker.completedAt ?? worker.updatedAt;
+      return best === null || candidate > best ? candidate : best;
+    }, null);
+    return {
+      declaredStatus: 'open',
+      derivedSubStatus: 'awaiting_coordinator',
+      needsDecision,
+      hasExecutionAnomaly,
+      anomalySummary,
+      activeWorkerCount: activeWorkers.length,
+      runningWorkerCount: 0,
+      supervisoryBucket: 'queued_waiting',
+      subStatus: 'awaiting_coordinator',
+      subLabel: '待协调者推进',
+      tone: 'calm',
+      rank: 2,
+      priorityOrder: 4,
+      requiresTriage: false,
+      agingSinceAt: latestWorkerAt ?? input.updatedAt,
+      detail: activeWorkers.length > 0
+        ? '在用执行者已停下，等待协调者推进或收口'
+        : '全部执行者已收口，等待协调者汇总、派发下一步或关闭任务',
+    };
+  }
+
+  return {
+    declaredStatus: 'open',
+    derivedSubStatus: 'pending_dispatch',
+    needsDecision,
+    hasExecutionAnomaly,
+    anomalySummary,
+    activeWorkerCount: activeWorkers.length,
+    runningWorkerCount: 0,
+    supervisoryBucket: 'queued_waiting',
+    subStatus: 'pending_dispatch',
+    subLabel: '待派发',
+    tone: 'calm',
+    rank: 2,
+    priorityOrder: 5,
+    requiresTriage: false,
+    agingSinceAt: input.createdAt,
+    detail: '已建档，尚未委派执行者，等待协调者排期派发',
+  };
+}

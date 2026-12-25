@@ -49,8 +49,8 @@ export function defaultExecutionCapabilities(backend: ExecutionBackend): Executi
   return defaultCapabilitiesByBackend[backend];
 }
 
-export const AGY_PROMPT_GUIDANCE = 'The orchestrator provides project_action, send_agent_message, and send_group_message directly as MCP tools; invoke them directly rather than shell fallback scripts. Do not create background daemon schedules that outlive the current turn.';
-export const AGY_WORKER_PROMPT_GUIDANCE = 'The orchestrator provides project_action and send_agent_message directly as MCP tools; invoke them directly rather than shell fallback scripts. Do not create background daemon schedules that outlive the current turn.';
+export const AGY_PROMPT_GUIDANCE = 'The orchestrator provides project_board, manage_business_task, manage_worker, manage_decision, manage_project_rule, manage_reminder, send_agent_message, and send_group_message directly as MCP tools; invoke them directly rather than shell fallback scripts. Do not create background daemon schedules that outlive the current turn.';
+export const AGY_WORKER_PROMPT_GUIDANCE = 'The orchestrator provides project_board, manage_reminder, and send_agent_message directly as MCP tools; invoke them directly rather than shell fallback scripts. Do not create background daemon schedules that outlive the current turn.';
 
 export function executionBackendPromptGuidance(
   backend: ExecutionBackend,
