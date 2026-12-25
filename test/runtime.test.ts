@@ -43,7 +43,7 @@ async function fixture(t: TestContext) {
   const coordinatorSnapshot = () => { const id = coordinator().threadId; assert.ok(id); return codex.snapshot(id); };
   const coordinatorStarts = () => codex.starts.filter(start => start.threadId === coordinator().threadId);
   const starts = () => codex.starts.filter(start => workers().some(worker => worker.threadId === start.threadId));
-  const created = () => codex.created.filter(input => input.instructions.includes('\nProject role: worker.'));
+  const created = () => codex.created.filter(input => input.instructions.includes('\n项目角色：worker。'));
   const workerSteers = () => codex.steers.filter(start => workers().some(worker => worker.threadId === start.threadId));
   const snapshot = () => { const id = task().threadId; assert.ok(id); return codex.snapshot(id); };
   let workerSeq = 0;

@@ -86,7 +86,7 @@ export function workerCalls(loop: ControlPlaneRuntime, codex: CodexFake) {
   return {
     starts: codex.starts.filter(call => threads.has(call.threadId)),
     steers: codex.steers.filter(call => threads.has(call.threadId)),
-    created: codex.created.filter(call => call.instructions.includes('\nProject role: worker.')),
+    created: codex.created.filter(call => call.instructions.includes('\n项目角色：worker。')),
     interrupts: codex.interrupts.filter(call => threads.has(call.threadId)),
     replies: codex.replies.filter(call => threads.has(call.request.threadId)),
   };

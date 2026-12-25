@@ -454,7 +454,7 @@ test('local AGY coordinator dispatches to both local and remote neo AGY workers 
   assert.equal(f.neoAgy.created.length, 1);
   const neoCreated = f.neoAgy.created[0]!;
   assert.equal(neoCreated.cwd, '/Users/an/IdeaProjects/opentest');
-  assert.match(neoCreated.instructions, /Directory: \/Users\/an\/IdeaProjects\/opentest\./);
+  assert.match(neoCreated.instructions, /项目目录：\/Users\/an\/IdeaProjects\/opentest。/);
   assert.match(neoCreated.instructions, /"cwd":"\/Users\/an\/IdeaProjects\/opentest"/);
   assert.match(neoCreated.instructions, new RegExp(`"taskDataDirectory":"/Users/an/\\.agent-loop-remote/tasks/${neoWorker.id}"`));
   assert.deepEqual(f.remoteFiles.ensured, [{ node: 'neo', path: `/Users/an/.agent-loop-remote/tasks/${neoWorker.id}` }]);

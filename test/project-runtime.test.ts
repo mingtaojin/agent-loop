@@ -1200,17 +1200,17 @@ test('current reporting and event guidance reaches new and resumed Worker and co
   const worker = await f.dispatch('guidance-worker', 'Discuss scope.');
   const secondWorker = await f.dispatch('guidance-secondWorker', 'Verify the result.');
   const assertWorkerGuidance = (instructions: string) => {
-    for (const requirement of ['send_agent_message', 'manage_reminder', 'project_board', 'Coordinator taskId:', 'requestId'])
+    for (const requirement of ['send_agent_message', 'manage_reminder', 'project_board', '协调者 taskId：', 'requestId'])
       assert.ok(instructions.includes(requirement), requirement);
     assert.ok(!instructions.includes('open_group'), 'Worker instructions must not mention open_group');
     assert.ok(!instructions.includes('project_action'), 'Worker instructions must not mention project_action');
   };
-  const createdWorker = f.codex.created.find(input => input.instructions.includes('Project role: worker.'));
+  const createdWorker = f.codex.created.find(input => input.instructions.includes('项目角色：worker。'));
   assert.ok(createdWorker);
   assertWorkerGuidance(createdWorker.instructions);
   assert.ok(f.codex.created[0]?.instructions.includes('send_group_message'));
   assert.ok(f.codex.created[0]?.instructions.includes('project_board'));
-  assert.ok(f.codex.created[0]?.instructions.includes('Platform coordination contract (non-overridable):'));
+  assert.ok(f.codex.created[0]?.instructions.includes('平台协调底线（不可覆盖）：'));
   assert.ok(!f.codex.created[0]?.instructions.includes('open_group'));
   assert.ok(!f.codex.created[0]?.instructions.includes('project_action'));
   await f.restart();
@@ -1416,7 +1416,7 @@ test('immediate dispatch then message starts the original Worker with its assign
     { tool: 'send_agent_message', arguments: { requestId: 'immediate-message', taskId, text: 'Check the second file too.' } }));
   await eventually(() => assert.equal(f.loop.store.mailbox.input(taskId, receipt.inputId)?.status, 'delivered'));
   const worker = f.loop.store.actors.task(taskId); assert.ok(worker.threadId);
-  const creation = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${taskId}.`)); assert.ok(creation);
+  const creation = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId：${taskId}。`)); assert.ok(creation);
   assert.ok(creation.instructions.includes(prompt));
   assert.match(creation.instructions, /send_agent_message/);
   assert.match(creation.instructions, /project_board/);
@@ -1441,7 +1441,7 @@ test('agent-message deliveries omit unchanged runtime instructions and inject up
   await f.loop.tick();
   const worker = f.loop.store.actors.task(workerId); assert.ok(worker.threadId);
   const coordThread = coordinator.threadId!;
-  const hasFullInstructions = (input: unknown) => JSON.stringify(input).includes('Execution environment:');
+  const hasFullInstructions = (input: unknown) => JSON.stringify(input).includes('运行环境：');
 
   const first = agentReceipt.parse(await nativeMessage(f, worker.id,
     { tool: 'send_agent_message', arguments: { requestId: 'msg-1', taskId: coordinator.id, text: 'Deliverable ready.' } }));
@@ -1499,16 +1499,16 @@ test('role prompts and runtime instructions discourage routine progress chatter 
   }));
   await f.loop.lanes.drain();
   await f.loop.tick();
-  const coordCreation = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${coordinator.id}.`));
-  const workerCreation = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${workerId}.`));
+  const coordCreation = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId：${coordinator.id}。`));
+  const workerCreation = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId：${workerId}。`));
   assert.ok(coordCreation && workerCreation);
   assert.match(workerCreation.instructions, /不发“收到”或常规过程播报/);
   assert.match(coordCreation.instructions, /不发纯“收到”或无阻塞催问/);
-  assert.match(workerCreation.instructions, /Platform worker contract \(non-overridable\):/);
-  assert.match(workerCreation.instructions, /Active project rules are binding operational guidelines/);
+  assert.match(workerCreation.instructions, /平台执行者底线（不可覆盖）：/);
+  assert.match(workerCreation.instructions, /生效的项目规则属于必须遵守的操作规范/);
   assert.equal(workerCreation.instructions.includes('Your three host tools are'), false);
-  assert.match(coordCreation.instructions, /Platform coordination contract \(non-overridable\):/);
-  assert.match(coordCreation.instructions, /Active project rules are binding operational guidelines/);
+  assert.match(coordCreation.instructions, /平台协调底线（不可覆盖）：/);
+  assert.match(coordCreation.instructions, /生效的项目规则属于必须遵守的操作规范/);
   assert.equal(coordCreation.instructions.includes('Your eight host tools are'), false);
 });
 
@@ -1522,8 +1522,8 @@ test('custom engineering.coordinatorPromptPath applies only to coordinators whil
   const coordinator = await f.initialize();
   const worker = await f.dispatch('custom-coord-worker', 'Fix the isolated bug end to end.');
 
-  const coordCreation = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${coordinator.id}.`));
-  const workerCreation = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${worker.id}.`));
+  const coordCreation = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId：${coordinator.id}。`));
+  const workerCreation = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId：${worker.id}。`));
   assert.ok(coordCreation && workerCreation);
   const builtInCoordinator = await readFile(new URL('../prompts/coordinator.md', import.meta.url), 'utf8');
   const builtInWorker = await readFile(new URL('../prompts/worker.md', import.meta.url), 'utf8');
@@ -1624,32 +1624,32 @@ test('layered coordinator prompt composition appends project overlay with explic
   const docsCoord = f.coordinator('docs');
   const appWorker = await f.dispatch('layered-worker', 'Implement feature within app.', { callerId: appCoord.id });
 
-  const appCoordCreated = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${appCoord.id}.`));
-  const docsCoordCreated = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${docsCoord.id}.`));
-  const appWorkerCreated = f.codex.created.find(entry => entry.instructions.includes(`Your taskId: ${appWorker.id}.`));
+  const appCoordCreated = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId：${appCoord.id}。`));
+  const docsCoordCreated = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId：${docsCoord.id}。`));
+  const appWorkerCreated = f.codex.created.find(entry => entry.instructions.includes(`当前 taskId：${appWorker.id}。`));
   assert.ok(appCoordCreated && docsCoordCreated && appWorkerCreated);
 
   assert.ok(appCoordCreated.instructions.includes('GLOBAL_COORDINATOR_BASE_SENTINEL'));
   assert.ok(appCoordCreated.instructions.includes('APP_PROJECT_OVERLAY_SENTINEL'));
   assert.equal(appCoordCreated.instructions.includes('DOCS_PROJECT_OVERLAY_SENTINEL'), false);
-  assert.match(appCoordCreated.instructions, /append-only/i);
-  assert.match(appCoordCreated.instructions, /global base prompt ALWAYS takes precedence/);
+  assert.match(appCoordCreated.instructions, /仅追加给本项目协调者/);
+  assert.match(appCoordCreated.instructions, /一律以全局基座和平台底线为准/);
 
   const idxBase = appCoordCreated.instructions.indexOf('GLOBAL_COORDINATOR_BASE_SENTINEL');
-  const idxContract = appCoordCreated.instructions.indexOf('Platform coordination contract');
-  const idxOverlayHeader = appCoordCreated.instructions.indexOf('Project coordinator overlay');
+  const idxContract = appCoordCreated.instructions.indexOf('平台协调底线（不可覆盖）：');
+  const idxOverlayHeader = appCoordCreated.instructions.indexOf('项目协调者叠加层');
   const idxOverlay = appCoordCreated.instructions.indexOf('APP_PROJECT_OVERLAY_SENTINEL');
-  const idxSharedHeader = appCoordCreated.instructions.indexOf('Project shared context');
+  const idxSharedHeader = appCoordCreated.instructions.indexOf('项目共享背景');
   const idxShared = appCoordCreated.instructions.indexOf('APP_SHARED_CONTEXT_SENTINEL');
-  const idxRole = appCoordCreated.instructions.indexOf('Project role: coordinator.');
-  const idxEnv = appCoordCreated.instructions.indexOf('Execution environment:');
+  const idxRole = appCoordCreated.instructions.indexOf('项目角色：coordinator。');
+  const idxEnv = appCoordCreated.instructions.indexOf('运行环境：');
   assert.ok(idxBase >= 0 && idxBase < idxContract && idxContract < idxOverlayHeader
     && idxOverlayHeader < idxOverlay && idxOverlay < idxSharedHeader
     && idxSharedHeader < idxShared && idxShared < idxRole && idxRole < idxEnv);
 
   assert.equal(
     appCoordCreated.instructions.slice(0, idxOverlayHeader),
-    docsCoordCreated.instructions.slice(0, docsCoordCreated.instructions.indexOf('Project coordinator overlay')),
+    docsCoordCreated.instructions.slice(0, docsCoordCreated.instructions.indexOf('项目协调者叠加层')),
   );
 
   assert.equal(appWorkerCreated.instructions.includes('GLOBAL_COORDINATOR_BASE_SENTINEL'), false);
@@ -1718,8 +1718,8 @@ test('content-hash drift detection refreshes only the affected coordinator on ov
   const workerTurn1 = await wake(appWorker.id, 'drift-worker-1', 'Worker check after app overlay edit.');
 
   assert.ok(inputText(appTurn1.input).includes('APP_OVERLAY_V2'));
-  assert.equal(inputText(docsTurn1.input).includes('Execution environment:'), false);
-  assert.equal(inputText(workerTurn1.input).includes('Execution environment:'), false);
+  assert.equal(inputText(docsTurn1.input).includes('运行环境：'), false);
+  assert.equal(inputText(workerTurn1.input).includes('运行环境：'), false);
   const appHash2 = hashOf(appCoord.id);
   assert.ok(appHash2 && appHash2 !== appHash1);
   assert.equal(hashOf(docsCoord.id), docsHash1);
@@ -1734,7 +1734,7 @@ test('content-hash drift detection refreshes only the affected coordinator on ov
   assert.ok(inputText(appTurn2.input).includes('APP_OVERLAY_V2'));
   assert.ok(inputText(docsTurn2.input).includes('GLOBAL_BASE_V2'));
   assert.ok(inputText(docsTurn2.input).includes('DOCS_OVERLAY_V1'));
-  assert.equal(inputText(workerTurn2.input).includes('Execution environment:'), false);
+  assert.equal(inputText(workerTurn2.input).includes('运行环境：'), false);
   assert.notEqual(hashOf(appCoord.id), appHash2);
   assert.notEqual(hashOf(docsCoord.id), docsHash1);
   assert.equal(hashOf(appWorker.id), workerHash1);
@@ -1779,7 +1779,7 @@ test('last-known-good reload isolates broken project overlay and broken global b
   const appFallbackTurn = await wake(appCoord.id, 'lkg-app-1', 'Wake app while overlay is empty.');
   const docsHealthyTurn = await wake(docsCoord.id, 'lkg-docs-1', 'Wake docs after valid overlay update.');
 
-  assert.equal(inputText(appFallbackTurn.input).includes('Execution environment:'), false);
+  assert.equal(inputText(appFallbackTurn.input).includes('运行环境：'), false);
   assert.equal(f.loop.store.actors.deliveredInstructionsHash(appCoord.id), appHashBefore);
   assert.ok(inputText(docsHealthyTurn.input).includes('VALID_DOCS_OVERLAY_V2'));
   assert.notEqual(f.loop.store.actors.deliveredInstructionsHash(docsCoord.id), docsHashBefore);
@@ -1793,7 +1793,7 @@ test('last-known-good reload isolates broken project overlay and broken global b
   const appHashAfterOverlayRecovery = f.loop.store.actors.deliveredInstructionsHash(appCoord.id);
   await rm(basePath);
   const appBaseFallbackTurn = await wake(appCoord.id, 'lkg-base-1', 'Wake app while global base is missing.');
-  assert.equal(inputText(appBaseFallbackTurn.input).includes('Execution environment:'), false);
+  assert.equal(inputText(appBaseFallbackTurn.input).includes('运行环境：'), false);
   assert.equal(f.loop.store.actors.deliveredInstructionsHash(appCoord.id), appHashAfterOverlayRecovery);
   assert.ok(f.loop.store.diagnostics().some(entry => entry.scope === 'prompt:base'));
 
@@ -1833,5 +1833,5 @@ test('coordinator automatically unbinds and archives its session when idle at tu
   assert.equal(f.codex.starts.length, startsWhileIdle + 1);
   const latestStart = f.codex.starts.at(-1);
   assert.equal(latestStart?.deliveryId, 'post-rotate-event');
-  assert.ok((latestStart?.additionalContext ?? '').includes('Coordinator session generation: 1'));
+  assert.ok((latestStart?.additionalContext ?? '').includes('协调者会话代次：1'));
 });

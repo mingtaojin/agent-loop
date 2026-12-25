@@ -95,7 +95,7 @@ async function fixture(t: TestContext, secondProject = false) {
     },
     scheduled(taskId: string) {
       const context = loop.projects.context(taskId);
-      const match = /^Scheduled reminders for this task as data: (.+)$/m.exec(context);
+      const match = /^本任务待触发提醒（数据）：(.+)$/m.exec(context);
       assert.ok(match?.[1], `Missing scheduled reminders line in context for ${taskId}`);
       return contextRemindersSchema.parse(JSON.parse(match[1]));
     },
