@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { isWorkerSlotQueuedReason } from './execution.js';
 
-export const CURRENT_TOOL_CONTRACT_VERSION = 3;
+export const CURRENT_TOOL_CONTRACT_VERSION = 4;
+export const WAITING_SUMMARY_MAX_LENGTH = 80;
 
 export const idSchema = z.string().min(1).max(512)
   .refine(value => value.trim().length > 0 && !/[\u0000-\u001f\u007f]/u.test(value), 'Invalid identifier');
@@ -44,6 +45,24 @@ export type BusinessTaskClosureOutcome = z.infer<typeof businessTaskClosureOutco
 export const businessTaskDerivedSubStatusSchema = z.enum(['in_progress', 'awaiting_coordinator', 'pending_dispatch']);
 export type BusinessTaskDerivedSubStatus = z.infer<typeof businessTaskDerivedSubStatusSchema>;
 
+export const businessTaskWaitingCategorySchema = z.enum([
+  'dependency',
+  'resource',
+  'merge_batch',
+  'external',
+  'other',
+]);
+export type BusinessTaskWaitingCategory = z.infer<typeof businessTaskWaitingCategorySchema>;
+
+export const businessTaskWaitingSummarySchema = z.string().max(WAITING_SUMMARY_MAX_LENGTH);
+export const businessTaskWaitingSummaryInputSchema = z.string()
+  .transform(value => value.replace(/\s+/g, ' ').trim())
+  .pipe(
+    z.string()
+      .min(1, 'waitingSummary must not be blank')
+      .max(WAITING_SUMMARY_MAX_LENGTH, `waitingSummary must be at most ${WAITING_SUMMARY_MAX_LENGTH} characters`),
+  );
+
 export const workerAssignmentStatusSchema = z.enum(['active', 'delivered', 'superseded', 'terminated']);
 export type WorkerAssignmentStatus = z.infer<typeof workerAssignmentStatusSchema>;
 
@@ -79,6 +98,14 @@ export const BUSINESS_TASK_DERIVED_SUB_STATUS_LABELS: Readonly<Record<BusinessTa
   pending_dispatch: '待派发',
 };
 
+export const BUSINESS_TASK_WAITING_CATEGORY_LABELS: Readonly<Record<BusinessTaskWaitingCategory, string>> = {
+  dependency: '等前置任务',
+  resource: '等环境/槽位',
+  merge_batch: '等合流发版',
+  external: '等外部/同事',
+  other: '等待条件',
+};
+
 export const WORKER_ASSIGNMENT_STATUS_LABELS: Readonly<Record<WorkerAssignmentStatus, string>> = {
   active: '在用',
   delivered: '已交付',
@@ -96,6 +123,10 @@ export function declaredStatusLabel(status: BusinessTaskDeclaredStatus): string 
 
 export function derivedSubStatusLabel(subStatus: BusinessTaskDerivedSubStatus): string {
   return BUSINESS_TASK_DERIVED_SUB_STATUS_LABELS[subStatus];
+}
+
+export function waitingCategoryLabel(category: BusinessTaskWaitingCategory): string {
+  return BUSINESS_TASK_WAITING_CATEGORY_LABELS[category];
 }
 
 export function workerAssignmentStatusLabel(status: WorkerAssignmentStatus): string {
@@ -358,6 +389,8 @@ export const businessTaskSchema = z.strictObject({
   goal: z.string().max(131_072),
   source: businessSourceSchema,
   declaredStatus: businessTaskDeclaredStatusSchema,
+  waitingCategory: businessTaskWaitingCategorySchema.nullable(),
+  waitingSummary: businessTaskWaitingSummarySchema,
   statusNote: z.string().max(16_384),
   closureOutcome: businessTaskClosureOutcomeSchema.nullable(),
   summary: z.string().max(16_384),
@@ -372,6 +405,22 @@ export const businessTaskSchema = z.strictObject({
   updatedAt: epochMillisecondsSchema,
   history: z.array(businessChangeSchema),
 }).superRefine((task, ctx) => {
+  if (task.declaredStatus !== 'waiting') {
+    if (task.waitingCategory !== null) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitingCategory'],
+        message: 'waitingCategory can only be set when declaredStatus is "waiting"',
+      });
+    }
+    if (task.waitingSummary.length > 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitingSummary'],
+        message: 'waitingSummary can only be set when declaredStatus is "waiting"',
+      });
+    }
+  }
   if (task.declaredStatus === 'closed') {
     if (task.closureOutcome === null) {
       ctx.addIssue({ code: 'custom', path: ['closureOutcome'], message: 'Closed business task requires closureOutcome' });
@@ -383,12 +432,29 @@ export const businessTaskSchema = z.strictObject({
     if (task.closureOutcome !== null) {
       ctx.addIssue({ code: 'custom', path: ['closureOutcome'], message: 'Non-closed business task must not have closureOutcome' });
     }
-    if ((task.declaredStatus === 'waiting' || task.declaredStatus === 'blocked') && task.statusNote.trim().length === 0) {
+    if (task.declaredStatus === 'blocked' && task.statusNote.trim().length === 0) {
       ctx.addIssue({
         code: 'custom',
         path: ['statusNote'],
-        message: `Business task with status "${task.declaredStatus}" requires non-empty statusNote`,
+        message: 'Business task with status "blocked" requires non-empty statusNote',
       });
+    }
+    if (task.declaredStatus === 'waiting') {
+      const hasCategory = task.waitingCategory !== null;
+      const hasWaitingSummary = task.waitingSummary.trim().length > 0;
+      if (hasCategory !== hasWaitingSummary) {
+        ctx.addIssue({
+          code: 'custom',
+          path: hasCategory ? ['waitingSummary'] : ['waitingCategory'],
+          message: 'waitingCategory and waitingSummary must be provided together',
+        });
+      } else if (!hasCategory && task.statusNote.trim().length === 0) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['waitingSummary'],
+          message: 'Business task with status "waiting" requires waitingCategory/waitingSummary or legacy statusNote',
+        });
+      }
     }
   }
 });
@@ -499,6 +565,8 @@ export interface WorkerSignalSnapshot {
 
 export interface DeriveBusinessTaskStateInput {
   readonly declaredStatus: BusinessTaskDeclaredStatus;
+  readonly waitingCategory?: BusinessTaskWaitingCategory | null;
+  readonly waitingSummary?: string;
   readonly statusNote: string;
   readonly closureOutcome: BusinessTaskClosureOutcome | null;
   readonly summary: string;
@@ -941,10 +1009,13 @@ export function deriveBusinessTaskState(input: DeriveBusinessTaskStateInput): De
   }
 
   if (input.declaredStatus === 'waiting') {
+    const waitingCategory = input.waitingCategory ?? null;
+    const waitingSummary = input.waitingSummary?.trim() ?? '';
     const depNames = input.activeDependencies
       .map(dep => dep.title?.trim() || dep.taskId)
       .filter(Boolean);
-    const detail = input.statusNote.trim()
+    const detail = waitingSummary
+      || input.statusNote.trim()
       || (depNames.length > 0 ? `等待前置任务：${depNames.join('、')}` : null);
     return {
       declaredStatus: 'waiting',
@@ -956,7 +1027,7 @@ export function deriveBusinessTaskState(input: DeriveBusinessTaskStateInput): De
       runningWorkerCount: runningWorkers.length,
       supervisoryBucket: 'queued_waiting',
       subStatus: 'waiting',
-      subLabel: '等待中',
+      subLabel: waitingCategory ? waitingCategoryLabel(waitingCategory) : '等待中',
       tone: 'calm',
       rank: 2,
       priorityOrder: 5,

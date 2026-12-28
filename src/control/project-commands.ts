@@ -546,6 +546,8 @@ export class ProjectCommandService {
 
       const derived = deriveBusinessTaskState({
         declaredStatus: bt.declaredStatus,
+        waitingCategory: bt.waitingCategory,
+        waitingSummary: bt.waitingSummary,
         statusNote: bt.statusNote,
         closureOutcome: bt.closureOutcome,
         summary: bt.summary,
@@ -629,6 +631,8 @@ export class ProjectCommandService {
           goal: bt.goal.slice(0, RECORD_TEXT_LIMIT),
           goalTruncated: bt.goal.length > RECORD_TEXT_LIMIT,
           declaredStatus: bt.declaredStatus,
+          ...(bt.waitingCategory ? { waitingCategory: bt.waitingCategory } : {}),
+          ...(bt.waitingSummary ? { waitingSummary: bt.waitingSummary } : {}),
           derivedSubStatus: projection.derived.derivedSubStatus,
           summary: bt.summary,
           statusNote: bt.statusNote,
@@ -679,15 +683,19 @@ export class ProjectCommandService {
         id: bt.id,
         title: singleLineBounded(bt.title, HANDOFF_TITLE_LIMIT),
         declaredStatus: bt.declaredStatus,
+        ...(bt.waitingCategory ? { waitingCategory: bt.waitingCategory } : {}),
+        ...(bt.waitingSummary ? { waitingSummary: bt.waitingSummary } : {}),
         derivedSubStatus: proj.derived.derivedSubStatus,
         supervisoryBucket: proj.derived.supervisoryBucket,
         subStatus: proj.derived.subStatus,
         needsDecision: proj.derived.needsDecision,
         hasExecutionAnomaly: proj.derived.hasExecutionAnomaly,
         ...(proj.derived.anomalySummary ? { anomalySummary: singleLineBounded(proj.derived.anomalySummary, DIGEST_NOTE_LIMIT) } : {}),
-        ...(bt.statusNote
-          ? { statusNote: singleLineBounded(bt.statusNote, DIGEST_NOTE_LIMIT) }
-          : (bt.summary ? { summary: singleLineBounded(bt.summary, DIGEST_NOTE_LIMIT) } : {})),
+        ...(bt.waitingSummary
+          ? (bt.summary ? { summary: singleLineBounded(bt.summary, DIGEST_NOTE_LIMIT) } : {})
+          : bt.statusNote
+            ? { statusNote: singleLineBounded(bt.statusNote, DIGEST_NOTE_LIMIT) }
+            : (bt.summary ? { summary: singleLineBounded(bt.summary, DIGEST_NOTE_LIMIT) } : {})),
         ...(bt.issueIds.length ? { issueIds: bt.issueIds } : {}),
         ...(bt.dependencies.some(d => d.satisfiedAt === null)
           ? {
@@ -727,8 +735,10 @@ export class ProjectCommandService {
         id: bt.id,
         title: singleLineBounded(bt.title, OVERFLOW_TITLE_LIMIT),
         declaredStatus: bt.declaredStatus,
+        ...(bt.waitingCategory ? { waitingCategory: bt.waitingCategory } : {}),
+        ...(bt.waitingSummary ? { waitingSummary: singleLineBounded(bt.waitingSummary, OVERFLOW_NOTE_LIMIT) } : {}),
         derivedSubStatus: proj.derived.derivedSubStatus,
-        ...(bt.statusNote ? { statusNote: singleLineBounded(bt.statusNote, OVERFLOW_NOTE_LIMIT) } : {}),
+        ...(!bt.waitingSummary && bt.statusNote ? { statusNote: singleLineBounded(bt.statusNote, OVERFLOW_NOTE_LIMIT) } : {}),
         ...(proj.derived.activeWorkerCount > 0 ? { activeWorkerCount: proj.derived.activeWorkerCount } : {}),
         ...(proj.derived.runningWorkerCount > 0 ? { runningWorkerCount: proj.derived.runningWorkerCount } : {}),
       };
@@ -1291,6 +1301,8 @@ export class ProjectCommandService {
           title: args.title,
           ...(args.goal !== undefined ? { goal: args.goal } : {}),
           status: args.status,
+          ...(args.waitingCategory !== undefined ? { waitingCategory: args.waitingCategory } : {}),
+          ...(args.waitingSummary !== undefined ? { waitingSummary: args.waitingSummary } : {}),
           ...(args.statusNote !== undefined ? { statusNote: args.statusNote } : {}),
           ...(args.summary !== undefined ? { summary: args.summary } : {}),
           ...(args.deliverables !== undefined ? { deliverables: args.deliverables } : {}),
@@ -1322,6 +1334,8 @@ export class ProjectCommandService {
           ...(args.title !== undefined ? { title: args.title } : {}),
           ...(args.goal !== undefined ? { goal: args.goal } : {}),
           ...(args.status !== undefined ? { status: args.status } : {}),
+          ...(args.waitingCategory !== undefined ? { waitingCategory: args.waitingCategory } : {}),
+          ...(args.waitingSummary !== undefined ? { waitingSummary: args.waitingSummary } : {}),
           ...(args.statusNote !== undefined ? { statusNote: args.statusNote } : {}),
           ...(args.summary !== undefined ? { summary: args.summary } : {}),
           ...(args.deliverables !== undefined ? { deliverables: args.deliverables } : {}),
@@ -1364,6 +1378,8 @@ export class ProjectCommandService {
           authorTaskId: callerId,
           summary: args.summary,
           status: args.status,
+          ...(args.waitingCategory !== undefined ? { waitingCategory: args.waitingCategory } : {}),
+          ...(args.waitingSummary !== undefined ? { waitingSummary: args.waitingSummary } : {}),
           ...(args.statusNote !== undefined ? { statusNote: args.statusNote } : {}),
           ...(args.waitForTaskIds !== undefined ? { waitForTaskIds: args.waitForTaskIds } : {}),
           requestId: args.requestId,
@@ -1557,6 +1573,8 @@ export class ProjectCommandService {
             authorTaskId: callerId,
             requestId: args.requestId,
             ...(args.taskUpdate.status !== undefined ? { status: args.taskUpdate.status } : {}),
+            ...(args.taskUpdate.waitingCategory !== undefined ? { waitingCategory: args.taskUpdate.waitingCategory } : {}),
+            ...(args.taskUpdate.waitingSummary !== undefined ? { waitingSummary: args.taskUpdate.waitingSummary } : {}),
             ...(args.taskUpdate.summary !== undefined ? { summary: args.taskUpdate.summary } : {}),
             ...(args.taskUpdate.statusNote !== undefined ? { statusNote: args.taskUpdate.statusNote } : {}),
             ...(args.taskUpdate.addDeliverables !== undefined ? { addDeliverables: args.taskUpdate.addDeliverables } : {}),
@@ -1759,14 +1777,18 @@ export class ProjectCommandService {
             id: bt.id,
             title: singleLineBounded(bt.title, ACTIVE_BOARD_TITLE_LIMIT),
             declaredStatus: bt.declaredStatus,
+            ...(bt.waitingCategory ? { waitingCategory: bt.waitingCategory } : {}),
+            ...(bt.waitingSummary ? { waitingSummary: bt.waitingSummary } : {}),
             derivedSubStatus: proj.derived.derivedSubStatus,
             supervisoryBucket: proj.derived.supervisoryBucket,
             ...(proj.derived.needsDecision ? { needsDecision: true } : {}),
             ...(proj.derived.hasExecutionAnomaly ? { hasExecutionAnomaly: true } : {}),
             ...(proj.derived.anomalySummary ? { anomalySummary: singleLineBounded(proj.derived.anomalySummary, DIGEST_NOTE_LIMIT) } : {}),
-            ...(bt.statusNote
-              ? { statusNote: singleLineBounded(bt.statusNote, DIGEST_NOTE_LIMIT) }
-              : (bt.summary ? { summary: singleLineBounded(bt.summary, DIGEST_NOTE_LIMIT) } : {})),
+            ...(bt.waitingSummary
+              ? (bt.summary ? { summary: singleLineBounded(bt.summary, DIGEST_NOTE_LIMIT) } : {})
+              : bt.statusNote
+                ? { statusNote: singleLineBounded(bt.statusNote, DIGEST_NOTE_LIMIT) }
+                : (bt.summary ? { summary: singleLineBounded(bt.summary, DIGEST_NOTE_LIMIT) } : {})),
             ...(bt.deliverables.length > 0 ? { deliverableCount: bt.deliverables.length } : {}),
             ...(bt.issueIds.length > 0 ? { issueIds: bt.issueIds } : {}),
             ...(activeDependencies.length > 0 ? { activeDependencies } : {}),
@@ -2054,6 +2076,8 @@ export class ProjectCommandService {
             title: assignedTask.title,
             goal: assignedTask.goal,
             declaredStatus: assignedTask.declaredStatus,
+            ...(assignedTask.waitingCategory ? { waitingCategory: assignedTask.waitingCategory } : {}),
+            ...(assignedTask.waitingSummary ? { waitingSummary: assignedTask.waitingSummary } : {}),
             derivedSubStatus: projection.derived.derivedSubStatus,
             summary: assignedTask.summary,
             statusNote: assignedTask.statusNote,

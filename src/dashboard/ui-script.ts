@@ -55,6 +55,25 @@ const CLOSURE_OUTCOME_LABELS = {
   abandoned: '已放弃',
 };
 
+const WAITING_CATEGORY_LABELS = {
+  dependency: '等前置任务',
+  resource: '等环境/槽位',
+  merge_batch: '等合流发版',
+  external: '等外部/同事',
+  other: '等待条件',
+};
+
+const WAITING_FILTER_BUCKETS = [
+  { key: 'cat:resource', label: '等环境/槽位' },
+  { key: 'cat:merge_batch', label: '等合流发版' },
+  { key: 'cat:external', label: '等外部/同事' },
+  { key: 'cat:dependency', label: '等前置任务' },
+  { key: 'cat:other', label: '等待条件' },
+  { key: 'sub:awaiting_coordinator', label: '待协调者推进' },
+  { key: 'sub:pending_dispatch', label: '待派发' },
+  { key: 'unclassified', label: '等待中' },
+];
+
 const CLOSURE_OUTCOME_OPTIONS = [
   { value: 'delivered', label: '已交付' },
   { value: 'handed_off', label: '已转交' },
@@ -834,7 +853,18 @@ function buildFallbackSupervisory(snap) {
       } else if (biz.declaredStatus === 'blocked') {
         sup = { status: 'blocked', subStatus: 'declared_blocked', subLabel: '已阻塞', rank: 4, tone: 'err', requiresTriage: true, agingSinceAt: biz.statusUpdatedAt || biz.updatedAt, detail: biz.statusNote || '' };
       } else if (biz.declaredStatus === 'waiting') {
-        sup = { status: 'queued_waiting', subStatus: 'waiting', subLabel: '等待中', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: biz.statusUpdatedAt || biz.updatedAt, detail: biz.statusNote || '' };
+        const waitCat = biz.waitingCategory || null;
+        const waitSum = String(biz.waitingSummary || '').trim();
+        sup = {
+          status: 'queued_waiting',
+          subStatus: 'waiting',
+          subLabel: (waitCat && WAITING_CATEGORY_LABELS[waitCat]) || '等待中',
+          rank: 2,
+          tone: 'calm',
+          requiresTriage: false,
+          agingSinceAt: biz.statusUpdatedAt || biz.updatedAt,
+          detail: waitSum || biz.statusNote || '',
+        };
       } else {
         const views = workerCards.map(fallbackActorSupervisory);
         const top = views.slice().sort((a, b) => b.rank - a.rank)[0] || null;
@@ -862,7 +892,7 @@ function buildFallbackSupervisory(snap) {
     } else if (sup.status === 'blocked' && sup.subStatus !== 'declared_blocked' && primary) {
       inlineAction = { kind: 'incident', subKind: sup.subStatus || 'failed', actorId: primary.id, actorTitle: primary.title, coordinatorTaskId: biz.owner?.taskId || null, projectId: biz.projectId, businessTaskId: biz.id, status: primary.status, executionStatus: primary.executionStatus, barrierCount: primary.uncertainBarrierCount || 0, recoveryAttempts: primary.recovery?.attempts || 0, detail: sup.detail || '', stuckTool: primary.watchdog?.stuckTool || null, currentStepTitle: primary.currentPlan?.currentStepTitle || null, sinceAt: sup.agingSinceAt || biz.updatedAt };
     }
-    const summaryText = biz.decisionSummary?.text || biz.summary || sup.detail || biz.rollup?.note || '推进中';
+    const summaryText = biz.decisionSummary?.text || biz.waitingSummary || biz.summary || sup.detail || biz.rollup?.note || '推进中';
     const sourceLabel = biz.source?.kind === 'issue'
       ? 'GitHub #' + biz.source.number
       : biz.source?.kind === 'user_input'
@@ -870,6 +900,7 @@ function buildFallbackSupervisory(snap) {
         : biz.source?.kind === 'worker_report'
           ? '执行者回报'
           : '手动建档';
+    const activeDepTitles = (biz.dependencies || []).filter(dep => dep.satisfiedAt === null).map(dep => dep.title || dep.taskId);
     items.push({
       id: 'biz:' + biz.id,
       kind: 'business_task',
@@ -890,6 +921,10 @@ function buildFallbackSupervisory(snap) {
       planProgress: primary?.currentPlan ? { completed: primary.currentPlan.completedCount, total: primary.currentPlan.totalCount, currentStepTitle: primary.currentPlan.currentStepTitle, stalled: Boolean(primary.currentPlan.stalled) } : null,
       workersCount: workerCards.length,
       activeWorkerCount: workerCards.filter(w => w.status === 'running' || w.executionStatus === 'running').length,
+      waitingCategory: biz.waitingCategory || null,
+      waitingSummary: String(biz.waitingSummary || '').trim() || null,
+      unsatisfiedDependencyCount: activeDepTitles.length,
+      activeDependencyTitles: activeDepTitles,
       openDecisionCount: openDecs.length,
       updatedAt: biz.updatedAt || 0,
       inlineAction,
@@ -1035,6 +1070,8 @@ function matchesSearch(item, q) {
     item.projectName,
     item.sourceLabel,
     item.decisionSummary?.text,
+    item.waitingSummary,
+    ...(item.activeDependencyTitles || []),
     item.supervisory?.subLabel,
     item.node,
     item.backend,
@@ -2241,10 +2278,27 @@ function buildInlineActionPanel(item, inDrawer) {
   return null;
 }
 
+function clipShortLabel(text, maxLen) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  return clean.slice(0, Math.max(1, maxLen - 1)) + '…';
+}
+
 function buildItemMicroTags(item) {
   const tags = [];
-  if ((item.unsatisfiedDependencyCount || 0) > 0) {
-    tags.push(node('span', 'micro-tag dep tnum', '前置依赖 ' + item.unsatisfiedDependencyCount));
+  const depTitles = Array.isArray(item.activeDependencyTitles)
+    ? item.activeDependencyTitles.map(t => String(t || '').trim()).filter(Boolean)
+    : [];
+  const depCount = depTitles.length || item.unsatisfiedDependencyCount || 0;
+  if (depCount > 0) {
+    const depText = depTitles.length === 1
+      ? '等前置：' + clipShortLabel(depTitles[0], 24)
+      : depTitles.length > 1
+        ? '等前置：' + clipShortLabel(depTitles[0], 20) + ' +' + (depTitles.length - 1)
+        : '前置依赖 ' + depCount;
+    const depTag = node('span', 'micro-tag dep tnum', depText);
+    if (depTitles.length > 0) depTag.title = '等待前置任务：' + depTitles.join('、');
+    tags.push(depTag);
   }
   if ((item.activeWorkerCount || 0) > 0) {
     tags.push(node('span', 'micro-tag run tnum', '运行中 ' + item.activeWorkerCount));
@@ -2258,11 +2312,23 @@ function buildItemMicroTags(item) {
   return row;
 }
 
+function waitingFilterBucketOf(item) {
+  if (item.waitingCategory && WAITING_CATEGORY_LABELS[item.waitingCategory]) {
+    return 'cat:' + item.waitingCategory;
+  }
+  if ((item.unsatisfiedDependencyCount || 0) > 0) {
+    return 'cat:dependency';
+  }
+  const sub = item.supervisory?.subStatus;
+  if (sub === 'awaiting_coordinator') return 'sub:awaiting_coordinator';
+  if (sub === 'pending_dispatch') return 'sub:pending_dispatch';
+  if (sub === 'slot_queued') return 'cat:resource';
+  return 'unclassified';
+}
+
 function matchesWaitingSubFilter(item, subKey) {
-  if (subKey === 'deps') return (item.unsatisfiedDependencyCount || 0) > 0;
-  if (subKey === 'idle_workers') return (item.idleActiveWorkerCount || 0) > 0;
-  if (subKey === 'other') return (item.unsatisfiedDependencyCount || 0) === 0 && (item.idleActiveWorkerCount || 0) === 0;
-  return true;
+  if (!subKey || subKey === 'all') return true;
+  return waitingFilterBucketOf(item) === subKey;
 }
 
 function buildListRow(item) {
@@ -2459,17 +2525,20 @@ function renderListView(host, items) {
       board.append(gHead);
       let visibleGroup = group;
       if (statusKey === 'queued_waiting' && group.length > 1) {
-        const depCount = group.filter(it => (it.unsatisfiedDependencyCount || 0) > 0).length;
-        const idleCount = group.filter(it => (it.idleActiveWorkerCount || 0) > 0).length;
-        const otherCount = group.filter(it => (it.unsatisfiedDependencyCount || 0) === 0 && (it.idleActiveWorkerCount || 0) === 0).length;
-        if (depCount > 0 || idleCount > 0) {
+        const bucketCounts = new Map();
+        for (const it of group) {
+          const key = waitingFilterBucketOf(it);
+          bucketCounts.set(key, (bucketCounts.get(key) || 0) + 1);
+        }
+        const activeBuckets = WAITING_FILTER_BUCKETS
+          .filter(b => (bucketCounts.get(b.key) || 0) > 0)
+          .map(b => ({ key: b.key, label: b.label + ' (' + bucketCounts.get(b.key) + ')' }));
+        if (activeBuckets.length > 1) {
           const subBar = node('div', 'wait-subbar');
           subBar.dataset.section = 'waiting-subfilter';
           const tabs = [
             { key: 'all', label: '全部等待 (' + group.length + ')' },
-            ...(depCount > 0 ? [{ key: 'deps', label: '前置依赖 (' + depCount + ')' }] : []),
-            ...(idleCount > 0 ? [{ key: 'idle_workers', label: '闲置待续执行者 (' + idleCount + ')' }] : []),
-            ...(otherCount > 0 ? [{ key: 'other', label: '其他排队 (' + otherCount + ')' }] : []),
+            ...activeBuckets,
           ];
           if (!tabs.some(t => t.key === waitingSubFilter)) waitingSubFilter = 'all';
           for (const t of tabs) {
@@ -2519,8 +2588,14 @@ function renderBoardView(host, items) {
         const card = node('div', 'b-card');
         card.dataset.itemId = item.id;
         const top = node('div', 'b-card-top');
+        const topLeft = node('div', 'b-card-top-left');
         const tag = unitTagInfo(item.kind);
-        top.append(node('span', tag.cls, tag.label));
+        topLeft.append(node('span', tag.cls, tag.label));
+        if (item.supervisory?.subLabel) {
+          const subTone = item.supervisory.tone || 'calm';
+          topLeft.append(node('span', 'b-card-sub ' + subTone, item.supervisory.subLabel));
+        }
+        top.append(topLeft);
         const age = formatAgingLabel(item.supervisory);
         top.append(node('span', 'muted-note tnum', age || formatRelativeTime(item.updatedAt)));
         card.append(top);
@@ -2623,7 +2698,10 @@ function computeBoardHostSig(items) {
       it.workersCount,
       it.activeWorkerCount,
       it.idleActiveWorkerCount,
+      it.waitingCategory,
+      it.waitingSummary,
       it.unsatisfiedDependencyCount,
+      (it.activeDependencyTitles || []).join('|'),
       it.updatedAt,
       it.inlineAction?.kind,
       it.inlineAction?.kind === 'decision' ? it.inlineAction.decisionId : it.inlineAction?.requestId || it.inlineAction?.subKind || '',
@@ -3372,19 +3450,42 @@ function deriveHeroNextStep(item, sup, primaryWorker, primaryPlan, workers) {
     }
   }
   if (biz?.declaredStatus === 'waiting') {
+    const waitingSummaryText = String(biz.waitingSummary || '').trim();
+    const progressSummary = String(biz.summary || '').trim();
     const waitNote = String(biz.statusNote || '').trim();
     const pendingDeps = (biz.dependencies || []).filter(dep => dep.satisfiedAt === null);
-    if (waitNote) {
-      return {
-        label: '等待说明',
-        text: waitNote,
-      };
-    }
-    if (pendingDeps.length > 0) {
-      return {
-        label: '等待前置',
-        text: '等待任务：' + pendingDeps.map(dep => dep.title || dep.taskId).join('、'),
-      };
+    if (waitingSummaryText) {
+      if (progressSummary && progressSummary !== waitingSummaryText) {
+        return {
+          label: '当前进展',
+          text: progressSummary,
+        };
+      }
+      if (waitNote && waitNote !== waitingSummaryText) {
+        return {
+          label: '等待补充',
+          text: waitNote,
+        };
+      }
+      if (pendingDeps.length > 0) {
+        return {
+          label: '等待前置',
+          text: '等待任务：' + pendingDeps.map(dep => dep.title || dep.taskId).join('、'),
+        };
+      }
+    } else {
+      if (waitNote) {
+        return {
+          label: '等待说明',
+          text: waitNote,
+        };
+      }
+      if (pendingDeps.length > 0) {
+        return {
+          label: '等待前置',
+          text: '等待任务：' + pendingDeps.map(dep => dep.title || dep.taskId).join('、'),
+        };
+      }
     }
   }
   if (primaryPlan && primaryPlan.totalCount > 0 && primaryPlan.currentStepTitle && !primaryPlan.isAllCompleted) {
@@ -3654,6 +3755,7 @@ function renderL2OverviewInto(body) {
 
     if (bizDetailCard) {
       const statusNoteText = String(bizDetailCard.statusNote || '').trim();
+      const hasStructuredWaiting = bizDetailCard.declaredStatus === 'waiting' && Boolean(String(bizDetailCard.waitingSummary || '').trim());
       const heroText = String(summary?.text || '').trim();
       const showNoteLine = (bizDetailCard.declaredStatus === 'waiting' || bizDetailCard.declaredStatus === 'blocked')
         && statusNoteText
@@ -3663,7 +3765,7 @@ function renderL2OverviewInto(body) {
         const noteStrip = node('div', 'overview-note-strip tone-' + (bizDetailCard.declaredStatus === 'blocked' ? 'err' : 'calm'));
         noteStrip.dataset.section = 'status-note';
         noteStrip.append(
-          node('span', 'overview-note-label', bizDetailCard.declaredStatus === 'blocked' ? '阻塞说明' : '等待说明'),
+          node('span', 'overview-note-label', bizDetailCard.declaredStatus === 'blocked' ? '阻塞说明' : (hasStructuredWaiting ? '等待补充' : '等待说明')),
           node('span', '', statusNoteText),
         );
         overviewCard.append(noteStrip);

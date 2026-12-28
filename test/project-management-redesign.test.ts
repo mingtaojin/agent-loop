@@ -297,7 +297,9 @@ test('wait-dependency auto-resolution unblocks only when all prerequisites close
   const taskZ = await createTask('c-z', 'Prerequisite Z');
   const taskX = await createTask('c-x', 'Downstream X', {
     status: 'waiting',
-    statusNote: '等待 Y 与 Z 全部完成',
+    waitingCategory: 'dependency',
+    waitingSummary: '等待 Y 与 Z 全部完成',
+    statusNote: '补充背景：Y 和 Z 均为底座',
     waitForTaskIds: [taskY, taskZ],
   });
 
@@ -324,6 +326,8 @@ test('wait-dependency auto-resolution unblocks only when all prerequisites close
   assert.deepEqual(closeZ.unblockedTaskIds, [taskX]);
   xState = f.loop.store.projects.getBusinessTask('app', taskX);
   assert.equal(xState.declaredStatus, 'open');
+  assert.equal(xState.waitingCategory, null);
+  assert.equal(xState.waitingSummary, '');
   assert.equal(xState.statusNote, '');
   assert.ok(xState.dependencies.every(d => d.satisfiedAt !== null));
   assert.ok(xState.history.some(ev => ev.kind === 'dependency_resolved'));
@@ -337,8 +341,8 @@ test('wait-dependency auto-resolution unblocks only when all prerequisites close
 
   // Cycle detection: A -> B -> C -> A rejected
   const taskA = await createTask('c-a', 'Cycle A');
-  const taskB = await createTask('c-b', 'Cycle B', { status: 'waiting', statusNote: 'Wait A', waitForTaskIds: [taskA] });
-  const taskC = await createTask('c-c', 'Cycle C', { status: 'waiting', statusNote: 'Wait B', waitForTaskIds: [taskB] });
+  const taskB = await createTask('c-b', 'Cycle B', { status: 'waiting', waitingCategory: 'dependency', waitingSummary: 'Wait A', waitForTaskIds: [taskA] });
+  const taskC = await createTask('c-c', 'Cycle C', { status: 'waiting', waitingCategory: 'dependency', waitingSummary: 'Wait B', waitForTaskIds: [taskB] });
   await assert.rejects(f.call({
     tool: 'manage_business_task',
     arguments: {
@@ -346,7 +350,8 @@ test('wait-dependency auto-resolution unblocks only when all prerequisites close
       requestId: 'cycle-self',
       businessTaskId: taskA,
       status: 'waiting',
-      statusNote: 'Self wait',
+      waitingCategory: 'dependency',
+      waitingSummary: 'Self wait',
       waitForTaskIds: [taskA],
     },
   }), /wait on itself/);
@@ -357,7 +362,8 @@ test('wait-dependency auto-resolution unblocks only when all prerequisites close
       requestId: 'cycle-3',
       businessTaskId: taskA,
       status: 'waiting',
-      statusNote: 'Wait C',
+      waitingCategory: 'dependency',
+      waitingSummary: 'Wait C',
       waitForTaskIds: [taskC],
     },
   }), /Circular wait dependency/);

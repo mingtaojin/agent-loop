@@ -116,15 +116,15 @@ test('v9 -> v10 migration converts all legacy string deliverables (including rem
   raw.exec('PRAGMA user_version = 9;');
   raw.close();
 
-  // Open read-write -> triggers v9 -> v10 migration
+  // Open read-write -> triggers v9 -> v10 -> v11 migration
   const upgraded = new ControlPlaneStore(dir);
   const versionRow = upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number };
   assert.equal(versionRow.user_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 10);
-  assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 3);
+  assert.equal(SCHEMA_VERSION, 11);
+  assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 4);
 
-  // Idle coordinator rotated to upgrade to tool contract v3
-  assert.equal(upgraded.actors.toolContractVersion(coord.id), 3);
+  // Idle coordinator rotated to upgrade to current tool contract version
+  assert.equal(upgraded.actors.toolContractVersion(coord.id), CURRENT_TOOL_CONTRACT_VERSION);
   assert.equal(upgraded.actors.task(coord.id).threadId, null);
 
   const migratedBiz = upgraded.projects.findBusinessTask(biz.id);

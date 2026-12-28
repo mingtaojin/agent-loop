@@ -227,12 +227,16 @@ function makeBusiness(
   workers: ProjectTaskCard[],
   state: {
     declaredStatus?: BusinessTaskCard['declaredStatus'];
+    waitingCategory?: BusinessTaskCard['waitingCategory'];
+    waitingSummary?: string;
     closureOutcome?: BusinessTaskCard['closureOutcome'];
     statusNote?: string;
     summary?: string;
   } = {},
 ): BusinessTaskCard {
   const declaredStatus = state.declaredStatus ?? 'open';
+  const waitingCategory = state.waitingCategory ?? null;
+  const waitingSummary = state.waitingSummary ?? '';
   const closureOutcome = state.closureOutcome ?? null;
   const statusNote = state.statusNote ?? '';
   const summary = state.summary ?? title;
@@ -240,6 +244,8 @@ function makeBusiness(
   const updatedAt = Math.max(100, ...rows.map(v => v.updatedAt));
   const { derived, supervisory } = deriveBusinessSupervisoryState({
     declaredStatus,
+    waitingCategory,
+    waitingSummary,
     statusNote,
     closureOutcome,
     summary,
@@ -259,6 +265,8 @@ function makeBusiness(
     source: { kind: 'manual', createdAt: 10 },
     declaredStatus,
     derivedSubStatus: derived.derivedSubStatus,
+    waitingCategory,
+    waitingSummary,
     statusNote,
     closureOutcome,
     summary,
@@ -280,7 +288,7 @@ function makeBusiness(
     },
     rollup: deriveBusinessRollup({ declaredStatus, closureOutcome, statusNote, summary }, rows.map(v => v.operational)),
     supervisory,
-    decisionSummary: deriveDecisionSummary({ supervisory, declaredStatus, closureOutcome, statusNote, businessSummary: summary }),
+    decisionSummary: deriveDecisionSummary({ supervisory, declaredStatus, waitingCategory, waitingSummary, closureOutcome, statusNote, businessSummary: summary }),
     updatedAt,
   };
 }

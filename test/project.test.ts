@@ -397,8 +397,11 @@ test('manage_worker and manage_business_task schemas enforce invariants and reje
   }
 
   const invalidBusinessTask: unknown[] = [
-    // waiting / blocked without statusNote
+    // waiting without structured waitingCategory/waitingSummary, or blocked without statusNote
     { action: 'create', requestId: 'c1', title: 'Wait task', status: 'waiting' },
+    { action: 'create', requestId: 'c1b', title: 'Wait task note only', status: 'waiting', statusNote: 'only note' },
+    { action: 'create', requestId: 'c1c', title: 'Wait task too long', status: 'waiting', waitingCategory: 'resource', waitingSummary: '等'.repeat(81) },
+    { action: 'create', requestId: 'c1d', title: 'Open task with waiting fields', status: 'open', waitingCategory: 'resource', waitingSummary: 'not allowed' },
     { action: 'create', requestId: 'c2', title: 'Block task', status: 'blocked', statusNote: '   ' },
     // waitForTaskIds with open status
     { action: 'create', requestId: 'c3', title: 'Bad wait', status: 'open', waitForTaskIds: ['bt-0'] },

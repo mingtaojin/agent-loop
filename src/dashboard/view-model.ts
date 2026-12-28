@@ -5,8 +5,10 @@ import type {
 import {
   closureOutcomeLabel,
   deriveBusinessTaskState,
+  waitingCategoryLabel,
   type BusinessTaskClosureOutcome,
   type BusinessTaskDeclaredStatus,
+  type BusinessTaskWaitingCategory,
   type DeriveBusinessTaskStateInput,
   type DerivedBusinessSubStatus,
   type DerivedBusinessTaskState,
@@ -1217,6 +1219,8 @@ export function cleanSummarySentence(raw: string, maxLen = DEFAULT_SUMMARY_MAX_L
 export interface DecisionSummaryInput {
   supervisory: SupervisoryStateView;
   declaredStatus?: BusinessTaskDeclaredStatus;
+  waitingCategory?: BusinessTaskWaitingCategory | null;
+  waitingSummary?: string | null;
   closureOutcome?: BusinessTaskClosureOutcome | null;
   statusNote?: string | null;
   businessSummary?: string | null;
@@ -1355,6 +1359,15 @@ export function deriveDecisionSummary(input: DecisionSummaryInput): DecisionSumm
   }
 
   if (input.declaredStatus === 'waiting' || sup.subStatus === 'waiting') {
+    const structuredWaitingSummary = cleanSummarySentence(input.waitingSummary ?? '');
+    if (structuredWaitingSummary) {
+      return {
+        text: structuredWaitingSummary,
+        sourceKind: 'waiting_condition',
+        sourceLabel: input.waitingCategory ? waitingCategoryLabel(input.waitingCategory) : '等待条件',
+        updatedAt: input.statusUpdatedAt ?? sup.agingSinceAt,
+      };
+    }
     const note = cleanSummarySentence(input.statusNote ?? '');
     const depNames = (input.activeDependencyTitles ?? []).map(name => name.trim()).filter(Boolean);
     const depText = depNames.length > 0 ? `等待任务：${depNames.join('、')}` : '';
