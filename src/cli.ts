@@ -382,6 +382,7 @@ async function main(): Promise<void> {
       watchdog: loop.watchdog,
       workerSlots: loop.workerSlots,
       coordinatorExecution: config.execution.coordinator,
+      projects: config.projects,
       dataDir: config.dataDir,
       host: config.dashboard.host,
       port: config.dashboard.port,

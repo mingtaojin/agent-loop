@@ -6,7 +6,7 @@ import { executionTextLimit, type ExecutionEvent } from '../execution-events.js'
 import type { ExecutionPort, FeishuPort, GitHubPort, RemoteFilesPort, TurnIdentity } from '../ports.js';
 import { ExecutionRouter } from '../adapters/execution-router.js';
 import { ControlPlaneStore } from '../storage/index.js';
-import type { ProjectToolCall } from '../tools.js';
+import { extractHostToolMirrorName, type ProjectToolCall } from '../tools.js';
 import type { WorkbenchCommands } from '../dashboard/commands.js';
 import { LiveExecution } from '../dashboard/live-execution.js';
 import { FeishuIngress } from '../ingress/feishu-ingress.js';
@@ -231,6 +231,16 @@ export class ControlPlaneRuntime {
         const task = this.store.actors.task(taskId);
         const route = task.threadBackend ? this.prompts.threadRoute(task) : this.prompts.resolveThreadRoute(event.threadId);
         const isReconciledReplay = Boolean(event.turnId?.startsWith('reconciled:'));
+        const isHostToolMirror = !event.itemId?.startsWith('host-tool:')
+          && (event.kind === 'tool_start' || event.kind === 'tool_end')
+          && extractHostToolMirrorName(event.text) !== null;
+        if (isHostToolMirror) {
+          if (event.kind === 'tool_start' && !isReconciledReplay) {
+            try { this.watchdog.recordEvent(taskId, event); }
+            catch (error) { this.problem('watchdog:' + taskId, error); }
+          }
+          return;
+        }
         let effectiveEvent = event;
         try { effectiveEvent = this.store.actors.recordExecutionEvent(taskId, route, event); }
         catch (error) { this.problem('execution-event:' + taskId, error); }
@@ -338,6 +348,8 @@ export class ControlPlaneRuntime {
       };
       const route = this.resolveHostToolRoute(taskId, identity.threadId);
       const effectiveEvent = this.store.actors.recordExecutionEvent(taskId, route, event);
+      try { this.watchdog.recordEvent(taskId, effectiveEvent); }
+      catch (watchdogError) { this.problem('watchdog:' + taskId, watchdogError); }
       this.execution.publish(taskId, effectiveEvent);
     } catch (recordError) {
       this.problem('host-tool-event:' + taskId, recordError);

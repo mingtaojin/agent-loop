@@ -4,6 +4,7 @@ import {
   businessTaskSchema,
   closureOutcomeLabel,
   errorMessage,
+  recordSchema,
   TurnChangedError,
   type ApprovalAction,
   type BusinessTask,
@@ -24,6 +25,8 @@ import {
   WorkbenchCommandError,
   type WorkbenchApprovalInput,
   type WorkbenchApprovalResult,
+  type WorkbenchArchiveProjectRuleInput,
+  type WorkbenchArchiveProjectRuleResult,
   type WorkbenchBusinessLifecycleChange,
   type WorkbenchBusinessLifecycleInput,
   type WorkbenchBusinessLifecycleResult,
@@ -38,6 +41,8 @@ import {
   type WorkbenchSendWorkerMessageResult,
   type WorkbenchUpdateReasoningEffortInput,
   type WorkbenchUpdateReasoningEffortResult,
+  type WorkbenchUpsertProjectRuleInput,
+  type WorkbenchUpsertProjectRuleResult,
 } from '../dashboard/commands.js';
 import type { InterruptManager } from './interrupt-manager.js';
 import type { ActorWakeup, KeyedLaneQueue, RuntimeLifecycle } from './lanes.js';
@@ -49,6 +54,11 @@ const DASHBOARD_APPROVAL_SENDER_PREFIX = 'dashboard:operator:';
 
 const lifecycleResultSchema = z.object({
   businessTask: businessTaskSchema,
+});
+
+const projectRuleResultSchema = z.object({
+  accepted: z.literal(true),
+  record: recordSchema,
 });
 
 function lifecycleMirrorText(businessTask: BusinessTask, lifecycle: WorkbenchBusinessLifecycleChange): string {
@@ -775,6 +785,117 @@ export class WorkbenchCommandService implements WorkbenchCommands {
         appliesOn: task.executionStatus === 'running' ? 'next_turn' : 'next_interaction',
       };
     });
+  }
+
+  async upsertProjectRule(input: WorkbenchUpsertProjectRuleInput): Promise<WorkbenchUpsertProjectRuleResult> {
+    if (this.lifecycle.isStopping()) {
+      throw new WorkbenchCommandError(503, '控制平面正在停止');
+    }
+    const routing = this.store.projects.routing(input.projectId);
+    if (!routing) {
+      throw new WorkbenchCommandError(404, '项目不存在');
+    }
+    const key = input.key.trim();
+    const text = input.text.trim();
+    if (!key) throw new WorkbenchCommandError(400, '规则键名不能为空');
+    if (!text) throw new WorkbenchCommandError(400, '规则内容不能为空');
+    if (text.length > MAX_MESSAGE_TEXT_LENGTH) {
+      throw new WorkbenchCommandError(400, '规则内容超出长度限制');
+    }
+
+    const requestId = 'dashboard-rule:' + input.idempotencyKey;
+    const existingReceipt = this.store.projects.receipt(input.projectId, routing.coordinatorTaskId, requestId);
+    const duplicate = existingReceipt?.status === 'committed';
+    let rawResult: unknown;
+    try {
+      rawResult = await this.projectCall(routing.coordinatorTaskId, {
+        tool: 'manage_project_rule',
+        arguments: {
+          action: 'upsert',
+          requestId,
+          key,
+          kind: input.kind,
+          scope: { kind: input.scope },
+          text: input.text,
+        },
+      });
+    } catch (error) {
+      throw this.mapProjectRuleError(error);
+    }
+
+    const { record } = projectRuleResultSchema.parse(rawResult);
+    return {
+      ok: true,
+      duplicate,
+      projectId: input.projectId,
+      record,
+    };
+  }
+
+  async archiveProjectRule(input: WorkbenchArchiveProjectRuleInput): Promise<WorkbenchArchiveProjectRuleResult> {
+    if (this.lifecycle.isStopping()) {
+      throw new WorkbenchCommandError(503, '控制平面正在停止');
+    }
+    const routing = this.store.projects.routing(input.projectId);
+    if (!routing) {
+      throw new WorkbenchCommandError(404, '项目不存在');
+    }
+    const key = input.key.trim();
+    if (!key) throw new WorkbenchCommandError(400, '规则键名不能为空');
+    const trimmedReason = input.reason?.trim() || undefined;
+
+    const requestId = 'dashboard-rule-archive:' + input.idempotencyKey;
+    const existingReceipt = this.store.projects.receipt(input.projectId, routing.coordinatorTaskId, requestId);
+    const duplicate = existingReceipt?.status === 'committed';
+    let rawResult: unknown;
+    try {
+      rawResult = await this.projectCall(routing.coordinatorTaskId, {
+        tool: 'manage_project_rule',
+        arguments: {
+          action: 'archive',
+          requestId,
+          key,
+          scope: { kind: input.scope },
+          ...(trimmedReason !== undefined ? { reason: trimmedReason } : {}),
+        },
+      });
+    } catch (error) {
+      throw this.mapProjectRuleError(error);
+    }
+
+    const { record } = projectRuleResultSchema.parse(rawResult);
+    return {
+      ok: true,
+      duplicate,
+      projectId: input.projectId,
+      record,
+    };
+  }
+
+  private mapProjectRuleError(error: unknown): WorkbenchCommandError {
+    if (error instanceof WorkbenchCommandError) return error;
+    if (error instanceof z.ZodError) {
+      return new WorkbenchCommandError(400, error.issues[0]?.message ?? '规则参数无效');
+    }
+    if (error instanceof ProjectCommandConflictError) {
+      return new WorkbenchCommandError(409, error.message, error.details);
+    }
+    const message = errorMessage(error);
+    if (message === 'Runtime is stopping' || message === 'Project runtime is stopping') {
+      return new WorkbenchCommandError(503, '控制平面正在停止');
+    }
+    if (message.includes('does not exist') || message === 'Project unavailable' || message === 'Task is not bound to an enabled project') {
+      return new WorkbenchCommandError(404, message);
+    }
+    if (
+      message.includes('already archived')
+      || message.includes('already has different content')
+      || message.includes('conflicts with existing history')
+      || message.includes('conflicts with an existing receipt')
+    ) {
+      return new WorkbenchCommandError(409, message);
+    }
+    return new WorkbenchCommandError(400, message);
   }
 
   private async interruptActiveTurn(taskId: string, task: Task): Promise<boolean> {

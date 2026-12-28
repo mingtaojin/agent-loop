@@ -112,6 +112,7 @@ let kindFilter = 'all';
 let onlyPending = false;
 let searchQuery = '';
 let viewMode = 'list';
+let waitingSubFilter = 'all';
 let archivedOpen = false;
 let archivedRenderLimit = ARCHIVED_INITIAL_LIMIT;
 
@@ -149,6 +150,23 @@ let effortPopoverState = null;
 let openModalName = null;
 let cmdkQuery = '';
 let cmdkIndex = 0;
+let rulesModalState = {
+  projectId: '',
+  tab: 'rules',
+  query: '',
+  archivedLimit: 30,
+  loading: false,
+  error: '',
+  data: null,
+  editor: null,
+  archiving: null,
+};
+let triageModalState = {
+  projectId: '',
+  loading: false,
+  error: '',
+  data: null,
+};
 let toastTimer = null;
 let noticeMessage = '';
 let noticeRight = '';
@@ -1221,6 +1239,30 @@ function renderHealthAndTopbar() {
     dispatchBtn.title = canWrite ? '下达新任务或向协调者发指令' : '当前为只读模式或无可用项目';
   }
 
+  const scopedProjects = projectFilter
+    ? (snapshot?.projects || []).filter(p => p.id === projectFilter)
+    : (snapshot?.projects || []);
+  const triageTotal = scopedProjects.reduce((sum, p) => sum + (Number(p.triageIssueCount) || 0), 0);
+  const activeRulesTotal = scopedProjects.reduce((sum, p) => sum + (Number(p.activeRuleCount) || 0), 0);
+  const activeNotesTotal = scopedProjects.reduce((sum, p) => sum + (Number(p.activeNoteCount) || 0), 0);
+
+  const triageBtn = $('open-triage-btn');
+  if (triageBtn) {
+    triageBtn.disabled = (snapshot?.projects || []).length === 0;
+    triageBtn.textContent = snapshot ? '待分诊 (' + triageTotal + ')' : '待分诊';
+    setClass(triageBtn, 'has-alert', triageTotal > 0);
+    triageBtn.title = triageTotal > 0
+      ? ('当前有 ' + triageTotal + ' 条符合仓库规则但尚未建档的开放 Issue')
+      : '当前没有未分诊的符合条件开放 Issue';
+  }
+
+  const rulesBtn = $('open-rules-btn');
+  if (rulesBtn) {
+    rulesBtn.disabled = (snapshot?.projects || []).length === 0;
+    rulesBtn.textContent = snapshot ? '规则与备忘 (' + activeRulesTotal + ')' : '规则与备忘';
+    rulesBtn.title = '生效热规则 ' + activeRulesTotal + ' 条 · 参考备忘 ' + activeNotesTotal + ' 条（点击热管理）';
+  }
+
   // Notice bar
   const noticeBar = $('notice-bar');
   const noticeTextEl = $('notice-text');
@@ -2243,6 +2285,30 @@ function buildInlineActionPanel(item, inDrawer) {
   return null;
 }
 
+function buildItemMicroTags(item) {
+  const tags = [];
+  if ((item.unsatisfiedDependencyCount || 0) > 0) {
+    tags.push(node('span', 'micro-tag dep tnum', '前置依赖 ' + item.unsatisfiedDependencyCount));
+  }
+  if ((item.activeWorkerCount || 0) > 0) {
+    tags.push(node('span', 'micro-tag run tnum', '运行中 ' + item.activeWorkerCount));
+  }
+  if ((item.idleActiveWorkerCount || 0) > 0 && item.supervisory?.status !== 'archived') {
+    tags.push(node('span', 'micro-tag idle tnum', '闲置待续 ' + item.idleActiveWorkerCount));
+  }
+  if (tags.length === 0) return null;
+  const row = node('div', 'meta-micro-row');
+  row.append(...tags);
+  return row;
+}
+
+function matchesWaitingSubFilter(item, subKey) {
+  if (subKey === 'deps') return (item.unsatisfiedDependencyCount || 0) > 0;
+  if (subKey === 'idle_workers') return (item.idleActiveWorkerCount || 0) > 0;
+  if (subKey === 'other') return (item.unsatisfiedDependencyCount || 0) === 0 && (item.idleActiveWorkerCount || 0) === 0;
+  return true;
+}
+
 function buildListRow(item) {
   const wrap = node('div', 'm-item-wrap');
   wrap.dataset.itemId = item.id;
@@ -2273,6 +2339,8 @@ function buildListRow(item) {
   colTask.append(titleLine);
   const subParts = [item.projectName, item.sourceLabel, item.workersCount > 1 ? item.workersCount + ' 执行者' : ''].filter(Boolean);
   colTask.append(node('div', 'task-sub', subParts.join(' · ')));
+  const microTags = buildItemMicroTags(item);
+  if (microTags) colTask.append(microTags);
 
   // Col 3: Decision Summary
   const colSum = node('div', 'col-summary');
@@ -2433,7 +2501,36 @@ function renderListView(host, items) {
       const gRight = node('span', 'm-group-sub', meta.hint);
       gHead.append(gLeft, gRight);
       board.append(gHead);
-      for (const item of group) {
+      let visibleGroup = group;
+      if (statusKey === 'queued_waiting' && group.length > 1) {
+        const depCount = group.filter(it => (it.unsatisfiedDependencyCount || 0) > 0).length;
+        const idleCount = group.filter(it => (it.idleActiveWorkerCount || 0) > 0).length;
+        const otherCount = group.filter(it => (it.unsatisfiedDependencyCount || 0) === 0 && (it.idleActiveWorkerCount || 0) === 0).length;
+        if (depCount > 0 || idleCount > 0) {
+          const subBar = node('div', 'wait-subbar');
+          subBar.dataset.section = 'waiting-subfilter';
+          const tabs = [
+            { key: 'all', label: '全部等待 (' + group.length + ')' },
+            ...(depCount > 0 ? [{ key: 'deps', label: '前置依赖 (' + depCount + ')' }] : []),
+            ...(idleCount > 0 ? [{ key: 'idle_workers', label: '闲置待续执行者 (' + idleCount + ')' }] : []),
+            ...(otherCount > 0 ? [{ key: 'other', label: '其他排队 (' + otherCount + ')' }] : []),
+          ];
+          if (!tabs.some(t => t.key === waitingSubFilter)) waitingSubFilter = 'all';
+          for (const t of tabs) {
+            const pill = node('button', 'wait-sub-pill tnum' + (waitingSubFilter === t.key ? ' active' : ''), t.label);
+            pill.type = 'button';
+            pill.dataset.waitingSubfilter = t.key;
+            pill.addEventListener('click', () => {
+              waitingSubFilter = t.key;
+              renderBoardHost();
+            });
+            subBar.append(pill);
+          }
+          board.append(subBar);
+          visibleGroup = group.filter(it => matchesWaitingSubFilter(it, waitingSubFilter));
+        }
+      }
+      for (const item of visibleGroup) {
         board.append(buildListRow(item));
       }
     }
@@ -2473,6 +2570,8 @@ function renderBoardView(host, items) {
         card.append(top);
         card.append(node('div', 'b-card-title', item.title));
         card.append(node('div', 'b-card-sum', item.decisionSummary?.text || item.supervisory.subLabel));
+        const bMicro = buildItemMicroTags(item);
+        if (bMicro) card.append(bMicro);
         const foot = node('div', 'b-card-foot');
         foot.append(node('span', '', item.projectName || item.sourceLabel));
         const primary = primaryActionMeta(item);
@@ -2537,6 +2636,7 @@ function computeBoardHostSig(items) {
 
   return JSON.stringify({
     v: viewMode,
+    ws: waitingSubFilter,
     e: expandedItemId,
     sf: statusFilter,
     kf: kindFilter,
@@ -2565,6 +2665,9 @@ function computeBoardHostSig(items) {
       it.planProgress?.total,
       it.planProgress?.stalled,
       it.workersCount,
+      it.activeWorkerCount,
+      it.idleActiveWorkerCount,
+      it.unsatisfiedDependencyCount,
       it.updatedAt,
       it.inlineAction?.kind,
       it.inlineAction?.kind === 'decision' ? it.inlineAction.decisionId : it.inlineAction?.requestId || it.inlineAction?.subKind || '',
@@ -3628,9 +3731,11 @@ function renderL2OverviewInto(body) {
 
     if (bizDetailCard) {
       const statusNoteText = String(bizDetailCard.statusNote || '').trim();
+      const heroText = String(summary?.text || '').trim();
       const showNoteLine = (bizDetailCard.declaredStatus === 'waiting' || bizDetailCard.declaredStatus === 'blocked')
         && statusNoteText
-        && nextStep?.text !== statusNoteText;
+        && nextStep?.text !== statusNoteText
+        && heroText !== statusNoteText;
       if (showNoteLine) {
         const noteStrip = node('div', 'overview-note-strip tone-' + (bizDetailCard.declaredStatus === 'blocked' ? 'err' : 'calm'));
         noteStrip.dataset.section = 'status-note';
@@ -3641,15 +3746,55 @@ function renderL2OverviewInto(body) {
         overviewCard.append(noteStrip);
       }
 
-      const unsatisfiedDeps = (bizDetailCard.dependencies || []).filter(dep => dep.satisfiedAt === null);
-      if (unsatisfiedDeps.length > 0) {
+      const allDeps = bizDetailCard.dependencies || [];
+      if (allDeps.length > 0) {
         const depStrip = node('div', 'overview-note-strip tone-calm');
         depStrip.dataset.section = 'dependencies';
-        depStrip.append(
-          node('span', 'overview-note-label', '前置依赖'),
-          node('span', '', '等待任务：' + unsatisfiedDeps.map(dep => dep.title || dep.taskId).join('、')),
-        );
+        depStrip.append(node('span', 'overview-note-label', '前置依赖'));
+        const chipList = node('div', 'dep-chip-list');
+        for (const dep of allDeps) {
+          const satisfied = dep.satisfiedAt !== null;
+          const chip = node('button', 'dep-chip' + (satisfied ? ' satisfied' : ''));
+          chip.type = 'button';
+          chip.dataset.depTaskId = dep.taskId;
+          chip.title = (dep.title || dep.taskId) + '（点击跳转查看该任务）';
+          chip.append(
+            node('span', 'dot ' + (satisfied ? 'ok' : 'warn')),
+            node('span', 'dep-chip-title', dep.title || dep.taskId),
+            node('span', 'dep-chip-tag', satisfied ? '已就绪 ✓' : '等待中'),
+          );
+          chip.addEventListener('click', () => {
+            openDrawerTarget({ kind: 'business', businessTaskId: dep.taskId, itemId: 'biz:' + dep.taskId }, 'overview');
+          });
+          chipList.append(chip);
+        }
+        depStrip.append(chipList);
         overviewCard.append(depStrip);
+      }
+
+      const dependents = bizDetailCard.dependents || [];
+      if (dependents.length > 0) {
+        const downstreamStrip = node('div', 'overview-note-strip tone-calm');
+        downstreamStrip.dataset.section = 'dependents';
+        downstreamStrip.append(node('span', 'overview-note-label', '下游等待'));
+        const chipList = node('div', 'dep-chip-list');
+        for (const dep of dependents) {
+          const chip = node('button', 'dep-chip');
+          chip.type = 'button';
+          chip.dataset.dependentTaskId = dep.taskId;
+          chip.title = (dep.title || dep.taskId) + ' 正在等待本任务关闭（点击跳转）';
+          chip.append(
+            node('span', 'dot'),
+            node('span', 'dep-chip-title', dep.title || dep.taskId),
+            node('span', 'dep-chip-tag', '等待本任务'),
+          );
+          chip.addEventListener('click', () => {
+            openDrawerTarget({ kind: 'business', businessTaskId: dep.taskId, itemId: 'biz:' + dep.taskId }, 'overview');
+          });
+          chipList.append(chip);
+        }
+        downstreamStrip.append(chipList);
+        overviewCard.append(downstreamStrip);
       }
     }
 
@@ -3716,6 +3861,14 @@ function renderL2OverviewInto(body) {
         const stPill = node('span', 'pill ' + pillTone);
         stPill.append(node('span', 'dot ' + (pillTone === 'calm' || pillTone === 'superseded' ? '' : pillTone)), node('span', '', wSup.subLabel));
         barLeft.append(stPill);
+        if (
+          primaryWorker.completion?.kind !== 'completed'
+          && !isRunning
+          && wSup.status !== 'needs_decision'
+          && wSup.status !== 'blocked'
+        ) {
+          barLeft.append(node('span', 'micro-tag idle', '闲置待续 / 待收口'));
+        }
 
         const barRight = node('div', 'compact-exec-meta');
         if (primaryPlan && primaryPlan.totalCount > 0 && !showExpandedPlan) {
@@ -5007,13 +5160,35 @@ function closeAllModals() {
   lastCoordModalSig = '';
   const mask = $('modal-mask');
   if (mask) mask.hidden = true;
-  for (const id of ['dispatch-modal', 'coord-modal', 'cmdk-modal']) {
+  for (const id of ['dispatch-modal', 'coord-modal', 'rules-modal', 'triage-modal', 'cmdk-modal']) {
     const el = $(id);
     if (el) el.hidden = true;
   }
 }
 
-function openModal(name) {
+function defaultModalProjectId() {
+  const projects = snapshot?.projects || [];
+  if (projectFilter && projects.some(p => p.id === projectFilter)) return projectFilter;
+  return projects[0]?.id || '';
+}
+
+function populateModalProjectSelect(selectId, selectedId) {
+  const select = $(selectId);
+  if (!select) return '';
+  const projects = snapshot?.projects || [];
+  const frag = document.createDocumentFragment();
+  for (const p of projects) {
+    const opt = node('option', '', p.name);
+    opt.value = p.id;
+    frag.append(opt);
+  }
+  select.replaceChildren(frag);
+  const resolved = selectedId && projects.some(p => p.id === selectedId) ? selectedId : (projects[0]?.id || '');
+  select.value = resolved;
+  return resolved;
+}
+
+function openModal(name, opts) {
   closeAllModals();
   openModalName = name;
   const mask = $('modal-mask');
@@ -5022,14 +5197,37 @@ function openModal(name) {
     const modal = $('dispatch-modal');
     if (modal) modal.hidden = false;
     populateDispatchProjects();
+    if (opts?.projectId) {
+      const sel = $('dispatch-project');
+      if (sel) sel.value = opts.projectId;
+    }
     const fb = $('dispatch-feedback');
     if (fb) fb.hidden = true;
     const ta = $('dispatch-text');
-    if (ta && typeof ta.focus === 'function') ta.focus();
+    if (ta) {
+      if (typeof opts?.prefillText === 'string') ta.value = opts.prefillText;
+      if (typeof ta.focus === 'function') ta.focus();
+    }
   } else if (name === 'coord') {
     const modal = $('coord-modal');
     if (modal) modal.hidden = false;
     renderCoordModalBody();
+  } else if (name === 'rules') {
+    const modal = $('rules-modal');
+    if (modal) modal.hidden = false;
+    const targetProject = populateModalProjectSelect('rules-project-select', opts?.projectId || rulesModalState.projectId || defaultModalProjectId());
+    rulesModalState.projectId = targetProject;
+    rulesModalState.editor = null;
+    rulesModalState.archiving = null;
+    renderRulesModalBody();
+    if (targetProject) void loadProjectRules(targetProject);
+  } else if (name === 'triage') {
+    const modal = $('triage-modal');
+    if (modal) modal.hidden = false;
+    const targetProject = populateModalProjectSelect('triage-project-select', opts?.projectId || triageModalState.projectId || defaultModalProjectId());
+    triageModalState.projectId = targetProject;
+    renderTriageModalBody();
+    if (targetProject) void loadProjectTriageIssues(targetProject);
   } else if (name === 'cmdk') {
     const modal = $('cmdk-modal');
     if (modal) modal.hidden = false;
@@ -5202,6 +5400,525 @@ function renderCoordModalBody(fromPoll) {
   lastCoordModalSig = sig;
 }
 
+async function loadProjectRules(projectId) {
+  if (!projectId) return;
+  rulesModalState.projectId = projectId;
+  rulesModalState.loading = true;
+  rulesModalState.error = '';
+  renderRulesModalBody();
+  try {
+    const res = await fetch('/api/projects/' + encodeURIComponent(projectId) + '/rules');
+    const payload = await res.json().catch(() => ({}));
+    if (rulesModalState.projectId !== projectId) return;
+    if (!res.ok) {
+      rulesModalState.error = payload.error || ('加载失败 (HTTP ' + res.status + ')');
+      rulesModalState.data = null;
+    } else {
+      rulesModalState.data = payload;
+    }
+  } catch (err) {
+    if (rulesModalState.projectId !== projectId) return;
+    rulesModalState.error = '网络异常：' + String(err?.message || err);
+    rulesModalState.data = null;
+  } finally {
+    if (rulesModalState.projectId === projectId) {
+      rulesModalState.loading = false;
+      renderRulesModalBody();
+    }
+  }
+}
+
+async function submitRuleEditor() {
+  const ed = rulesModalState.editor;
+  const projectId = rulesModalState.projectId;
+  if (!ed || !projectId || ed.saving) return;
+  const key = String(ed.key || '').trim();
+  const text = String(ed.text || '').trim();
+  if (!key) {
+    ed.feedback = '请填写规则或备忘的唯一键名（如 rule:verify-policy）。';
+    renderRulesModalBody();
+    return;
+  }
+  if (!text) {
+    ed.feedback = '请填写规则或备忘正文内容。';
+    renderRulesModalBody();
+    return;
+  }
+  ed.saving = true;
+  ed.feedback = '';
+  renderRulesModalBody();
+  const idem = makeIdempotencyKey('rule-upsert');
+  try {
+    const res = await postJson(
+      '/api/projects/' + encodeURIComponent(projectId) + '/rules',
+      {
+        key,
+        kind: ed.kind,
+        scope: ed.scope,
+        text: ed.text,
+        idempotencyKey: idem,
+      },
+      idem,
+    );
+    if (res.ok) {
+      rulesModalState.editor = null;
+      rulesModalState.tab = ed.kind === 'rule' ? 'rules' : 'notes';
+      showToast('已保存规则/备忘：' + key);
+      await Promise.all([loadProjectRules(projectId), refreshSnapshot(true)]);
+    } else {
+      ed.saving = false;
+      ed.feedback = res.payload?.error || ('保存失败 (HTTP ' + res.status + ')');
+      renderRulesModalBody();
+    }
+  } catch (err) {
+    ed.saving = false;
+    ed.feedback = '网络异常：' + String(err?.message || err);
+    renderRulesModalBody();
+  }
+}
+
+async function submitRuleArchive() {
+  const arc = rulesModalState.archiving;
+  const projectId = rulesModalState.projectId;
+  if (!arc || !projectId || arc.saving) return;
+  arc.saving = true;
+  arc.feedback = '';
+  renderRulesModalBody();
+  const idem = makeIdempotencyKey('rule-archive');
+  try {
+    const reason = String(arc.reason || '').trim();
+    const res = await postJson(
+      '/api/projects/' + encodeURIComponent(projectId) + '/rules/archive',
+      {
+        key: arc.key,
+        scope: arc.scope,
+        ...(reason ? { reason } : {}),
+        idempotencyKey: idem,
+      },
+      idem,
+    );
+    if (res.ok) {
+      rulesModalState.archiving = null;
+      showToast('已归档：' + arc.key);
+      await Promise.all([loadProjectRules(projectId), refreshSnapshot(true)]);
+    } else {
+      arc.saving = false;
+      arc.feedback = res.payload?.error || ('归档失败 (HTTP ' + res.status + ')');
+      renderRulesModalBody();
+    }
+  } catch (err) {
+    arc.saving = false;
+    arc.feedback = '网络异常：' + String(err?.message || err);
+    renderRulesModalBody();
+  }
+}
+
+function renderRulesModalBody() {
+  const body = $('rules-modal-body');
+  if (!body) return;
+  const frag = document.createDocumentFragment();
+  const canWrite = isInteractive();
+  const data = rulesModalState.data;
+  const counts = data?.counts || { activeRules: 0, activeNotes: 0, archived: 0 };
+
+  if (!rulesModalState.projectId) {
+    frag.append(node('div', 'muted-note', '暂无可用项目。'));
+    body.replaceChildren(frag);
+    return;
+  }
+
+  const toolbar = node('div', 'rules-toolbar');
+  const tabs = node('div', 'seg-tabs');
+  const tabDefs = [
+    { key: 'rules', label: '生效规则 (' + counts.activeRules + ')' },
+    { key: 'notes', label: '参考备忘 (' + counts.activeNotes + ')' },
+    { key: 'archived', label: '已归档 (' + counts.archived + ')' },
+  ];
+  for (const td of tabDefs) {
+    const b = node('button', 'seg-tab' + (rulesModalState.tab === td.key ? ' active' : ''), td.label);
+    b.type = 'button';
+    b.dataset.rulesTab = td.key;
+    b.addEventListener('click', () => {
+      rulesModalState.tab = td.key;
+      rulesModalState.archivedLimit = 30;
+      renderRulesModalBody();
+    });
+    tabs.append(b);
+  }
+
+  const right = node('div', 'rules-toolbar-right');
+  const search = node('input', 'rules-search');
+  search.type = 'search';
+  search.placeholder = '按 key 或正文筛选…';
+  search.value = rulesModalState.query || '';
+  search.addEventListener('input', () => {
+    rulesModalState.query = search.value || '';
+    renderRulesModalBody();
+  });
+  right.append(search);
+
+  const newBtn = node('button', 'tb-btn primary', '+ 新建规则/备忘');
+  newBtn.id = 'rules-new-btn';
+  newBtn.type = 'button';
+  newBtn.disabled = !canWrite;
+  newBtn.title = canWrite ? '新增一条热规则或参考备忘' : '只读模式不可编辑';
+  newBtn.addEventListener('click', () => {
+    rulesModalState.archiving = null;
+    rulesModalState.editor = {
+      mode: 'create',
+      key: '',
+      kind: rulesModalState.tab === 'notes' ? 'note' : 'rule',
+      scope: 'project',
+      text: '',
+      saving: false,
+      feedback: '',
+    };
+    renderRulesModalBody();
+  });
+  right.append(newBtn);
+  toolbar.append(tabs, right);
+  frag.append(toolbar);
+
+  if (!canWrite) {
+    frag.append(node('div', 'muted-note', '当前为只读模式，仅可查阅历史与生效规则；启用交互控制后可直接新建、修改与归档。'));
+  }
+
+  if (rulesModalState.editor) {
+    const ed = rulesModalState.editor;
+    const form = node('div', 'rule-editor');
+    form.dataset.section = 'rule-editor';
+    const titleText = ed.mode === 'create'
+      ? '新建规则 / 参考备忘'
+      : ed.mode === 'restore'
+        ? '从归档恢复为生效：' + ed.key
+        : '编辑：' + ed.key;
+    form.append(node('div', 'form-label', titleText));
+
+    const grid = node('div', 'rule-editor-grid');
+    const keyField = node('label', 'form-field');
+    keyField.append(node('span', 'form-label', '键名 (key)'));
+    const keyInput = node('input', 'fc-input mono');
+    keyInput.type = 'text';
+    keyInput.id = 'rule-editor-key';
+    keyInput.placeholder = '如 rule:verify-policy';
+    keyInput.value = ed.key || '';
+    keyInput.disabled = ed.saving || ed.mode !== 'create';
+    keyInput.addEventListener('input', () => { ed.key = keyInput.value; });
+    keyField.append(keyInput);
+
+    const kindField = node('label', 'form-field');
+    kindField.append(node('span', 'form-label', '类型'));
+    const kindSel = node('select', 'fc-input');
+    kindSel.id = 'rule-editor-kind';
+    kindSel.disabled = ed.saving;
+    const optRule = node('option', '', '热规则（每轮注入）');
+    optRule.value = 'rule';
+    const optNote = node('option', '', '参考备忘（按需查询）');
+    optNote.value = 'note';
+    kindSel.append(optRule, optNote);
+    kindSel.value = ed.kind;
+    kindSel.addEventListener('change', () => { ed.kind = kindSel.value; });
+    kindField.append(kindSel);
+
+    const scopeField = node('label', 'form-field');
+    scopeField.append(node('span', 'form-label', '可见范围'));
+    const scopeSel = node('select', 'fc-input');
+    scopeSel.id = 'rule-editor-scope';
+    scopeSel.disabled = ed.saving || ed.mode !== 'create';
+    const optProj = node('option', '', '项目共享（协调者 + 执行者）');
+    optProj.value = 'project';
+    const optCoord = node('option', '', '仅协调者');
+    optCoord.value = 'coordinator';
+    scopeSel.append(optProj, optCoord);
+    scopeSel.value = ed.scope;
+    scopeSel.addEventListener('change', () => { ed.scope = scopeSel.value; });
+    scopeField.append(scopeSel);
+
+    grid.append(keyField, kindField, scopeField);
+    form.append(grid);
+
+    const textField = node('label', 'form-field');
+    textField.append(node('span', 'form-label', '正文内容'));
+    const ta = node('textarea', 'fc-input');
+    ta.id = 'rule-editor-text';
+    ta.rows = 5;
+    ta.placeholder = '输入长期规则或备忘正文…';
+    ta.value = ed.text || '';
+    ta.disabled = ed.saving;
+    ta.addEventListener('input', () => { ed.text = ta.value; });
+    textField.append(ta);
+    form.append(textField);
+
+    if (ed.feedback) {
+      form.append(node('div', 'form-feedback', ed.feedback));
+    }
+
+    const actions = node('div', 'btn-row');
+    const cancelBtn = node('button', 'btn-ghost', '取消');
+    cancelBtn.type = 'button';
+    cancelBtn.disabled = ed.saving;
+    cancelBtn.addEventListener('click', () => {
+      rulesModalState.editor = null;
+      renderRulesModalBody();
+    });
+    const saveBtn = node('button', 'btn-cta', ed.saving ? '保存中…' : '保存热生效');
+    saveBtn.id = 'rule-editor-save-btn';
+    saveBtn.type = 'button';
+    saveBtn.disabled = ed.saving;
+    saveBtn.addEventListener('click', () => void submitRuleEditor());
+    actions.append(cancelBtn, saveBtn);
+    form.append(actions);
+    frag.append(form);
+  }
+
+  if (rulesModalState.loading && !data) {
+    frag.append(node('div', 'muted-note', '正在加载规则与备忘…'));
+    body.replaceChildren(frag);
+    return;
+  }
+  if (rulesModalState.error) {
+    frag.append(node('div', 'form-feedback', rulesModalState.error));
+    body.replaceChildren(frag);
+    return;
+  }
+
+  const q = (rulesModalState.query || '').trim().toLowerCase();
+  const list = (data?.rules || []).filter(rec => {
+    if (rulesModalState.tab === 'rules' && !(rec.status === 'active' && rec.kind === 'rule')) return false;
+    if (rulesModalState.tab === 'notes' && !(rec.status === 'active' && rec.kind === 'note')) return false;
+    if (rulesModalState.tab === 'archived' && rec.status !== 'archived') return false;
+    if (q && !(rec.key + ' ' + rec.text).toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  if (list.length === 0) {
+    const emptyText = rulesModalState.tab === 'rules'
+      ? '当前没有匹配的生效热规则。'
+      : rulesModalState.tab === 'notes'
+        ? '当前没有匹配的参考备忘。'
+        : '当前没有已归档规则或备忘。';
+    frag.append(node('div', 'board-empty', emptyText));
+  } else {
+    const listWrap = node('div', 'rule-list');
+    const visibleList = rulesModalState.tab === 'archived'
+      ? list.slice(0, rulesModalState.archivedLimit || 30)
+      : list;
+    for (const rec of visibleList) {
+      const scopeKind = rec.scope?.kind || 'project';
+      const card = node('div', 'rule-card' + (rec.status === 'archived' ? ' is-archived' : ''));
+      card.dataset.ruleKey = rec.key;
+      const head = node('div', 'rule-card-head');
+      const meta = node('div', 'rule-card-meta');
+      meta.append(node('span', 'rule-key', rec.key));
+      meta.append(node('span', 'pill ' + (rec.kind === 'rule' ? 'info' : 'calm'), rec.kind === 'rule' ? '热规则' : '备忘'));
+      meta.append(node('span', 'pill calm', scopeKind === 'coordinator' ? '仅协调者' : '项目共享'));
+      meta.append(node('span', 'muted-note tnum', 'v' + rec.version + ' · ' + formatRelativeTime(rec.createdAt)));
+      head.append(meta);
+
+      const btns = node('div', 'btn-row');
+      if (rec.status === 'active') {
+        const editBtn = node('button', 'act-btn ghost', '编辑');
+        editBtn.type = 'button';
+        editBtn.disabled = !canWrite;
+        editBtn.addEventListener('click', () => {
+          rulesModalState.archiving = null;
+          rulesModalState.editor = {
+            mode: 'edit',
+            key: rec.key,
+            kind: rec.kind,
+            scope: scopeKind,
+            text: rec.text,
+            saving: false,
+            feedback: '',
+          };
+          renderRulesModalBody();
+        });
+        const archBtn = node('button', 'act-btn ghost', '归档');
+        archBtn.type = 'button';
+        archBtn.disabled = !canWrite;
+        archBtn.addEventListener('click', () => {
+          rulesModalState.editor = null;
+          rulesModalState.archiving = {
+            key: rec.key,
+            scope: scopeKind,
+            reason: '',
+            saving: false,
+            feedback: '',
+          };
+          renderRulesModalBody();
+        });
+        btns.append(editBtn, archBtn);
+      } else {
+        const restoreBtn = node('button', 'act-btn ghost', '恢复为生效');
+        restoreBtn.type = 'button';
+        restoreBtn.disabled = !canWrite;
+        restoreBtn.addEventListener('click', () => {
+          rulesModalState.archiving = null;
+          rulesModalState.editor = {
+            mode: 'restore',
+            key: rec.key,
+            kind: rec.kind,
+            scope: scopeKind,
+            text: String(rec.text || '').replace(/\n\n\[归档原因\][\s\S]*$/, ''),
+            saving: false,
+            feedback: '',
+          };
+          renderRulesModalBody();
+        });
+        btns.append(restoreBtn);
+      }
+      head.append(btns);
+      card.append(head);
+
+      const bodyEl = node('div', 'rule-card-body', rec.text);
+      card.append(bodyEl);
+
+      if (rulesModalState.archiving && rulesModalState.archiving.key === rec.key && rulesModalState.archiving.scope === scopeKind) {
+        const arc = rulesModalState.archiving;
+        const arcBar = node('div', 'rule-archive-inline');
+        const reasonInput = node('input', 'fc-input');
+        reasonInput.type = 'text';
+        reasonInput.placeholder = '可选：填写归档原因…';
+        reasonInput.value = arc.reason || '';
+        reasonInput.disabled = arc.saving;
+        reasonInput.addEventListener('input', () => { arc.reason = reasonInput.value; });
+        const confirmBtn = node('button', 'btn-cta', arc.saving ? '归档中…' : '确认归档');
+        confirmBtn.type = 'button';
+        confirmBtn.dataset.ruleArchiveConfirm = rec.key;
+        confirmBtn.disabled = arc.saving;
+        confirmBtn.addEventListener('click', () => void submitRuleArchive());
+        const cancelArcBtn = node('button', 'btn-ghost', '取消');
+        cancelArcBtn.type = 'button';
+        cancelArcBtn.disabled = arc.saving;
+        cancelArcBtn.addEventListener('click', () => {
+          rulesModalState.archiving = null;
+          renderRulesModalBody();
+        });
+        arcBar.append(reasonInput, confirmBtn, cancelArcBtn);
+        card.append(arcBar);
+        if (arc.feedback) card.append(node('div', 'form-feedback', arc.feedback));
+      }
+
+      listWrap.append(card);
+    }
+    if (rulesModalState.tab === 'archived' && list.length > visibleList.length) {
+      const moreBtn = node('button', 'archived-more', '加载更多已归档规则（还有 ' + (list.length - visibleList.length) + ' 条）');
+      moreBtn.type = 'button';
+      moreBtn.addEventListener('click', () => {
+        rulesModalState.archivedLimit = (rulesModalState.archivedLimit || 30) + 50;
+        renderRulesModalBody();
+      });
+      listWrap.append(moreBtn);
+    }
+    frag.append(listWrap);
+  }
+
+  body.replaceChildren(frag);
+}
+
+async function loadProjectTriageIssues(projectId) {
+  if (!projectId) return;
+  triageModalState.projectId = projectId;
+  triageModalState.loading = true;
+  triageModalState.error = '';
+  renderTriageModalBody();
+  try {
+    const res = await fetch('/api/projects/' + encodeURIComponent(projectId) + '/triage-issues');
+    const payload = await res.json().catch(() => ({}));
+    if (triageModalState.projectId !== projectId) return;
+    if (!res.ok) {
+      triageModalState.error = payload.error || ('加载失败 (HTTP ' + res.status + ')');
+      triageModalState.data = null;
+    } else {
+      triageModalState.data = payload;
+    }
+  } catch (err) {
+    if (triageModalState.projectId !== projectId) return;
+    triageModalState.error = '网络异常：' + String(err?.message || err);
+    triageModalState.data = null;
+  } finally {
+    if (triageModalState.projectId === projectId) {
+      triageModalState.loading = false;
+      renderTriageModalBody();
+    }
+  }
+}
+
+function renderTriageModalBody() {
+  const body = $('triage-modal-body');
+  if (!body) return;
+  const frag = document.createDocumentFragment();
+  if (!triageModalState.projectId) {
+    frag.append(node('div', 'muted-note', '暂无可用项目。'));
+    body.replaceChildren(frag);
+    return;
+  }
+  if (triageModalState.loading && !triageModalState.data) {
+    frag.append(node('div', 'muted-note', '正在加载待分诊缺陷队列…'));
+    body.replaceChildren(frag);
+    return;
+  }
+  if (triageModalState.error) {
+    frag.append(node('div', 'form-feedback', triageModalState.error));
+    body.replaceChildren(frag);
+    return;
+  }
+  const issues = triageModalState.data?.issues || [];
+  const canWrite = isInteractive();
+  if (issues.length === 0) {
+    frag.append(node('div', 'board-empty', '当前项目没有尚未建档的符合仓库规则开放 Issue。'));
+    body.replaceChildren(frag);
+    return;
+  }
+  const listWrap = node('div', 'triage-list');
+  for (const issue of issues) {
+    const card = node('div', 'triage-card');
+    card.dataset.issueId = issue.id;
+    const head = node('div', 'triage-head');
+    const titleEl = node('div', 'triage-title', '#' + issue.number + ' ' + issue.title);
+    head.append(titleEl);
+    const btns = node('div', 'btn-row');
+    if (issue.url) {
+      const link = node('a', 'act-btn ghost', '查看 GitHub ↗');
+      link.href = issue.url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      btns.append(link);
+    }
+    const sendBtn = node('button', 'act-btn primary', '交给协调者分诊');
+    sendBtn.type = 'button';
+    sendBtn.disabled = !canWrite;
+    sendBtn.title = canWrite ? '带入该 Issue 编号打开指令窗口发给协调者' : '只读模式不可下达指令';
+    sendBtn.addEventListener('click', () => {
+      openModal('dispatch', {
+        projectId: triageModalState.projectId,
+        prefillText: '请分诊并评估 GitHub Issue #' + issue.number + '（' + issue.title + '）：\n' + (issue.url || issue.id),
+      });
+    });
+    btns.append(sendBtn);
+    head.append(btns);
+    card.append(head);
+
+    const metaParts = [
+      issue.repository,
+      issue.assignees?.length ? '指派：' + issue.assignees.join(', ') : '未指派',
+      issue.updatedAt ? '更新于 ' + issue.updatedAt.slice(0, 10) : '',
+    ].filter(Boolean);
+    card.append(node('div', 'muted-note tnum', metaParts.join(' · ')));
+
+    if ((issue.labels || []).length > 0) {
+      const lRow = node('div', 'triage-labels');
+      for (const lbl of issue.labels) {
+        lRow.append(node('span', 'pill calm', lbl));
+      }
+      card.append(lRow);
+    }
+    listWrap.append(card);
+  }
+  frag.append(listWrap);
+  body.replaceChildren(frag);
+}
+
 function cmdkEntries() {
   const list = [];
   const pending = actionableItemsList();
@@ -5217,6 +5934,18 @@ function cmdkEntries() {
       label: '+ 下达新任务 / 向协调者发指令',
       sub: '操作',
       run: () => openModal('dispatch'),
+    });
+  }
+  if ((snapshot?.projects || []).length > 0) {
+    list.push({
+      label: '管理项目热规则与参考备忘',
+      sub: '配置',
+      run: () => openModal('rules'),
+    });
+    list.push({
+      label: '查看未分诊缺陷队列 (GitHub Issue)',
+      sub: '分诊',
+      run: () => openModal('triage'),
     });
   }
   list.push({
@@ -5422,6 +6151,12 @@ function bindEvents() {
   const dispBtn = $('open-dispatch-btn');
   if (dispBtn) dispBtn.addEventListener('click', () => openModal('dispatch'));
 
+  const triageBtn = $('open-triage-btn');
+  if (triageBtn) triageBtn.addEventListener('click', () => openModal('triage'));
+
+  const rulesBtn = $('open-rules-btn');
+  if (rulesBtn) rulesBtn.addEventListener('click', () => openModal('rules'));
+
   const coordBtn = $('open-coord-btn');
   if (coordBtn) coordBtn.addEventListener('click', () => openModal('coord'));
 
@@ -5488,6 +6223,30 @@ function bindEvents() {
   if (cClose) cClose.addEventListener('click', closeAllModals);
   const cDone = $('coord-done-btn');
   if (cDone) cDone.addEventListener('click', closeAllModals);
+
+  const rClose = $('rules-close-btn');
+  if (rClose) rClose.addEventListener('click', closeAllModals);
+  const rDone = $('rules-done-btn');
+  if (rDone) rDone.addEventListener('click', closeAllModals);
+  const rProjSel = $('rules-project-select');
+  if (rProjSel) {
+    rProjSel.addEventListener('change', () => {
+      rulesModalState.editor = null;
+      rulesModalState.archiving = null;
+      void loadProjectRules(rProjSel.value);
+    });
+  }
+
+  const tClose = $('triage-close-btn');
+  if (tClose) tClose.addEventListener('click', closeAllModals);
+  const tDone = $('triage-done-btn');
+  if (tDone) tDone.addEventListener('click', closeAllModals);
+  const tProjSel = $('triage-project-select');
+  if (tProjSel) {
+    tProjSel.addEventListener('change', () => {
+      void loadProjectTriageIssues(tProjSel.value);
+    });
+  }
 
   const cmdkInp = $('cmdk-input');
   if (cmdkInp) {

@@ -473,6 +473,18 @@ export type HostToolName = typeof hostToolNames[number];
 const coordinatorHostToolNameSet = new Set<string>(coordinatorHostToolNames);
 const workerHostToolNameSet = new Set<string>(workerHostToolNames);
 
+export function isHostToolName(name: string): name is HostToolName {
+  return coordinatorHostToolNameSet.has(name);
+}
+
+const HOST_TOOL_MIRROR_PATTERN = /^\$?\s*MCP Tool\s+([A-Za-z0-9_]+)\s*$/;
+
+export function extractHostToolMirrorName(text: string): HostToolName | null {
+  const match = HOST_TOOL_MIRROR_PATTERN.exec(text.trim());
+  const candidate = match?.[1];
+  return candidate && isHostToolName(candidate) ? candidate : null;
+}
+
 export function isHostToolNameForRole(role: ProjectRole, name: string): name is HostToolName {
   return role === 'coordinator' ? coordinatorHostToolNameSet.has(name) : workerHostToolNameSet.has(name);
 }

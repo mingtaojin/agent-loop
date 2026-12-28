@@ -31,6 +31,8 @@ export const dashboardHtml = String.raw`<!doctype html>
     </div>
     <div class="tb-right">
       <button type="button" class="tb-btn triage-go" id="rapid-clear-btn" hidden></button>
+      <button type="button" class="tb-btn" id="open-triage-btn" title="查看按仓库规则过滤后的未分诊开放 Issue">待分诊</button>
+      <button type="button" class="tb-btn" id="open-rules-btn" title="查看并热编辑数据库项目规则与参考备忘">规则与备忘</button>
       <button type="button" class="tb-btn primary" id="open-dispatch-btn">+ 下达任务</button>
       <button type="button" class="tb-btn" id="open-coord-btn">协调者与槽位</button>
       <button type="button" class="tb-btn mono" id="open-cmdk-btn" title="打开命令面板 (⌘K)">⌘K</button>
@@ -131,6 +133,36 @@ export const dashboardHtml = String.raw`<!doctype html>
   <div class="modal-foot">
     <span class="muted-note">项目级待拍板与协调者审批已直接并入主列表顶部</span>
     <button type="button" class="btn-ghost" id="coord-done-btn">关闭</button>
+  </div>
+</div>
+
+<div class="modal modal-wide" id="rules-modal" role="dialog" aria-label="项目规则与参考备忘热管理" hidden>
+  <div class="modal-head">
+    <div class="modal-head-left">
+      <span>项目规则与参考备忘</span>
+      <select class="proj-select modal-proj-select" id="rules-project-select" aria-label="切换规则所属项目"></select>
+    </div>
+    <button type="button" class="icon-btn" id="rules-close-btn" aria-label="关闭">✕</button>
+  </div>
+  <div class="modal-body" id="rules-modal-body"></div>
+  <div class="modal-foot">
+    <span class="muted-note">热规则在下一轮唤醒自动注入；修改立即持久化生效，无需重启实例</span>
+    <button type="button" class="btn-ghost" id="rules-done-btn">关闭</button>
+  </div>
+</div>
+
+<div class="modal modal-wide" id="triage-modal" role="dialog" aria-label="未分诊开放 Issue 队列" hidden>
+  <div class="modal-head">
+    <div class="modal-head-left">
+      <span>未分诊缺陷队列</span>
+      <select class="proj-select modal-proj-select" id="triage-project-select" aria-label="切换待分诊所属项目"></select>
+    </div>
+    <button type="button" class="icon-btn" id="triage-close-btn" aria-label="关闭">✕</button>
+  </div>
+  <div class="modal-body" id="triage-modal-body"></div>
+  <div class="modal-foot">
+    <span class="muted-note">已按当前仓库规则实时过滤，仅展示尚未关联业务任务的开放 Issue</span>
+    <button type="button" class="btn-ghost" id="triage-done-btn">关闭</button>
   </div>
 </div>
 
