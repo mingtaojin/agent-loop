@@ -145,9 +145,19 @@ const PROJECT_DECISIONS_DDL = `CREATE TABLE project_decisions (
   CHECK ((status = 'open' AND resolution_json IS NULL) OR (status != 'open' AND resolution_json IS NOT NULL))
 ) STRICT;`;
 
-async function createVersionedDatabase(dir: string, version: 4 | 5 | 6 | 7 | 8 | 9): Promise<void> {
+async function createVersionedDatabase(dir: string, version: 4 | 5 | 6 | 7 | 8 | 9 | 10): Promise<void> {
+  if (version === 10) {
+    new ControlPlaneStore(dir).close();
+    return;
+  }
   if (version === 9) {
     new ControlPlaneStore(dir).close();
+    const db = new DatabaseSync(join(dir, 'tasks.sqlite'));
+    try {
+      db.exec('PRAGMA user_version = 9;');
+    } finally {
+      db.close();
+    }
     return;
   }
   await createV4Database(dir);
@@ -212,16 +222,16 @@ function downgradeExecutionEventsToV6(db: DatabaseSync): void {
   `);
 }
 
-test('fresh v9 database creates exact 28 STRICT tables with user_version=9, v9 columns, CHECK constraints, and indexes', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v9-schema-'));
+test('fresh v10 database creates exact 28 STRICT tables with user_version=10, v10 columns, CHECK constraints, and indexes', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v10-schema-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const store = new ControlPlaneStore(dir);
   t.after(() => store.close());
 
   const versionRow = store.db.prepare('PRAGMA user_version').get() as { user_version: number };
-  assert.equal(versionRow.user_version, 9);
-  assert.equal(SCHEMA_VERSION, 9);
+  assert.equal(versionRow.user_version, 10);
+  assert.equal(SCHEMA_VERSION, 10);
 
   const tables = store.db.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string; sql: string }>;
   assert.deepEqual(
@@ -296,7 +306,7 @@ test('fresh v9 database creates exact 28 STRICT tables with user_version=9, v9 c
 });
 
 test('incompatible schema versions, stray meta table, missing tables, or corrupted CHECK constraints fail fast and release owner lock', async t => {
-  const cases: Array<{ name: string; seed: 'none' | 4 | 5 | 6 | 7 | 8 | 9; setup: (db: DatabaseSync) => void; expectedFound: number; readOnly?: boolean }> = [
+  const cases: Array<{ name: string; seed: 'none' | 4 | 5 | 6 | 7 | 8 | 9 | 10; setup: (db: DatabaseSync) => void; expectedFound: number; readOnly?: boolean }> = [
     {
       name: 'old user_version=3 database',
       seed: 'none',
@@ -306,10 +316,15 @@ test('incompatible schema versions, stray meta table, missing tables, or corrupt
       },
       expectedFound: 3,
     },
+    { name: 'v10 database with stray meta table', seed: 10, setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 10 },
+    { name: 'v10 database missing business_task_issues table', seed: 10, setup: db => db.exec('DROP TABLE business_task_issues'), expectedFound: 10 },
+    { name: 'v10 database missing business_task_dependencies table', seed: 10, setup: db => db.exec('DROP TABLE business_task_dependencies'), expectedFound: 10 },
+    { name: 'corrupted v10 database missing plan_update in execution_events CHECK', seed: 10, setup: db => downgradeExecutionEventsToV6(db), expectedFound: 10 },
     { name: 'v9 database with stray meta table', seed: 9, setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 9 },
     { name: 'v9 database missing business_task_issues table', seed: 9, setup: db => db.exec('DROP TABLE business_task_issues'), expectedFound: 9 },
     { name: 'v9 database missing business_task_dependencies table', seed: 9, setup: db => db.exec('DROP TABLE business_task_dependencies'), expectedFound: 9 },
     { name: 'corrupted v9 database missing plan_update in execution_events CHECK', seed: 9, setup: db => downgradeExecutionEventsToV6(db), expectedFound: 9 },
+    { name: 'read-only open of an unmigrated v9 database', seed: 9, setup: () => undefined, expectedFound: 9, readOnly: true },
     { name: 'v8 database with stray meta table', seed: 8, setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 8 },
     { name: 'v8 database missing required table', seed: 8, setup: db => db.exec('DROP TABLE project_decisions'), expectedFound: 8 },
     { name: 'corrupted v8 database missing plan_update in execution_events CHECK', seed: 8, setup: db => downgradeExecutionEventsToV6(db), expectedFound: 8 },

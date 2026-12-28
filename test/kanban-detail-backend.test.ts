@@ -7,7 +7,7 @@ import { configSchema } from '../src/config.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { ProjectDashboardReader } from '../src/dashboard/reader.js';
 import { startDashboard } from '../src/dashboard/server.js';
-import { deriveCleanActorTitle } from '../src/dashboard/view-model.js';
+import { resolveStructuredActorTitle } from '../src/dashboard/view-model.js';
 import {
   allowedReasoningEfforts,
   InvalidExecutionProfileError,
@@ -128,58 +128,40 @@ test('allowedReasoningEfforts covers codex and all agy tiers consistently with p
   );
 });
 
-test('deriveCleanActorTitle strips noisy prompt prefixes, markdown headings, and Feishu IDs while honoring explicit title', () => {
+test('resolveStructuredActorTitle uses structured role/title/shortId and never parses free-text prompts', () => {
   assert.equal(
-    deriveCleanActorTitle(
-      '你是 OpenTest 缺陷修复 Worker，负责请使用 `pstack poteto-mode` 端到端完成修复 USB 重连后音频丢帧问题',
-      '  修复 USB 重连音频丢帧  ',
-    ),
+    resolveStructuredActorTitle({
+      id: 'coord-12345678',
+      role: 'coordinator',
+      explicitTitle: '忽略显式标题',
+    }),
+    '项目协调者',
+  );
+
+  assert.equal(
+    resolveStructuredActorTitle({
+      id: 'worker-abcdef1234',
+      role: 'worker',
+      explicitTitle: '  修复 USB 重连音频丢帧  ',
+    }),
     '修复 USB 重连音频丢帧',
   );
 
   assert.equal(
-    deriveCleanActorTitle(
-      '你是 OpenTest 缺陷修复 Worker，负责修复登录态刷新死循环问题。\n## 验收标准\n1. 单测通过',
-    ),
-    '修复登录态刷新死循环问题',
+    resolveStructuredActorTitle({
+      id: 'worker-abcdef1234',
+      role: 'worker',
+      explicitTitle: null,
+    }),
+    '历史执行者 · worker-a',
   );
 
-  assert.equal(
-    deriveCleanActorTitle(
-      '请使用 `pstack poteto-mode` 端到端完成 **重构右侧详情抽屉** (om_x100b8899aabbccdd) ## 背景与约束\n详细上下文...',
-    ),
-    '重构右侧详情抽屉',
-  );
-
-  assert.equal(
-    deriveCleanActorTitle(
-      '[高优] 请按 `verify-opentest` 端到端完成 Windows 回归验证。附带第二句说明',
-    ),
-    'Windows 回归验证',
-  );
-
-  assert.equal(
-    deriveCleanActorTitle(
-      '你是负责对 crysound/OpenTest-AutoTest#470（https://github.com/crysound/OpenTest-AutoTest/issues/470）做纯只读可行性评估，输出结论。',
-    ),
-    'crysound/OpenTest-AutoTest#470 做纯只读可行性评估，输出结论',
-  );
-
-  assert.equal(
-    deriveCleanActorTitle(
-      '你是负责端到端排查并修复 `crysound/OpenTest#1628`（https://github.com/crysound/OpenTest/issues/1628）的工程 Worker。## 1. 缺陷现象',
-    ),
-    'crysound/OpenTest#1628',
-  );
-
-  assert.equal(
-    deriveCleanActorTitle(
-      '请负责排查 crysound/OpenTest-AutoTest#470（https://github.com/crysound/OpenTest-AutoTest/issues/470',
-    ),
-    'crysound/OpenTest-AutoTest#470',
-  );
-
-  const bounded = deriveCleanActorTitle('一'.repeat(100), null, 20);
+  const bounded = resolveStructuredActorTitle({
+    id: 'worker-long',
+    role: 'worker',
+    explicitTitle: '一'.repeat(100),
+    maxLen: 20,
+  });
   assert.equal(bounded.length, 20);
   assert.ok(bounded.endsWith('…'));
 });
@@ -258,7 +240,7 @@ test('POST /api/tasks/:taskId/reasoning-effort updates worker & coordinator effo
   assert.deepEqual(coordCard?.execution?.allowedEfforts, ['none', 'minimal', 'low', 'medium', 'high', 'xhigh']);
   assert.equal(workerCard?.execution?.reasoningEffort, 'medium');
   assert.equal(workerCard?.displayTitle, '短标题 Worker 任务');
-  assert.match(workerCard?.rawPrompt ?? '', /长提示词任务/);
+  assert.equal('rawPrompt' in (workerCard ?? {}), false, 'dashboard task card must not expose raw delegation prompt');
 
   const invalidCodex = await postJson(
     `${fx.dashboard.url}/api/tasks/${encodeURIComponent(worker.id)}/reasoning-effort`,
@@ -312,7 +294,8 @@ test('appendCompletionMilestones deduplicates latest completion across completio
     id: 'worker-1',
     projectId: 'p1',
     sourceId: 'project:p1:dispatch:coord-1:req-1',
-    prompt: '你是 OpenTest 缺陷修复 Worker，负责请使用 `pstack poteto-mode` 端到端完成修复音频导出崩溃。\n## 验收\n回归通过',
+    prompt: '你是 OpenTest 缺陷修复 Worker，负责端到端完成修复音频导出崩溃。\n## 验收\n回归通过',
+    displayTitle: '修复音频导出崩溃',
     dispatchedAt: 200,
     dispatchRequestId: 'req-1',
     dispatchedByActorId: coord.id,
@@ -337,7 +320,7 @@ test('appendCompletionMilestones deduplicates latest completion across completio
     requestId: 'comp-1',
     outcome: 'delivered',
     summary: '首次修复已完成',
-    deliveryReferences: ['commit:aaa'],
+    deliveryReferences: [{ kind: 'commit', label: 'commit:aaa', ref: 'commit:aaa' }],
     inboxSequence: 1,
     pendingInputIds: [],
     at: 1_000,
@@ -350,7 +333,7 @@ test('appendCompletionMilestones deduplicates latest completion across completio
     requestId: 'comp-2',
     outcome: 'delivered',
     summary: '补充边界单测并最终交付',
-    deliveryReferences: ['commit:bbb'],
+    deliveryReferences: [{ kind: 'commit', label: 'commit:bbb', ref: 'commit:bbb' }],
     inboxSequence: 2,
     pendingInputIds: [],
     at: 2_000,
@@ -654,20 +637,24 @@ test('milestones filter internal decision packets and worker direct workbench fo
     assert.equal(dm.actorTitle, '工作台负责人');
   }
 
-  const userInputMilestones = bizDetail.milestones.filter(m => m.kind === 'user_input');
-  assert.deepEqual(
-    userInputMilestones.map(m => m.text),
-    [
-      '飞书群里给执行者的补充约束应保留在时间线',
-      `协调者请优先打包发布说明 (${biz.id})`,
-    ],
+  // 里程碑严格仅保留结构化事件（lifecycle / decision / delivery），不再混入自由聊天输入
+  assert.ok(
+    bizDetail.milestones.every(m => m.kind === 'lifecycle' || m.kind === 'decision' || m.kind === 'delivery'),
+    'business milestones must only include structured lifecycle/decision/delivery events',
   );
+
+  // 对话消息流（directChats / directChat）完整保留真实用户追问，同时排除内部拍板指令包
+  const workerChat = bizDetail.directChats[worker.id] ?? [];
+  assert.equal(workerChat.some(e => e.text.includes('飞书群里给执行者的补充约束应保留在时间线')), true);
+  assert.equal(workerChat.some(e => e.text.includes('这条发给执行者的直连追问不应出现在时间线里')), true);
 
   const coordDetail = await reader.taskDetail(coord.id);
   assert.ok(coordDetail);
-  const coordUserInputs = coordDetail.milestones.filter(m => m.kind === 'user_input');
-  assert.equal(coordUserInputs.some(m => m.text.includes('[工作台拍板')), false, 'actor milestones must also exclude internal decision packets');
-  assert.equal(coordUserInputs.some(m => m.text.includes('协调者请优先打包发布说明')), true);
+  assert.ok(
+    coordDetail.milestones.every(m => m.kind === 'lifecycle' || m.kind === 'decision' || m.kind === 'delivery'),
+    'actor milestones must only include structured lifecycle/decision/delivery events',
+  );
+  assert.equal(coordDetail.directChat.some(e => e.text.includes('协调者请优先打包发布说明')), true);
 });
 
 test('completed workers under active business task classify as queued_waiting/awaiting_coordinator with clean displayTitle and no acceptance inlineAction', async t => {
@@ -721,7 +708,12 @@ test('completed workers under active business task classify as queued_waiting/aw
     requestId: 'comp-acc-1',
     outcome: 'delivered',
     summary: '已完成驱动兼容性修复并通过冒烟验证',
-    deliveryReferences: ['https://github.com/mingtaojin/agent-loop/pull/113'],
+    deliveryReferences: [{
+      kind: 'pr',
+      label: 'PR #113',
+      ref: 'https://github.com/mingtaojin/agent-loop/pull/113',
+      url: 'https://github.com/mingtaojin/agent-loop/pull/113',
+    }],
     inboxSequence: 1,
     pendingInputIds: [],
     at: 500,

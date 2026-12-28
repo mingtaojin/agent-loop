@@ -584,6 +584,7 @@ test('real HTTP server (compiled dist/ when present) + VM /app.js end-to-end: To
 
   const wRunning = store.actors.createWorker({
     id: 'worker-run', projectId: 'proj-1', sourceId: 'w:run', prompt: '构建工作台实时进度条',
+    displayTitle: '构建工作台实时进度条',
     dispatchedAt: now - 300_000, dispatchRequestId: 'req-run', dispatchedByActorId: coord.id,
     contextDirectory: root, skillPath: null, execution: testExecution.worker, createdAt: now - 300_000,
   });
@@ -594,6 +595,7 @@ test('real HTTP server (compiled dist/ when present) + VM /app.js end-to-end: To
 
   const wDone = store.actors.createWorker({
     id: 'worker-done', projectId: 'proj-1', sourceId: 'w:done', prompt: '整理发布文档',
+    displayTitle: '整理发布文档',
     dispatchedAt: now - 400_000, dispatchRequestId: 'req-done', dispatchedByActorId: coord.id,
     contextDirectory: root, skillPath: null, execution: testExecution.worker, createdAt: now - 400_000,
   });

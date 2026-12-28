@@ -10,8 +10,8 @@ import {
   deriveActorSupervisory,
   deriveBusinessRollup,
   deriveBusinessSupervisoryState,
-  deriveCleanActorTitle,
   deriveDecisionSummary,
+  resolveStructuredActorTitle,
   RETIRED_BINDING_ERROR_LIST,
   SUPERVISORY_STATUS_META,
   type ActorOperationalView,
@@ -35,6 +35,7 @@ import {
   type BusinessTaskClosureOutcome,
   type BusinessTaskDeclaredStatus,
   type BusinessTaskDerivedSubStatus,
+  type Deliverable,
   type PendingRequest,
   type ProjectConfig,
   type ProjectDecision,
@@ -196,24 +197,13 @@ export interface BusinessTimelineEntry {
 
 export interface SupervisoryMilestone {
   id: string;
-  kind: 'lifecycle' | 'decision' | 'report' | 'user_input' | 'delivery' | 'record';
+  kind: 'lifecycle' | 'decision' | 'delivery';
   badge: string;
   tone: 'calm' | 'warn' | 'err' | 'info' | 'ok';
   actorId: string | null;
   actorTitle: string | null;
   text: string;
-  references?: string[];
-  createdAt: number;
-}
-
-export interface TaskRecordItem {
-  version: number;
-  key: string;
-  text: string;
-  actorId: string;
-  actorTitle: string | null;
-  authorActorId: string;
-  authorTitle: string | null;
+  deliverables?: Deliverable[];
   createdAt: number;
 }
 
@@ -363,7 +353,6 @@ export interface DashboardBusinessTaskDetail {
   workers: ProjectTaskCard[];
   decisions: ProjectDecision[];
   milestones: SupervisoryMilestone[];
-  taskRecords: TaskRecordItem[];
   directChats: Record<string, DirectChatMessage[]>;
   cursor: string;
   deliveryAudit: DeliveryAuditSummary;
@@ -377,7 +366,6 @@ export interface ProjectTaskCard {
   role: 'coordinator' | 'worker' | null;
   title: string;
   displayTitle: string;
-  rawPrompt?: string;
   sourceLabel: string;
   sourceKind: Task['source']['kind'];
   sourceUrl: string | null;
@@ -492,7 +480,7 @@ export interface BusinessTaskCard {
   statusNote: string;
   closureOutcome: BusinessTaskClosureOutcome | null;
   summary: string;
-  deliverables: string[];
+  deliverables: Deliverable[];
   issueIds: string[];
   dependencies: BusinessTaskDependencyView[];
   dependents: BusinessTaskDependencyView[];
@@ -558,7 +546,6 @@ export interface DashboardTaskDetail {
   directChat: DirectChatMessage[];
   decisions: ProjectDecision[];
   milestones: SupervisoryMilestone[];
-  taskRecords: TaskRecordItem[];
   deliveryAudit: DeliveryAuditSummary;
   cursor: string;
   history: ExecutionObservation['history'];
@@ -703,9 +690,8 @@ export function toWorkbenchOverview(overview: DashboardOverview): DashboardOverv
   const compactCard = (card: ProjectTaskCard): ProjectTaskCard => {
     const lifecycle = compactLifecycle(card.lifecycle);
     const keepGuidance = card.operational.status === 'attention' || card.operational.status === 'failed';
-    const { rawPrompt: _omittedPrompt, ...rest } = card;
     return {
-      ...rest,
+      ...card,
       completion: lifecycle,
       lifecycle,
       completionHistory: [],
@@ -751,7 +737,6 @@ function eventType(event: Pick<VisibleExecution, 'kind' | 'label' | 'text'>): Da
   if (event.kind === 'agent_message') return event.label === '最终回答' ? 'OUTPUT' : 'NARRATIVE';
   if (event.kind === 'tool_start' || event.kind === 'tool_end') return 'TOOL_CALL';
   if (event.kind === 'error') return event.label.includes('重试') ? 'RETRY' : 'BLOCKER';
-  if (event.kind === 'turn_status' && /wait|pending|idle|等待|阻塞/i.test(event.text)) return 'WAITING';
   return 'PHASE';
 }
 
@@ -950,10 +935,6 @@ interface DashboardContext {
   liveLatestByActorThread: Map<string, VisibleExecution>;
   latestPlans: Map<string, VisibleExecution>;
   livePlansByActorThread: Map<string, VisibleExecution>;
-  latestGroupReports: Map<string, { text: string; createdAt: number }>;
-  latestTaskRecords: Map<string, { key: string; text: string; createdAt: number }>;
-  latestWorkerReports: Map<string, { text: string; createdAt: number }>;
-  lastFinalSummaries: Map<string, { text: string; updatedAt: number }>;
   coordinatorSessions: Map<string, { sessionGeneration: number; sessionTurnCount: number }>;
   coordinatorReasoningEfforts: Map<string, ReasoningEffort>;
   interruptCards: Map<string, InterruptCardSummary[]>;
@@ -1203,7 +1184,11 @@ export class ProjectDashboardReader {
           cache.set(id, id);
           continue;
         }
-        cache.set(id, deriveCleanActorTitle(src.prompt, src.displayTitle));
+        cache.set(id, resolveStructuredActorTitle({
+          id,
+          role: src.role,
+          explicitTitle: src.displayTitle,
+        }));
       }
     };
     const resolve = (actorId: string | null): string | null => {
@@ -1261,13 +1246,6 @@ export class ProjectDashboardReader {
     const liveLatestByActorThread = light ? new Map<string, VisibleExecution>() : this.execution.latestLiveByActorThread();
     const latestPlans = this.store.actors.latestPlanEventsByActor();
     const livePlansByActorThread = this.execution.latestLivePlansByActorThread();
-    const coordinatorActorIds = [...projects.values()].map(project => project.coordinatorTaskId);
-    const latestGroupReports = coordinatorActorIds.length > 0
-      ? this.store.outbox.latestExplicitGroupByActor(coordinatorActorIds)
-      : new Map<string, { text: string; createdAt: number }>();
-    const latestTaskRecords = this.store.projects.latestTaskScopedRecords();
-    const latestWorkerReports = this.store.mailbox.latestWorkerAgentReports();
-    const lastFinalSummaries = this.store.actors.allLastFinalSummaries();
     const coordinatorSessions = this.store.actors.coordinatorSessionStates();
     const coordinatorReasoningEfforts = this.store.actors.allCoordinatorReasoningEfforts();
     const rawInterruptCards = this.store.outbox.allOpenInterruptCardsByActor();
@@ -1285,8 +1263,13 @@ export class ProjectDashboardReader {
     const nextReminders = this.store.mailbox.nextScheduledRemindersByActor();
     const taskTitles = new Map<string, string>();
     for (const task of tasks) {
+      const member = ownership.get(task.id);
       const explicitTitle = task.source.kind === 'dispatch' ? task.source.title : undefined;
-      taskTitles.set(task.id, deriveCleanActorTitle(task.source.prompt, explicitTitle));
+      taskTitles.set(task.id, resolveStructuredActorTitle({
+        id: task.id,
+        role: member?.role ?? (task.source.kind === 'coordinator' ? 'coordinator' : 'worker'),
+        explicitTitle,
+      }));
     }
     const watchdogStates = this.watchdog?.snapshot() ?? new Map<string, WatchdogStallState>();
     const workerSlotSnapshot = this.workerSlots?.snapshot() ?? [];
@@ -1300,8 +1283,7 @@ export class ProjectDashboardReader {
       tasks, projects, issueRefs, ownership, coordinatorChatIds, deliveryAlerts,
       oldestUncertainBarrierAt, pendingRequestObservedAt, filteredOutboxCounts,
       openDecisionsByActor, openDecisionsByBusinessTask, completions, latestEvents, liveLatestByActorThread,
-      latestPlans, livePlansByActorThread, latestGroupReports, latestTaskRecords, latestWorkerReports,
-      lastFinalSummaries, coordinatorSessions, coordinatorReasoningEfforts, interruptCards, nextReminders, taskTitles,
+      latestPlans, livePlansByActorThread, coordinatorSessions, coordinatorReasoningEfforts, interruptCards, nextReminders, taskTitles,
       watchdogStates, workerSlotSnapshot, slotQueuedByActor,
     };
   }
@@ -1348,8 +1330,6 @@ export class ProjectDashboardReader {
       : [];
     const watchdog = this.watchdog?.get(task.id) ?? null;
     const slotQueued = this.workerSlots?.queuedFor(task.id) ?? null;
-    const rawFinalSummary = this.store.actors.lastFinalSummary(task.id);
-    const lastFinalSummary = rawFinalSummary && rawFinalSummary.trim() ? { text: rawFinalSummary, updatedAt: task.updatedAt } : null;
     const coordinatorReasoningEffort = role === 'coordinator' ? this.store.actors.coordinatorReasoningEffort(task.id) : null;
     const card = this.assembleCard(task, {
       projectId,
@@ -1371,10 +1351,6 @@ export class ProjectDashboardReader {
       watchdog,
       slotQueued,
       planEvent,
-      latestGroupReport: null,
-      latestTaskRecord: null,
-      latestWorkerReport: null,
-      lastFinalSummary,
     });
     return { card, ownership };
   }
@@ -1525,9 +1501,6 @@ export class ProjectDashboardReader {
     openDecisions: ProjectDecision[],
     extras?: {
       completions?: ReadonlyMap<string, TaskCompletionLedger>;
-      latestTaskRecords?: ReadonlyMap<string, { key: string; text: string; createdAt: number }>;
-      latestWorkerReports?: ReadonlyMap<string, { text: string; createdAt: number }>;
-      lastFinalSummaries?: ReadonlyMap<string, { text: string; updatedAt: number }>;
       businessById?: ReadonlyMap<string, BusinessTask>;
       dependentsByTarget?: ReadonlyMap<string, BusinessTaskDependencyView[]>;
       oldestUncertainBarrierAt?: ReadonlyMap<string, number>;
@@ -1660,19 +1633,6 @@ export class ProjectDashboardReader {
       if (!bestPlan || w.currentPlan.updatedAt > bestPlan.updatedAt) bestPlan = w.currentPlan;
     }
 
-    let latestTaskRecord: { key: string; text: string; createdAt: number } | null = null;
-    let latestWorkerReport: { text: string; createdAt: number } | null = null;
-    let lastFinalSummary: { text: string; updatedAt: number } | null = null;
-    for (const w of workerCards) {
-      if (w.lifecycle.kind === 'completed' && w.lifecycle.outcome === 'superseded') continue;
-      const rec = extras?.latestTaskRecords?.get(w.id);
-      if (rec && (!latestTaskRecord || rec.createdAt > latestTaskRecord.createdAt)) latestTaskRecord = rec;
-      const rep = extras?.latestWorkerReports?.get(w.id);
-      if (rep && (!latestWorkerReport || rep.createdAt > latestWorkerReport.createdAt)) latestWorkerReport = rep;
-      const fin = extras?.lastFinalSummaries?.get(w.id);
-      if (fin && (!lastFinalSummary || fin.updatedAt > lastFinalSummary.updatedAt)) lastFinalSummary = fin;
-    }
-
     const decisionSummary = deriveDecisionSummary({
       supervisory,
       declaredStatus: business.declaredStatus,
@@ -1692,9 +1652,6 @@ export class ProjectDashboardReader {
       latestCompletionRefCount,
       latestCompletionAt: latestWorkerCompletedAt,
       currentPlan: bestPlan,
-      latestTaskRecord,
-      latestWorkerReport,
-      lastFinalSummary,
     });
 
     const updatedAt = Math.max(business.updatedAt, ...workers.map(worker => worker.updatedAt));
@@ -1754,10 +1711,6 @@ export class ProjectDashboardReader {
       watchdog: WatchdogStallState | null;
       slotQueued: WorkerSlotQueuedInfo | null;
       planEvent: VisibleExecution | null;
-      latestGroupReport: { text: string; createdAt: number } | null;
-      latestTaskRecord: { key: string; text: string; createdAt: number } | null;
-      latestWorkerReport: { text: string; createdAt: number } | null;
-      lastFinalSummary: { text: string; updatedAt: number } | null;
     },
   ): ProjectTaskCard {
     const visibleActivity = params.latestActivity ? dashboardEvent(params.latestActivity) : null;
@@ -1767,10 +1720,11 @@ export class ProjectDashboardReader {
       : waitingReason ? { kind: 'waiting', text: waitingReason, createdAt: null } : { kind: 'no-record' };
     const source = presentTaskSource(task.source, 200);
     const explicitTitle = task.source.kind === 'dispatch' ? task.source.title : undefined;
-    const displayTitle = task.source.kind === 'coordinator'
-      ? '项目协调者'
-      : deriveCleanActorTitle(task.source.prompt, explicitTitle);
-    const rawPrompt = boundedDashboardText(task.source.prompt);
+    const displayTitle = resolveStructuredActorTitle({
+      id: task.id,
+      role: params.role ?? (task.source.kind === 'coordinator' ? 'coordinator' : 'worker'),
+      explicitTitle,
+    });
     const profile = task.workerExecution?.profile ?? null;
     let execution: DashboardExecutionIdentity | null = null;
     if (profile) {
@@ -1862,10 +1816,6 @@ export class ProjectDashboardReader {
       latestCompletionRefCount: params.completion.lifecycle.kind === 'completed' ? params.completion.lifecycle.deliveryReferences.length : 0,
       latestCompletionAt: completedAt,
       currentPlan,
-      latestGroupReport: params.latestGroupReport,
-      latestTaskRecord: params.latestTaskRecord,
-      latestWorkerReport: params.latestWorkerReport,
-      lastFinalSummary: params.lastFinalSummary,
     });
     return {
       completion: params.completion.lifecycle,
@@ -1873,9 +1823,8 @@ export class ProjectDashboardReader {
       id: task.id,
       projectId: params.projectId,
       role: params.role,
-      title: source.title,
+      title: displayTitle,
       displayTitle,
-      rawPrompt,
       sourceLabel: params.issue ? 'GitHub' : source.label,
       sourceKind: task.source.kind,
       sourceUrl,
@@ -1961,10 +1910,6 @@ export class ProjectDashboardReader {
       watchdog: context.watchdogStates.get(task.id) ?? null,
       slotQueued: context.slotQueuedByActor.get(task.id) ?? null,
       planEvent,
-      latestGroupReport: context.latestGroupReports.get(task.id) ?? null,
-      latestTaskRecord: context.latestTaskRecords.get(task.id) ?? null,
-      latestWorkerReport: context.latestWorkerReports.get(task.id) ?? null,
-      lastFinalSummary: context.lastFinalSummaries.get(task.id) ?? null,
     });
   }
 
@@ -2596,9 +2541,6 @@ export class ProjectDashboardReader {
           context.openDecisionsByBusinessTask.get(business.id) ?? [],
           {
             completions: context.completions,
-            latestTaskRecords: context.latestTaskRecords,
-            latestWorkerReports: context.latestWorkerReports,
-            lastFinalSummaries: context.lastFinalSummaries,
             businessById,
             dependentsByTarget,
             oldestUncertainBarrierAt: context.oldestUncertainBarrierAt,
@@ -2880,7 +2822,11 @@ export class ProjectDashboardReader {
       || pExec < execDesc.length
       || execSource.hasCanonicalRemainder;
 
-    const titles = this.createTitleLookup(new Map([[taskId, deriveCleanActorTitle(task.source.prompt, task.source.kind === 'dispatch' ? task.source.title : undefined)]]));
+    const titles = this.createTitleLookup(new Map([[taskId, resolveStructuredActorTitle({
+      id: taskId,
+      role: task.source.kind === 'coordinator' ? 'coordinator' : 'worker',
+      explicitTitle: task.source.kind === 'dispatch' ? task.source.title : undefined,
+    })]]));
     const messages = this.buildTaskMessages(
       taskId,
       chosenIn.slice().reverse(),
@@ -2930,28 +2876,6 @@ export class ProjectDashboardReader {
       fallbackInputs: messages.length === 0 ? chosenIn.slice().reverse() : [],
       fallbackOutputs: messages.length === 0 ? chosenOutbox.slice().reverse() : [],
     };
-  }
-
-  private loadTaskRecords(projectId: string | null, actorIds: readonly string[], titles: TitleLookup): TaskRecordItem[] {
-    if (!projectId || actorIds.length === 0) return [];
-    const rows = this.store.projects.listTaskRecordsForActors(projectId, actorIds, 24);
-    if (rows.length === 0) return [];
-    const refIds = new Set<string>();
-    for (const row of rows) {
-      refIds.add(row.actorId);
-      refIds.add(row.authorActorId);
-    }
-    titles.prefetch(refIds);
-    return rows.map(row => ({
-      version: row.version,
-      key: row.key,
-      text: boundedDashboardText(row.text),
-      actorId: row.actorId,
-      actorTitle: titles.resolve(row.actorId),
-      authorActorId: row.authorActorId,
-      authorTitle: titles.resolve(row.authorActorId),
-      createdAt: row.createdAt,
-    }));
   }
 
   private appendDecisionMilestones(target: SupervisoryMilestone[], decisions: readonly ProjectDecision[]): void {
@@ -3005,7 +2929,7 @@ export class ProjectDashboardReader {
       id: string,
       outcome: WorkerCompletionOutcome,
       summary: string,
-      refs: string[],
+      deliverables: Deliverable[],
       completedAt: number,
     ) => {
       const dedupeKey = JSON.stringify([completedAt, outcome, summary]);
@@ -3029,7 +2953,7 @@ export class ProjectDashboardReader {
         actorId: card.id,
         actorTitle: card.displayTitle,
         text: boundedDashboardText(summary || fallbackText),
-        ...(refs.length > 0 ? { references: refs } : {}),
+        ...(deliverables.length > 0 ? { deliverables } : {}),
         createdAt: completedAt,
       });
     };
@@ -3055,51 +2979,11 @@ export class ProjectDashboardReader {
 
   private buildActorMilestones(
     card: ProjectTaskCard,
-    messages: readonly DashboardMessageItem[],
     decisions: readonly ProjectDecision[],
-    taskRecords: readonly TaskRecordItem[],
   ): SupervisoryMilestone[] {
     const items: SupervisoryMilestone[] = [];
     this.appendDecisionMilestones(items, decisions);
     this.appendCompletionMilestones(items, card);
-    for (const rec of taskRecords) {
-      items.push({
-        id: `ms:rec:${rec.actorId}:v${rec.version}`,
-        kind: 'record',
-        badge: `阶段记录 · ${rec.key}`,
-        tone: 'calm',
-        actorId: rec.authorActorId,
-        actorTitle: rec.authorTitle,
-        text: rec.text,
-        createdAt: rec.createdAt,
-      });
-    }
-    for (const msg of messages) {
-      if (msg.kind === 'user_input' && msg.direction === 'in') {
-        if (isInternalDecisionPacket(msg.text)) continue;
-        items.push({
-          id: `ms:in:${msg.id}`,
-          kind: 'user_input',
-          badge: msg.channel === 'dashboard' ? '工作台指令' : '飞书输入',
-          tone: 'calm',
-          actorId: msg.fromActorId,
-          actorTitle: '负责人',
-          text: msg.text,
-          createdAt: msg.createdAt,
-        });
-      } else if (msg.kind === 'group_output' && msg.outboxKind === 'explicit_group' && msg.disposition !== 'filtered_no_group') {
-        items.push({
-          id: `ms:out:${msg.id}`,
-          kind: 'report',
-          badge: '对外汇报',
-          tone: 'info',
-          actorId: msg.fromActorId,
-          actorTitle: msg.fromActorTitle ?? card.displayTitle,
-          text: msg.text,
-          createdAt: msg.createdAt,
-        });
-      }
-    }
     items.sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
     return items.slice(0, MILESTONE_LIMIT);
   }
@@ -3108,10 +2992,6 @@ export class ProjectDashboardReader {
     business: BusinessTask,
     workers: readonly ProjectTaskCard[],
     decisions: readonly ProjectDecision[],
-    coordinatorInputs: readonly Inbox[],
-    allWorkerInputs: readonly Inbox[],
-    allWorkerOutputs: readonly Outbox[],
-    taskRecords: readonly TaskRecordItem[],
     titles: TitleLookup,
   ): SupervisoryMilestone[] {
     const items: SupervisoryMilestone[] = [];
@@ -3195,55 +3075,6 @@ export class ProjectDashboardReader {
     this.appendDecisionMilestones(items, decisions);
     for (const w of workers) this.appendCompletionMilestones(items, w);
 
-    for (const rec of taskRecords) {
-      items.push({
-        id: `ms:rec:${rec.actorId}:v${rec.version}`,
-        kind: 'record',
-        badge: `阶段记录 · ${rec.key}`,
-        tone: 'calm',
-        actorId: rec.authorActorId,
-        actorTitle: rec.authorTitle,
-        text: rec.text,
-        createdAt: rec.createdAt,
-      });
-    }
-
-    const seenInputIds = new Set<string>();
-    const appendUserInputMilestone = (input: Inbox, isWorkerTarget: boolean) => {
-      if (input.provenance.kind !== 'user' || seenInputIds.has(input.id)) return;
-      seenInputIds.add(input.id);
-      if (isInternalDecisionPacket(input.message.text)) return;
-      const isDash = input.id.startsWith('dashboard:');
-      if (isWorkerTarget && isDash) return;
-      items.push({
-        id: `ms:in:${input.id}`,
-        kind: 'user_input',
-        badge: isDash ? '工作台指令' : '飞书输入',
-        tone: 'calm',
-        actorId: input.task_id,
-        actorTitle: titles.resolve(input.task_id),
-        text: boundedDashboardText(input.message.text),
-        createdAt: input.message.createdAt,
-      });
-    };
-    for (const input of coordinatorInputs) appendUserInputMilestone(input, false);
-    for (const input of allWorkerInputs) appendUserInputMilestone(input, true);
-
-    for (const out of allWorkerOutputs) {
-      if (out.kind !== 'explicit_group') continue;
-      if (classifyOutboxDelivery(out) === 'filtered_no_group') continue;
-      items.push({
-        id: `ms:out:${out.id}`,
-        kind: 'report',
-        badge: '对外汇报',
-        tone: 'info',
-        actorId: out.task_id,
-        actorTitle: titles.resolve(out.task_id),
-        text: boundedDashboardText(out.text),
-        createdAt: out.created_at,
-      });
-    }
-
     items.sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
     return items.slice(0, MILESTONE_LIMIT);
   }
@@ -3270,9 +3101,7 @@ export class ProjectDashboardReader {
       this.store.mailbox.auditData(taskId),
       this.store.outbox.auditData(taskId, RETIRED_BINDING_ERROR_LIST),
     );
-    const titles = this.createTitleLookup(new Map([[taskId, card.displayTitle]]));
-    const taskRecords = this.loadTaskRecords(ownership?.projectId ?? null, [taskId], titles);
-    const milestones = this.buildActorMilestones(card, page.messages, decisions, taskRecords);
+    const milestones = this.buildActorMilestones(card, decisions);
     const directChat = this.loadDirectChatForActor(current);
     const diagnostics = this.store.diagnostics().filter(row => row.scope === taskId || row.scope.endsWith(':' + taskId));
 
@@ -3286,7 +3115,6 @@ export class ProjectDashboardReader {
       directChat,
       decisions,
       milestones,
-      taskRecords,
       deliveryAudit,
       cursor: execSource.cursor,
       history: execSource.history,
@@ -3341,7 +3169,11 @@ export class ProjectDashboardReader {
     const initialTitles = new Map<string, string>();
     if (tasks) {
       for (const item of tasks) {
-        initialTitles.set(item.id, deriveCleanActorTitle(item.source.prompt, item.source.kind === 'dispatch' ? item.source.title : undefined));
+        initialTitles.set(item.id, resolveStructuredActorTitle({
+          id: item.id,
+          role: item.source.kind === 'coordinator' ? 'coordinator' : 'worker',
+          explicitTitle: item.source.kind === 'dispatch' ? item.source.title : undefined,
+        }));
       }
     } else {
       initialTitles.set(taskId, card.displayTitle);
@@ -3349,8 +3181,7 @@ export class ProjectDashboardReader {
     const titles = this.createTitleLookup(initialTitles);
     const messages = this.buildTaskMessages(taskId, inputs, sent, outputs, titles);
     const directChat = projectDirectChat(inputs, outputs, entries);
-    const taskRecords = this.loadTaskRecords(ownership?.projectId ?? null, [taskId], titles);
-    const milestones = this.buildActorMilestones(card, messages, decisions, taskRecords);
+    const milestones = this.buildActorMilestones(card, decisions);
     return {
       task: card,
       threadId: current.threadId,
@@ -3361,7 +3192,6 @@ export class ProjectDashboardReader {
       directChat,
       decisions,
       milestones,
-      taskRecords,
       deliveryAudit: buildDeliveryAudit(inputs, outputs),
       cursor: observation.cursor,
       history: observation.history,
@@ -3692,7 +3522,7 @@ export class ProjectDashboardReader {
       rolesById.get(actorId) ?? (actorId === business.coordinatorTaskId ? 'coordinator' : null);
 
     const titles = this.createTitleLookup(initialTitles);
-    const { timeline, coordinatorInputs, allWorkerInputs, allWorkerOutputs, workerDirectChats } = await this.assembleBusinessTimeline(
+    const { timeline, allWorkerInputs, allWorkerOutputs, workerDirectChats } = await this.assembleBusinessTimeline(
       business,
       rawById,
       titles,
@@ -3706,15 +3536,10 @@ export class ProjectDashboardReader {
       directChats[business.coordinatorTaskId] = this.loadDirectChatForActor(coordinatorTask);
     }
 
-    const taskRecords = this.loadTaskRecords(business.projectId, business.workerTaskIds, titles);
     const milestones = this.buildBusinessMilestones(
       business,
       workers,
       decisions,
-      coordinatorInputs,
-      allWorkerInputs,
-      allWorkerOutputs,
-      taskRecords,
       titles,
     );
 
@@ -3737,7 +3562,6 @@ export class ProjectDashboardReader {
       workers,
       decisions,
       milestones,
-      taskRecords,
       directChats,
       cursor,
       deliveryAudit: buildDeliveryAudit(allWorkerInputs, allWorkerOutputs),
@@ -3756,7 +3580,11 @@ export class ProjectDashboardReader {
     const rawById = this.store.actors.tasksByIds(relevantIds);
     const initialTitles = new Map<string, string>();
     for (const [id, task] of rawById) {
-      initialTitles.set(id, deriveCleanActorTitle(task.source.prompt, task.source.kind === 'dispatch' ? task.source.title : undefined));
+      initialTitles.set(id, resolveStructuredActorTitle({
+        id,
+        role: task.source.kind === 'coordinator' ? 'coordinator' : 'worker',
+        explicitTitle: task.source.kind === 'dispatch' ? task.source.title : undefined,
+      }));
     }
     const titles = this.createTitleLookup(initialTitles);
     const roleFor = (actorId: string): 'coordinator' | 'worker' | null =>

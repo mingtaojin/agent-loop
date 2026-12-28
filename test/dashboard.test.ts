@@ -363,7 +363,8 @@ test('dashboard titles normalize dispatch prompts while persisted dispatch promp
     assert.equal(task.chatId, null);
     assert.equal(groupTitles.has(task.id), false);
     const projected = snapshot.tasks.find((item: { id: string }) => item.id === task.id); assert.ok(projected);
-    assert.equal(projected.title, input.title.slice(0, 120));
+    const expectedTitle = input.title.length <= 64 ? input.title : `${input.title.slice(0, 63)}…`;
+    assert.equal(projected.title, expectedTitle);
   }
 });
 

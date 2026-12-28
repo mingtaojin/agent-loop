@@ -393,7 +393,7 @@ test('coordinator session rotation injects authoritative Active Board Digest, 24
       workerTaskId: bt2.taskId,
       outcome: 'delivered',
       summary: 'Audit finished',
-      deliverables: ['pr#101'],
+      deliverables: [{ kind: 'pr', label: 'PR #101', ref: 'pr#101' }],
     },
   });
 

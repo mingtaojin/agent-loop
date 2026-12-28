@@ -112,7 +112,12 @@ test('Step 1: project_board(active) slims payload and context() appends overflow
   const longGoal = 'G'.repeat(4000);
   const longSummary = 'S'.repeat(800);
   const longNote = 'W'.repeat(800);
-  const deliverables = Array.from({ length: 10 }, (_, idx) => `https://example.com/pr/${idx + 1}/${'x'.repeat(200)}`);
+  const deliverables = Array.from({ length: 10 }, (_, idx) => ({
+    kind: 'pr' as const,
+    label: `PR #${idx + 1}`,
+    ref: `https://example.com/pr/${idx + 1}/${'x'.repeat(200)}`,
+    url: `https://example.com/pr/${idx + 1}/${'x'.repeat(200)}`,
+  }));
 
   const createdIds: string[] = [];
   const totalTasks = ACTIVE_BOARD_DIGEST_LIMIT + 7; // 32 active tasks -> 25 digest + 7 overflow

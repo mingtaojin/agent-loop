@@ -5,6 +5,7 @@ import {
   businessTaskOpenStatusSchema,
   decisionIdSchema,
   decisionOptionSchema,
+  deliverableInputSchema,
   epochMillisecondsSchema,
   idSchema,
   projectNoteKindSchema,
@@ -119,7 +120,7 @@ const createBusinessTaskActionSchema = z.strictObject({
   status: businessTaskOpenStatusSchema.default('open').describe('Initial declared status ("open", "waiting", or "blocked"). Defaults to "open".'),
   statusNote: z.string().max(16_384).describe('Required when status is "waiting" or "blocked": explains what is being waited on or blocking progress.').optional(),
   summary: z.string().max(16_384).describe('Optional one-sentence current progress summary for the owner.').optional(),
-  deliverables: z.array(textSchema).max(200).describe('Optional initial deliverables list (branches, PRs, report paths, verification results).').optional(),
+  deliverables: z.array(deliverableInputSchema).max(200).describe('Optional initial structured deliverables (kind + ref + label/url/meta).').optional(),
   issueIds: z.array(idSchema).max(100).describe('Optional tracked project GitHub issueIds referenced by this task (many-to-many).').optional(),
   waitForTaskIds: z.array(businessTaskIdSchema).max(50).describe('Optional business task IDs that must close before this task resumes (valid only when status is "waiting").').optional(),
   source: businessTaskSourceInputSchema.default({ kind: 'manual' }).describe('Provenance record for this task (not unique identity). Defaults to manual.'),
@@ -149,8 +150,8 @@ const updateBusinessTaskActionSchema = z.strictObject({
   status: businessTaskOpenStatusSchema.describe('Updated declared status ("open", "waiting", or "blocked").').optional(),
   statusNote: z.string().max(16_384).describe('Required when effective status is "waiting" or "blocked".').optional(),
   summary: z.string().max(16_384).describe('Updated one-sentence progress summary for the owner.').optional(),
-  deliverables: z.array(textSchema).max(200).describe('Replace full deliverables list (mutually exclusive with addDeliverables).').optional(),
-  addDeliverables: z.array(textSchema).max(200).describe('Append unique items to deliverables (mutually exclusive with deliverables).').optional(),
+  deliverables: z.array(deliverableInputSchema).max(200).describe('Replace full structured deliverables list (mutually exclusive with addDeliverables).').optional(),
+  addDeliverables: z.array(deliverableInputSchema).max(200).describe('Append unique structured deliverables (mutually exclusive with deliverables).').optional(),
   issueIds: z.array(idSchema).max(100).describe('Replace referenced issueIds list (mutually exclusive with addIssueIds).').optional(),
   addIssueIds: z.array(idSchema).max(100).describe('Append unique tracked issueIds (mutually exclusive with issueIds).').optional(),
   waitForTaskIds: z.array(businessTaskIdSchema).max(50).describe('Replace active prerequisite business task IDs (non-empty requires effective status "waiting"; must not create cycles).').optional(),
@@ -191,8 +192,8 @@ const closeBusinessTaskActionSchema = z.strictObject({
   businessTaskId: businessTaskIdSchema.describe('Target business task ID to close.'),
   outcome: businessTaskClosureOutcomeSchema.describe('Required closure outcome: delivered, handed_off, not_needed, or abandoned.'),
   summary: z.string().trim().min(1).max(16_384).describe('Required concise closure conclusion and verification evidence for the owner.'),
-  deliverables: z.array(textSchema).max(200).describe('Replace final deliverables list (mutually exclusive with addDeliverables).').optional(),
-  addDeliverables: z.array(textSchema).max(200).describe('Append unique final deliverables (mutually exclusive with deliverables).').optional(),
+  deliverables: z.array(deliverableInputSchema).max(200).describe('Replace final structured deliverables list (mutually exclusive with addDeliverables).').optional(),
+  addDeliverables: z.array(deliverableInputSchema).max(200).describe('Append unique final structured deliverables (mutually exclusive with deliverables).').optional(),
   autoFinishWorkers: z.boolean().default(false).describe('When true, atomically finish stopped active workers under this task; running or approval-pending workers still block closure.'),
   dismissOpenDecisionsReason: z.string().trim().min(1).max(4_096).describe('When provided, atomically dismiss open human decisions bound to this task with this reason.').optional(),
 }).superRefine((value, ctx) => {
@@ -290,7 +291,7 @@ const finishWorkerTaskUpdateSchema = z.strictObject({
   status: businessTaskOpenStatusSchema.describe('Updated business task status ("open", "waiting", or "blocked").').optional(),
   summary: z.string().max(16_384).describe('Updated business task summary.').optional(),
   statusNote: z.string().max(16_384).describe('Required when status is "waiting" or "blocked".').optional(),
-  addDeliverables: z.array(textSchema).max(200).describe('Optional deliverables to append to the business task.').optional(),
+  addDeliverables: z.array(deliverableInputSchema).max(200).describe('Optional structured deliverables to append to the business task.').optional(),
   waitForTaskIds: z.array(businessTaskIdSchema).max(50).describe('Optional prerequisite business task IDs (non-empty requires effective status "waiting").').optional(),
 }).superRefine((value, ctx) => {
   if ((value.status === 'waiting' || value.status === 'blocked') && value.statusNote !== undefined && !value.statusNote.trim()) {
@@ -312,8 +313,8 @@ const finishWorkerTaskUpdateSchema = z.strictObject({
 const finishWorkerCloseTaskSchema = z.strictObject({
   outcome: businessTaskClosureOutcomeSchema.describe('Closure outcome for the owning business task.'),
   summary: z.string().trim().min(1).max(16_384).describe('Optional closure summary (defaults to the worker finish summary).').optional(),
-  deliverables: z.array(textSchema).max(200).describe('Replace final deliverables list (mutually exclusive with addDeliverables).').optional(),
-  addDeliverables: z.array(textSchema).max(200).describe('Append unique final deliverables (mutually exclusive with deliverables).').optional(),
+  deliverables: z.array(deliverableInputSchema).max(200).describe('Replace final structured deliverables list (mutually exclusive with addDeliverables).').optional(),
+  addDeliverables: z.array(deliverableInputSchema).max(200).describe('Append unique final structured deliverables (mutually exclusive with deliverables).').optional(),
   autoFinishWorkers: z.boolean().default(false).describe('When true, also auto-finish any other stopped active workers on the same business task.'),
   dismissOpenDecisionsReason: z.string().trim().min(1).max(4_096).describe('When provided, dismiss open decisions bound to the business task with this reason.').optional(),
 }).superRefine((value, ctx) => {
@@ -332,7 +333,7 @@ const finishWorkerActionSchema = z.strictObject({
   workerTaskId: idSchema.describe('Owned Worker taskId to mark finished.'),
   outcome: workerFinishOutcomeSchema.describe('Formal worker assignment outcome: "delivered" or "terminated".'),
   summary: z.string().trim().min(1).max(16_384).describe('Concise 1-2 sentence verified conclusion and key evidence.'),
-  deliverables: z.array(textSchema).max(200).default([]).describe('Verifiable delivery references such as artifact paths, commits, or PR links.'),
+  deliverables: z.array(deliverableInputSchema).max(200).default([]).describe('Structured delivery references (kind + ref + label/url/meta).'),
   taskUpdate: finishWorkerTaskUpdateSchema.describe('Optional atomic update to the owning business task (mutually exclusive with closeTask).').optional(),
   closeTask: finishWorkerCloseTaskSchema.describe('Optional atomic closure of the owning business task after finishing this worker (mutually exclusive with taskUpdate).').optional(),
 }).superRefine((value, ctx) => {

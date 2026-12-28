@@ -13,6 +13,8 @@ import {
   decisionIdSchema,
   decisionResolutionSchema,
   decisionStatusSchema,
+  deliverableInputSchema,
+  deliverableSchema,
   idSchema,
   ledgerCommentSchema,
   ledgerSourceSchema,
@@ -25,6 +27,7 @@ import {
   recordScopeSchema,
   sourceSchema,
   textSchema,
+  uniqueDeliverables,
   type BusinessSource,
   type BusinessTask,
   type BusinessTaskChange,
@@ -35,6 +38,8 @@ import {
   type DecisionOption,
   type DecisionResolution,
   type DecisionStatus,
+  type Deliverable,
+  type DeliverableInput,
   type ProjectConfig,
   type ProjectDecision,
   type ProjectNoteKind,
@@ -228,7 +233,7 @@ export interface CreateBusinessTaskInput {
   status?: BusinessTaskOpenStatus;
   statusNote?: string;
   summary?: string;
-  deliverables?: readonly string[];
+  deliverables?: readonly (Deliverable | DeliverableInput)[];
   issueIds?: readonly string[];
   waitForTaskIds?: readonly BusinessTask['id'][];
   source: BusinessSource;
@@ -261,8 +266,8 @@ export interface UpdateBusinessTaskInput {
   status?: BusinessTaskOpenStatus;
   statusNote?: string;
   summary?: string;
-  deliverables?: readonly string[];
-  addDeliverables?: readonly string[];
+  deliverables?: readonly (Deliverable | DeliverableInput)[];
+  addDeliverables?: readonly (Deliverable | DeliverableInput)[];
   issueIds?: readonly string[];
   addIssueIds?: readonly string[];
   waitForTaskIds?: readonly BusinessTask['id'][];
@@ -275,8 +280,8 @@ export interface CloseBusinessTaskInput {
   authorTaskId: string;
   outcome: BusinessTaskClosureOutcome;
   summary: string;
-  deliverables?: readonly string[];
-  addDeliverables?: readonly string[];
+  deliverables?: readonly (Deliverable | DeliverableInput)[];
+  addDeliverables?: readonly (Deliverable | DeliverableInput)[];
   requestId?: string | null;
   expectedVersion?: number;
   now?: number;
@@ -1214,7 +1219,7 @@ export class ProjectRepository {
     const workerTaskIds = uniqueStrings(
       events.flatMap(ev => ev.kind === 'assigned' && ev.workerTaskId ? [ev.workerTaskId] : []),
     );
-    const deliverables = z.array(textSchema).parse(JSON.parse(row.deliverables_json));
+    const deliverables = z.array(deliverableSchema).parse(JSON.parse(row.deliverables_json));
 
     return businessTaskSchema.parse({
       id: row.id,
@@ -1459,7 +1464,7 @@ export class ProjectRepository {
     const status = businessTaskOpenStatusSchema.parse(input.status ?? 'open');
     const statusNote = z.string().max(16_384).parse(input.statusNote ?? '');
     const summary = z.string().max(16_384).parse(input.summary ?? '');
-    const deliverables = uniqueStrings(z.array(textSchema).max(200).parse(input.deliverables ?? []));
+    const deliverables = uniqueDeliverables(z.array(deliverableInputSchema).max(200).parse(input.deliverables ?? []));
     const source = businessSourceSchema.parse(input.source);
     const rawIssueIds = [...(input.issueIds ?? [])];
     if (source.kind === 'issue') rawIssueIds.push(source.issueId);
@@ -1632,10 +1637,10 @@ export class ProjectRepository {
 
       let nextDeliverables = task.deliverables;
       if (input.deliverables !== undefined) {
-        nextDeliverables = uniqueStrings(z.array(textSchema).max(200).parse(input.deliverables));
+        nextDeliverables = uniqueDeliverables(z.array(deliverableInputSchema).max(200).parse(input.deliverables));
       } else if (input.addDeliverables !== undefined) {
-        const added = z.array(textSchema).max(200).parse(input.addDeliverables);
-        nextDeliverables = uniqueStrings([...task.deliverables, ...added]);
+        const added = z.array(deliverableInputSchema).max(200).parse(input.addDeliverables);
+        nextDeliverables = uniqueDeliverables([...task.deliverables, ...added]);
         if (nextDeliverables.length > 200) {
           throw new Error('Deliverables limit (200) exceeded');
         }
@@ -1776,10 +1781,10 @@ export class ProjectRepository {
 
       let nextDeliverables = task.deliverables;
       if (input.deliverables !== undefined) {
-        nextDeliverables = uniqueStrings(z.array(textSchema).max(200).parse(input.deliverables));
+        nextDeliverables = uniqueDeliverables(z.array(deliverableInputSchema).max(200).parse(input.deliverables));
       } else if (input.addDeliverables !== undefined) {
-        const added = z.array(textSchema).max(200).parse(input.addDeliverables);
-        nextDeliverables = uniqueStrings([...task.deliverables, ...added]);
+        const added = z.array(deliverableInputSchema).max(200).parse(input.addDeliverables);
+        nextDeliverables = uniqueDeliverables([...task.deliverables, ...added]);
         if (nextDeliverables.length > 200) {
           throw new Error('Deliverables limit (200) exceeded');
         }

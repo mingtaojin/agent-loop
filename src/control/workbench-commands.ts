@@ -3,6 +3,7 @@ import type { Config } from '../config.js';
 import {
   businessTaskSchema,
   closureOutcomeLabel,
+  deliverableInputSchema,
   errorMessage,
   recordSchema,
   TurnChangedError,
@@ -266,8 +267,12 @@ export class WorkbenchCommandService implements WorkbenchCommands {
               businessTaskId: existing.id,
               outcome: input.lifecycle.outcome,
               summary: input.lifecycle.summary,
-              ...(input.lifecycle.deliverables !== undefined ? { deliverables: input.lifecycle.deliverables } : {}),
-              ...(input.lifecycle.addDeliverables !== undefined ? { addDeliverables: input.lifecycle.addDeliverables } : {}),
+              ...(input.lifecycle.deliverables !== undefined
+                ? { deliverables: z.array(deliverableInputSchema).max(200).parse(input.lifecycle.deliverables) }
+                : {}),
+              ...(input.lifecycle.addDeliverables !== undefined
+                ? { addDeliverables: z.array(deliverableInputSchema).max(200).parse(input.lifecycle.addDeliverables) }
+                : {}),
               autoFinishWorkers: input.lifecycle.autoFinishWorkers ?? false,
               ...(input.lifecycle.dismissOpenDecisionsReason !== undefined
                 ? { dismissOpenDecisionsReason: input.lifecycle.dismissOpenDecisionsReason }

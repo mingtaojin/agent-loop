@@ -3,9 +3,16 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { z } from 'zod';
-import { CURRENT_TOOL_CONTRACT_VERSION, SchemaVersionMismatchError } from '../domain.js';
+import {
+  CURRENT_TOOL_CONTRACT_VERSION,
+  SchemaVersionMismatchError,
+  deliverableSchema,
+  normalizeLegacyDeliverable,
+  uniqueDeliverables,
+  type Deliverable,
+} from '../domain.js';
 
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 
 const V5_REQUIRED_TABLES = [
   'runtime_state',
@@ -1657,6 +1664,66 @@ function migrateV8ToV9(db: DatabaseSync): void {
   }
 }
 
+function normalizeDeliverableJsonArray(rawJson: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return '[]';
+  }
+  if (!Array.isArray(parsed)) return '[]';
+  const normalized: Deliverable[] = [];
+  for (const entry of parsed) {
+    if (typeof entry === 'string') {
+      if (entry.trim().length > 0) {
+        normalized.push(normalizeLegacyDeliverable(entry));
+      }
+      continue;
+    }
+    const check = deliverableSchema.safeParse(entry);
+    if (check.success) {
+      normalized.push(check.data);
+    }
+  }
+  return JSON.stringify(uniqueDeliverables(normalized));
+}
+
+function migrateV9ToV10(db: DatabaseSync): void {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const taskRows = db.prepare('SELECT id, deliverables_json FROM business_tasks').all() as Array<{
+      id: string;
+      deliverables_json: string;
+    }>;
+    const updateTask = db.prepare('UPDATE business_tasks SET deliverables_json = ? WHERE id = ?');
+    for (const row of taskRows) {
+      const nextJson = normalizeDeliverableJsonArray(row.deliverables_json);
+      if (nextJson !== row.deliverables_json) {
+        updateTask.run(nextJson, row.id);
+      }
+    }
+
+    const compRows = db.prepare('SELECT operation_id, delivery_references_json FROM actor_completions').all() as Array<{
+      operation_id: string;
+      delivery_references_json: string;
+    }>;
+    const updateComp = db.prepare('UPDATE actor_completions SET delivery_references_json = ? WHERE operation_id = ?');
+    for (const row of compRows) {
+      const nextJson = normalizeDeliverableJsonArray(row.delivery_references_json);
+      if (nextJson !== row.delivery_references_json) {
+        updateComp.run(nextJson, row.operation_id);
+      }
+    }
+
+    rotateIdleCoordinatorsForV9Contract(db, Date.now());
+    db.exec('PRAGMA user_version = 10');
+    db.exec('COMMIT');
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw error;
+  }
+}
+
 export class ControlPlaneDatabase {
   private readonly db: DatabaseSync | null;
   private readonly lock: DatabaseSync | null;
@@ -1777,6 +1844,21 @@ export class ControlPlaneDatabase {
       return;
     }
 
+    if (version === 9) {
+      if (this.readOnly) {
+        throw new SchemaVersionMismatchError(
+          `Database at ${this.dataDir} uses schema v9; start Agent Loop read-write once to upgrade it to v${SCHEMA_VERSION}.`,
+          version,
+          SCHEMA_VERSION,
+        );
+      }
+      this.assertRequiredTables(tables, version, REQUIRED_TABLES, REQUIRED_TABLE_SET);
+      this.assertRequiredColumns(db, version, V9_REQUIRED_COLUMNS);
+      this.assertV8TableConstraints(db, version);
+      migrateV9ToV10(db);
+      return;
+    }
+
     if (version === 8) {
       if (this.readOnly) {
         throw new SchemaVersionMismatchError(
@@ -1789,6 +1871,7 @@ export class ControlPlaneDatabase {
       this.assertRequiredColumns(db, version, V8_REQUIRED_COLUMNS);
       this.assertV8TableConstraints(db, version);
       migrateV8ToV9(db);
+      migrateV9ToV10(db);
       return;
     }
 
@@ -1812,6 +1895,7 @@ export class ControlPlaneDatabase {
       }
       migrateV7ToV8(db);
       migrateV8ToV9(db);
+      migrateV9ToV10(db);
       return;
     }
 
@@ -1828,6 +1912,7 @@ export class ControlPlaneDatabase {
       migrateV6ToV7(db);
       migrateV7ToV8(db);
       migrateV8ToV9(db);
+      migrateV9ToV10(db);
       return;
     }
 
@@ -1845,6 +1930,7 @@ export class ControlPlaneDatabase {
       migrateV6ToV7(db);
       migrateV7ToV8(db);
       migrateV8ToV9(db);
+      migrateV9ToV10(db);
       return;
     }
 
@@ -1862,11 +1948,12 @@ export class ControlPlaneDatabase {
       migrateV6ToV7(db);
       migrateV7ToV8(db);
       migrateV8ToV9(db);
+      migrateV9ToV10(db);
       return;
     }
 
     throw new SchemaVersionMismatchError(
-      `Unsupported database schema in ${this.dataDir} (found user_version=${version}, expected ${SCHEMA_VERSION}). Only v4, v5, v6, v7, and v8 databases upgrade automatically. Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+      `Unsupported database schema in ${this.dataDir} (found user_version=${version}, expected ${SCHEMA_VERSION}). Only v4, v5, v6, v7, v8, and v9 databases upgrade automatically. Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
       version,
       SCHEMA_VERSION,
     );
