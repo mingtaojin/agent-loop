@@ -6,13 +6,14 @@ import { z } from 'zod';
 import {
   CURRENT_TOOL_CONTRACT_VERSION,
   SchemaVersionMismatchError,
+  WAITING_SUMMARY_MAX_LENGTH,
   deliverableSchema,
   normalizeLegacyDeliverable,
   uniqueDeliverables,
   type Deliverable,
 } from '../domain.js';
 
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 11;
 
 const V5_REQUIRED_TABLES = [
   'runtime_state',
@@ -111,6 +112,15 @@ const V9_REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   business_task_dependencies: ['business_task_id', 'depends_on_task_id', 'created_at', 'satisfied_at'],
   business_task_events: ['declared_status', 'closure_outcome', 'summary', 'request_id', 'payload_json'],
   project_records: ['kind', 'status'],
+};
+
+const V11_REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
+  ...V9_REQUIRED_COLUMNS,
+  business_tasks: [
+    ...V9_REQUIRED_COLUMNS.business_tasks!,
+    'waiting_category',
+    'waiting_summary',
+  ],
 };
 
 function actorsTableDdlV8(tableName: string): string {
@@ -352,6 +362,47 @@ function businessTasksTableDdlV9(tableName: string): string {
   ),
   CHECK (
     declared_status NOT IN ('waiting', 'blocked') OR length(trim(status_note)) > 0
+  )
+) STRICT;`;
+}
+
+function businessTasksTableDdlV11(tableName: string): string {
+  return `CREATE TABLE ${tableName} (
+  id                      TEXT    PRIMARY KEY,
+  project_id              TEXT    NOT NULL REFERENCES projects(id),
+  coordinator_actor_id    TEXT    NOT NULL REFERENCES actors(id),
+  title                   TEXT    NOT NULL CHECK (length(trim(title)) > 0),
+  goal                    TEXT    NOT NULL DEFAULT '',
+  source_kind             TEXT    NOT NULL CHECK (source_kind IN ('issue', 'user_input', 'worker_report', 'manual')),
+  source_json             TEXT    NOT NULL,
+  declared_status         TEXT    NOT NULL DEFAULT 'open' CHECK (declared_status IN ('open', 'waiting', 'blocked', 'closed')),
+  waiting_category        TEXT    CHECK (waiting_category IS NULL OR waiting_category IN ('dependency', 'resource', 'merge_batch', 'external', 'other')),
+  waiting_summary         TEXT    NOT NULL DEFAULT '' CHECK (length(waiting_summary) <= ${WAITING_SUMMARY_MAX_LENGTH}),
+  status_note             TEXT    NOT NULL DEFAULT '',
+  closure_outcome         TEXT    CHECK (closure_outcome IS NULL OR closure_outcome IN ('delivered', 'handed_off', 'not_needed', 'abandoned')),
+  summary                 TEXT    NOT NULL DEFAULT '',
+  deliverables_json       TEXT    NOT NULL DEFAULT '[]',
+  status_updated_at       INTEGER NOT NULL,
+  status_author_actor_id  TEXT    NOT NULL REFERENCES actors(id),
+  version                 INTEGER NOT NULL CHECK (version >= 1),
+  created_at              INTEGER NOT NULL,
+  updated_at              INTEGER NOT NULL,
+  CHECK (
+    (declared_status = 'closed' AND closure_outcome IS NOT NULL AND length(trim(summary)) > 0)
+    OR (declared_status != 'closed' AND closure_outcome IS NULL)
+  ),
+  CHECK (
+    declared_status != 'blocked' OR length(trim(status_note)) > 0
+  ),
+  CHECK (
+    (declared_status != 'waiting' AND waiting_category IS NULL AND waiting_summary = '')
+    OR (
+      declared_status = 'waiting'
+      AND (
+        (waiting_category IS NOT NULL AND length(trim(waiting_summary)) > 0)
+        OR (waiting_category IS NULL AND waiting_summary = '' AND length(trim(status_note)) > 0)
+      )
+    )
   )
 ) STRICT;`;
 }
@@ -726,7 +777,7 @@ CREATE TABLE github_revisions (
 CREATE INDEX idx_github_revisions_object
   ON github_revisions (project_id, object_kind, object_id, revision_seq DESC);
 
-${businessTasksTableDdlV9('business_tasks')}
+${businessTasksTableDdlV11('business_tasks')}
 ${BUSINESS_TASKS_INDEXES_DDL}
 
 ${businessTaskIssuesTableDdl('business_task_issues')}
@@ -1724,6 +1775,56 @@ function migrateV9ToV10(db: DatabaseSync): void {
   }
 }
 
+function migrateV10ToV11(db: DatabaseSync): void {
+  db.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const now = Date.now();
+      db.exec('DROP TABLE IF EXISTS business_tasks__v11;');
+      db.exec(businessTasksTableDdlV11('business_tasks__v11'));
+      db.exec(`
+        INSERT INTO business_tasks__v11 (
+          id, project_id, coordinator_actor_id, title, goal, source_kind, source_json,
+          declared_status, waiting_category, waiting_summary, status_note, closure_outcome,
+          summary, deliverables_json, status_updated_at, status_author_actor_id,
+          version, created_at, updated_at
+        )
+        SELECT
+          id, project_id, coordinator_actor_id, title, goal, source_kind, source_json,
+          declared_status, NULL, '', status_note, closure_outcome,
+          summary, deliverables_json, status_updated_at, status_author_actor_id,
+          version, created_at, updated_at
+        FROM business_tasks;
+        DROP TABLE business_tasks;
+        ALTER TABLE business_tasks__v11 RENAME TO business_tasks;
+      `);
+      db.exec(BUSINESS_TASKS_INDEXES_DDL);
+
+      rotateIdleCoordinatorsForV9Contract(db, now);
+      db.prepare(`
+        UPDATE actors
+        SET tool_contract_version = ${CURRENT_TOOL_CONTRACT_VERSION}, updated_at = ?
+        WHERE role = 'coordinator'
+          AND thread_id IS NULL
+          AND tool_contract_version < ${CURRENT_TOOL_CONTRACT_VERSION}
+      `).run(now);
+
+      const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
+      if (fkViolations.length > 0) {
+        throw new Error(`v10 to v11 migration violated foreign key integrity (${fkViolations.length} issues)`);
+      }
+      db.exec('PRAGMA user_version = 11');
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
+  } finally {
+    try { db.exec('PRAGMA foreign_keys = ON;'); } catch {}
+  }
+}
+
 export class ControlPlaneDatabase {
   private readonly db: DatabaseSync | null;
   private readonly lock: DatabaseSync | null;
@@ -1823,7 +1924,7 @@ export class ControlPlaneDatabase {
 
     if (version === SCHEMA_VERSION) {
       this.assertRequiredTables(tables, version, REQUIRED_TABLES, REQUIRED_TABLE_SET);
-      this.assertRequiredColumns(db, version, V9_REQUIRED_COLUMNS);
+      this.assertRequiredColumns(db, version, V11_REQUIRED_COLUMNS);
       this.assertV8TableConstraints(db, version);
       const actorsTable = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='actors'").get() as { sql?: unknown } | undefined;
       if (typeof actorsTable?.sql !== 'string' || !actorsTable.sql.includes("'superseded'")) {
@@ -1841,6 +1942,29 @@ export class ControlPlaneDatabase {
           SCHEMA_VERSION,
         );
       }
+      const businessTasksTable = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='business_tasks'").get() as { sql?: unknown } | undefined;
+      if (typeof businessTasksTable?.sql !== 'string' || !businessTasksTable.sql.includes("'merge_batch'")) {
+        throw new SchemaVersionMismatchError(
+          `Corrupted or incompatible v${version} database schema in ${this.dataDir} (business_tasks CHECK constraint missing v11 waiting_category). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+          version,
+          SCHEMA_VERSION,
+        );
+      }
+      return;
+    }
+
+    if (version === 10) {
+      if (this.readOnly) {
+        throw new SchemaVersionMismatchError(
+          `Database at ${this.dataDir} uses schema v10; start Agent Loop read-write once to upgrade it to v${SCHEMA_VERSION}.`,
+          version,
+          SCHEMA_VERSION,
+        );
+      }
+      this.assertRequiredTables(tables, version, REQUIRED_TABLES, REQUIRED_TABLE_SET);
+      this.assertRequiredColumns(db, version, V9_REQUIRED_COLUMNS);
+      this.assertV8TableConstraints(db, version);
+      migrateV10ToV11(db);
       return;
     }
 
@@ -1856,6 +1980,7 @@ export class ControlPlaneDatabase {
       this.assertRequiredColumns(db, version, V9_REQUIRED_COLUMNS);
       this.assertV8TableConstraints(db, version);
       migrateV9ToV10(db);
+      migrateV10ToV11(db);
       return;
     }
 
@@ -1872,6 +1997,7 @@ export class ControlPlaneDatabase {
       this.assertV8TableConstraints(db, version);
       migrateV8ToV9(db);
       migrateV9ToV10(db);
+      migrateV10ToV11(db);
       return;
     }
 
@@ -1896,6 +2022,7 @@ export class ControlPlaneDatabase {
       migrateV7ToV8(db);
       migrateV8ToV9(db);
       migrateV9ToV10(db);
+      migrateV10ToV11(db);
       return;
     }
 
@@ -1913,6 +2040,7 @@ export class ControlPlaneDatabase {
       migrateV7ToV8(db);
       migrateV8ToV9(db);
       migrateV9ToV10(db);
+      migrateV10ToV11(db);
       return;
     }
 
@@ -1931,6 +2059,7 @@ export class ControlPlaneDatabase {
       migrateV7ToV8(db);
       migrateV8ToV9(db);
       migrateV9ToV10(db);
+      migrateV10ToV11(db);
       return;
     }
 
@@ -1949,11 +2078,12 @@ export class ControlPlaneDatabase {
       migrateV7ToV8(db);
       migrateV8ToV9(db);
       migrateV9ToV10(db);
+      migrateV10ToV11(db);
       return;
     }
 
     throw new SchemaVersionMismatchError(
-      `Unsupported database schema in ${this.dataDir} (found user_version=${version}, expected ${SCHEMA_VERSION}). Only v4, v5, v6, v7, v8, and v9 databases upgrade automatically. Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+      `Unsupported database schema in ${this.dataDir} (found user_version=${version}, expected ${SCHEMA_VERSION}). Only v4, v5, v6, v7, v8, v9, and v10 databases upgrade automatically. Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
       version,
       SCHEMA_VERSION,
     );

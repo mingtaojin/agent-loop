@@ -1025,6 +1025,22 @@ textarea.fc-input { resize: vertical; }
 }
 .b-card:hover { border-color: var(--border-strong); background: var(--bg-surface-2); }
 .b-card-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; }
+.b-card-top-left { display: inline-flex; align-items: center; gap: 5px; min-width: 0; flex-wrap: wrap; }
+.b-card-sub {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  line-height: 1.25;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-panel);
+  color: var(--fg-secondary);
+  white-space: nowrap;
+}
+.b-card-sub.warn { border-color: var(--sig-warn-border); background: var(--sig-warn-bg); color: var(--sig-warn-fg); }
+.b-card-sub.err { border-color: var(--sig-err-border); background: var(--sig-err-bg); color: var(--sig-err-fg); }
+.b-card-sub.info { border-color: var(--sig-info-border); background: var(--sig-info-bg); color: var(--sig-info-fg); }
 .b-card-title { font-size: 13px; font-weight: 500; line-height: 1.4; color: var(--fg-primary); }
 .b-card-sum { font-size: 11.5px; color: var(--fg-muted); line-height: 1.45; }
 .b-card-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: var(--fg-faint); padding-top: 2px; }

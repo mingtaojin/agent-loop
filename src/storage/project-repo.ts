@@ -10,6 +10,8 @@ import {
   businessTaskIdSchema,
   businessTaskOpenStatusSchema,
   businessTaskSchema,
+  businessTaskWaitingCategorySchema,
+  businessTaskWaitingSummaryInputSchema,
   decisionIdSchema,
   decisionResolutionSchema,
   decisionStatusSchema,
@@ -35,6 +37,7 @@ import {
   type BusinessTaskDeclaredStatus,
   type BusinessTaskDependency,
   type BusinessTaskOpenStatus,
+  type BusinessTaskWaitingCategory,
   type DecisionOption,
   type DecisionResolution,
   type DecisionStatus,
@@ -177,6 +180,8 @@ const businessTaskRowSchema = z.object({
   source_kind: z.enum(['issue', 'user_input', 'worker_report', 'manual']),
   source_json: z.string(),
   declared_status: businessTaskDeclaredStatusSchema,
+  waiting_category: businessTaskWaitingCategorySchema.nullable(),
+  waiting_summary: z.string(),
   status_note: z.string(),
   closure_outcome: businessTaskClosureOutcomeSchema.nullable(),
   summary: z.string(),
@@ -231,6 +236,8 @@ export interface CreateBusinessTaskInput {
   title: string;
   goal?: string;
   status?: BusinessTaskOpenStatus;
+  waitingCategory?: BusinessTaskWaitingCategory;
+  waitingSummary?: string;
   statusNote?: string;
   summary?: string;
   deliverables?: readonly (Deliverable | DeliverableInput)[];
@@ -264,6 +271,8 @@ export interface UpdateBusinessTaskInput {
   title?: string;
   goal?: string;
   status?: BusinessTaskOpenStatus;
+  waitingCategory?: BusinessTaskWaitingCategory;
+  waitingSummary?: string;
   statusNote?: string;
   summary?: string;
   deliverables?: readonly (Deliverable | DeliverableInput)[];
@@ -303,6 +312,8 @@ export interface ReopenBusinessTaskInput {
   authorTaskId: string;
   summary: string;
   status?: BusinessTaskOpenStatus;
+  waitingCategory?: BusinessTaskWaitingCategory;
+  waitingSummary?: string;
   statusNote?: string;
   waitForTaskIds?: readonly BusinessTask['id'][];
   requestId?: string | null;
@@ -1229,6 +1240,8 @@ export class ProjectRepository {
       goal: row.goal,
       source: businessSourceSchema.parse(JSON.parse(row.source_json)),
       declaredStatus: row.declared_status,
+      waitingCategory: row.waiting_category,
+      waitingSummary: row.waiting_summary,
       statusNote: row.status_note,
       closureOutcome: row.closure_outcome,
       summary: row.summary,
@@ -1370,9 +1383,9 @@ export class ProjectRepository {
     if (filter?.query?.trim()) {
       const pattern = `%${escapeLikePattern(filter.query.trim().toLowerCase())}%`;
       conditions.push(
-        "(LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(goal) LIKE ? ESCAPE '\\' OR LOWER(summary) LIKE ? ESCAPE '\\' OR LOWER(status_note) LIKE ? ESCAPE '\\')",
+        "(LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(goal) LIKE ? ESCAPE '\\' OR LOWER(summary) LIKE ? ESCAPE '\\' OR LOWER(waiting_summary) LIKE ? ESCAPE '\\' OR LOWER(status_note) LIKE ? ESCAPE '\\')",
       );
-      params.push(pattern, pattern, pattern, pattern);
+      params.push(pattern, pattern, pattern, pattern, pattern);
     }
 
     const orderBy = filter?.orderBy === 'updated_desc'
@@ -1462,6 +1475,12 @@ export class ProjectRepository {
     const title = z.string().trim().min(1).max(200).parse(input.title);
     const goal = z.string().max(131_072).parse(input.goal ?? '');
     const status = businessTaskOpenStatusSchema.parse(input.status ?? 'open');
+    const waitingCategory = input.waitingCategory !== undefined
+      ? businessTaskWaitingCategorySchema.parse(input.waitingCategory)
+      : null;
+    const waitingSummary = input.waitingSummary !== undefined
+      ? businessTaskWaitingSummaryInputSchema.parse(input.waitingSummary)
+      : '';
     const statusNote = z.string().max(16_384).parse(input.statusNote ?? '');
     const summary = z.string().max(16_384).parse(input.summary ?? '');
     const deliverables = uniqueDeliverables(z.array(deliverableInputSchema).max(200).parse(input.deliverables ?? []));
@@ -1473,8 +1492,19 @@ export class ProjectRepository {
       z.array(businessTaskIdSchema).max(50).parse(input.waitForTaskIds ?? []),
     ) as BusinessTask['id'][];
 
-    if ((status === 'waiting' || status === 'blocked') && statusNote.trim().length === 0) {
-      throw new Error(`statusNote is required when creating a business task with status "${status}"`);
+    if (status !== 'waiting' && (waitingCategory !== null || waitingSummary.length > 0)) {
+      throw new Error('waitingCategory and waitingSummary can only be set when business task status is "waiting"');
+    }
+    if (status === 'blocked' && statusNote.trim().length === 0) {
+      throw new Error('statusNote is required when creating a business task with status "blocked"');
+    }
+    if (status === 'waiting') {
+      if ((waitingCategory !== null) !== (waitingSummary.length > 0)) {
+        throw new Error('waitingCategory and waitingSummary must be provided together');
+      }
+      if (waitingCategory === null && statusNote.trim().length === 0) {
+        throw new Error('waitingCategory and waitingSummary are required when creating a business task with status "waiting"');
+      }
     }
     if (waitForTaskIds.length > 0 && status !== 'waiting') {
       throw new Error('waitForTaskIds can only be set when business task status is "waiting"');
@@ -1517,13 +1547,15 @@ export class ProjectRepository {
       const now = input.now ?? Date.now();
       const id = businessTaskIdSchema.parse(`business:${randomUUID()}`);
       const effectiveStatusNote = status === 'open' ? '' : statusNote;
+      const effectiveWaitingCategory = status === 'waiting' ? waitingCategory : null;
+      const effectiveWaitingSummary = status === 'waiting' ? waitingSummary : '';
 
       this.db.prepare(`
         INSERT INTO business_tasks (
           id, project_id, coordinator_actor_id, title, goal, source_kind, source_json,
-          declared_status, status_note, closure_outcome, summary, deliverables_json,
+          declared_status, waiting_category, waiting_summary, status_note, closure_outcome, summary, deliverables_json,
           status_updated_at, status_author_actor_id, version, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 1, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 1, ?, ?)
       `).run(
         id,
         projectId,
@@ -1533,6 +1565,8 @@ export class ProjectRepository {
         source.kind,
         JSON.stringify(source),
         status,
+        effectiveWaitingCategory,
+        effectiveWaitingSummary,
         effectiveStatusNote,
         summary,
         JSON.stringify(deliverables),
@@ -1574,6 +1608,8 @@ export class ProjectRepository {
         JSON.stringify({
           title,
           status,
+          ...(effectiveWaitingCategory ? { waitingCategory: effectiveWaitingCategory } : {}),
+          ...(effectiveWaitingSummary ? { waitingSummary: effectiveWaitingSummary } : {}),
           ...(effectiveStatusNote ? { statusNote: effectiveStatusNote } : {}),
           ...(issueIds.length ? { issueIds } : {}),
           ...(waitForTaskIds.length ? { waitForTaskIds } : {}),
@@ -1618,6 +1654,22 @@ export class ProjectRepository {
         ? businessTaskOpenStatusSchema.parse(input.status)
         : task.declaredStatus;
 
+      if (nextStatus !== 'waiting' && (input.waitingCategory !== undefined || input.waitingSummary !== undefined)) {
+        throw new Error('waitingCategory and waitingSummary can only be set when effective status is "waiting"');
+      }
+
+      const nextWaitingCategory: BusinessTaskWaitingCategory | null = nextStatus !== 'waiting'
+        ? null
+        : input.waitingCategory !== undefined
+          ? businessTaskWaitingCategorySchema.parse(input.waitingCategory)
+          : task.waitingCategory;
+
+      const nextWaitingSummary: string = nextStatus !== 'waiting'
+        ? ''
+        : input.waitingSummary !== undefined
+          ? businessTaskWaitingSummaryInputSchema.parse(input.waitingSummary)
+          : task.waitingSummary;
+
       let nextStatusNote: string;
       if (input.statusNote !== undefined) {
         nextStatusNote = z.string().max(16_384).parse(input.statusNote);
@@ -1627,8 +1679,18 @@ export class ProjectRepository {
         nextStatusNote = task.statusNote;
       }
 
-      if ((nextStatus === 'waiting' || nextStatus === 'blocked') && nextStatusNote.trim().length === 0) {
-        throw new Error(`statusNote is required when business task status is "${nextStatus}"`);
+      if (nextStatus === 'blocked' && nextStatusNote.trim().length === 0) {
+        throw new Error('statusNote is required when business task status is "blocked"');
+      }
+      if (nextStatus === 'waiting') {
+        const hasCategory = nextWaitingCategory !== null;
+        const hasWaitingSummary = nextWaitingSummary.trim().length > 0;
+        if (hasCategory !== hasWaitingSummary) {
+          throw new Error('waitingCategory and waitingSummary must be provided together');
+        }
+        if (!hasCategory && nextStatusNote.trim().length === 0) {
+          throw new Error('waitingCategory and waitingSummary are required when business task status is "waiting"');
+        }
       }
 
       const nextSummary = input.summary !== undefined
@@ -1670,14 +1732,17 @@ export class ProjectRepository {
       }
 
       const now = input.now ?? Date.now();
-      const statusChanged = nextStatus !== task.declaredStatus || nextStatusNote !== task.statusNote;
+      const statusChanged = nextStatus !== task.declaredStatus
+        || nextWaitingCategory !== task.waitingCategory
+        || nextWaitingSummary !== task.waitingSummary
+        || nextStatusNote !== task.statusNote;
       const nextStatusUpdatedAt = statusChanged ? now : task.statusUpdatedAt;
       const nextStatusAuthor = statusChanged ? authorTaskId : task.statusAuthorTaskId;
       const nextVersion = task.version + 1;
 
       this.db.prepare(`
         UPDATE business_tasks
-        SET title = ?, goal = ?, declared_status = ?, status_note = ?,
+        SET title = ?, goal = ?, declared_status = ?, waiting_category = ?, waiting_summary = ?, status_note = ?,
             summary = ?, deliverables_json = ?, status_updated_at = ?,
             status_author_actor_id = ?, version = ?, updated_at = ?
         WHERE id = ?
@@ -1685,6 +1750,8 @@ export class ProjectRepository {
         nextTitle,
         nextGoal,
         nextStatus,
+        nextWaitingCategory,
+        nextWaitingSummary,
         nextStatusNote,
         nextSummary,
         JSON.stringify(nextDeliverables),
@@ -1734,6 +1801,8 @@ export class ProjectRepository {
       if (nextTitle !== task.title) payload.title = nextTitle;
       if (nextGoal !== task.goal) payload.goalUpdated = true;
       if (nextStatus !== task.declaredStatus) payload.status = { from: task.declaredStatus, to: nextStatus };
+      if (nextWaitingCategory !== task.waitingCategory) payload.waitingCategory = nextWaitingCategory;
+      if (nextWaitingSummary !== task.waitingSummary) payload.waitingSummary = nextWaitingSummary;
       if (nextStatusNote !== task.statusNote) payload.statusNote = nextStatusNote;
       if (nextSummary !== task.summary) payload.summary = nextSummary;
       if (!isDeepStrictEqual(nextDeliverables, task.deliverables)) payload.deliverables = nextDeliverables;
@@ -1796,6 +1865,8 @@ export class ProjectRepository {
       this.db.prepare(`
         UPDATE business_tasks
         SET declared_status = 'closed',
+            waiting_category = NULL,
+            waiting_summary = '',
             status_note = '',
             closure_outcome = ?,
             summary = ?,
@@ -1870,6 +1941,8 @@ export class ProjectRepository {
           this.db.prepare(`
             UPDATE business_tasks
             SET declared_status = 'open',
+                waiting_category = NULL,
+                waiting_summary = '',
                 status_note = '',
                 status_updated_at = ?,
                 status_author_actor_id = ?,
@@ -1917,13 +1990,30 @@ export class ProjectRepository {
     const authorTaskId = idSchema.parse(input.authorTaskId);
     const status = businessTaskOpenStatusSchema.parse(input.status ?? 'open');
     const summary = z.string().trim().min(1).max(16_384).parse(input.summary);
+    const waitingCategory = input.waitingCategory !== undefined
+      ? businessTaskWaitingCategorySchema.parse(input.waitingCategory)
+      : null;
+    const waitingSummary = input.waitingSummary !== undefined
+      ? businessTaskWaitingSummaryInputSchema.parse(input.waitingSummary)
+      : '';
     const statusNote = z.string().max(16_384).parse(input.statusNote ?? '');
     const waitForTaskIds = uniqueStrings(
       z.array(businessTaskIdSchema).max(50).parse(input.waitForTaskIds ?? []),
     ) as BusinessTask['id'][];
 
-    if ((status === 'waiting' || status === 'blocked') && statusNote.trim().length === 0) {
-      throw new Error(`statusNote is required when reopening a business task to status "${status}"`);
+    if (status !== 'waiting' && (waitingCategory !== null || waitingSummary.length > 0)) {
+      throw new Error('waitingCategory and waitingSummary can only be set when reopening to status "waiting"');
+    }
+    if (status === 'blocked' && statusNote.trim().length === 0) {
+      throw new Error('statusNote is required when reopening a business task to status "blocked"');
+    }
+    if (status === 'waiting') {
+      if ((waitingCategory !== null) !== (waitingSummary.length > 0)) {
+        throw new Error('waitingCategory and waitingSummary must be provided together');
+      }
+      if (waitingCategory === null && statusNote.trim().length === 0) {
+        throw new Error('waitingCategory and waitingSummary are required when reopening a business task to status "waiting"');
+      }
     }
     if (waitForTaskIds.length > 0 && status !== 'waiting') {
       throw new Error('waitForTaskIds can only be set when reopening to status "waiting"');
@@ -1943,10 +2033,14 @@ export class ProjectRepository {
       const now = input.now ?? Date.now();
       const nextVersion = task.version + 1;
       const effectiveStatusNote = status === 'open' ? '' : statusNote;
+      const effectiveWaitingCategory = status === 'waiting' ? waitingCategory : null;
+      const effectiveWaitingSummary = status === 'waiting' ? waitingSummary : '';
 
       this.db.prepare(`
         UPDATE business_tasks
         SET declared_status = ?,
+            waiting_category = ?,
+            waiting_summary = ?,
             status_note = ?,
             closure_outcome = NULL,
             summary = ?,
@@ -1957,6 +2051,8 @@ export class ProjectRepository {
         WHERE id = ?
       `).run(
         status,
+        effectiveWaitingCategory,
+        effectiveWaitingSummary,
         effectiveStatusNote,
         summary,
         now,
@@ -1994,6 +2090,8 @@ export class ProjectRepository {
         input.requestId ?? null,
         JSON.stringify({
           status,
+          ...(effectiveWaitingCategory ? { waitingCategory: effectiveWaitingCategory } : {}),
+          ...(effectiveWaitingSummary ? { waitingSummary: effectiveWaitingSummary } : {}),
           ...(effectiveStatusNote ? { statusNote: effectiveStatusNote } : {}),
           ...(waitForTaskIds.length ? { waitForTaskIds } : {}),
         }),
@@ -2038,6 +2136,8 @@ export class ProjectRepository {
         this.db.prepare(`
           UPDATE business_tasks
           SET declared_status = 'open',
+              waiting_category = NULL,
+              waiting_summary = '',
               status_note = '',
               status_updated_at = ?,
               status_author_actor_id = ?,

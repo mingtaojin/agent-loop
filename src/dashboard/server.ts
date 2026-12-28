@@ -9,6 +9,8 @@ import { ControlPlaneStore, type DiagnosticEntry, type RuntimeHeartbeat } from '
 import {
   businessTaskClosureOutcomeSchema,
   businessTaskOpenStatusSchema,
+  businessTaskWaitingCategorySchema,
+  businessTaskWaitingSummaryInputSchema,
   deliverableInputSchema,
   errorMessage,
   idSchema,
@@ -95,6 +97,8 @@ const closeBusinessLifecycleSchema = z.strictObject({
 const reopenBusinessLifecycleSchema = z.strictObject({
   kind: z.literal('reopen'),
   status: businessTaskOpenStatusSchema.optional(),
+  waitingCategory: businessTaskWaitingCategorySchema.optional(),
+  waitingSummary: businessTaskWaitingSummaryInputSchema.optional(),
   summary: nonEmptyLifecycleSummarySchema,
   statusNote: z.string().max(16_384).optional(),
 });

@@ -2,6 +2,7 @@ import type {
   BusinessTask,
   BusinessTaskClosureOutcome,
   BusinessTaskOpenStatus,
+  BusinessTaskWaitingCategory,
   Deliverable,
   DeliverableInput,
   ProjectDecision,
@@ -79,6 +80,8 @@ export type WorkbenchBusinessLifecycleChange =
   | {
       kind: 'reopen';
       status?: BusinessTaskOpenStatus;
+      waitingCategory?: BusinessTaskWaitingCategory;
+      waitingSummary?: string;
       summary: string;
       statusNote?: string;
     };

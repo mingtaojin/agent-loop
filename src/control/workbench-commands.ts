@@ -286,6 +286,8 @@ export class WorkbenchCommandService implements WorkbenchCommands {
               requestId: input.requestId,
               businessTaskId: existing.id,
               status: input.lifecycle.status ?? 'open',
+              ...(input.lifecycle.waitingCategory !== undefined ? { waitingCategory: input.lifecycle.waitingCategory } : {}),
+              ...(input.lifecycle.waitingSummary !== undefined ? { waitingSummary: input.lifecycle.waitingSummary } : {}),
               summary: input.lifecycle.summary,
               ...(input.lifecycle.statusNote !== undefined ? { statusNote: input.lifecycle.statusNote } : {}),
             },

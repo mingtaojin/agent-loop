@@ -27,14 +27,17 @@ import {
   type SupervisoryStatus,
 } from './view-model.js';
 import {
+  businessTaskWaitingCategorySchema,
   closureOutcomeLabel,
   declaredStatusLabel,
   matchesProjectIssue,
   presentTaskSource,
+  waitingCategoryLabel,
   type BusinessTask,
   type BusinessTaskClosureOutcome,
   type BusinessTaskDeclaredStatus,
   type BusinessTaskDerivedSubStatus,
+  type BusinessTaskWaitingCategory,
   type Deliverable,
   type PendingRequest,
   type ProjectConfig,
@@ -287,8 +290,11 @@ export interface SupervisoryWorkItem {
   idleActiveWorkerCount: number;
   declaredStatus: BusinessTaskDeclaredStatus | null;
   derivedSubStatus: BusinessTaskDerivedSubStatus | null;
+  waitingCategory: BusinessTaskWaitingCategory | null;
+  waitingSummary: string | null;
   waitingReason: string | null;
   unsatisfiedDependencyCount: number;
+  activeDependencyTitles: string[];
   openDecisionCount: number;
   updatedAt: number;
   inlineAction: SupervisoryInlineAction | null;
@@ -477,6 +483,8 @@ export interface BusinessTaskCard {
   source: BusinessTask['source'];
   declaredStatus: BusinessTaskDeclaredStatus;
   derivedSubStatus: BusinessTaskDerivedSubStatus | null;
+  waitingCategory: BusinessTaskWaitingCategory | null;
+  waitingSummary: string;
   statusNote: string;
   closureOutcome: BusinessTaskClosureOutcome | null;
   summary: string;
@@ -818,15 +826,21 @@ function formatHostToolTraceEvent(event: VisibleExecution): { label: string; tex
     const title = singleLineClip(args?.title ?? btObj?.title, 80);
     if (title) parts.push(`「${title}」`);
     const status = typeof args?.status === 'string' ? args.status : (typeof btObj?.declaredStatus === 'string' ? btObj.declaredStatus : '');
+    const rawWaitCat = typeof args?.waitingCategory === 'string'
+      ? args.waitingCategory
+      : (typeof btObj?.waitingCategory === 'string' ? btObj.waitingCategory : '');
+    const parsedWaitCat = businessTaskWaitingCategorySchema.safeParse(rawWaitCat);
     if (action === 'close' && typeof args?.outcome === 'string') {
       const outcomeLabel = args.outcome === 'delivered' || args.outcome === 'handed_off' || args.outcome === 'not_needed' || args.outcome === 'abandoned'
         ? closureOutcomeLabel(args.outcome)
         : args.outcome;
       parts.push(`结果：${outcomeLabel}`);
+    } else if (status === 'waiting' && parsedWaitCat.success) {
+      parts.push(`状态：${waitingCategoryLabel(parsedWaitCat.data)}`);
     } else if (status && (status === 'open' || status === 'waiting' || status === 'blocked' || status === 'closed')) {
       parts.push(`状态：${declaredStatusLabel(status)}`);
     }
-    const note = singleLineClip(args?.statusNote ?? args?.summary, 120);
+    const note = singleLineClip(args?.waitingSummary ?? args?.statusNote ?? args?.summary, 120);
     if (note) parts.push(note);
   } else if (tool === 'manage_worker') {
     const title = singleLineClip(args?.title, 80);
@@ -1609,6 +1623,8 @@ export class ProjectDashboardReader {
 
     const { derived, supervisory } = deriveBusinessSupervisoryState({
       declaredStatus: business.declaredStatus,
+      waitingCategory: business.waitingCategory,
+      waitingSummary: business.waitingSummary,
       statusNote: business.statusNote,
       closureOutcome: business.closureOutcome,
       summary: business.summary,
@@ -1636,6 +1652,8 @@ export class ProjectDashboardReader {
     const decisionSummary = deriveDecisionSummary({
       supervisory,
       declaredStatus: business.declaredStatus,
+      waitingCategory: business.waitingCategory,
+      waitingSummary: business.waitingSummary,
       closureOutcome: business.closureOutcome,
       statusNote: business.statusNote,
       businessSummary: business.summary,
@@ -1663,6 +1681,8 @@ export class ProjectDashboardReader {
       source: business.source,
       declaredStatus: business.declaredStatus,
       derivedSubStatus: derived.derivedSubStatus,
+      waitingCategory: business.waitingCategory,
+      waitingSummary: business.waitingSummary,
       statusNote: business.statusNote,
       closureOutcome: business.closureOutcome,
       summary: business.summary,
@@ -2185,7 +2205,10 @@ export class ProjectDashboardReader {
       }
 
       const activeWorkerCount = activeWorkerCards.filter(w => w.supervisory.status === 'in_progress').length;
-      const unsatisfiedDependencyCount = biz.dependencies.filter(dep => dep.satisfiedAt === null).length;
+      const activeDependencyTitles = biz.dependencies
+        .filter(dep => dep.satisfiedAt === null)
+        .map(dep => dep.title);
+      const unsatisfiedDependencyCount = activeDependencyTitles.length;
       const sourceLabel = biz.source.kind === 'issue'
         ? `GitHub #${biz.source.number}`
         : biz.source.kind === 'user_input'
@@ -2194,6 +2217,7 @@ export class ProjectDashboardReader {
             ? '执行者回报'
             : '手动建档';
       const sourceUrl = biz.source.kind === 'issue' ? biz.source.url : null;
+      const structuredWaitingSummary = biz.waitingSummary.trim() || null;
 
       items.push({
         id: `biz:${biz.id}`,
@@ -2218,8 +2242,11 @@ export class ProjectDashboardReader {
         idleActiveWorkerCount: biz.idleActiveWorkerCount,
         declaredStatus: biz.declaredStatus,
         derivedSubStatus: biz.derivedSubStatus,
-        waitingReason: biz.statusNote.trim() ? compactText(biz.statusNote.trim()) : null,
+        waitingCategory: biz.waitingCategory,
+        waitingSummary: structuredWaitingSummary,
+        waitingReason: structuredWaitingSummary ?? (biz.statusNote.trim() ? compactText(biz.statusNote.trim()) : null),
         unsatisfiedDependencyCount,
+        activeDependencyTitles,
         openDecisionCount: biz.openDecisions.length,
         updatedAt: biz.updatedAt,
         inlineAction,
@@ -2262,8 +2289,11 @@ export class ProjectDashboardReader {
         idleActiveWorkerCount: worker.lifecycle.kind !== 'completed' && worker.status !== 'running' && worker.executionStatus !== 'running' ? 1 : 0,
         declaredStatus: null,
         derivedSubStatus: null,
+        waitingCategory: null,
+        waitingSummary: null,
         waitingReason: worker.waitingReason,
         unsatisfiedDependencyCount: 0,
+        activeDependencyTitles: [],
         openDecisionCount: 0,
         updatedAt: worker.updatedAt,
         inlineAction,
@@ -2337,8 +2367,11 @@ export class ProjectDashboardReader {
           idleActiveWorkerCount: 0,
           declaredStatus: null,
           derivedSubStatus: null,
+          waitingCategory: null,
+          waitingSummary: null,
           waitingReason: null,
           unsatisfiedDependencyCount: 0,
+          activeDependencyTitles: [],
           openDecisionCount: 1,
           updatedAt: decision.updatedAt,
           inlineAction: {
@@ -2410,8 +2443,11 @@ export class ProjectDashboardReader {
           idleActiveWorkerCount: 0,
           declaredStatus: null,
           derivedSubStatus: null,
+          waitingCategory: null,
+          waitingSummary: null,
           waitingReason: null,
           unsatisfiedDependencyCount: 0,
+          activeDependencyTitles: [],
           openDecisionCount: 0,
           updatedAt: coord.updatedAt,
           inlineAction: this.buildNativeRequestAction(coord, req, context.pendingRequestObservedAt.get(coord.id)),
@@ -2442,8 +2478,11 @@ export class ProjectDashboardReader {
           idleActiveWorkerCount: 0,
           declaredStatus: null,
           derivedSubStatus: null,
+          waitingCategory: null,
+          waitingSummary: null,
           waitingReason: null,
           unsatisfiedDependencyCount: 0,
+          activeDependencyTitles: [],
           openDecisionCount: 0,
           updatedAt: coord.updatedAt,
           inlineAction: this.buildIncidentAction(coord, coord.id, null),

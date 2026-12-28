@@ -3,6 +3,8 @@ import {
   businessTaskClosureOutcomeSchema,
   businessTaskIdSchema,
   businessTaskOpenStatusSchema,
+  businessTaskWaitingCategorySchema,
+  businessTaskWaitingSummaryInputSchema,
   decisionIdSchema,
   decisionOptionSchema,
   deliverableInputSchema,
@@ -112,24 +114,66 @@ export const businessTaskSourceInputSchema = z.discriminatedUnion('kind', [
   }),
 ]);
 
+const waitingCategoryArgSchema = businessTaskWaitingCategorySchema
+  .describe('Required when status is "waiting": structured wait category — "dependency" (waiting on prerequisite task(s)), "resource" (waiting on test device/environment/concurrency slot), "merge_batch" (verified and waiting to join a batch/release PR), "external" (waiting on upstream fix, colleague, or external reply), or "other" (other explicit wait condition).')
+  .optional();
+
+const waitingSummaryArgSchema = businessTaskWaitingSummaryInputSchema
+  .describe('Required when status is "waiting": concise one-line wait condition (<= 80 chars) stating ONLY what or whom is being waited on (e.g. "等 test-perf 实机两轮验收", "等 OpenTest#2052 修复合入"). Put completed progress in "summary" and optional extra wait details in "statusNote".')
+  .optional();
+
 const createBusinessTaskActionSchema = z.strictObject({
   action: z.literal('create'),
   requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
   title: z.string().trim().min(1).max(200).describe('Concise, human-readable business task title (1-200 chars).'),
   goal: z.string().max(131_072).describe('Optional objective, scope, and acceptance criteria.').optional(),
   status: businessTaskOpenStatusSchema.default('open').describe('Initial declared status ("open", "waiting", or "blocked"). Defaults to "open".'),
-  statusNote: z.string().max(16_384).describe('Required when status is "waiting" or "blocked": explains what is being waited on or blocking progress.').optional(),
+  waitingCategory: waitingCategoryArgSchema,
+  waitingSummary: waitingSummaryArgSchema,
+  statusNote: z.string().max(16_384).describe('Required when status is "blocked": explains what is blocking progress. Optional supplementary detail when status is "waiting".').optional(),
   summary: z.string().max(16_384).describe('Optional one-sentence current progress summary for the owner.').optional(),
   deliverables: z.array(deliverableInputSchema).max(200).describe('Optional initial structured deliverables (kind + ref + label/url/meta).').optional(),
   issueIds: z.array(idSchema).max(100).describe('Optional tracked project GitHub issueIds referenced by this task (many-to-many).').optional(),
   waitForTaskIds: z.array(businessTaskIdSchema).max(50).describe('Optional business task IDs that must close before this task resumes (valid only when status is "waiting").').optional(),
   source: businessTaskSourceInputSchema.default({ kind: 'manual' }).describe('Provenance record for this task (not unique identity). Defaults to manual.'),
 }).superRefine((value, ctx) => {
-  if ((value.status === 'waiting' || value.status === 'blocked') && !value.statusNote?.trim()) {
+  if (value.status !== 'waiting') {
+    if (value.waitingCategory !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitingCategory'],
+        message: 'waitingCategory can only be set when status is "waiting"',
+      });
+    }
+    if (value.waitingSummary !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitingSummary'],
+        message: 'waitingSummary can only be set when status is "waiting"',
+      });
+    }
+  }
+  if (value.status === 'waiting') {
+    if (value.waitingCategory === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitingCategory'],
+        message: 'waitingCategory is required when status is "waiting"',
+      });
+    }
+    if (value.waitingSummary === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitingSummary'],
+        message: 'waitingSummary is required when status is "waiting"',
+      });
+    }
+  }
+  if (value.status === 'blocked' && !value.statusNote?.trim()) {
     ctx.addIssue({
       code: 'custom',
       path: ['statusNote'],
-      message: `statusNote is required when status is "${value.status}"`,
+      message: 'statusNote is required when status is "blocked"',
     });
   }
   if ((value.waitForTaskIds?.length ?? 0) > 0 && value.status !== 'waiting') {
@@ -148,7 +192,9 @@ const updateBusinessTaskActionSchema = z.strictObject({
   title: z.string().trim().min(1).max(200).describe('Updated business task title.').optional(),
   goal: z.string().max(131_072).describe('Updated objective and acceptance scope.').optional(),
   status: businessTaskOpenStatusSchema.describe('Updated declared status ("open", "waiting", or "blocked").').optional(),
-  statusNote: z.string().max(16_384).describe('Required when effective status is "waiting" or "blocked".').optional(),
+  waitingCategory: waitingCategoryArgSchema,
+  waitingSummary: waitingSummaryArgSchema,
+  statusNote: z.string().max(16_384).describe('Required when effective status is "blocked". Optional supplementary detail when status is "waiting".').optional(),
   summary: z.string().max(16_384).describe('Updated one-sentence progress summary for the owner.').optional(),
   deliverables: z.array(deliverableInputSchema).max(200).describe('Replace full structured deliverables list (mutually exclusive with addDeliverables).').optional(),
   addDeliverables: z.array(deliverableInputSchema).max(200).describe('Append unique structured deliverables (mutually exclusive with deliverables).').optional(),
@@ -170,11 +216,43 @@ const updateBusinessTaskActionSchema = z.strictObject({
       message: 'Specify either issueIds or addIssueIds, not both',
     });
   }
-  if ((value.status === 'waiting' || value.status === 'blocked') && value.statusNote !== undefined && !value.statusNote.trim()) {
+  if (value.status !== undefined && value.status !== 'waiting') {
+    if (value.waitingCategory !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitingCategory'],
+        message: 'waitingCategory can only be set when status is "waiting"',
+      });
+    }
+    if (value.waitingSummary !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitingSummary'],
+        message: 'waitingSummary can only be set when status is "waiting"',
+      });
+    }
+  }
+  if (value.status === 'waiting') {
+    if (value.waitingCategory === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitingCategory'],
+        message: 'waitingCategory is required when setting status to "waiting"',
+      });
+    }
+    if (value.waitingSummary === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitingSummary'],
+        message: 'waitingSummary is required when setting status to "waiting"',
+      });
+    }
+  }
+  if (value.status === 'blocked' && value.statusNote !== undefined && !value.statusNote.trim()) {
     ctx.addIssue({
       code: 'custom',
       path: ['statusNote'],
-      message: `statusNote must be non-empty when status is "${value.status}"`,
+      message: 'statusNote must be non-empty when status is "blocked"',
     });
   }
   if ((value.waitForTaskIds?.length ?? 0) > 0 && value.status !== undefined && value.status !== 'waiting') {
@@ -211,15 +289,49 @@ const reopenBusinessTaskActionSchema = z.strictObject({
   requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
   businessTaskId: businessTaskIdSchema.describe('Target closed business task ID to reopen.'),
   status: businessTaskOpenStatusSchema.default('open').describe('Target declared status after reopening ("open", "waiting", or "blocked"). Defaults to "open".'),
+  waitingCategory: waitingCategoryArgSchema,
+  waitingSummary: waitingSummaryArgSchema,
   summary: z.string().trim().min(1).max(16_384).describe('Required reason for reopening the business task.'),
-  statusNote: z.string().max(16_384).describe('Required when status is "waiting" or "blocked".').optional(),
+  statusNote: z.string().max(16_384).describe('Required when status is "blocked". Optional supplementary detail when status is "waiting".').optional(),
   waitForTaskIds: z.array(businessTaskIdSchema).max(50).describe('Optional prerequisite business task IDs (valid only when status is "waiting").').optional(),
 }).superRefine((value, ctx) => {
-  if ((value.status === 'waiting' || value.status === 'blocked') && !value.statusNote?.trim()) {
+  if (value.status !== 'waiting') {
+    if (value.waitingCategory !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitingCategory'],
+        message: 'waitingCategory can only be set when status is "waiting"',
+      });
+    }
+    if (value.waitingSummary !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitingSummary'],
+        message: 'waitingSummary can only be set when status is "waiting"',
+      });
+    }
+  }
+  if (value.status === 'waiting') {
+    if (value.waitingCategory === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitingCategory'],
+        message: 'waitingCategory is required when status is "waiting"',
+      });
+    }
+    if (value.waitingSummary === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitingSummary'],
+        message: 'waitingSummary is required when status is "waiting"',
+      });
+    }
+  }
+  if (value.status === 'blocked' && !value.statusNote?.trim()) {
     ctx.addIssue({
       code: 'custom',
       path: ['statusNote'],
-      message: `statusNote is required when status is "${value.status}"`,
+      message: 'statusNote is required when status is "blocked"',
     });
   }
   if ((value.waitForTaskIds?.length ?? 0) > 0 && value.status !== 'waiting') {
@@ -289,16 +401,50 @@ const dispatchWorkerActionSchema = z.strictObject({
 
 const finishWorkerTaskUpdateSchema = z.strictObject({
   status: businessTaskOpenStatusSchema.describe('Updated business task status ("open", "waiting", or "blocked").').optional(),
+  waitingCategory: waitingCategoryArgSchema,
+  waitingSummary: waitingSummaryArgSchema,
   summary: z.string().max(16_384).describe('Updated business task summary.').optional(),
-  statusNote: z.string().max(16_384).describe('Required when status is "waiting" or "blocked".').optional(),
+  statusNote: z.string().max(16_384).describe('Required when status is "blocked". Optional supplementary detail when status is "waiting".').optional(),
   addDeliverables: z.array(deliverableInputSchema).max(200).describe('Optional structured deliverables to append to the business task.').optional(),
   waitForTaskIds: z.array(businessTaskIdSchema).max(50).describe('Optional prerequisite business task IDs (non-empty requires effective status "waiting").').optional(),
 }).superRefine((value, ctx) => {
-  if ((value.status === 'waiting' || value.status === 'blocked') && value.statusNote !== undefined && !value.statusNote.trim()) {
+  if (value.status !== undefined && value.status !== 'waiting') {
+    if (value.waitingCategory !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitingCategory'],
+        message: 'waitingCategory can only be set when status is "waiting"',
+      });
+    }
+    if (value.waitingSummary !== undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitingSummary'],
+        message: 'waitingSummary can only be set when status is "waiting"',
+      });
+    }
+  }
+  if (value.status === 'waiting') {
+    if (value.waitingCategory === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitingCategory'],
+        message: 'waitingCategory is required when setting status to "waiting"',
+      });
+    }
+    if (value.waitingSummary === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['waitingSummary'],
+        message: 'waitingSummary is required when setting status to "waiting"',
+      });
+    }
+  }
+  if (value.status === 'blocked' && value.statusNote !== undefined && !value.statusNote.trim()) {
     ctx.addIssue({
       code: 'custom',
       path: ['statusNote'],
-      message: `statusNote must be non-empty when status is "${value.status}"`,
+      message: 'statusNote must be non-empty when status is "blocked"',
     });
   }
   if ((value.waitForTaskIds?.length ?? 0) > 0 && value.status !== undefined && value.status !== 'waiting') {
