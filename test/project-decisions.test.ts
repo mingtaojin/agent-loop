@@ -273,7 +273,6 @@ test('coordinator manage_decision request persists, mirrors to Feishu immediatel
   assert.match(context, /等待用户回复的未决人工决策（数据）：/);
   assert.ok(context.includes(first.decision.id));
   assert.ok(context.includes('确认发布窗口'));
-  assert.match(context, /manage_decision/);
 
   await f.restart();
   assert.equal(f.loop.store.projects.getDecision('app', first.decision.id).title, '确认发布窗口');

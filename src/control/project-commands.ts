@@ -74,7 +74,7 @@ export const PINNED_RECORDS_MAX_SERIALIZED_CHARS = 12_000;
 export const PINNED_RECORDS_MAX_COUNT = 32;
 export const PINNED_OMITTED_KEYS_LIMIT = 32;
 export const PINNED_DISPLAY_KEY_LIMIT = 128;
-export const ACTIVE_RULES_HEADING = '生效项目规则（必须严格遵守的操作规范，但不能替代用户对单次合并、部署或原生权限的明确授权）';
+export const ACTIVE_RULES_HEADING = '生效项目规则';
 
 export const ACTIVE_BOARD_DIGEST_LIMIT = 25;
 export const RECENT_CHANGES_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -633,7 +633,6 @@ export class ProjectCommandService {
       return [
         assignedTaskSection.trimEnd(),
         `当前委派状态（数据）：${JSON.stringify({ assignmentStatus, lifecycle: completion.lifecycle, completionHistory: completion.completionHistory })}`,
-        '完工记录不会关闭本会话，后续追问也不会自动重开你的委派。',
         `本任务待触发提醒（数据）：${JSON.stringify(reminders)}`,
         ...(rulesSection ? [rulesSection] : []),
       ].join('\n');
@@ -739,10 +738,10 @@ export class ProjectCommandService {
         businessTaskId: d.businessTaskId,
         options: d.options.map(o => ({ id: o.id, label: o.label, ...(o.recommended ? { recommended: true } : {}) })),
         createdAt: d.createdAt,
-      })))}\n当用户在聊天中回复或待决策已过时时，调用 manage_decision 的 "resolve" 动作关闭。`,
+      })))}`,
     );
     sections.push(
-      `Worker 允许执行配置列表（数据）：${JSON.stringify(this.settings.execution.worker)}\n各节点实时 Worker 槽位（数据）：${JSON.stringify(workerSlots)}\n通过 manage_worker 派单时必须从允许列表中显式选定一套完整执行配置。`,
+      `Worker 允许执行配置列表（数据）：${JSON.stringify(this.settings.execution.worker)}\n各节点实时 Worker 槽位（数据）：${JSON.stringify(workerSlots)}`,
     );
     if (rulesSection) sections.push(rulesSection);
     sections.push(`本任务待触发提醒（数据）：${JSON.stringify(reminders)}`);
