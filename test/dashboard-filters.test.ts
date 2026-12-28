@@ -265,6 +265,8 @@ function makeBusiness(
     deliverables: [],
     issueIds: [],
     dependencies: [],
+    dependents: [],
+    idleActiveWorkerCount: workers.filter(w => w.lifecycle.kind !== 'completed' && w.status !== 'running' && w.executionStatus !== 'running').length,
     statusUpdatedAt: updatedAt,
     statusAuthorTaskId: 'coord-' + project.id,
     owner: { taskId: 'coord-' + project.id, title: project.name + ' Coordinator' },
@@ -309,8 +311,8 @@ test('v3 workbench filters by project, KPI status, unit kind, pending-only, keyw
   });
 
   const projects: ProjectDashboard[] = [
-    { id: orchid.id, name: orchid.name, directory: '/orchid', coordinatorTaskId: coordO.id, members: [], tasks: [coordO, wRun, wAppr] },
-    { id: pine.id, name: pine.name, directory: '/pine', coordinatorTaskId: coordP.id, members: [], tasks: [coordP, wSolo, wDone] },
+    { id: orchid.id, name: orchid.name, directory: '/orchid', coordinatorTaskId: coordO.id, triageIssueCount: 0, activeRuleCount: 0, activeNoteCount: 0, members: [], tasks: [coordO, wRun, wAppr] },
+    { id: pine.id, name: pine.name, directory: '/pine', coordinatorTaskId: coordP.id, triageIssueCount: 0, activeRuleCount: 0, activeNoteCount: 0, members: [], tasks: [coordP, wSolo, wDone] },
   ];
 
   const context = createContext({

@@ -263,6 +263,8 @@ test('workbench snapshot view, ETag 304 caching, write invalidation, and busines
         async respondDecision() { throw new Error('unused'); },
         async sendWorkerMessage() { throw new Error('unused'); },
         async updateReasoningEffort() { throw new Error('unused'); },
+        async upsertProjectRule() { throw new Error('unused'); },
+        async archiveProjectRule() { throw new Error('unused'); },
         async sendCoordinatorMessage(input) {
           invalidatedWriteCount++;
           store.mailbox.receive('coord-b', {

@@ -47,6 +47,7 @@ const rulesPageSchema = z.object({
 interface ActiveBoardDigest {
   totalActiveTasks: number;
   shownCount: number;
+  overflowCount?: number;
   truncated: boolean;
   omittedActiveTaskCount?: number;
   tasks: Array<{
@@ -58,8 +59,16 @@ interface ActiveBoardDigest {
     subStatus: string;
     needsDecision: boolean;
     hasExecutionAnomaly: boolean;
-    workers: Array<{ taskId: string; assignmentStatus: string; runtimeStatus: string; node: string }>;
+    completedWorkerCount?: number;
+    supersededWorkerCount?: number;
+    workers?: Array<{ taskId: string; assignmentStatus: string; runtimeStatus: string; node: string }>;
     openDecisionIds?: string[];
+  }>;
+  overflowTasks?: Array<{
+    id: string;
+    title: string;
+    declaredStatus: 'open' | 'waiting' | 'blocked' | 'closed';
+    derivedSubStatus: string | null;
   }>;
 }
 
@@ -485,11 +494,12 @@ test('coordinator session rotation injects authoritative Active Board Digest, 24
   assert.equal(board.tasks[0]?.title, 'Build payment gateway integration');
   assert.equal(board.tasks[0]?.needsDecision, true);
   assert.deepEqual(board.tasks[0]?.openDecisionIds, [openDecisionRes.decision.id]);
-  assert.equal(board.tasks[0]?.workers[0]?.assignmentStatus, 'active');
+  assert.equal(board.tasks[0]?.workers?.[0]?.assignmentStatus, 'active');
 
   assert.equal(board.tasks[1]?.id, bt2.businessTaskId);
   assert.equal(board.tasks[1]?.derivedSubStatus, 'awaiting_coordinator');
-  assert.equal(board.tasks[1]?.workers[0]?.assignmentStatus, 'delivered');
+  assert.equal(board.tasks[1]?.completedWorkerCount, 1);
+  assert.equal(board.tasks[1]?.workers, undefined);
 
   const recent = extractJsonAfterMarker<RecentChangesDigest>(turn0Context, RECENT_CHANGES_HEADER);
   assert.equal(recent.triageIssueCount, 1);
@@ -547,8 +557,10 @@ test('Active Board Digest enforces 25-task cap, priority ordering, and bounded t
   const board = extractJsonAfterMarker<ActiveBoardDigest>(ctx, BOARD_DIGEST_HEADER);
   assert.equal(board.totalActiveTasks, ACTIVE_BOARD_DIGEST_LIMIT + 2);
   assert.equal(board.shownCount, ACTIVE_BOARD_DIGEST_LIMIT);
-  assert.equal(board.truncated, true);
-  assert.equal(board.omittedActiveTaskCount, 2);
+  assert.equal(board.overflowCount, 2);
+  assert.equal(board.overflowTasks?.length, 2);
+  assert.equal(board.truncated, false);
+  assert.equal(board.omittedActiveTaskCount, undefined);
 
   // Blocked task (priority 2) sorts first despite 26 open/pending_dispatch tasks (priority 5)
   assert.equal(board.tasks[0]?.id, urgentBlocked.businessTask.id);

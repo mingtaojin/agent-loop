@@ -11,7 +11,9 @@ import {
   businessTaskOpenStatusSchema,
   errorMessage,
   idSchema,
+  projectNoteKindSchema,
   textSchema,
+  type ProjectConfig,
   type WatchdogStatusSource,
   type WorkerSlotStatusSource,
 } from '../domain.js';
@@ -137,6 +139,21 @@ const updateReasoningEffortBodySchema = z.strictObject({
   idempotencyKey: idempotencyKeySchema.optional(),
 });
 
+const upsertProjectRuleBodySchema = z.strictObject({
+  key: idSchema,
+  kind: projectNoteKindSchema,
+  scope: z.enum(['project', 'coordinator']),
+  text: textSchema,
+  idempotencyKey: idempotencyKeySchema.optional(),
+});
+
+const archiveProjectRuleBodySchema = z.strictObject({
+  key: idSchema,
+  scope: z.enum(['project', 'coordinator']),
+  reason: z.string().max(4_096).optional(),
+  idempotencyKey: idempotencyKeySchema.optional(),
+});
+
 function decodeRouteParam(raw: string): string {
   try {
     return decodeURIComponent(raw);
@@ -190,6 +207,7 @@ export async function startDashboard(options: {
   watchdog?: WatchdogStatusSource;
   workerSlots?: WorkerSlotStatusSource;
   coordinatorExecution?: ExecutionProfile;
+  projects?: readonly ProjectConfig[];
   dataDir: string;
   port: number;
   host?: '127.0.0.1' | '0.0.0.0';
@@ -200,7 +218,14 @@ export async function startDashboard(options: {
   let store: ControlPlaneStore | null = null;
   const clients = new Set<ServerResponse>();
   let dashboardReader: ProjectDashboardReader | null = null;
-  const readerFor = (db: ControlPlaneStore) => dashboardReader ??= new ProjectDashboardReader(db, execution, options.watchdog, options.workerSlots, options.coordinatorExecution);
+  const readerFor = (db: ControlPlaneStore) => dashboardReader ??= new ProjectDashboardReader(
+    db,
+    execution,
+    options.watchdog,
+    options.workerSlots,
+    options.coordinatorExecution,
+    options.projects,
+  );
   interface SerializedSnapshotEntry {
     builtAt: number;
     raw: Buffer;
@@ -471,6 +496,37 @@ export async function startDashboard(options: {
           invalidateReadCaches();
           json(response, 200, result); return;
         }
+        const upsertRuleMatch = /^\/api\/projects\/([^/]+)\/rules$/.exec(url.pathname);
+        if (upsertRuleMatch?.[1]) {
+          const projectId = decodeRouteParam(upsertRuleMatch[1]);
+          const body = upsertProjectRuleBodySchema.parse(await readJsonObjectBody(request));
+          const idempotencyKey = resolveIdempotencyKey(request, body.idempotencyKey);
+          const result = await options.commands.upsertProjectRule({
+            projectId,
+            key: body.key,
+            kind: body.kind,
+            scope: body.scope,
+            text: body.text,
+            idempotencyKey,
+          });
+          invalidateReadCaches();
+          json(response, 200, result); return;
+        }
+        const archiveRuleMatch = /^\/api\/projects\/([^/]+)\/rules\/archive$/.exec(url.pathname);
+        if (archiveRuleMatch?.[1]) {
+          const projectId = decodeRouteParam(archiveRuleMatch[1]);
+          const body = archiveProjectRuleBodySchema.parse(await readJsonObjectBody(request));
+          const idempotencyKey = resolveIdempotencyKey(request, body.idempotencyKey);
+          const result = await options.commands.archiveProjectRule({
+            projectId,
+            key: body.key,
+            scope: body.scope,
+            ...(body.reason !== undefined ? { reason: body.reason } : {}),
+            idempotencyKey,
+          });
+          invalidateReadCaches();
+          json(response, 200, result); return;
+        }
         json(response, 404, { error: '未找到' }); return;
       } catch (error) {
         if (error instanceof HttpBodyError) { json(response, error.statusCode, { error: error.message }); return; }
@@ -528,6 +584,24 @@ export async function startDashboard(options: {
         }
         sendBuffer(response, 200, 'application/json; charset=utf-8', model.projectsRaw, model.projectsGzip ?? null, request);
         return;
+      }
+      const projectRulesMatch = /^\/api\/projects\/([^/]+)\/rules$/.exec(url.pathname);
+      if (projectRulesMatch?.[1]) {
+        const projectId = decodeRouteParam(projectRulesMatch[1]);
+        const db = readStore();
+        if (!db) { json(response, 404, { error: '项目不存在' }); return; }
+        const data = readerFor(db).projectRules(projectId);
+        if (!data) { json(response, 404, { error: '项目不存在' }); return; }
+        json(response, 200, data, request); return;
+      }
+      const projectTriageMatch = /^\/api\/projects\/([^/]+)\/triage-issues$/.exec(url.pathname);
+      if (projectTriageMatch?.[1]) {
+        const projectId = decodeRouteParam(projectTriageMatch[1]);
+        const db = readStore();
+        if (!db) { json(response, 404, { error: '项目不存在' }); return; }
+        const data = readerFor(db).projectTriageIssues(projectId);
+        if (!data) { json(response, 404, { error: '项目不存在' }); return; }
+        json(response, 200, data, request); return;
       }
       const projectMatch = /^\/api\/projects\/([^/]+)$/.exec(url.pathname);
       if (projectMatch?.[1]) {

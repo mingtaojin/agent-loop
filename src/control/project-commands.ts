@@ -12,6 +12,7 @@ import {
   deriveBusinessTaskState,
   isContinuationProvenance,
   matchSource,
+  matchesProjectIssue,
   type BusinessSource,
   type BusinessTask,
   type BusinessTaskClosureOutcome,
@@ -77,10 +78,14 @@ export const PINNED_DISPLAY_KEY_LIMIT = 128;
 export const ACTIVE_RULES_HEADING = '生效项目规则';
 
 export const ACTIVE_BOARD_DIGEST_LIMIT = 25;
+export const OVERFLOW_BOARD_DIGEST_LIMIT = 40;
 export const RECENT_CHANGES_WINDOW_MS = 24 * 60 * 60 * 1000;
-export const RECENT_CHANGES_LIMIT = 10;
+export const RECENT_CHANGES_LIMIT = 5;
 export const HANDOFF_TITLE_LIMIT = 160;
-const DIGEST_NOTE_LIMIT = 240;
+const DIGEST_NOTE_LIMIT = 100;
+const ACTIVE_BOARD_TITLE_LIMIT = 100;
+const OVERFLOW_TITLE_LIMIT = 60;
+const OVERFLOW_NOTE_LIMIT = 50;
 
 const boundedDisplayKey = (key: string) =>
   (key.length > PINNED_DISPLAY_KEY_LIMIT ? `${key.slice(0, PINNED_DISPLAY_KEY_LIMIT)}…` : key);
@@ -577,6 +582,13 @@ export class ProjectCommandService {
     );
   }
 
+  private filteredTriageIssues(projectId: string): Source[] {
+    const raw = this.store.projects.triageIssues(projectId);
+    const project = this.projectConfig(projectId);
+    if (!project) return raw;
+    return raw.filter(issue => matchesProjectIssue(issue, project));
+  }
+
   private formatWorkerSlots() {
     const slots = this.runtimeSignals.workerSlots?.snapshot() ?? [];
     return slots.map(slot => ({
@@ -655,6 +667,13 @@ export class ProjectCommandService {
     );
     const digestItems = sortedProjections.slice(0, ACTIVE_BOARD_DIGEST_LIMIT).map(proj => {
       const bt = proj.businessTask;
+      const visibleWorkers = proj.workerRows.filter(
+        w => w.assignmentStatus === 'active' || w.pendingRequest !== null || w.watchdog !== null,
+      );
+      const completedWorkerCount = proj.workerRows.filter(
+        w => w.assignmentStatus === 'delivered' || w.assignmentStatus === 'terminated',
+      ).length;
+      const supersededWorkerCount = proj.workerRows.filter(w => w.assignmentStatus === 'superseded').length;
       return {
         id: bt.id,
         title: singleLineBounded(bt.title, HANDOFF_TITLE_LIMIT),
@@ -662,55 +681,87 @@ export class ProjectCommandService {
         derivedSubStatus: proj.derived.derivedSubStatus,
         supervisoryBucket: proj.derived.supervisoryBucket,
         subStatus: proj.derived.subStatus,
-        subLabel: proj.derived.subLabel,
         needsDecision: proj.derived.needsDecision,
         hasExecutionAnomaly: proj.derived.hasExecutionAnomaly,
         ...(proj.derived.anomalySummary ? { anomalySummary: singleLineBounded(proj.derived.anomalySummary, DIGEST_NOTE_LIMIT) } : {}),
-        ...(bt.summary ? { summary: singleLineBounded(bt.summary, DIGEST_NOTE_LIMIT) } : {}),
-        ...(bt.statusNote ? { statusNote: singleLineBounded(bt.statusNote, DIGEST_NOTE_LIMIT) } : {}),
+        ...(bt.statusNote
+          ? { statusNote: singleLineBounded(bt.statusNote, DIGEST_NOTE_LIMIT) }
+          : (bt.summary ? { summary: singleLineBounded(bt.summary, DIGEST_NOTE_LIMIT) } : {})),
         ...(bt.issueIds.length ? { issueIds: bt.issueIds } : {}),
         ...(bt.dependencies.some(d => d.satisfiedAt === null)
           ? {
               activeDependencies: bt.dependencies
                 .filter(d => d.satisfiedAt === null)
-                .map(d => ({ id: d.dependsOnTaskId, title: titleById.get(d.dependsOnTaskId) ?? null })),
+                .map(d => ({ id: d.dependsOnTaskId, title: singleLineBounded(titleById.get(d.dependsOnTaskId) ?? d.dependsOnTaskId, OVERFLOW_TITLE_LIMIT) })),
             }
           : {}),
-        activeWorkerCount: proj.derived.activeWorkerCount,
-        runningWorkerCount: proj.derived.runningWorkerCount,
-        workers: proj.workerRows.map(w => ({
-          taskId: w.task.id,
-          assignmentStatus: w.assignmentStatus,
-          runtimeStatus: w.task.status,
-          executionStatus: w.task.executionStatus,
-          node: normalizeExecutionNode(w.task.workerExecution?.profile.node ?? w.task.threadNode),
-        })),
+        ...(proj.derived.activeWorkerCount > 0 ? { activeWorkerCount: proj.derived.activeWorkerCount } : {}),
+        ...(proj.derived.runningWorkerCount > 0 ? { runningWorkerCount: proj.derived.runningWorkerCount } : {}),
+        ...(completedWorkerCount > 0 ? { completedWorkerCount } : {}),
+        ...(supersededWorkerCount > 0 ? { supersededWorkerCount } : {}),
+        ...(visibleWorkers.length > 0
+          ? {
+              workers: visibleWorkers.map(w => ({
+                taskId: w.task.id,
+                assignmentStatus: w.assignmentStatus,
+                runtimeStatus: w.task.status,
+                ...(w.task.executionStatus !== w.task.status ? { executionStatus: w.task.executionStatus } : {}),
+                node: normalizeExecutionNode(w.task.workerExecution?.profile.node ?? w.task.threadNode),
+              })),
+            }
+          : {}),
         ...(proj.openDecisions.length ? { openDecisionIds: proj.openDecisions.map(d => d.id) } : {}),
         version: bt.version,
         updatedAt: bt.updatedAt,
       };
     });
 
+    const overflowProjections = sortedProjections.slice(
+      ACTIVE_BOARD_DIGEST_LIMIT,
+      ACTIVE_BOARD_DIGEST_LIMIT + OVERFLOW_BOARD_DIGEST_LIMIT,
+    );
+    const overflowTasks = overflowProjections.map(proj => {
+      const bt = proj.businessTask;
+      return {
+        id: bt.id,
+        title: singleLineBounded(bt.title, OVERFLOW_TITLE_LIMIT),
+        declaredStatus: bt.declaredStatus,
+        derivedSubStatus: proj.derived.derivedSubStatus,
+        ...(bt.statusNote ? { statusNote: singleLineBounded(bt.statusNote, OVERFLOW_NOTE_LIMIT) } : {}),
+        ...(proj.derived.activeWorkerCount > 0 ? { activeWorkerCount: proj.derived.activeWorkerCount } : {}),
+        ...(proj.derived.runningWorkerCount > 0 ? { runningWorkerCount: proj.derived.runningWorkerCount } : {}),
+      };
+    });
+    const omittedActiveTaskCount = Math.max(
+      0,
+      sortedProjections.length - digestItems.length - overflowTasks.length,
+    );
+
     const boardDigest = {
       totalActiveTasks: sortedProjections.length,
       shownCount: digestItems.length,
-      truncated: sortedProjections.length > ACTIVE_BOARD_DIGEST_LIMIT,
-      ...(sortedProjections.length > ACTIVE_BOARD_DIGEST_LIMIT
-        ? { omittedActiveTaskCount: sortedProjections.length - ACTIVE_BOARD_DIGEST_LIMIT }
-        : {}),
+      ...(overflowTasks.length > 0 ? { overflowCount: overflowTasks.length } : {}),
+      truncated: omittedActiveTaskCount > 0,
+      ...(omittedActiveTaskCount > 0 ? { omittedActiveTaskCount } : {}),
       tasks: digestItems,
+      ...(overflowTasks.length > 0 ? { overflowTasks } : {}),
     };
 
     const recentlyClosedTasks = this.store.projects.listRecentlyClosedBusinessTasks(member.projectId, since24h, RECENT_CHANGES_LIMIT)
       .map(bt => ({
         id: bt.id,
-        title: singleLineBounded(bt.title, HANDOFF_TITLE_LIMIT),
+        title: singleLineBounded(bt.title, ACTIVE_BOARD_TITLE_LIMIT),
         closureOutcome: bt.closureOutcome,
         summary: singleLineBounded(bt.summary, DIGEST_NOTE_LIMIT),
         closedAt: bt.statusUpdatedAt,
       }));
-    const recentlyResolvedDependencies = this.store.projects.listRecentlyResolvedDependencies(member.projectId, since24h, RECENT_CHANGES_LIMIT);
-    const triageIssueCount = this.store.projects.triageIssues(member.projectId).length;
+    const recentlyResolvedDependencies = this.store.projects.listRecentlyResolvedDependencies(member.projectId, since24h, RECENT_CHANGES_LIMIT)
+      .map(dep => ({
+        businessTaskId: dep.businessTaskId,
+        businessTaskTitle: singleLineBounded(dep.businessTaskTitle, ACTIVE_BOARD_TITLE_LIMIT),
+        at: dep.at,
+      }));
+    const triageIssueCount = this.filteredTriageIssues(member.projectId).length;
     const recentChanges = {
       triageIssueCount,
       recentlyClosedTasks,
@@ -1684,46 +1735,73 @@ export class ProjectCommandService {
         );
         const items = sorted.map(proj => {
           const bt = proj.businessTask;
+          const activeOrAlertWorkers = proj.workerRows.filter(
+            row => row.assignmentStatus === 'active' || row.pendingRequest !== null || row.watchdog !== null,
+          );
+          const fallbackWorker = activeOrAlertWorkers.length === 0
+            ? [...proj.workerRows].reverse().find(row => row.assignmentStatus !== 'superseded')
+            : undefined;
+          const selectedWorkers = activeOrAlertWorkers.length > 0
+            ? activeOrAlertWorkers
+            : (fallbackWorker ? [fallbackWorker] : []);
+          const completedWorkerCount = proj.workerRows.filter(
+            row => row.assignmentStatus === 'delivered' || row.assignmentStatus === 'terminated',
+          ).length;
+          const activeDependencies = bt.dependencies
+            .filter(dep => dep.satisfiedAt === null)
+            .map(dep => ({
+              dependsOnTaskId: dep.dependsOnTaskId,
+              title: singleLineBounded(titleById.get(dep.dependsOnTaskId) ?? dep.dependsOnTaskId, OVERFLOW_TITLE_LIMIT),
+            }));
+
           return {
             id: bt.id,
-            title: bt.title,
-            goal: bt.goal,
+            title: singleLineBounded(bt.title, ACTIVE_BOARD_TITLE_LIMIT),
             declaredStatus: bt.declaredStatus,
             derivedSubStatus: proj.derived.derivedSubStatus,
             supervisoryBucket: proj.derived.supervisoryBucket,
-            subStatus: proj.derived.subStatus,
-            subLabel: proj.derived.subLabel,
-            needsDecision: proj.derived.needsDecision,
-            hasExecutionAnomaly: proj.derived.hasExecutionAnomaly,
-            anomalySummary: proj.derived.anomalySummary,
-            summary: bt.summary,
-            statusNote: bt.statusNote,
-            deliverables: bt.deliverables,
-            issueIds: bt.issueIds,
-            activeDependencies: bt.dependencies
-              .filter(dep => dep.satisfiedAt === null)
-              .map(dep => ({
-                dependsOnTaskId: dep.dependsOnTaskId,
-                title: titleById.get(dep.dependsOnTaskId) ?? null,
-                createdAt: dep.createdAt,
-              })),
-            workers: proj.workerRows.map(row => ({
-              taskId: row.task.id,
-              title: workerDisplayTitle(row.task),
-              runtimeStatus: row.task.status,
-              executionStatus: row.task.executionStatus,
-              assignmentStatus: row.assignmentStatus,
-              node: normalizeExecutionNode(row.task.workerExecution?.profile.node ?? row.task.threadNode),
-              model: row.task.workerExecution?.profile.model ?? null,
-              pendingRequest: row.pendingRequest,
-              watchdog: row.watchdog,
-            })),
-            openDecisions: proj.openDecisions.map(d => ({
-              id: d.id,
-              title: d.title,
-              options: d.options.map(o => ({ id: o.id, label: o.label, ...(o.recommended ? { recommended: true } : {}) })),
-              createdAt: d.createdAt,
-            })),
+            ...(proj.derived.needsDecision ? { needsDecision: true } : {}),
+            ...(proj.derived.hasExecutionAnomaly ? { hasExecutionAnomaly: true } : {}),
+            ...(proj.derived.anomalySummary ? { anomalySummary: singleLineBounded(proj.derived.anomalySummary, DIGEST_NOTE_LIMIT) } : {}),
+            ...(bt.statusNote
+              ? { statusNote: singleLineBounded(bt.statusNote, DIGEST_NOTE_LIMIT) }
+              : (bt.summary ? { summary: singleLineBounded(bt.summary, DIGEST_NOTE_LIMIT) } : {})),
+            ...(bt.deliverables.length > 0 ? { deliverableCount: bt.deliverables.length } : {}),
+            ...(bt.issueIds.length > 0 ? { issueIds: bt.issueIds } : {}),
+            ...(activeDependencies.length > 0 ? { activeDependencies } : {}),
+            ...(proj.derived.activeWorkerCount > 0 ? { activeWorkerCount: proj.derived.activeWorkerCount } : {}),
+            ...(proj.derived.runningWorkerCount > 0 ? { runningWorkerCount: proj.derived.runningWorkerCount } : {}),
+            ...(completedWorkerCount > 0 ? { completedWorkerCount } : {}),
+            ...(selectedWorkers.length > 0
+              ? {
+                  workers: selectedWorkers.map(row => ({
+                    taskId: row.task.id,
+                    runtimeStatus: row.task.status,
+                    ...(row.task.executionStatus !== row.task.status ? { executionStatus: row.task.executionStatus } : {}),
+                    assignmentStatus: row.assignmentStatus,
+                    node: normalizeExecutionNode(row.task.workerExecution?.profile.node ?? row.task.threadNode),
+                    ...(row.pendingRequest
+                      ? {
+                          pendingRequest: {
+                            id: row.pendingRequest.id,
+                            kind: row.pendingRequest.kind,
+                            prompt: singleLineBounded(row.pendingRequest.prompt, DIGEST_NOTE_LIMIT),
+                          },
+                        }
+                      : {}),
+                    ...(row.watchdog ? { watchdog: { level: row.watchdog.level, message: singleLineBounded(row.watchdog.message, DIGEST_NOTE_LIMIT) } } : {}),
+                  })),
+                }
+              : {}),
+            ...(proj.openDecisions.length > 0
+              ? {
+                  openDecisions: proj.openDecisions.map(d => ({
+                    id: d.id,
+                    title: d.title,
+                    createdAt: d.createdAt,
+                  })),
+                }
+              : {}),
             version: bt.version,
             updatedAt: bt.updatedAt,
           };
@@ -1734,21 +1812,26 @@ export class ProjectCommandService {
         const recentlyClosedTasks = this.store.projects.listRecentlyClosedBusinessTasks(projectId, since24h, RECENT_CHANGES_LIMIT)
           .map(bt => ({
             id: bt.id,
-            title: bt.title,
+            title: singleLineBounded(bt.title, ACTIVE_BOARD_TITLE_LIMIT),
             closureOutcome: bt.closureOutcome,
-            summary: bt.summary,
-            deliverables: bt.deliverables,
+            summary: singleLineBounded(bt.summary, DIGEST_NOTE_LIMIT),
+            deliverableCount: bt.deliverables.length,
             closedAt: bt.statusUpdatedAt,
           }));
-        const recentlyResolvedDependencies = this.store.projects.listRecentlyResolvedDependencies(projectId, since24h, RECENT_CHANGES_LIMIT);
-        const triageIssueCount = this.store.projects.triageIssues(projectId).length;
+        const recentlyResolvedDependencies = this.store.projects.listRecentlyResolvedDependencies(projectId, since24h, RECENT_CHANGES_LIMIT)
+          .map(dep => ({
+            businessTaskId: dep.businessTaskId,
+            businessTaskTitle: singleLineBounded(dep.businessTaskTitle, ACTIVE_BOARD_TITLE_LIMIT),
+            at: dep.at,
+          }));
+        const triageIssueCount = this.filteredTriageIssues(projectId).length;
         const projectLevelOpenDecisions = openDecisions
           .filter(d => d.businessTaskId === null)
           .map(d => ({
             id: d.id,
             title: d.title,
-            summary: d.summary,
-            options: d.options,
+            summary: singleLineBounded(d.summary, DIGEST_NOTE_LIMIT),
+            options: d.options.map(o => ({ id: o.id, label: o.label, ...(o.recommended ? { recommended: true } : {}) })),
             createdAt: d.createdAt,
           }));
 
@@ -1765,7 +1848,7 @@ export class ProjectCommandService {
         };
       }
       case 'triage_issues': {
-        const issues = this.store.projects.triageIssues(projectId);
+        const issues = this.filteredTriageIssues(projectId);
         return {
           ...identity,
           ...paginate(issues, args.offset, args.limit),

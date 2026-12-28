@@ -1,4 +1,12 @@
-import type { BusinessTask, BusinessTaskClosureOutcome, BusinessTaskOpenStatus, ProjectDecision, Task } from '../domain.js';
+import type {
+  BusinessTask,
+  BusinessTaskClosureOutcome,
+  BusinessTaskOpenStatus,
+  ProjectDecision,
+  ProjectNoteKind,
+  ProjectRecord,
+  Task,
+} from '../domain.js';
 import type { ReasoningEffort } from '../execution.js';
 import type { DashboardExecutionIdentity } from './reader.js';
 
@@ -167,6 +175,39 @@ export interface WorkbenchUpdateReasoningEffortResult {
   appliesOn: 'next_turn' | 'next_interaction';
 }
 
+export type WorkbenchProjectRuleScope = 'project' | 'coordinator';
+
+export interface WorkbenchUpsertProjectRuleInput {
+  projectId: string;
+  key: string;
+  kind: ProjectNoteKind;
+  scope: WorkbenchProjectRuleScope;
+  text: string;
+  idempotencyKey: string;
+}
+
+export interface WorkbenchUpsertProjectRuleResult {
+  ok: true;
+  duplicate: boolean;
+  projectId: string;
+  record: ProjectRecord;
+}
+
+export interface WorkbenchArchiveProjectRuleInput {
+  projectId: string;
+  key: string;
+  scope: WorkbenchProjectRuleScope;
+  reason?: string;
+  idempotencyKey: string;
+}
+
+export interface WorkbenchArchiveProjectRuleResult {
+  ok: true;
+  duplicate: boolean;
+  projectId: string;
+  record: ProjectRecord;
+}
+
 export interface WorkbenchCommands {
   respondApproval(input: WorkbenchApprovalInput): Promise<WorkbenchApprovalResult>;
   controlActor(input: WorkbenchControlInput): Promise<WorkbenchControlResult>;
@@ -175,4 +216,6 @@ export interface WorkbenchCommands {
   sendWorkerMessage(input: WorkbenchSendWorkerMessageInput): Promise<WorkbenchSendWorkerMessageResult>;
   respondDecision(input: WorkbenchRespondDecisionInput): Promise<WorkbenchRespondDecisionResult>;
   updateReasoningEffort(input: WorkbenchUpdateReasoningEffortInput): Promise<WorkbenchUpdateReasoningEffortResult>;
+  upsertProjectRule(input: WorkbenchUpsertProjectRuleInput): Promise<WorkbenchUpsertProjectRuleResult>;
+  archiveProjectRule(input: WorkbenchArchiveProjectRuleInput): Promise<WorkbenchArchiveProjectRuleResult>;
 }
