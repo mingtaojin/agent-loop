@@ -2,6 +2,8 @@ import type {
   BusinessTask,
   BusinessTaskClosureOutcome,
   BusinessTaskOpenStatus,
+  Deliverable,
+  DeliverableInput,
   ProjectDecision,
   ProjectNoteKind,
   ProjectRecord,
@@ -69,8 +71,8 @@ export type WorkbenchBusinessLifecycleChange =
       kind: 'close';
       outcome: BusinessTaskClosureOutcome;
       summary: string;
-      deliverables?: string[];
-      addDeliverables?: string[];
+      deliverables?: (Deliverable | DeliverableInput)[];
+      addDeliverables?: (Deliverable | DeliverableInput)[];
       autoFinishWorkers?: boolean;
       dismissOpenDecisionsReason?: string;
     }

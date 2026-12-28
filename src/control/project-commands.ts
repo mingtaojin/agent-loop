@@ -17,6 +17,7 @@ import {
   type BusinessTask,
   type BusinessTaskClosureOutcome,
   type DecisionResolution,
+  type Deliverable,
   type DerivedBusinessTaskState,
   type InputProvenance,
   type ProjectConfig,
@@ -1111,8 +1112,8 @@ export class ProjectCommandService {
     businessTaskId: BusinessTask['id'];
     outcome: BusinessTaskClosureOutcome;
     summary: string;
-    deliverables?: readonly string[];
-    addDeliverables?: readonly string[];
+    deliverables?: readonly Deliverable[];
+    addDeliverables?: readonly Deliverable[];
     autoFinishWorkers: boolean;
     dismissOpenDecisionsReason?: string;
     requestId: string;

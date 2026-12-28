@@ -180,6 +180,7 @@ function createDetailHarness(options: {
       id: 'biz-multi',
       projectId: 'proj-1',
       title: '[Bug][序列后处理] 后处理图表配置保存触发后端 1482 校验降级',
+      goal: '端到端修复 #1482 后处理图表校验降级，保证旧工程导入回归全绿。',
       version: 3,
       source: {
         kind: 'issue',
@@ -218,9 +219,8 @@ function createDetailHarness(options: {
       {
         id: 'w-prior-1',
         role: 'worker',
-        title: '你是 OpenTest Worker 负责初查 raw prompt dump',
+        title: '#1482 根因初查与复现定位',
         displayTitle: '#1482 根因初查与复现定位',
-        rawPrompt: '你是 OpenTest Worker，原始机器提示词初查...',
         status: 'idle',
         executionStatus: 'completed',
         updatedAt: 2000,
@@ -231,8 +231,8 @@ function createDetailHarness(options: {
           outcome: 'delivered',
           summary: '已定位上游通道元数据水合缺失',
           deliveryReferences: [
-            'OpenTest:origin/fix/main-1482-round-1@d2499651734f385169b8f1c4788503421473db1a',
-            '/Users/developer/IdeaProjects/opentest/.scratch/report.md',
+            { kind: 'branch', label: 'fix/main-1482-round-1@d249965', ref: 'OpenTest:origin/fix/main-1482-round-1@d2499651734f385169b8f1c4788503421473db1a', meta: 'OpenTest' },
+            { kind: 'file', label: 'report.md', ref: '/Users/developer/IdeaProjects/opentest/.scratch/report.md' },
           ],
           at: 2000,
         },
@@ -241,9 +241,8 @@ function createDetailHarness(options: {
       {
         id: 'w-current',
         role: 'worker',
-        title: '你是 OpenTest 缺陷修复 Worker 负责二次修复 raw prompt dump',
+        title: '#1482 轮 B 轴契约二次修复',
         displayTitle: '#1482 轮 B 轴契约二次修复',
-        rawPrompt: '你是 OpenTest 缺陷修复 Worker，完整二次修复机器提示词...',
         status: 'running',
         executionStatus: 'running',
         updatedAt: 5000,
@@ -254,15 +253,15 @@ function createDetailHarness(options: {
           outcome: 'delivered',
           summary: '纯后端 4 文件修复，229 项定向单测与 L0 门禁全绿',
           deliveryReferences: [
-            'https://github.com/mingtaojin/agent-loop/pull/109',
-            'https://github.com/mingtaojin/agent-loop/actions/runs/50733832948',
-            'https://github.com/mingtaojin/agent-loop/releases/tag/agent-loop-pr-109-43b07fa0a72c09b9621701974c356797966cab73',
-            'https://docs.example.com/guide/verify',
-            'origin/fix/main-1482-round-b@2538643df1234567890abcdef1234567890abcde',
-            '~/Library/Application Support/Agent Loop/dist/cli.js',
-            '43b07fa0a72c09b9621701974c356797966cab73',
-            'https://github.com/mingtaojin/agent-loop/pull/109',
-            'custom-artifact-tag',
+            { kind: 'pr', label: '#109', ref: 'https://github.com/mingtaojin/agent-loop/pull/109', url: 'https://github.com/mingtaojin/agent-loop/pull/109', meta: 'agent-loop' },
+            { kind: 'ci', label: '构建 #50733832948', ref: 'https://github.com/mingtaojin/agent-loop/actions/runs/50733832948', url: 'https://github.com/mingtaojin/agent-loop/actions/runs/50733832948', meta: 'agent-loop' },
+            { kind: 'release', label: 'agent-loop-pr-109', ref: 'https://github.com/mingtaojin/agent-loop/releases/tag/agent-loop-pr-109-43b07fa0a72c09b9621701974c356797966cab73', url: 'https://github.com/mingtaojin/agent-loop/releases/tag/agent-loop-pr-109-43b07fa0a72c09b9621701974c356797966cab73', meta: 'agent-loop' },
+            { kind: 'link', label: 'docs.example.com/guide/verify', ref: 'https://docs.example.com/guide/verify', url: 'https://docs.example.com/guide/verify' },
+            { kind: 'branch', label: 'fix/main-1482-round-b@2538643', ref: 'origin/fix/main-1482-round-b@2538643df1234567890abcdef1234567890abcde' },
+            { kind: 'file', label: 'cli.js', ref: '~/Library/Application Support/Agent Loop/dist/cli.js' },
+            { kind: 'commit', label: '43b07fa', ref: '43b07fa0a72c09b9621701974c356797966cab73' },
+            { kind: 'pr', label: '#109', ref: 'https://github.com/mingtaojin/agent-loop/pull/109', url: 'https://github.com/mingtaojin/agent-loop/pull/109', meta: 'agent-loop' },
+            { kind: 'note', label: 'custom-artifact-tag', ref: 'custom-artifact-tag' },
           ],
           at: 5000,
         },
@@ -327,31 +326,13 @@ function createDetailHarness(options: {
         actorId: 'w-current',
         actorTitle: '#1482 轮 B 轴契约二次修复',
         text: '超长完工结论验证文本：' + '已完成纯后端根因修复与全量回归单测验证，零 UI 改动，所有边界用例先红后绿通过。'.repeat(6),
-        references: ['https://github.com/mingtaojin/agent-loop/pull/109', 'OpenTest:origin/fix/main-1482-round-b@2538643df'],
+        deliverables: [
+          { kind: 'pr', label: '#109', ref: 'https://github.com/mingtaojin/agent-loop/pull/109', url: 'https://github.com/mingtaojin/agent-loop/pull/109', meta: 'agent-loop' },
+          { kind: 'branch', label: 'fix/main-1482-round-b@2538643', ref: 'origin/fix/main-1482-round-b@2538643df1234567890abcdef1234567890abcde' },
+        ],
         createdAt: 4800,
       },
-      {
-        id: 'ms-report',
-        kind: 'report',
-        badge: '对外汇报',
-        tone: 'info',
-        actorId: 'coord-1',
-        actorTitle: 'OpenTest 项目协调者',
-        text: '已在飞书群同步：二次修复已就绪，等待建 PR。',
-        createdAt: 4200,
-      },
-      {
-        id: 'ms-user',
-        kind: 'user_input',
-        badge: '人工指令',
-        tone: 'calm',
-        actorId: 'coord-1',
-        actorTitle: '负责人',
-        text: '纯后端修复由协调者直接推进，合入前统一请示。',
-        createdAt: 3000,
-      },
     ],
-    taskRecords: [],
     directChats: {
       'w-current': currentWorkerChats.map(m => ({ ...m })),
       'coord-1': [
@@ -435,7 +416,7 @@ function createDetailHarness(options: {
           kind: 'completed',
           outcome: 'delivered',
           summary: '全部完成，所有回归测试均已绿灯通过。',
-          deliveryReferences: ['https://github.com/mingtaojin/agent-loop/pull/113'],
+          deliveryReferences: [{ kind: 'pr', label: '#113', ref: 'https://github.com/mingtaojin/agent-loop/pull/113', url: 'https://github.com/mingtaojin/agent-loop/pull/113', meta: 'agent-loop' }],
           at: 4000,
         },
         currentPlan: {
@@ -766,7 +747,7 @@ test('3-layer detail drawer: compact top overview, immediate unified progress & 
   const commitChip = chips.find(c => c.dataset.refKind === 'commit')!;
   assert.match(commitChip.textContent, /提交43b07fa/);
 
-  const fileChips = chips.filter(c => c.dataset.refKind === 'doc' && c.textContent.includes('文件'));
+  const fileChips = chips.filter(c => c.dataset.refKind === 'file' && c.textContent.includes('文件'));
   assert.equal(fileChips.length, 2);
   assert.ok(fileChips.some(c => c.textContent.includes('report.md')));
   assert.ok(fileChips.some(c => c.textContent.includes('cli.js')));
@@ -790,13 +771,13 @@ test('3-layer detail drawer: compact top overview, immediate unified progress & 
   const streamEl = drBody.findById('drawer-unified-stream')!;
   assert.ok(streamEl, 'unified stream renders immediately on drawer open');
   const dividers = streamEl.descendants().filter(el => el.dataset.streamKind === 'system_event');
-  assert.equal(dividers.length, 5, 'system event dividers render in chronological order without standalone milestones card');
+  assert.equal(dividers.length, 3, 'structured system event dividers render in chronological order without standalone milestones card');
   assert.match(dividers[0]!.textContent, /任务建档/);
   assert.ok(dividers.some(d => /工作台负责人已拍板：先评估 com0com/.test(d.textContent)));
   assert.ok(dividers.some(d => /执行者完工/.test(d.textContent)));
   assert.match(streamEl.textContent, /旧工程导入会受影响吗/);
   assert.match(streamEl.textContent, /无影响，历史合法通道完全走原校验路径/);
-  assert.match(streamEl.textContent, /完工汇报/, 'completion summary appears as fallback assistant bubble when not duplicated in chat');
+  assert.match(streamEl.textContent, /完工结论/, 'structured completion conclusion appears as dedicated card in unified stream');
 
   drBody.descendants().find(el => el.dataset.streamFilter === 'chat_only')!.click();
   const streamChatOnly = h.getEl('dr-body').findById('drawer-unified-stream')!;
@@ -804,7 +785,7 @@ test('3-layer detail drawer: compact top overview, immediate unified progress & 
   assert.match(streamChatOnly.textContent, /无影响，历史合法通道完全走原校验路径/);
 
   drBody.descendants().find(el => el.dataset.streamFilter === 'all')!.click();
-  assert.equal(h.getEl('dr-body').findById('drawer-unified-stream')!.descendants().filter(el => el.dataset.streamKind === 'system_event').length, 5);
+  assert.equal(h.getEl('dr-body').findById('drawer-unified-stream')!.descendants().filter(el => el.dataset.streamKind === 'system_event').length, 3);
 
   const singleRowWrap = h.getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-single')!;
   singleRowWrap.descendants().find(el => el.tagName === 'button' && el.textContent === '详情')!.click();
@@ -833,7 +814,7 @@ test('3-layer detail drawer: compact top overview, immediate unified progress & 
   assert.equal(singleChip.classList.contains('editable'), false);
 
   const singleStream = singleBody.findById('drawer-unified-stream')!;
-  assert.match(singleStream.textContent, /完工汇报/);
+  assert.match(singleStream.textContent, /完工结论/);
   assert.match(singleStream.textContent, /全部完成，所有回归测试均已绿灯通过/);
   assert.ok(singleStream.descendants().some(el => el.classList.contains('artifact-chip') && el.dataset.refKind === 'pr'));
 
@@ -1074,19 +1055,16 @@ test('L3 stream scrollTop, open <details> state, 5-column horizontal board scrol
   const drBody = h.getEl('dr-body');
   drBody.scrollTop = 180;
   const goalDet = drBody.descendants().find(el => el.dataset.detailKey === 'goal-raw:biz:biz-multi')!;
-  const workerDet = drBody.descendants().find(el => el.dataset.detailKey === 'worker-prompt:w-current')!;
+  const workerDet = drBody.descendants().find(el => el.dataset.detailKey === 'worker-prompt:w-current');
   assert.ok(goalDet);
-  assert.ok(workerDet);
+  assert.equal(workerDet, undefined, 'machine delegation prompt disclosure must be completely removed');
   goalDet.open = true;
   goalDet.dispatch('toggle');
-  workerDet.open = true;
-  workerDet.dispatch('toggle');
 
   h.setMultiUpdatedAt(6000);
   await h.reloadDrawer();
   assert.equal(drBody.scrollTop, 180, 'drawer body scrollTop survives rebuild');
   assert.equal(drBody.descendants().find(el => el.dataset.detailKey === 'goal-raw:biz:biz-multi')!.open, true, 'goal <details> stays open');
-  assert.equal(drBody.descendants().find(el => el.dataset.detailKey === 'worker-prompt:w-current')!.open, true, 'worker prompt <details> stays open');
 
   const nodeInsideBody = drBody.descendants()[0]!;
   h.setSelection({ isCollapsed: false, toString: () => '选中的文本', anchorNode: nodeInsideBody, focusNode: nodeInsideBody });

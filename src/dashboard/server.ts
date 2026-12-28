@@ -9,6 +9,7 @@ import { ControlPlaneStore, type DiagnosticEntry, type RuntimeHeartbeat } from '
 import {
   businessTaskClosureOutcomeSchema,
   businessTaskOpenStatusSchema,
+  deliverableInputSchema,
   errorMessage,
   idSchema,
   projectNoteKindSchema,
@@ -85,8 +86,8 @@ const closeBusinessLifecycleSchema = z.strictObject({
   kind: z.literal('close'),
   outcome: businessTaskClosureOutcomeSchema,
   summary: nonEmptyLifecycleSummarySchema,
-  deliverables: z.array(textSchema).max(200).optional(),
-  addDeliverables: z.array(textSchema).max(200).optional(),
+  deliverables: z.array(deliverableInputSchema).max(200).optional(),
+  addDeliverables: z.array(deliverableInputSchema).max(200).optional(),
   autoFinishWorkers: z.boolean().default(false),
   dismissOpenDecisionsReason: z.string().max(4_096).refine(value => value.trim().length > 0, '作废未决决策理由不能为空').optional(),
 });
@@ -678,7 +679,6 @@ export async function startDashboard(options: {
           decisions: detail.decisions,
           deliveryAudit: detail.deliveryAudit,
           milestones: detail.milestones,
-          taskRecords: detail.taskRecords,
           projectId: detail.projectId, task: detail.task,
           threadId: detail.threadId, cursor: detail.cursor, history: detail.history, timeline: detail.timeline, diagnostics: detail.diagnostics,
           ...(detail.pageInfo ? { pageInfo: detail.pageInfo } : {}),

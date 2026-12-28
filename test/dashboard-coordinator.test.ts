@@ -86,7 +86,7 @@ test('overview retains every explicit coordinator, open task state and formal co
       requestId: 'complete-' + outcome,
       outcome,
       summary: outcome + ' fact',
-      deliveryReferences: [outcome + ' reference'],
+      deliveryReferences: [{ kind: 'note', label: outcome + ' reference', ref: outcome + ' reference' }],
       inboxSequence: 0,
       pendingInputIds: [],
       at: 20,

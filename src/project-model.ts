@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { isWorkerSlotQueuedReason } from './execution.js';
 
-export const CURRENT_TOOL_CONTRACT_VERSION = 2;
+export const CURRENT_TOOL_CONTRACT_VERSION = 3;
 
 export const idSchema = z.string().min(1).max(512)
   .refine(value => value.trim().length > 0 && !/[\u0000-\u001f\u007f]/u.test(value), 'Invalid identifier');
@@ -172,6 +172,184 @@ export const businessChangeSchema = z.strictObject({
 });
 export type BusinessTaskChange = z.infer<typeof businessChangeSchema>;
 
+export const deliverableKindSchema = z.enum([
+  'pr',
+  'issue',
+  'branch',
+  'commit',
+  'ci',
+  'release',
+  'file',
+  'link',
+  'note',
+]);
+export type DeliverableKind = z.infer<typeof deliverableKindSchema>;
+
+export const DELIVERABLE_KIND_LABELS: Readonly<Record<DeliverableKind, string>> = {
+  pr: 'PR',
+  issue: 'Issue',
+  branch: '分支',
+  commit: '提交',
+  ci: 'CI',
+  release: 'Release',
+  file: '文件',
+  link: '链接',
+  note: '交付项',
+};
+
+export function deliverableKindLabel(kind: DeliverableKind): string {
+  return DELIVERABLE_KIND_LABELS[kind];
+}
+
+const httpUrlSchema = z.string().trim().max(4096).refine(
+  value => /^https?:\/\/\S+$/i.test(value),
+  'URL must start with http:// or https://',
+);
+
+export const deliverableSchema = z.strictObject({
+  kind: deliverableKindSchema,
+  label: z.string().trim().min(1).max(200),
+  ref: textSchema,
+  url: httpUrlSchema.optional(),
+  meta: z.string().trim().min(1).max(120).optional(),
+});
+export type Deliverable = z.infer<typeof deliverableSchema>;
+
+export const deliverableInputSchema = z.strictObject({
+  kind: deliverableKindSchema.describe('Deliverable type: pr, issue, branch, commit, ci, release, file, link, or note.'),
+  ref: textSchema.describe('Canonical identifier: full URL, branch@sha, commit hash, or local/remote file path.'),
+  label: z.string().trim().min(1).max(200).describe('Short human-readable display label. Defaults to a compact form of ref if omitted.').optional(),
+  url: httpUrlSchema.describe('Clickable HTTP(S) URL when applicable (auto-filled when ref is already an HTTP(S) URL).').optional(),
+  meta: z.string().trim().min(1).max(120).describe('Optional short metadata badge such as repository name, short commit SHA, or node name.').optional(),
+}).transform((value): Deliverable => {
+  const ref = value.ref.trim();
+  const label = value.label?.trim() || (ref.length > 200 ? `${ref.slice(0, 199)}…` : ref);
+  const url = value.url ?? (/^https?:\/\/\S+$/i.test(ref) && ref.length <= 4096 ? ref : undefined);
+  return {
+    kind: value.kind,
+    label,
+    ref,
+    ...(url !== undefined ? { url } : {}),
+    ...(value.meta !== undefined ? { meta: value.meta } : {}),
+  };
+});
+export type DeliverableInput = z.input<typeof deliverableInputSchema>;
+
+export function deliverableDedupKey(item: Pick<Deliverable, 'kind' | 'ref'>): string {
+  return `${item.kind}:${item.ref.trim()}`;
+}
+
+export function uniqueDeliverables(items: readonly Deliverable[]): Deliverable[] {
+  const seen = new Set<string>();
+  const out: Deliverable[] = [];
+  for (const item of items) {
+    const key = deliverableDedupKey(item);
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function clipDeliverableLabel(raw: string, maxLen = 64): string {
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1)}…`;
+}
+
+export function normalizeLegacyDeliverable(rawInput: string): Deliverable {
+  const raw = rawInput.trim();
+  if (!raw) {
+    return { kind: 'note', label: '交付项', ref: '-' };
+  }
+
+  const prMatch = /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:[/?#].*)?$/i.exec(raw);
+  if (prMatch) {
+    return { kind: 'pr', label: `#${prMatch[3]}`, ref: raw, url: raw, meta: prMatch[2] };
+  }
+
+  const issueMatch = /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/issues\/(\d+)(#issuecomment-\d+)?(?:[/?#].*)?$/i.exec(raw);
+  if (issueMatch) {
+    const suffix = issueMatch[4] ? ' 评论' : '';
+    return { kind: 'issue', label: `#${issueMatch[3]}${suffix}`, ref: raw, url: raw, meta: issueMatch[2] };
+  }
+
+  const ciMatch = /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)(?:[/?#].*)?$/i.exec(raw);
+  if (ciMatch) {
+    return { kind: 'ci', label: `构建 #${ciMatch[3]}`, ref: raw, url: raw, meta: ciMatch[2] };
+  }
+
+  const relMatch = /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/releases\/tag\/([^/?#]+)(?:[/?#].*)?$/i.exec(raw);
+  if (relMatch) {
+    let tag = relMatch[3]!;
+    try { tag = decodeURIComponent(tag); } catch {}
+    const shortTag = tag.replace(/-[0-9a-f]{40}$/i, '');
+    return { kind: 'release', label: clipDeliverableLabel(shortTag, 40), ref: raw, url: raw, meta: relMatch[2] };
+  }
+
+  if (/^https?:\/\/\S+$/i.test(raw)) {
+    const stripped = raw.replace(/^https?:\/\//i, '');
+    return { kind: 'link', label: clipDeliverableLabel(stripped, 48), ref: raw, url: raw };
+  }
+
+  const branchShaMatch = /^(?:([^:\s/]+):)?origin\/([^\s@]+)@([0-9a-f]{7,40})$/i.exec(raw);
+  if (branchShaMatch) {
+    return {
+      kind: 'branch',
+      label: clipDeliverableLabel(branchShaMatch[2]!, 48),
+      ref: raw,
+      meta: branchShaMatch[3]!.slice(0, 7),
+    };
+  }
+
+  const branchOnlyMatch = /^(?:([^:\s/]+):)?origin\/([^\s@]+)$/i.exec(raw);
+  if (branchOnlyMatch) {
+    const repo = branchOnlyMatch[1]?.trim();
+    return {
+      kind: 'branch',
+      label: clipDeliverableLabel(branchOnlyMatch[2]!, 48),
+      ref: raw,
+      ...(repo ? { meta: repo } : {}),
+    };
+  }
+
+  const repoCommitMatch = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)@([0-9a-f]{7,40})$/i.exec(raw);
+  if (repoCommitMatch) {
+    const repoName = repoCommitMatch[1]!.split('/').pop() ?? repoCommitMatch[1]!;
+    return {
+      kind: 'commit',
+      label: repoCommitMatch[2]!.slice(0, 7),
+      ref: raw,
+      meta: clipDeliverableLabel(repoName, 40),
+    };
+  }
+
+  if (/^[0-9a-f]{40}$/i.test(raw)) {
+    return { kind: 'commit', label: raw.slice(0, 7), ref: raw };
+  }
+
+  const remotePathMatch = /^([A-Za-z0-9_.-]+):(\/[^\s]+)$/.exec(raw);
+  if (remotePathMatch) {
+    const cleanPath = remotePathMatch[2]!.replace(/\/+$/, '');
+    const base = cleanPath.split('/').filter(Boolean).pop() ?? cleanPath;
+    return {
+      kind: 'file',
+      label: clipDeliverableLabel(base, 48),
+      ref: raw,
+      meta: remotePathMatch[1],
+    };
+  }
+
+  if (/^(?:\/|~\/)/.test(raw)) {
+    const cleanPath = raw.replace(/\/+$/, '');
+    const base = cleanPath.split('/').filter(Boolean).pop() ?? raw;
+    return { kind: 'file', label: clipDeliverableLabel(base, 48), ref: raw };
+  }
+
+  return { kind: 'note', label: clipDeliverableLabel(raw, 48), ref: raw };
+}
+
 export const businessTaskSchema = z.strictObject({
   id: businessTaskIdSchema,
   projectId: businessIdSchema,
@@ -183,7 +361,7 @@ export const businessTaskSchema = z.strictObject({
   statusNote: z.string().max(16_384),
   closureOutcome: businessTaskClosureOutcomeSchema.nullable(),
   summary: z.string().max(16_384),
-  deliverables: z.array(textSchema).max(200),
+  deliverables: z.array(deliverableSchema).max(200),
   issueIds: z.array(businessIdSchema),
   dependencies: z.array(businessTaskDependencySchema),
   workerTaskIds: z.array(businessIdSchema),
@@ -220,7 +398,7 @@ const completionSchema = z.strictObject({
   kind: z.literal('completed'),
   outcome: workerCompletionOutcomeSchema,
   summary: z.string(),
-  deliveryReferences: z.array(z.string()),
+  deliveryReferences: z.array(deliverableSchema),
   at: z.number(),
   operationId: z.string(),
   inboxSequence: z.number().int().nonnegative().default(0),

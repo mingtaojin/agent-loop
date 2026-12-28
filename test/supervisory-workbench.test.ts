@@ -221,21 +221,26 @@ test('SUPERVISORY_STATUS_META and deriveActorSupervisory / deriveBusinessSupervi
   assert.equal(pendingDispatch.subStatus, 'pending_dispatch');
 });
 
-test('deriveDecisionSummary prioritizes interrupts, cleans markdown noise, and selects newest substantive report', () => {
+test('deriveDecisionSummary uses only structured fields without free-text fallback or markdown regex stripping', () => {
   assert.equal(
-    cleanSummarySentence('```ts\nconst x = 1;\n```\n### **[工作台拍板] 修复完成**\n第二行忽略'),
-    '修复完成',
+    cleanSummarySentence('  第一行   带多余空白\n第二行也归一化为单行  '),
+    '第一行 带多余空白 第二行也归一化为单行',
   );
 
   const runningSup = deriveActorSupervisory(supInput({ status: 'running', executionStatus: 'running' }));
-  const pickedReport = deriveDecisionSummary({
+  const structuredSummary = deriveDecisionSummary({
     supervisory: runningSup,
-    latestGroupReport: { text: '旧对外汇报', createdAt: 1_000 },
-    latestTaskRecord: { key: 'milestone', text: '最新阶段记录：接口验证通过', createdAt: 3_000 },
-    latestWorkerReport: { text: '中间回报', createdAt: 2_000 },
+    businessSummary: '接口验证通过，等待回归结果',
+    statusUpdatedAt: 3_000,
   });
-  assert.equal(pickedReport.sourceKind, 'task_record');
-  assert.match(pickedReport.text, /最新阶段记录/);
+  assert.equal(structuredSummary.sourceKind, 'task_summary');
+  assert.equal(structuredSummary.text, '接口验证通过，等待回归结果');
+
+  const emptySummary = deriveDecisionSummary({
+    supervisory: runningSup,
+  });
+  assert.equal(emptySummary.sourceKind, 'fallback');
+  assert.equal(emptySummary.text, '正在自主推进，尚未填写任务摘要');
 
   const accSup = deriveBusinessSupervisory({
     declaredStatus: 'open',
@@ -298,7 +303,7 @@ test('replacePendingRequests preserves observed_at, reader projects supervisory 
     requestId: 'req-comp-1',
     outcome: 'delivered',
     summary: '功能 A 已通过 42 个单测',
-    deliveryReferences: ['PR #111'],
+    deliveryReferences: [{ kind: 'pr', label: 'PR #111', ref: 'PR #111' }],
     inboxSequence: 0,
     pendingInputIds: [],
     at: 2_900,
@@ -367,12 +372,12 @@ test('replacePendingRequests preserves observed_at, reader projects supervisory 
   assert.match(accItem?.decisionSummary.text ?? '', /42 个单测/);
   assert.match(accItem?.decisionSummary.text ?? '', /含 1 项交付引用/);
 
-  // L2 milestones on businessTaskDetail exclude tool calls & agent chatter
+  // L2 milestones on businessTaskDetail strictly keep structured lifecycle/decision/delivery and exclude retired task notes, tool calls & agent chatter
   const bizDetail = await reader.businessTaskDetail(bizAcc.id);
   assert.ok(bizDetail);
   const msTexts = bizDetail.milestones.map(m => m.text).join('\n');
   assert.match(msTexts, /功能 A 已通过 42 个单测/);
-  assert.match(msTexts, /阶段验证完成/);
+  assert.doesNotMatch(msTexts, /阶段验证完成/);
   assert.doesNotMatch(msTexts, /echo noisy tool/);
   assert.doesNotMatch(msTexts, /Internal agent ping/);
 
@@ -666,7 +671,10 @@ test('v3 supervisory UI VM flow: zero SSE on L1/L2, inline rapid clear, 409 conv
           json: async () => ({
             businessTask: { id: 'b-run', projectId: 'p1', title: '常规构建任务', source: { kind: 'issue', repository: 'org/repo', number: 99, url: 'https://github.com/org/repo/issues/99', title: 'Issue 99' }, version: 1, supervisory: { status: 'in_progress', subStatus: 'running', subLabel: '推进中', rank: 3, tone: 'calm', requiresTriage: false, agingSinceAt: null, detail: null }, decisionSummary: { text: '进度 1/3 · 编译模块', sourceKind: 'plan', sourceLabel: '实时计划', updatedAt: 3000 } },
             workers: [{ id: 'w3', title: '构建 Worker', status: 'running', executionStatus: 'running', threadId: 'thr-3', turnId: 'turn-3', supervisory: { status: 'in_progress', subStatus: 'running', subLabel: '推进中', rank: 3, tone: 'calm', requiresTriage: false, agingSinceAt: null, detail: null }, execution: { backend: 'codex', node: 'local', model: 'gpt-5', reasoningEffort: 'high' } }],
-            milestones: [{ id: 'ms-1', kind: 'report', badge: '对外汇报', tone: 'info', actorId: 'c1', actorTitle: '协调者', text: '阶段编译完成', createdAt: 2800 }],
+            milestones: [
+              { id: 'ms-1', kind: 'lifecycle', badge: '阶段推进', tone: 'ok', actorId: 'w3', actorTitle: '构建 Worker', text: '阶段编译完成', createdAt: 2800 },
+              { id: 'ms-noise', kind: 'report', badge: '对外汇报', tone: 'info', actorId: 'c1', actorTitle: '协调者', text: '非结构化汇报不应渲染', createdAt: 2850 },
+            ],
             taskRecords: [],
             deliveryAudit: { filteredNoGroupCount: 2, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
             cursor: 'ep:10',
@@ -723,6 +731,7 @@ test('v3 supervisory UI VM flow: zero SSE on L1/L2, inline rapid clear, 409 conv
   assert.equal(getEl('detail-drawer').hidden, false);
   assert.equal(streams.length, 0, 'L2 drawer overview must NOT open SSE');
   assert.match(getEl('dr-body').textContent, /阶段编译完成/);
+  assert.doesNotMatch(getEl('dr-body').textContent, /非结构化汇报不应渲染/);
   assert.doesNotMatch(getEl('dr-body').textContent, /Raw thinking log/);
 
   // 4. Switch to L3 diagnostics -> opens SSE on demand, collapses tools lazily, receives plan_update cleanly, closes SSE on leaving L3

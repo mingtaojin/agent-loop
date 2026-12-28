@@ -1557,9 +1557,11 @@ body.is-col-resizing {
   flex-shrink: 0;
 }
 .art-kind.pr { background: var(--sig-ok-bg); color: var(--sig-ok-fg); }
+.art-kind.issue,
 .art-kind.ci,
 .art-kind.release { background: var(--sig-info-bg); color: var(--sig-info-fg); }
-.art-kind.branch { background: var(--sig-warn-bg); color: var(--sig-warn-fg); }
+.art-kind.branch,
+.art-kind.commit { background: var(--sig-warn-bg); color: var(--sig-warn-fg); }
 .art-label {
   font-weight: 500;
   white-space: nowrap;

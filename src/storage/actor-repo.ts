@@ -3,11 +3,16 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import {
   CURRENT_TOOL_CONTRACT_VERSION,
+  deliverableInputSchema,
+  deliverableSchema,
   requestSchema,
   taskCompletionSchema,
+  uniqueDeliverables,
   workerAssignmentStatusSchema,
   workerAuthorizationSchema,
   workerCompletionOutcomeSchema,
+  type Deliverable,
+  type DeliverableInput,
   type PendingRequest,
   type Task,
   type TaskCompletionLedger,
@@ -1279,7 +1284,7 @@ export class ActorRepository {
       kind: 'completed' as const,
       outcome: row.outcome,
       summary: row.summary,
-      deliveryReferences: z.array(z.string()).parse(JSON.parse(row.delivery_references_json)),
+      deliveryReferences: z.array(deliverableSchema).parse(JSON.parse(row.delivery_references_json)),
       at: row.completed_at,
       operationId: row.operation_id,
       inboxSequence: row.inbox_watermark_seq,
@@ -1344,7 +1349,7 @@ export class ActorRepository {
         kind: 'completed',
         outcome: row.outcome,
         summary: row.summary,
-        deliveryReferences: JSON.parse(row.delivery_references_json) as string[],
+        deliveryReferences: z.array(deliverableSchema).parse(JSON.parse(row.delivery_references_json)),
         at: row.completed_at,
         operationId: row.operation_id,
         inboxSequence: row.inbox_watermark_seq,
@@ -1446,13 +1451,14 @@ export class ActorRepository {
     requestId: string;
     outcome: WorkerCompletionOutcome;
     summary: string;
-    deliveryReferences: string[];
+    deliveryReferences: readonly (Deliverable | DeliverableInput)[];
     inboxSequence: number;
     pendingInputIds: string[];
     supersededByActorId?: string | null;
     at?: number;
     operationId?: string;
   }): { operationId: string; taskId: string } {
+    const normalizedRefs = uniqueDeliverables(z.array(deliverableInputSchema).max(200).parse(input.deliveryReferences));
     return this.db.transaction(() => {
       const actor = this.db.prepare('SELECT project_id, role FROM actors WHERE id = ?').get(input.taskId) as
         | { project_id: string; role: string }
@@ -1468,12 +1474,12 @@ export class ActorRepository {
       ).get(input.taskId, input.callerId, input.requestId);
       if (existingRaw) {
         const existing = completionRowSchema.parse(existingRaw);
-        const existingRefs = z.array(z.string()).parse(JSON.parse(existing.delivery_references_json));
+        const existingRefs = z.array(deliverableSchema).parse(JSON.parse(existing.delivery_references_json));
         if (
           existing.outcome !== input.outcome
           || existing.summary !== input.summary
           || existing.superseded_by_actor_id !== supersededByActorId
-          || !isDeepStrictEqual(existingRefs, input.deliveryReferences)
+          || !isDeepStrictEqual(existingRefs, normalizedRefs)
         ) {
           throw new Error('Completion request has different content');
         }
@@ -1495,7 +1501,7 @@ export class ActorRepository {
         input.requestId,
         input.outcome,
         input.summary,
-        JSON.stringify(input.deliveryReferences),
+        JSON.stringify(normalizedRefs),
         input.inboxSequence,
         JSON.stringify(input.pendingInputIds),
         supersededByActorId,

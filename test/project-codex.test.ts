@@ -375,7 +375,7 @@ const coordinatorValidCalls = [
   { tool: 'manage_business_task', arguments: { action: 'reopen', requestId: 'bt-reopen', businessTaskId: 'bt-1', summary: 'Regression found.' } },
   { tool: 'manage_worker', arguments: { action: 'dispatch', requestId: 'dispatch-default', title: 'Investigate', prompt: 'Investigate within the assigned scope.', execution: testExecution.worker, newTask: { title: 'Investigate' } } },
   { tool: 'manage_worker', arguments: { action: 'dispatch', requestId: 'dispatch-worker', title: 'Verify fix', prompt: 'Verify the fixed artifact.', execution: testExecution.worker, businessTaskId: 'bt-1' } },
-  { tool: 'manage_worker', arguments: { action: 'finish', requestId: 'finish-1', workerTaskId: 'task-1', outcome: 'delivered', summary: 'Completed.', deliverables: ['commit:abc'] } },
+  { tool: 'manage_worker', arguments: { action: 'finish', requestId: 'finish-1', workerTaskId: 'task-1', outcome: 'delivered', summary: 'Completed.', deliverables: [{ kind: 'commit', label: 'commit:abc', ref: 'commit:abc' }] } },
   { tool: 'manage_worker', arguments: { action: 'reopen', requestId: 'reopen-1', workerTaskId: 'task-1', reason: 'Need follow-up verification.' } },
   { tool: 'manage_decision', arguments: { action: 'request', requestId: 'dec-req-1', title: 'Choose storage', summary: 'Compare SQLite vs file.', options: [{ id: 'sqlite', label: 'SQLite', recommended: true }, { id: 'file', label: 'JSON file' }] } },
   { tool: 'manage_decision', arguments: { action: 'resolve', requestId: 'dec-res-1', decisionId: 'decision:0123456789abcdef01234567', outcome: 'resolved', selectedOptionId: 'sqlite', note: 'User confirmed SQLite.' } },

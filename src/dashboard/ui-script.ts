@@ -525,81 +525,37 @@ function initDrawerWidth() {
   applyDrawerWidth(saved !== null ? saved : defaultDrawerWidthPx(), false);
 }
 
-function classifyDeliveryRef(rawRef) {
-  const raw = String(rawRef || '').trim();
-  if (!raw) return null;
+const DELIVERABLE_KIND_LABELS = {
+  pr: 'PR',
+  issue: 'Issue',
+  branch: '分支',
+  commit: '提交',
+  ci: 'CI',
+  release: 'Release',
+  file: '文件',
+  link: '链接',
+  note: '交付项',
+};
 
-  const prMatch = /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)(?:[/?#].*)?$/i.exec(raw);
-  if (prMatch) {
-    return { kind: 'pr', kindLabel: 'PR', label: '#' + prMatch[3], sub: prMatch[2], url: raw, copyValue: null, tooltip: raw };
-  }
-
-  const ciMatch = /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)(?:[/?#].*)?$/i.exec(raw);
-  if (ciMatch) {
-    return { kind: 'ci', kindLabel: 'CI', label: '构建 #' + ciMatch[3], sub: '', url: raw, copyValue: null, tooltip: raw };
-  }
-
-  const relMatch = /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/releases\/tag\/([^/?#]+)(?:[/?#].*)?$/i.exec(raw);
-  if (relMatch) {
-    let tag = relMatch[3];
-    try { tag = decodeURIComponent(tag); } catch {}
-    const shortTag = tag.replace(/-[0-9a-f]{40}$/i, '');
-    const label = shortTag.length > 28 ? shortTag.slice(0, 27) + '…' : shortTag;
-    return { kind: 'release', kindLabel: 'Release', label, sub: '', url: raw, copyValue: null, tooltip: raw };
-  }
-
-  if (/^https?:\/\//i.test(raw)) {
-    let label = raw.replace(/^https?:\/\//i, '');
-    if (label.length > 36) label = label.slice(0, 35) + '…';
-    return { kind: 'link', kindLabel: '链接', label, sub: '', url: raw, copyValue: null, tooltip: raw };
-  }
-
-  const branchShaMatch = /^(?:([^:\s/]+):)?origin\/([^\s@]+)@([0-9a-f]{7,40})$/i.exec(raw);
-  if (branchShaMatch) {
-    const branch = branchShaMatch[2];
-    const shortBranch = branch.length > 36 ? branch.slice(0, 35) + '…' : branch;
-    const sha7 = branchShaMatch[3].slice(0, 7);
-    return {
-      kind: 'branch',
-      kindLabel: '分支',
-      label: shortBranch,
-      sub: sha7,
-      url: null,
-      copyValue: raw,
-      tooltip: raw,
-      dedupKey: 'branch:' + branch.toLowerCase() + '@' + sha7.toLowerCase(),
-    };
-  }
-
-  const branchOnlyMatch = /^(?:([^:\s/]+):)?origin\/([^\s@]+)$/i.exec(raw);
-  if (branchOnlyMatch) {
-    const branch = branchOnlyMatch[2];
-    const shortBranch = branch.length > 36 ? branch.slice(0, 35) + '…' : branch;
-    return {
-      kind: 'branch',
-      kindLabel: '分支',
-      label: shortBranch,
-      sub: branchOnlyMatch[1] || '',
-      url: null,
-      copyValue: raw,
-      tooltip: raw,
-      dedupKey: 'branch:' + branch.toLowerCase(),
-    };
-  }
-
-  if (/^(?:\/|~\/)/.test(raw)) {
-    const cleanPath = raw.replace(/\/+$/, '');
-    const parts = cleanPath.split('/').filter(Boolean);
-    const basename = parts[parts.length - 1] || raw;
-    return { kind: 'doc', kindLabel: '文件', label: basename, sub: '', url: null, copyValue: raw, tooltip: raw };
-  }
-
-  if (/^[0-9a-f]{40}$/i.test(raw)) {
-    return { kind: 'commit', kindLabel: '提交', label: raw.slice(0, 7), sub: 'commit', url: null, copyValue: raw, tooltip: raw };
-  }
-
-  const shortText = raw.length > 36 ? raw.slice(0, 35) + '…' : raw;
-  return { kind: 'doc', kindLabel: '引用', label: shortText, sub: '', url: null, copyValue: raw, tooltip: raw };
+function formatStructuredDeliverable(item) {
+  if (!item || typeof item !== 'object') return null;
+  const kind = String(item.kind || '').trim();
+  const ref = String(item.ref || '').trim();
+  const label = String(item.label || '').trim();
+  if (!kind || !ref || !label) return null;
+  const kindLabel = DELIVERABLE_KIND_LABELS[kind] || '交付项';
+  const url = typeof item.url === 'string' && /^https?:\/\//i.test(item.url) ? item.url : null;
+  const meta = typeof item.meta === 'string' ? item.meta.trim() : '';
+  return {
+    kind,
+    kindLabel,
+    label,
+    sub: meta,
+    url,
+    copyValue: url ? null : ref,
+    tooltip: ref,
+    dedupKey: kind + ':' + ref,
+  };
 }
 
 function renderSemanticArtifactChip(refItem) {
@@ -3361,29 +3317,26 @@ function partitionDrawerWorkers(workers) {
 function collectDeduplicatedDeliverables(workers, milestones, businessTask) {
   const seen = new Set();
   const out = [];
-  const pushRef = raw => {
-    const key = String(raw || '').trim();
-    if (!key) return;
-    const classified = classifyDeliveryRef(key);
-    if (!classified) return;
-    const dedupKey = classified.dedupKey || key;
-    if (seen.has(dedupKey)) return;
-    seen.add(dedupKey);
-    out.push(classified);
+  const pushDeliverable = item => {
+    const formatted = formatStructuredDeliverable(item);
+    if (!formatted) return;
+    if (seen.has(formatted.dedupKey)) return;
+    seen.add(formatted.dedupKey);
+    out.push(formatted);
   };
-  for (const ref of businessTask?.deliverables || []) {
-    pushRef(ref);
+  for (const item of businessTask?.deliverables || []) {
+    pushDeliverable(item);
   }
   for (const w of workers || []) {
     if (w.completion?.kind === 'completed') {
-      for (const ref of w.completion.deliveryReferences || []) pushRef(ref);
+      for (const item of w.completion.deliveryReferences || []) pushDeliverable(item);
     }
     for (const hist of w.completionHistory || []) {
-      for (const ref of hist.deliveryReferences || []) pushRef(ref);
+      for (const item of hist.deliveryReferences || []) pushDeliverable(item);
     }
   }
   for (const ms of milestones || []) {
-    for (const ref of ms.references || []) pushRef(ref);
+    for (const item of ms.deliverables || []) pushDeliverable(item);
   }
   return out;
 }
@@ -3505,31 +3458,15 @@ function openAskForPrimaryWorker() {
   selectUnifiedTarget(workerTarget.key, null, true);
 }
 
-function normalizeStreamCompareText(text) {
-  return String(text || '').replace(/\s+/g, ' ').trim();
-}
-
-function isSameStreamContent(a, b) {
-  const na = normalizeStreamCompareText(a);
-  const nb = normalizeStreamCompareText(b);
-  if (!na || !nb) return false;
-  if (na === nb) return true;
-  const probeA = na.slice(0, 80);
-  const probeB = nb.slice(0, 80);
-  if (probeA.length >= 24 && nb.includes(probeA)) return true;
-  if (probeB.length >= 24 && na.includes(probeB)) return true;
-  return false;
-}
-
 function formatSystemDividerText(ms) {
   const badge = String(ms.badge || '').trim();
   const actor = String(ms.actorTitle || '').trim();
   const cleanText = String(ms.text || '').replace(/\s+/g, ' ').trim();
-  let summary = badge || '进展记录';
+  let summary = badge || '状态记录';
   if (ms.kind === 'decision') {
     const prefix = actor ? actor + badge : badge;
     summary = cleanText ? prefix + '：' + cleanText : prefix;
-  } else if (ms.kind === 'delivery' || ms.kind === 'completion') {
+  } else if (ms.kind === 'delivery') {
     summary = actor ? badge + ' · ' + actor : (cleanText ? badge + '：' + cleanText : badge);
   } else if (cleanText && cleanText !== badge) {
     summary = badge ? badge + '：' + cleanText : cleanText;
@@ -3542,30 +3479,24 @@ function buildUnifiedStreamItems(currentTarget, workers, milestones, streamFilte
   let order = 0;
 
   const rawMsgs = currentTarget ? resolveDirectChatMessages(currentTarget) : [];
-  const dedupedMsgs = [];
+  const seenMsgIds = new Set();
+  const chatMsgs = [];
   for (const m of rawMsgs) {
     if (!m) continue;
+    const msgId = String(m.id || ('idx:' + order));
+    if (seenMsgIds.has(msgId)) continue;
+    seenMsgIds.add(msgId);
     const role = m.role === 'user' ? 'user' : 'assistant';
-    const text = String(m.text || '');
-    const norm = normalizeStreamCompareText(text);
-    const createdAt = m.createdAt ?? null;
-    const isDup = dedupedMsgs.some(prev => {
-      if (prev.role !== role) return false;
-      if (normalizeStreamCompareText(prev.text) !== norm) return false;
-      if (prev.createdAt == null || createdAt == null) return true;
-      return Math.abs(prev.createdAt - createdAt) <= 10_000;
-    });
-    if (isDup) continue;
-    dedupedMsgs.push({
+    chatMsgs.push({
       kind: 'message',
-      id: 'msg:' + (m.id || order),
+      id: 'msg:' + msgId,
       role,
       senderLabel: role === 'user' ? '我' : (currentTarget?.shortLabel || '执行者'),
       badge: '',
-      text,
-      createdAt,
+      text: String(m.text || ''),
+      createdAt: m.createdAt ?? null,
       channel: m.channel || '',
-      references: [],
+      deliverables: [],
       status: m.status || '',
       _order: order++,
     });
@@ -3576,35 +3507,27 @@ function buildUnifiedStreamItems(currentTarget, workers, milestones, streamFilte
     if (targetWorker && targetWorker.completion?.kind === 'completed') {
       const compSummary = String(targetWorker.completion.summary || '').trim();
       if (compSummary) {
-        const alreadyCovered = dedupedMsgs.some(m => m.role === 'assistant' && isSameStreamContent(m.text, compSummary));
-        if (!alreadyCovered) {
-          dedupedMsgs.push({
-            kind: 'message',
-            id: 'completion:' + targetWorker.id,
-            role: 'assistant',
-            senderLabel: currentTarget.shortLabel,
-            badge: '完工汇报',
-            text: compSummary,
-            createdAt: targetWorker.completion.at || targetWorker.updatedAt || null,
-            channel: 'completion',
-            references: targetWorker.completion.deliveryReferences || [],
-            status: '',
-            _order: order++,
-          });
-        }
+        chatMsgs.push({
+          kind: 'message',
+          id: 'completion:' + targetWorker.id + ':' + (targetWorker.completion.at || 0),
+          role: 'assistant',
+          senderLabel: currentTarget.shortLabel,
+          badge: '完工结论',
+          text: compSummary,
+          createdAt: targetWorker.completion.at || targetWorker.updatedAt || null,
+          channel: 'completion',
+          deliverables: targetWorker.completion.deliveryReferences || [],
+          status: '',
+          _order: order++,
+        });
       }
     }
   }
 
   if (streamFilter !== 'chat_only') {
-    const coreKinds = new Set(['lifecycle', 'decision', 'record', 'delivery', 'completion']);
-    const supplementalKinds = new Set(['report', 'user_input']);
+    const structuredKinds = new Set(['lifecycle', 'decision', 'delivery']);
     for (const ms of milestones || []) {
-      if (!ms) continue;
-      if (!coreKinds.has(ms.kind) && !supplementalKinds.has(ms.kind)) continue;
-      if (supplementalKinds.has(ms.kind) && dedupedMsgs.some(m => isSameStreamContent(m.text, ms.text))) {
-        continue;
-      }
+      if (!ms || !structuredKinds.has(ms.kind)) continue;
       entries.push({
         kind: 'system_event',
         id: 'sys:' + (ms.id || order),
@@ -3613,13 +3536,13 @@ function buildUnifiedStreamItems(currentTarget, workers, milestones, streamFilte
         summary: formatSystemDividerText(ms),
         fullText: String(ms.text || ''),
         createdAt: ms.createdAt ?? null,
-        references: ms.references || [],
+        deliverables: ms.deliverables || [],
         _order: order++,
       });
     }
   }
 
-  entries.push(...dedupedMsgs);
+  entries.push(...chatMsgs);
   entries.sort((a, b) => {
     const ta = a.createdAt ?? Infinity;
     const tb = b.createdAt ?? Infinity;
@@ -3798,17 +3721,13 @@ function renderL2OverviewInto(body) {
       }
     }
 
-    const rawSource = drawerTarget?.kind === 'business'
-      ? (bizDetailCard?.goal && bizDetailCard.goal.trim()
-        ? bizDetailCard.goal
-        : bizDetailCard?.source?.kind === 'issue'
-          ? (bizDetailCard.source.title || bizDetailCard.title || '')
-          : (bizDetailCard?.source?.text || bizDetailCard?.title || ''))
-      : (drawerDetail?.task?.rawPrompt || drawerDetail?.task?.title || '');
-    if (rawSource) {
+    const structuredGoal = drawerTarget?.kind === 'business' && bizDetailCard?.goal
+      ? bizDetailCard.goal.trim()
+      : '';
+    if (structuredGoal) {
       const det = node('details', 'disclosure compact');
       bindPersistentDetails(det, 'goal-raw:' + drawerTargetKey());
-      det.append(node('summary', '', '查看原始需求与来源正文'), node('div', 'disclosure-box', rawSource));
+      det.append(node('summary', '', '查看任务目标与验收范围'), node('div', 'disclosure-box', structuredGoal));
       overviewCard.append(det);
     }
 
@@ -3892,23 +3811,12 @@ function renderL2OverviewInto(body) {
           const planWrap = node('div', 'compact-exec-plan');
           planWrap.append(buildPlanStepsSection(primaryPlan, primaryWorker.operational?.stall || null));
           execStrip.append(planWrap);
-          if (primaryWorker.rawPrompt) {
-            const rawDet = node('details', 'disclosure compact');
-            bindPersistentDetails(rawDet, 'worker-prompt:' + primaryWorker.id);
-            rawDet.append(node('summary', '', '查看原始派发指令（机器提示词）'), node('div', 'disclosure-box mono', primaryWorker.rawPrompt));
-            execStrip.append(rawDet);
-          }
-        } else if (hasLivePlan || primaryWorker.rawPrompt) {
+        } else if (hasLivePlan) {
           const detailDet = node('details', 'disclosure compact');
-          bindPersistentDetails(detailDet, 'worker-prompt:' + primaryWorker.id);
-          detailDet.append(node('summary', '', '查看计划步骤与原始派发指令'));
+          bindPersistentDetails(detailDet, 'worker-plan:' + primaryWorker.id);
+          detailDet.append(node('summary', '', '查看结构化执行步骤'));
           const detBody = node('div', 'compact-exec-details');
-          if (hasLivePlan) {
-            detBody.append(buildPlanStepsSection(primaryPlan, primaryWorker.operational?.stall || null));
-          }
-          if (primaryWorker.rawPrompt) {
-            detBody.append(node('div', 'disclosure-box mono', primaryWorker.rawPrompt));
-          }
+          detBody.append(buildPlanStepsSection(primaryPlan, primaryWorker.operational?.stall || null));
           detailDet.append(detBody);
           execStrip.append(detailDet);
         }
@@ -4274,16 +4182,15 @@ function renderL2OverviewInto(body) {
         } else {
           const mdBody = node('div', 'qa-msg-body md-body');
           mdBody.append(renderSafeMarkdown(entry.text || ''));
-          if (entry.references && entry.references.length > 0) {
+          if (entry.deliverables && entry.deliverables.length > 0) {
             const seenR = new Set();
             const rGrid = node('div', 'artifact-grid qa-msg-refs');
-            for (const rawRef of entry.references) {
-              const parsed = classifyDeliveryRef(rawRef);
-              if (!parsed) continue;
-              const dk = parsed.dedupKey || parsed.url || parsed.copyValue || parsed.label;
-              if (seenR.has(dk)) continue;
-              seenR.add(dk);
-              rGrid.append(renderSemanticArtifactChip(parsed));
+            for (const item of entry.deliverables) {
+              const formatted = formatStructuredDeliverable(item);
+              if (!formatted) continue;
+              if (seenR.has(formatted.dedupKey)) continue;
+              seenR.add(formatted.dedupKey);
+              rGrid.append(renderSemanticArtifactChip(formatted));
             }
             if (rGrid.childNodes.length > 0) mdBody.append(rGrid);
           }

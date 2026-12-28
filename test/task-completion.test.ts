@@ -33,7 +33,7 @@ test('manage_worker finish is idempotent, rejects conflicting retries, and recor
       workerTaskId: worker.id,
       outcome: 'delivered' as const,
       summary: 'Fix verified and merged.',
-      deliverables: ['https://example.com/pr/1'],
+      deliverables: [{ kind: 'pr' as const, label: 'PR #1', ref: 'https://example.com/pr/1', url: 'https://example.com/pr/1' }],
     },
   };
   const first = await f.loop.projectCall(f.coordinatorId, finishCall);
@@ -72,7 +72,7 @@ test('delivered Worker handles follow-up input without implicit reopen, supports
       workerTaskId: worker.id,
       outcome: 'delivered',
       summary: 'Phase one complete.',
-      deliverables: ['commit-1'],
+      deliverables: [{ kind: 'commit', label: 'commit-1', ref: 'commit-1' }],
     },
   });
   assert.equal(f.loop.store.actors.isCompleted(worker.id), true);
@@ -294,7 +294,7 @@ test('transient releaseThread error records diagnostic without faulting finished
       workerTaskId: worker.id,
       outcome: 'delivered' as const,
       summary: 'Delivered.',
-      deliverables: ['ref-1'],
+      deliverables: [{ kind: 'note' as const, label: 'ref-1', ref: 'ref-1' }],
     },
   };
   await f.loop.projectCall(f.coordinatorId, finishCall);
