@@ -276,7 +276,7 @@ test('splits batch boundaries strictly in original order around attachments, spe
   assert.equal(directBatch.deliveryId, 'dashboard:w-follow-1');
   assert.deepEqual(directBatch.additionalDeliveryIds, ['dashboard:w-follow-2']);
   const directBatchText = directBatch.input.map(p => p.kind === 'text' ? p.text : '').join('\n');
-  assert.match(directBatchText, /工作台直连追问边界说明/);
+  assert.match(directBatchText, /消息来源：工作台用户直连追问/);
   assert.ok(directBatch.input[0]?.kind === 'text' && directBatch.input[0].text.startsWith('\n'));
   assert.equal(fx.loop.store.mailbox.input(worker.id, 'coord-msg-1')?.status, 'pending');
 

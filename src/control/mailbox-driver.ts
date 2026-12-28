@@ -85,14 +85,10 @@ export function selectTextBatch(
   return batch;
 }
 
-function directWorkerFollowUpGuardrail(openDecisions: readonly ProjectDecision[]): string {
-  const lines = [
-    '[工作台直连追问边界说明]',
-    '本条消息是用户在 Agent Loop 工作台直接向你发起的细节追问，并非项目协调者下达的新指令，也不构成正式决策拍板或授权扩张。',
-    '请仅在当前已委派的任务范围内直接回答细节，严禁将本次追问当作协调者批准去扩大任务范围、执行合并、推送、部署或重启服务；如涉及范围变更或正式定案，请引导通过项目协调者或待拍板卡片确认。',
-  ];
+function directWorkerFollowUpContext(openDecisions: readonly ProjectDecision[]): string {
+  const lines = ['[消息来源：工作台用户直连追问]'];
   if (openDecisions.length > 0) {
-    lines.push('当前关联的未决待拍板事项仍处于 open 状态，等待通过协调者正式定案，切勿将本次追问视为已批准或已关闭以下事项：');
+    lines.push('当前关联的未决人工决策（open）：');
     for (const decision of openDecisions) {
       lines.push(`- ${decision.id}: ${decision.title}`);
     }
@@ -389,7 +385,7 @@ export class MailboxDriver {
           ...projectOpenDecisions.filter(decision => decision.businessTaskId === null),
         ].slice(0, DIRECT_WORKER_OPEN_DECISION_LIMIT)
       : projectOpenDecisions.slice(0, DIRECT_WORKER_OPEN_DECISION_LIMIT);
-    return directWorkerFollowUpGuardrail(relevantOpenDecisions);
+    return directWorkerFollowUpContext(relevantOpenDecisions);
   }
 
   private prepareTextBatch(batch: readonly Inbox[], directWorkerGuardrail: string | null): AgentInput[] {

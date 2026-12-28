@@ -84,7 +84,7 @@ export function formatProjectAndRuntimeSection(input: RuntimeContextSectionInput
   );
   const environment = { cwd: input.cwd, taskDataDirectory: input.taskDataDirectory };
   lines.push(
-    `- 运行环境：${JSON.stringify(environment)}（遵循当前工作目录中的项目说明${input.skillPath ? `；工程技能路径：${JSON.stringify(input.skillPath)}` : ''}）`,
+    `- 运行环境：${JSON.stringify(environment)}${input.skillPath ? `；工程技能路径：${JSON.stringify(input.skillPath)}` : ''}`,
   );
   if (input.backendGuidance) lines.push(`- MCP 工具：${input.backendGuidance}`);
   return lines.join('\n');

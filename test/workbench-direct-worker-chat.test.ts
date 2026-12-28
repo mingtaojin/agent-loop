@@ -149,8 +149,7 @@ test('group-less worker direct follow-up (idle, completed Q&A without flipping f
   assert.equal(workerStarts.length, startsBefore + 1);
   const deliveredText = inputTextOf(workerStarts.at(-1)!.input);
   assert.match(deliveredText, /请补充给出具体是哪个 key 前缀以及峰值 QPS 估算/);
-  assert.match(deliveredText, /直接向你发起的细节追问/);
-  assert.match(deliveredText, /严禁将本次追问当作协调者批准/);
+  assert.match(deliveredText, /消息来源：工作台用户直连追问/);
 
   const followUpTurnId = fx.codex.snapshot(worker.threadId).turnId!;
   const canonicalReply = '主要是 prod:sku:detail:* 前缀，峰值约 12k QPS，单 key 失效后回源放大 40 倍。';
