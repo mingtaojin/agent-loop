@@ -955,7 +955,7 @@ export function reconcileReplayedUpdates(
       const status = typeof update.status === 'string' ? update.status : 'in_progress';
       toolStatuses.set(toolKey, status);
       if (status === 'failed' || status === 'cancelled') lastFailedOrCancelledToolIndex = index;
-    } else if (update.sessionUpdate === 'agent_message_chunk' && extractUpdateText(update).length > 0) {
+    } else if (update.sessionUpdate === 'agent_message_chunk' && extractUpdateText(update).trim().length > 0) {
       lastAgentIndex = index;
     }
   }
@@ -994,22 +994,21 @@ export function reconcileReplayedUpdates(
     };
   }
 
-  if (lastAgentIndex >= 0 || toolStatuses.size > 0) {
-    const finalStart = lastToolIndex >= 0 ? lastToolIndex + 1 : 0;
-    const finalText = tail
-      .slice(finalStart)
-      .filter(update => update.sessionUpdate === 'agent_message_chunk')
-      .map(extractUpdateText)
-      .join('');
-    if (finalText) {
-      outputs.push({
-        id: `${sessionId}:${reconciledTurnId}:final`,
-        threadId: sessionId,
-        turnId: reconciledTurnId,
-        phase: 'final',
-        text: finalText,
-      });
-    }
+  const finalStart = lastToolIndex >= 0 ? lastToolIndex + 1 : 0;
+  const finalText = tail
+    .slice(finalStart)
+    .filter(update => update.sessionUpdate === 'agent_message_chunk')
+    .map(extractUpdateText)
+    .join('');
+
+  if (finalText.trim().length > 0) {
+    outputs.push({
+      id: `${sessionId}:${reconciledTurnId}:final`,
+      threadId: sessionId,
+      turnId: reconciledTurnId,
+      phase: 'final',
+      text: finalText,
+    });
     return {
       snapshot: {
         threadId: sessionId,
@@ -1019,6 +1018,35 @@ export function reconcileReplayedUpdates(
         seenInputIds: [...seenInputIds],
         outputs,
         error: null,
+      },
+      outputs,
+      latestPlan,
+    };
+  }
+
+  if (toolStatuses.size > 0) {
+    const progressText = tail
+      .filter(update => update.sessionUpdate === 'agent_message_chunk')
+      .map(extractUpdateText)
+      .join('');
+    if (progressText.trim().length > 0) {
+      outputs.push({
+        id: `${sessionId}:${reconciledTurnId}:progress`,
+        threadId: sessionId,
+        turnId: reconciledTurnId,
+        phase: 'progress',
+        text: progressText,
+      });
+    }
+    return {
+      snapshot: {
+        threadId: sessionId,
+        turnId: reconciledTurnId,
+        status: 'interrupted',
+        requests: [],
+        seenInputIds: [...seenInputIds],
+        outputs,
+        error: 'Tool execution completed without a subsequent final agent response',
       },
       outputs,
       latestPlan,
