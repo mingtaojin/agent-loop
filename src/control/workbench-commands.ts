@@ -6,6 +6,7 @@ import {
   deliverableInputSchema,
   errorMessage,
   recordSchema,
+  resolveProjectNodePool,
   TurnChangedError,
   type ApprovalAction,
   type BusinessTask,
@@ -780,11 +781,38 @@ export class WorkbenchCommandService implements WorkbenchCommands {
         throw new WorkbenchCommandError(400, errorMessage(error));
       }
 
-      const node = membership.role === 'worker'
-        ? normalizeExecutionNode((workerExec ? boundWorkerNode(workerExec) : null) ?? task.threadNode)
-        : normalizeExecutionNode(this.config.execution.coordinator.node);
-
       this.store.actors.updateReasoningEffort(task.id, input.reasoningEffort, Date.now());
+      if (membership.role === 'worker') {
+        const resolvedBoundNode = (workerExec ? boundWorkerNode(workerExec) : null) ?? task.threadNode;
+        const node = resolvedBoundNode !== null ? normalizeExecutionNode(resolvedBoundNode) : null;
+        const placementStatus = node !== null ? 'bound' as const : 'unbound' as const;
+        const projectConfig = this.config.projects.find(project => project.id === membership.projectId);
+        const candidateNodes = placementStatus === 'unbound'
+          ? [
+              ...(workerExec?.placement.kind === 'unbound' && workerExec.placement.candidateNodes !== null
+                ? workerExec.placement.candidateNodes
+                : resolveProjectNodePool(projectConfig ?? {})),
+            ]
+          : undefined;
+        return {
+          ok: true,
+          taskId: task.id,
+          role: membership.role,
+          execution: {
+            backend: baseCapability.backend,
+            node,
+            model: baseCapability.model,
+            reasoningEffort: input.reasoningEffort,
+            allowedEfforts: [...allowed],
+            placementStatus,
+            ...(candidateNodes !== undefined ? { candidateNodes } : {}),
+            ...(workerExec ? { queuePriority: workerExec.queuePriority } : {}),
+          },
+          appliesOn: task.executionStatus === 'running' ? 'next_turn' : 'next_interaction',
+        };
+      }
+
+      const node = normalizeExecutionNode(this.config.execution.coordinator.node);
       return {
         ok: true,
         taskId: task.id,

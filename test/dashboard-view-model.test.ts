@@ -623,6 +623,8 @@ test('ProjectDashboardReader projects execution profile, interruptCards, nextRem
     ...testExecution.worker,
     node: 'local',
     allowedEfforts: [...allowedReasoningEfforts(testExecution.worker.backend, testExecution.worker.model)],
+    placementStatus: 'bound',
+    queuePriority: 'normal',
   };
   assert.deepEqual(cardA.execution, expectedWorkerExecution);
   assert.equal(cardA.interruptCards.length, 1);

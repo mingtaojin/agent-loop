@@ -198,6 +198,8 @@ test('POST /api/tasks/:taskId/reasoning-effort updates worker & coordinator effo
     model: 'gpt-6.1-sol',
     reasoningEffort: 'medium',
     allowedEfforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
+    placementStatus: 'bound',
+    queuePriority: 'normal',
   });
   assert.equal(fx.loop.store.actors.task(worker.id).workerExecution?.capability.reasoningEffort, 'medium');
 
