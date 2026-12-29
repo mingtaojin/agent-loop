@@ -174,7 +174,6 @@ test('pre-PR #123 tracked issue row emits zero github_issue events when polling 
     .filter(item => item.provenance.kind === 'agent' && item.provenance.category === 'github_issue');
   assert.equal(issueEventsBefore.length, 1);
 
-  // Poll the exact same issue with PR #123 optional PR metadata populated by GitHubAdapter.source()
   fx.github.sources = [{
     ...prePr123Source,
     draft: false,
@@ -219,7 +218,6 @@ test('PR #123 tracked issue row silently normalizes content_hash to canonical wi
   fx.github.sources = [pr123Source];
   await fx.loop.collect();
 
-  // Force the stored row & revision to hold the exact PR #123 legacy hash
   fx.loop.store.db.prepare(
     'UPDATE project_issues SET content_hash = ? WHERE project_id = ? AND issue_id = ?',
   ).run(legacyPr123Hash, 'proj', pr123Source.id);
@@ -232,7 +230,6 @@ test('PR #123 tracked issue row silently normalizes content_hash to canonical wi
     .filter(item => item.provenance.kind === 'agent' && item.provenance.category === 'github_issue');
   assert.equal(issueEventsBefore.length, 1);
 
-  // Re-poll identical Source: must emit 0 new events, keep revision_seq = 1, and normalize content_hash
   await fx.loop.collect();
 
   const rowNormalized = fx.loop.store.db.prepare(
@@ -245,7 +242,6 @@ test('PR #123 tracked issue row silently normalizes content_hash to canonical wi
     .filter(item => item.provenance.kind === 'agent' && item.provenance.category === 'github_issue');
   assert.equal(issueEventsAfterNorm.length, 1);
 
-  // Genuine title/label mutation must still emit an update event and bump revision_seq to 2
   const editedSource: Source = {
     ...pr123Source,
     title: 'PR123 tracked issue (title edited)',
@@ -280,7 +276,6 @@ test('coordinator mailbox prioritizes owner user and agent_message ahead of bulk
   fx.emitTurnEnd(fx.agy.starts[0]!.threadId, 'Project started.');
   await fx.loop.tick();
 
-  // 1. Queue 10 external GitHub feed events followed by an owner user message
   const feedCategories = [
     'github_issue',
     'github_comment',
@@ -302,7 +297,6 @@ test('coordinator mailbox prioritizes owner user and agent_message ahead of bulk
 
   await fx.loop.tick();
 
-  // Owner user message MUST be delivered FIRST and NOT merged into any GitHub feed batch
   assert.equal(fx.agy.starts.length, 2);
   const ownerDelivery = fx.agy.starts[1]!;
   assert.equal(ownerDelivery.deliveryId, 'owner-urgent-1');
@@ -312,7 +306,6 @@ test('coordinator mailbox prioritizes owner user and agent_message ahead of bulk
     assert.equal(fx.loop.store.mailbox.input(coordinatorId, `gh-feed-${i}`)?.status, 'pending');
   }
 
-  // After owner turn finishes, GitHub feed events drain in original seq order in clean batches
   fx.emitTurnEnd(coordinator.threadId, 'Answered owner.');
   await fx.loop.lanes.drain();
 
@@ -340,8 +333,6 @@ test('coordinator mailbox prioritizes owner user and agent_message ahead of bulk
   fx.emitTurnEnd(coordinator.threadId, 'Processed feed batch 2.');
   await fx.loop.lanes.drain();
 
-  // 2. Keep agent_message ahead of GitHub feed while preserving FIFO between agent_message and user,
-  //    and never merging interactive inputs with GitHub feed
   fx.loop.store.mailbox.receive(
     coordinatorId,
     makeMessage('gh-mix-1', '', 'GitHub mix 1'),
@@ -390,7 +381,6 @@ test('coordinator mailbox prioritizes owner user and agent_message ahead of bulk
   fx.emitTurnEnd(coordinator.threadId, 'Handled gh-mix batch.');
   await fx.loop.lanes.drain();
 
-  // 3. NEVER reorder past an uncertain barrier
   fx.loop.store.mailbox.receive(
     coordinatorId,
     makeMessage('gh-barrier-uncertain', '', 'Uncertain GitHub issue'),
@@ -420,7 +410,6 @@ test('coordinator mailbox prioritizes owner user and agent_message ahead of bulk
   assert.equal(fx.loop.store.mailbox.input(coordinatorId, 'owner-behind-uncertain')?.status, 'pending');
   assert.equal(fx.loop.store.mailbox.input(coordinatorId, 'gh-behind-uncertain')?.status, 'pending');
 
-  // Releasing the uncertain barrier allows owner message to go first ahead of gh-behind-uncertain
   await fx.loop.control(coordinatorId, 'release_uncertain');
   assert.equal(fx.loop.store.mailbox.input(coordinatorId, 'gh-barrier-uncertain')?.status, 'dropped');
   assert.equal(fx.agy.starts.length, startsBeforeUncertainTick + 1);
@@ -435,7 +424,6 @@ test('coordinator mailbox prioritizes owner user and agent_message ahead of bulk
   fx.emitTurnEnd(coordinator.threadId, 'Handled gh behind uncertain.');
   await fx.loop.lanes.drain();
 
-  // 4. NEVER reorder past a delivering barrier
   fx.loop.store.mailbox.receive(
     coordinatorId,
     makeMessage('gh-barrier-delivering', '', 'Delivering GitHub issue'),
