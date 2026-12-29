@@ -1,5 +1,4 @@
 import type { Config } from '../config.js';
-import type { Task } from '../domain.js';
 import {
   executionRouteKey,
   resolveWorkerSlotLimit,
@@ -78,6 +77,10 @@ export class WorkerSlotScheduler {
 
   hasAnyQueued(): boolean {
     return this.queuedByTaskId.size > 0;
+  }
+
+  queuedTaskIds(): string[] {
+    return [...this.queuedByTaskId.keys()];
   }
 
   queuedRouteKeys(): string[] {
@@ -208,25 +211,22 @@ export class WorkerSlotScheduler {
     }
   }
 
-  snapshot(
-    tasks: readonly Task[],
-    memberships: ReadonlyMap<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }>,
-    resolveRoute: (task: Task) => ExecutionRoute | null,
+  snapshotFromSummary(
+    routes: readonly ExecutionRoute[],
+    runningWorkers: ReadonlyArray<{ id: string; route: ExecutionRoute }>,
   ): WorkerRouteSlotSnapshot[] {
     const routeByKey = new Map<string, ExecutionRoute>();
     const runningByKey = new Map<string, string[]>();
 
-    for (const task of tasks) {
-      if (memberships.get(task.id)?.role !== 'worker') continue;
-      const route = resolveRoute(task);
-      if (!route) continue;
-      const key = executionRouteKey(route.backend, route.node);
-      routeByKey.set(key, route);
-      if (task.status === 'running' && task.executionStatus === 'running') {
-        const list = runningByKey.get(key) ?? [];
-        list.push(task.id);
-        runningByKey.set(key, list);
-      }
+    for (const route of routes) {
+      routeByKey.set(executionRouteKey(route.backend, route.node), route);
+    }
+    for (const worker of runningWorkers) {
+      const key = executionRouteKey(worker.route.backend, worker.route.node);
+      routeByKey.set(key, worker.route);
+      const list = runningByKey.get(key) ?? [];
+      list.push(worker.id);
+      runningByKey.set(key, list);
     }
 
     for (const key of this.reservedByRoute.keys()) {

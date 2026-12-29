@@ -514,6 +514,19 @@ export interface WorkerSlotStatusSource {
   snapshot(): readonly WorkerRouteSlotInfo[];
 }
 
+export interface RuntimeHeartbeat {
+  pid: number;
+  status: 'running' | 'stopped';
+  intervalMs: number;
+  startedAt: number;
+  lastSeenAt: number;
+}
+
+export interface RuntimeHeartbeatSource {
+  current(): RuntimeHeartbeat | null;
+  businessMutationVersion(): number;
+}
+
 export const inputProvenanceSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('agent_message'), projectId: z.string(), fromTaskId: z.string(), toTaskId: z.string(),

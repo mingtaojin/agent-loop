@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { hostname, networkInterfaces } from 'node:os';
 import { gzipSync } from 'node:zlib';
 import { z } from 'zod';
-import { ControlPlaneStore, type DiagnosticEntry, type RuntimeHeartbeat } from '../storage/index.js';
+import { ControlPlaneStore, type DiagnosticEntry } from '../storage/index.js';
 import {
   businessTaskClosureOutcomeSchema,
   businessTaskOpenStatusSchema,
@@ -17,6 +17,8 @@ import {
   projectNoteKindSchema,
   textSchema,
   type ProjectConfig,
+  type RuntimeHeartbeat,
+  type RuntimeHeartbeatSource,
   type WatchdogStatusSource,
   type WorkerSlotStatusSource,
 } from '../domain.js';
@@ -211,6 +213,7 @@ export async function startDashboard(options: {
   commands?: WorkbenchCommands;
   watchdog?: WatchdogStatusSource;
   workerSlots?: WorkerSlotStatusSource;
+  heartbeat?: RuntimeHeartbeatSource;
   coordinatorExecution?: ExecutionProfile;
   projects?: readonly ProjectConfig[];
   dataDir: string;
@@ -233,6 +236,7 @@ export async function startDashboard(options: {
   );
   interface SerializedSnapshotEntry {
     builtAt: number;
+    runtimeLastSeenAt: number | null;
     raw: Buffer;
     gzip: Buffer | null;
   }
@@ -242,7 +246,7 @@ export async function startDashboard(options: {
     planRevision: number;
     watchdogRevision: number;
     slotRevision: number;
-    heartbeat: RuntimeHeartbeat | null;
+    hbKey: string;
     diagnostics: DiagnosticEntry[];
     projectsRaw?: Buffer;
     projectsGzip?: Buffer;
@@ -285,18 +289,37 @@ export async function startDashboard(options: {
     response.writeHead(status, headers);
     response.end(useGzip ? gzip! : raw);
   };
-  const buildCachedModel = (view: 'full' | 'workbench'): CachedReadModel => {
+  const readLiveHeartbeat = (db: ControlPlaneStore | null): RuntimeHeartbeat | null =>
+    options.heartbeat ? options.heartbeat.current() : (db?.heartbeat() ?? null);
+  const buildCachedModel = (view: 'full' | 'workbench', preloadedHeartbeat?: RuntimeHeartbeat | null): CachedReadModel => {
     const db = readStore();
-    const version = db?.dataVersion() ?? 0;
+    const version = !db ? -1 : (options.heartbeat ? options.heartbeat.businessMutationVersion() : db.dataVersion());
+    const liveHeartbeat = preloadedHeartbeat !== undefined ? preloadedHeartbeat : readLiveHeartbeat(db);
+    const hbKey = liveHeartbeat ? `${liveHeartbeat.pid}:${liveHeartbeat.status}:${liveHeartbeat.intervalMs}` : 'none';
     const planRevision = execution.planRevision();
     const watchdogRevision = options.watchdog?.revision() ?? 0;
     const slotRevision = options.workerSlots?.revision() ?? 0;
     const existing = view === 'workbench' ? workbenchReadModelCache : fullReadModelCache;
     if (view === 'workbench') {
-      if (existing && existing.version === version && existing.planRevision === planRevision && existing.watchdogRevision === watchdogRevision && existing.slotRevision === slotRevision) {
+      if (
+        existing
+        && existing.version === version
+        && existing.planRevision === planRevision
+        && existing.watchdogRevision === watchdogRevision
+        && existing.slotRevision === slotRevision
+        && existing.hbKey === hbKey
+      ) {
         return existing;
       }
-    } else if (existing && existing.version === version && existing.cursor === execution.cursor && existing.planRevision === planRevision && existing.watchdogRevision === watchdogRevision && existing.slotRevision === slotRevision) {
+    } else if (
+      existing
+      && existing.version === version
+      && existing.cursor === execution.cursor
+      && existing.planRevision === planRevision
+      && existing.watchdogRevision === watchdogRevision
+      && existing.slotRevision === slotRevision
+      && existing.hbKey === hbKey
+    ) {
       return existing;
     }
     const empty: ReturnType<ProjectDashboardReader['overview']> = {
@@ -321,9 +344,7 @@ export async function startDashboard(options: {
             : readerFor(db).workbenchOverview())
         : readerFor(db).overview();
     const diagnostics = db?.diagnostics() ?? [];
-    const heartbeat = db?.heartbeat() ?? null;
     const interactiveFlag = options.commands ? '1' : '0';
-    const hbKey = heartbeat ? `${heartbeat.pid}:${heartbeat.status}:${heartbeat.lastSeenAt}` : 'none';
     const etagBase = view === 'workbench'
       ? `${version}:${writeGeneration}:plan-${planRevision}:${watchdogRevision}:slot-${slotRevision}:${hbKey}:${interactiveFlag}`
       : `${version}:${writeGeneration}:${execution.cursor}:${planRevision}:${watchdogRevision}:slot-${slotRevision}:${hbKey}:${interactiveFlag}`;
@@ -333,7 +354,7 @@ export async function startDashboard(options: {
       planRevision,
       watchdogRevision,
       slotRevision,
-      heartbeat,
+      hbKey,
       ...overview,
       diagnostics,
       etagBase,
@@ -347,7 +368,6 @@ export async function startDashboard(options: {
     if (model.snapshotRest === undefined) {
       model.snapshotRest = JSON.stringify({
         dataDir: options.dataDir,
-        runtime: model.heartbeat,
         interactive: Boolean(options.commands),
         tasks: model.tasks,
         projects: model.projects,
@@ -551,23 +571,32 @@ export async function startDashboard(options: {
       if (url.pathname === '/api/snapshot') {
         const viewParam = url.searchParams.get('view') ?? firstHeaderValue(request, 'x-dashboard-view');
         const view = viewParam === 'workbench' ? 'workbench' : 'full';
-        const model = buildCachedModel(view);
+        const db = readStore();
+        const liveHeartbeat = readLiveHeartbeat(db);
+        const model = buildCachedModel(view, liveHeartbeat);
         const now = Date.now();
         const etag = `"snap:${view}:${model.etagBase}"`;
+        const extraHeaders: Record<string, string> = {
+          etag,
+          'x-dashboard-now': String(now),
+          ...(liveHeartbeat ? { 'x-dashboard-runtime-last-seen': String(liveHeartbeat.lastSeenAt) } : {}),
+        };
         const rawInm = request.headers['if-none-match'];
         const inm = Array.isArray(rawInm) ? rawInm[0] : rawInm;
         if (inm && inm.trim() === etag) {
-          response.writeHead(304, { etag, 'x-dashboard-now': String(now) });
+          response.writeHead(304, extraHeaders);
           response.end();
           return;
         }
         const needGzip = acceptsGzip(request);
+        const runtimeLastSeenAt = liveHeartbeat?.lastSeenAt ?? null;
         let entry = model.snapshotCache;
-        if (!entry || now - entry.builtAt >= 1_000) {
+        if (!entry || now - entry.builtAt >= 1_000 || entry.runtimeLastSeenAt !== runtimeLastSeenAt) {
           const rest = snapshotRestFor(model);
-          const raw = Buffer.from(`{"now":${now},${rest}`, 'utf8');
+          const raw = Buffer.from(`{"now":${now},"runtime":${JSON.stringify(liveHeartbeat)},${rest}`, 'utf8');
           entry = {
             builtAt: now,
+            runtimeLastSeenAt,
             raw,
             gzip: needGzip && raw.length >= GZIP_MIN_BYTES ? gzipSync(raw) : null,
           };
@@ -575,10 +604,7 @@ export async function startDashboard(options: {
         } else if (needGzip && !entry.gzip && entry.raw.length >= GZIP_MIN_BYTES) {
           entry.gzip = gzipSync(entry.raw);
         }
-        sendBuffer(response, 200, 'application/json; charset=utf-8', entry.raw, entry.gzip, request, {
-          etag,
-          'x-dashboard-now': String(now),
-        });
+        sendBuffer(response, 200, 'application/json; charset=utf-8', entry.raw, entry.gzip, request, extraHeaders);
         return;
       }
       if (url.pathname === '/api/projects') {

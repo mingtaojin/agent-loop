@@ -381,6 +381,7 @@ async function main(): Promise<void> {
       commands: loop.workbench,
       watchdog: loop.watchdog,
       workerSlots: loop.workerSlots,
+      heartbeat: loop.heartbeatSource,
       coordinatorExecution: config.execution.coordinator,
       projects: config.projects,
       dataDir: config.dataDir,

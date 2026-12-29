@@ -7,7 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { applyReloadableConfig, configSchema, ExecutionConfigWatcher, loadConfig } from '../src/config.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { deriveActorOperational } from '../src/dashboard/view-model.js';
-import { RetryableCreationError } from '../src/domain.js';
+import { RetryableCreationError, type PendingRequest } from '../src/domain.js';
 import {
   isWorkerSlotQueuedReason,
   resolveWorkerSlotLimit,
@@ -620,5 +620,343 @@ test('pause failure during interrupt still releases worker slot, and completing 
   await assert.rejects(() => fx.loop.control(w1, 'pause'), /Transient interrupt RPC failure/);
   assert.equal(fx.loop.store.actors.task(w1).status, 'paused');
   await fx.waitUntil(() => fx.loop.store.actors.task(w2).status === 'running', 'W2 wakes even when pause interrupt threw');
+});
+
+test('tick excludes settled completed historical workers while advancing every actionable actor category', async t => {
+  const fx = await createSlotsFixture(t, {
+    maxConcurrentWorkers: { agy: 1 },
+    recovery: { maxAttempts: 2, retryDelayMs: 1, maxRetryDelayMs: 50 },
+  });
+
+  const settledIds: string[] = [];
+  const baseTime = Date.now() - 100_000;
+  for (let i = 0; i < 200; i++) {
+    const id = `settled-worker-${i}`;
+    fx.loop.store.actors.createWorker({
+      id,
+      projectId: 'slot-proj',
+      sourceId: `settled-source-${i}`,
+      prompt: `Historical settled task ${i}`,
+      dispatchedAt: baseTime + i,
+      dispatchRequestId: `settled-req-${i}`,
+      dispatchedByActorId: fx.coordinatorId,
+      contextDirectory: fx.root,
+      skillPath: null,
+      execution: fx.codexProfile,
+      createdAt: baseTime + i,
+    });
+    const settled = fx.loop.store.actors.task(id);
+    settled.status = 'idle';
+    settled.executionStatus = 'completed';
+    settled.updatedAt = baseTime + i;
+    fx.loop.store.actors.saveTask(settled);
+    fx.loop.store.actors.recordCompletion({
+      taskId: id,
+      callerId: fx.coordinatorId,
+      projectId: 'slot-proj',
+      requestId: `settled-finish-${i}`,
+      outcome: 'delivered',
+      summary: `Settled ${i}`,
+      deliveryReferences: [],
+      inboxSequence: 0,
+      pendingInputIds: [],
+      at: baseTime + i,
+    });
+    settledIds.push(id);
+  }
+
+  const finishWorker = async (workerTaskId: string, requestId: string) => {
+    await fx.loop.projectCall(fx.coordinatorId, {
+      tool: 'manage_worker',
+      arguments: {
+        action: 'finish',
+        requestId,
+        workerTaskId,
+        outcome: 'delivered',
+        summary: `Completed ${workerTaskId}`,
+        deliverables: [],
+      },
+    });
+    await fx.loop.lanes.drain();
+  };
+
+  const wCompletedResume = await fx.dispatch('cand-b', 'Completed continuation worker', fx.codexProfile);
+  await fx.loop.tick();
+  fx.codex.complete(fx.loop.store.actors.task(wCompletedResume).threadId!, 'B done');
+  await fx.loop.tick();
+  await finishWorker(wCompletedResume, 'finish-cand-b');
+
+  const wFailedResume = await fx.dispatch('cand-c', 'Failed continuation worker', fx.codexProfile);
+  await fx.loop.tick();
+  fx.codex.complete(fx.loop.store.actors.task(wFailedResume).threadId!, 'C done');
+  await fx.loop.tick();
+  {
+    const failed = fx.loop.store.actors.task(wFailedResume);
+    failed.status = 'failed';
+    failed.executionStatus = 'unknown';
+    failed.recovery.lastUserInputSeq = 0;
+    fx.loop.store.actors.saveTask(failed);
+  }
+
+  const wPaused = await fx.dispatch('cand-d', 'Paused worker', fx.codexProfile);
+  await fx.loop.tick();
+  await fx.loop.control(wPaused, 'pause');
+
+  const wCompletedOutbox = await fx.dispatch('cand-e', 'Completed outbox worker', fx.codexProfile);
+  await fx.loop.tick();
+  fx.codex.complete(fx.loop.store.actors.task(wCompletedOutbox).threadId!, 'E done');
+  await fx.loop.tick();
+  await finishWorker(wCompletedOutbox, 'finish-cand-e');
+
+  const wRecovery = await fx.dispatch('cand-f', 'Recovery due worker', fx.codexProfile);
+  await fx.loop.tick();
+  const wRecoveryThread = fx.loop.store.actors.task(wRecovery).threadId!;
+
+  const wApproval = await fx.dispatch('cand-g', 'Pending approval worker', fx.codexProfile);
+  await fx.loop.tick();
+  const wApprovalTask = fx.loop.store.actors.task(wApproval);
+  const wApprovalThread = wApprovalTask.threadId!;
+  const wApprovalTurn = fx.codex.snapshot(wApprovalThread).turnId!;
+  const approvalReq: PendingRequest = {
+    id: 'cand-approval-req',
+    threadId: wApprovalThread,
+    turnId: wApprovalTurn,
+    connectionEpoch: 'fake-epoch',
+    kind: 'approval',
+    prompt: 'Approve command execution?',
+    method: 'item/commandExecution/requestApproval',
+    payload: {},
+    isBlocking: true,
+  };
+  fx.codex.snapshot(wApprovalThread).requests = [approvalReq];
+  await fx.loop.tick();
+
+  const wRelease = await fx.dispatch('cand-h', 'Pending release worker', fx.codexProfile);
+  await fx.loop.tick();
+  const wReleaseThread = fx.loop.store.actors.task(wRelease).threadId!;
+  fx.codex.complete(wReleaseThread, 'H done');
+  await fx.loop.tick();
+  fx.codex.releaseErrors.set(wReleaseThread, new Error('Transient thread release error'));
+  await finishWorker(wRelease, 'finish-cand-h');
+  assert.equal(fx.codex.releasedThreads.includes(wReleaseThread), false);
+
+  const wAgyHolder = await fx.dispatch('cand-i-holder', 'AGY holder worker', fx.agyLocalProfile);
+  const wAgyQueued = await fx.dispatch('cand-i-queued', 'AGY queued worker', fx.agyLocalProfile);
+  await fx.loop.tick();
+  assert.equal(fx.loop.store.actors.task(wAgyHolder).status, 'running');
+  assert.equal(fx.loop.store.actors.task(wAgyQueued).status, 'pending');
+  assert.ok(isWorkerSlotQueuedReason(fx.loop.store.actors.task(wAgyQueued).reason));
+
+  fx.codex.inspectErrors.set(wRecoveryThread, new Error('Transient transport drop'));
+  await fx.loop.tick();
+  fx.codex.inspectErrors.delete(wRecoveryThread);
+  await delay(10);
+  const recoveryTaskBefore = fx.loop.store.actors.task(wRecovery);
+  assert.ok(recoveryTaskBefore.recovery.nextAttemptAt !== null && recoveryTaskBefore.recovery.nextAttemptAt <= Date.now());
+  const recoveriesBefore = fx.codex.recoveries;
+
+  const now = Date.now();
+  const makeMsg = (id: string, chatId: string, text: string) => ({
+    id,
+    chatId,
+    chatType: 'group' as const,
+    senderId: 'owner',
+    text,
+    attachments: [],
+    createdAt: now + 10,
+  });
+
+  const coordChatId = fx.loop.store.actors.task(fx.coordinatorId).chatId ?? '';
+  const coordMsg = makeMsg('cand-a-input', coordChatId, 'Coordinator follow-up');
+  assert.equal(fx.loop.store.mailbox.receive(fx.coordinatorId, coordMsg, 'user', { kind: 'user', message: coordMsg }), true);
+
+  const bMsg = makeMsg('cand-b-input', '', 'Continue completed worker');
+  assert.equal(fx.loop.store.mailbox.receive(wCompletedResume, bMsg, 'user', { kind: 'user', message: bMsg }), true);
+
+  const cMsg = makeMsg('cand-c-input', '', 'Resume failed worker');
+  assert.equal(fx.loop.store.mailbox.receive(wFailedResume, cMsg, 'user', { kind: 'user', message: cMsg }), true);
+
+  const dMsg = makeMsg('cand-d-input', '', 'Hold while paused');
+  assert.equal(fx.loop.store.mailbox.receive(wPaused, dMsg, 'user', { kind: 'user', message: dMsg }), true);
+
+  const outboxId = fx.loop.store.outbox.enqueue(wCompletedOutbox, 'Pending completed outbox', 'cand-e-outbox');
+  assert.equal(fx.loop.store.outbox.outputs(wCompletedOutbox).find(o => o.id === outboxId)?.status, 'pending');
+
+  assert.equal(fx.loop.store.outbox.queueApproval({
+    id: 'cand-g-approval-action',
+    taskId: wApproval,
+    threadId: wApprovalThread,
+    turnId: wApprovalTurn,
+    requestId: approvalReq.id,
+    decision: 'approve',
+    chatId: 'dashboard',
+    senderId: 'owner',
+    epoch: approvalReq.connectionEpoch,
+  }), true);
+
+  fx.codex.releaseErrors.delete(wReleaseThread);
+
+  fx.agyLocal.complete(fx.loop.store.actors.task(wAgyHolder).threadId!, 'Holder finished.');
+
+  const candidateIds = new Set(fx.loop.store.actors.tickCandidateActorIds(now));
+  for (const id of settledIds) {
+    assert.equal(candidateIds.has(id), false, `Settled historical worker ${id} must be excluded from tickCandidateActorIds`);
+  }
+  assert.equal(candidateIds.has(wRelease), false, 'Settled worker awaiting release retry is driven by pendingThreadReleases');
+  for (const expectedId of [
+    fx.coordinatorId,
+    wCompletedResume,
+    wFailedResume,
+    wPaused,
+    wCompletedOutbox,
+    wRecovery,
+    wApproval,
+    wAgyHolder,
+    wAgyQueued,
+  ]) {
+    assert.equal(candidateIds.has(expectedId), true, `Expected actionable actor ${expectedId} in tickCandidateActorIds`);
+  }
+
+  await fx.loop.tick();
+  await fx.loop.lanes.drain();
+
+  assert.equal(fx.loop.store.mailbox.input(fx.coordinatorId, 'cand-a-input')?.status, 'delivered');
+  assert.equal(fx.loop.store.actors.task(fx.coordinatorId).status, 'running');
+
+  assert.equal(fx.loop.store.mailbox.input(wCompletedResume, 'cand-b-input')?.status, 'delivered');
+  assert.equal(fx.loop.store.actors.task(wCompletedResume).status, 'running');
+
+  assert.equal(fx.loop.store.mailbox.input(wFailedResume, 'cand-c-input')?.status, 'delivered');
+  assert.equal(fx.loop.store.actors.task(wFailedResume).status, 'running');
+
+  assert.equal(fx.loop.store.actors.task(wPaused).status, 'paused');
+  assert.equal(fx.loop.store.mailbox.input(wPaused, 'cand-d-input')?.status, 'held');
+
+  assert.equal(fx.loop.store.outbox.outputs(wCompletedOutbox).find(o => o.id === outboxId)?.status, 'dropped');
+
+  assert.equal(fx.codex.recoveries, recoveriesBefore + 1);
+  assert.equal(fx.loop.store.actors.task(wRecovery).recovery.nextAttemptAt, null);
+
+  assert.equal(fx.codex.approvals.some(item => item.request.id === approvalReq.id && item.decision === 'approve'), true);
+  assert.equal(fx.loop.store.outbox.approvals(wApproval)[0]?.status, 'confirmed');
+
+  assert.equal(fx.codex.releasedThreads.includes(wReleaseThread), true);
+
+  await fx.waitUntil(
+    () => fx.loop.store.actors.task(wAgyHolder).status === 'idle' && fx.loop.store.actors.task(wAgyQueued).status === 'running',
+    'queued worker advances after holder completes during tick',
+  );
+  assert.equal(fx.loop.store.actors.task(wAgyQueued).reason, null);
+});
+
+test('workerSlotStatus matches routes, limits, running, reserved, and queued workers with settled completed workers present', async t => {
+  const fx = await createSlotsFixture(t, {
+    includeNeo: true,
+    maxConcurrentWorkers: { codex: 2, agy: 1 },
+    neoMaxConcurrentWorkers: 2,
+  });
+
+  const profiles = [fx.codexProfile, fx.agyLocalProfile, fx.agyNeoProfile] as const;
+  const baseTime = Date.now() - 100_000;
+  for (let i = 0; i < 60; i++) {
+    const id = `slot-settled-${i}`;
+    const profile = profiles[i % profiles.length]!;
+    fx.loop.store.actors.createWorker({
+      id,
+      projectId: 'slot-proj',
+      sourceId: `slot-settled-source-${i}`,
+      prompt: `Settled route worker ${i}`,
+      dispatchedAt: baseTime + i,
+      dispatchRequestId: `slot-settled-req-${i}`,
+      dispatchedByActorId: fx.coordinatorId,
+      contextDirectory: fx.root,
+      skillPath: null,
+      execution: profile,
+      createdAt: baseTime + i,
+    });
+    const settled = fx.loop.store.actors.task(id);
+    settled.status = 'idle';
+    settled.executionStatus = 'completed';
+    settled.updatedAt = baseTime + i;
+    fx.loop.store.actors.saveTask(settled);
+    fx.loop.store.actors.recordCompletion({
+      taskId: id,
+      callerId: fx.coordinatorId,
+      projectId: 'slot-proj',
+      requestId: `slot-settled-finish-${i}`,
+      outcome: 'delivered',
+      summary: `Done ${i}`,
+      deliveryReferences: [],
+      inboxSequence: 0,
+      pendingInputIds: [],
+      at: baseTime + i,
+    });
+  }
+
+  const agyRunning = await fx.dispatch('slot-agy-1', 'AGY running', fx.agyLocalProfile);
+  const agyQueued = await fx.dispatch('slot-agy-2', 'AGY queued', fx.agyLocalProfile);
+  const neoRunning = await fx.dispatch('slot-neo-1', 'Neo running', fx.agyNeoProfile);
+  await fx.loop.tick();
+
+  let enteredCreate!: () => void;
+  let releaseCreate!: () => void;
+  const createEntered = new Promise<void>(resolve => { enteredCreate = resolve; });
+  const createGate = new Promise<void>(resolve => { releaseCreate = resolve; });
+  const origNeoCreate = fx.agyNeo!.createThread.bind(fx.agyNeo!);
+  let gateNext = true;
+  fx.agyNeo!.createThread = async input => {
+    if (gateNext) {
+      gateNext = false;
+      enteredCreate();
+      await createGate;
+    }
+    return origNeoCreate(input);
+  };
+
+  let neoReservedId!: string;
+  try {
+    const receipt = await fx.loop.projectCall(fx.coordinatorId, {
+      tool: 'manage_worker',
+      arguments: {
+        action: 'dispatch',
+        requestId: 'slot-neo-2',
+        title: 'Neo reserved',
+        prompt: 'Neo reserved',
+        execution: fx.agyNeoProfile,
+        newTask: { title: 'Neo reserved', source: { kind: 'manual' } },
+      },
+    }) as { taskId: string };
+    neoReservedId = receipt.taskId;
+    await createEntered;
+
+    const status = fx.loop.workerSlotStatus();
+    assert.deepEqual(status.map(item => item.routeKey), ['agy', 'agy@neo', 'codex']);
+
+    const agySnap = status.find(item => item.routeKey === 'agy')!;
+    assert.equal(agySnap.limit, 1);
+    assert.deepEqual(agySnap.runningTaskIds, [agyRunning]);
+    assert.deepEqual(agySnap.reservedTaskIds, []);
+    assert.deepEqual(agySnap.queued.map(q => q.taskId), [agyQueued]);
+
+    const neoSnap = status.find(item => item.routeKey === 'agy@neo')!;
+    assert.equal(neoSnap.limit, 2);
+    assert.deepEqual(neoSnap.runningTaskIds, [neoRunning]);
+    assert.deepEqual(neoSnap.reservedTaskIds, [neoReservedId]);
+    assert.deepEqual(neoSnap.queued, []);
+
+    const codexSnap = status.find(item => item.routeKey === 'codex')!;
+    assert.equal(codexSnap.limit, 2);
+    assert.deepEqual(codexSnap.runningTaskIds, []);
+    assert.deepEqual(codexSnap.reservedTaskIds, []);
+    assert.deepEqual(codexSnap.queued, []);
+  } finally {
+    releaseCreate();
+  }
+
+  await fx.loop.lanes.drain();
+  const afterStatus = fx.loop.workerSlotStatus();
+  const neoAfter = afterStatus.find(item => item.routeKey === 'agy@neo')!;
+  assert.deepEqual(neoAfter.runningTaskIds, [neoRunning, neoReservedId]);
+  assert.deepEqual(neoAfter.reservedTaskIds, []);
 });
 

@@ -113,6 +113,10 @@ export class ControlPlaneStore {
     return this.db.dataVersion();
   }
 
+  businessMutationVersion(): number {
+    return this.db.businessMutationVersion();
+  }
+
   saveHeartbeat(status: 'running' | 'stopped', intervalMs: number): void {
     this.db.saveHeartbeat(status, intervalMs);
   }

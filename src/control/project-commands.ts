@@ -42,6 +42,7 @@ import {
   sameExecutionProfile,
   validateExecutionProfileForBackend,
   type ExecutionProfile,
+  type ExecutionRoute,
 } from '../execution.js';
 import type { TurnIdentity } from '../ports.js';
 import type { ControlPlaneStore, Inbox } from '../storage/index.js';
@@ -109,6 +110,11 @@ export interface ProjectRuntimeSignals {
 
 export interface ProjectCallOptions {
   expectedBusinessTaskVersion?: number;
+}
+
+export interface RotatedCoordinatorSession {
+  threadId: string;
+  route: ExecutionRoute;
 }
 
 export interface ContextRuleEntry {
@@ -2184,18 +2190,22 @@ export class ProjectCommandService {
     this.store.actors.recordCoordinatorCompletedTurn(taskId, turnId);
   }
 
-  rotateIfThresholdReached(task: Task): boolean {
+  rotateIfThresholdReached(task: Task): RotatedCoordinatorSession | null {
     if (!task.threadId || this.store.actors.membership(task.id)?.role !== 'coordinator' || task.status !== 'idle' || task.requests.length
       || this.store.outbox.approvals(task.id).some(item => ['pending', 'processing', 'uncertain'].includes(item.status))
-      || this.store.mailbox.hasInputs(task.id, { statuses: ['pending', 'delivering', 'uncertain', 'held'] })) return false;
+      || this.store.mailbox.hasInputs(task.id, { statuses: ['pending', 'delivering', 'uncertain', 'held'] })) return null;
     const completedTurns = this.store.actors.coordinatorTurnCount(task.id);
     const contractOutdated = this.store.actors.toolContractVersion(task.id) < CURRENT_TOOL_CONTRACT_VERSION;
-    if (completedTurns < this.coordinatorTurnLimit && !contractOutdated) return false;
+    if (completedTurns < this.coordinatorTurnLimit && !contractOutdated) return null;
     const archivedThreadId = task.threadId;
     if (!task.threadBackend || !isSupportedExecutionBackend(task.threadBackend)) {
       throw new Error(`Thread ${archivedThreadId} on task ${task.id} is missing persisted threadBackend`);
     }
-    this.store.actors.rotateCoordinatorSession(task.id, archivedThreadId, { backend: task.threadBackend, node: normalizeExecutionNode(task.threadNode) });
+    const route: ExecutionRoute = {
+      backend: task.threadBackend,
+      node: normalizeExecutionNode(task.threadNode),
+    };
+    this.store.actors.rotateCoordinatorSession(task.id, archivedThreadId, route);
     task.threadId = null;
     task.threadBackend = null;
     task.threadNode = null;
@@ -2203,7 +2213,7 @@ export class ProjectCommandService {
     task.lastHandledTurnId = null;
     task.executionStatus = 'completed';
     task.updatedAt = Date.now();
-    return true;
+    return { threadId: archivedThreadId, route };
   }
 
   async close(): Promise<void> {

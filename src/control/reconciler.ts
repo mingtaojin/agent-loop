@@ -53,6 +53,7 @@ export class ActorReconciler {
   private readonly sweepConcurrency = 4;
   private readonly settledCompletedAt = new Map<string, number>();
   private readonly pendingThreadReleases = new Set<string>();
+  private readonly pendingArchivedThreadReleases = new Map<string, { actorId: string; route: ExecutionRoute }>();
   private readonly slots: WorkerSlotScheduler;
   private urgentCursor = 0;
   private sweepCursor = 0;
@@ -106,10 +107,24 @@ export class ActorReconciler {
     return hasPendingUserInput ? 'user_followup' : 'normal';
   }
 
+  private pruneMissingQueuedSlots(): void {
+    if (!this.slots.hasAnyQueued()) return;
+    this.slots.pruneMissing(this.store.actors.existingActorIds(this.slots.queuedTaskIds()));
+  }
+
+  private loadCandidateTasks(now: number, includePendingReleases = false): Task[] {
+    const candidateIds = new Set<string>(this.store.actors.tickCandidateActorIds(now));
+    if (includePendingReleases) {
+      for (const taskId of this.pendingThreadReleases) candidateIds.add(taskId);
+    }
+    for (const taskId of this.slots.queuedTaskIds()) candidateIds.add(taskId);
+    return candidateIds.size > 0 ? this.store.actors.tasksByIdsOrdered([...candidateIds]) : [];
+  }
+
   private buildSlotContext(targetRouteKey: string): WorkerSlotCheckContext {
     const now = Date.now();
-    const tasks = this.store.actors.tasks();
-    const memberships = this.store.actors.allMemberships();
+    const tasks = this.loadCandidateTasks(now);
+    const memberships = this.store.actors.membershipsByIds(tasks.map(task => task.id));
     const runningTaskIds = new Set<string>();
     const pendingUserFollowUpTaskIds = new Set<string>();
 
@@ -141,10 +156,10 @@ export class ActorReconciler {
   }
 
   workerSlotStatus(): WorkerRouteSlotSnapshot[] {
-    const tasks = this.store.actors.tasks();
-    const memberships = this.store.actors.allMemberships();
-    this.slots.pruneMissing(new Set(tasks.map(task => task.id)));
-    return this.slots.snapshot(tasks, memberships, task => this.resolveWorkerRouteFor(task, memberships));
+    if (!this.store.isAvailable()) return [];
+    this.pruneMissingQueuedSlots();
+    const { routes, runningWorkers } = this.store.actors.workerSlotRoutesAndRunning();
+    return this.slots.snapshotFromSummary(routes, runningWorkers);
   }
 
   needsSlotReleaseAdvance(taskId: string, route: ExecutionRoute): boolean {
@@ -168,9 +183,9 @@ export class ActorReconciler {
   ): void {
     if (this.lifecycle.isStopping() || (this.lifecycle.isStarted() && !this.lifecycle.isRunning())) return;
     const now = Date.now();
-    const tasks = this.store.actors.tasks();
-    const memberships = this.store.actors.allMemberships();
-    this.slots.pruneMissing(new Set(tasks.map(task => task.id)));
+    this.pruneMissingQueuedSlots();
+    const tasks = this.loadCandidateTasks(now);
+    const memberships = this.store.actors.membershipsByIds(tasks.map(task => task.id));
 
     const activeByRoute = new Map<string, Set<string>>();
     const routeObjByKey = new Map<string, ExecutionRoute>();
@@ -397,6 +412,23 @@ export class ActorReconciler {
     }
   }
 
+  private async releaseArchivedThread(actorId: string, threadId: string, route: ExecutionRoute): Promise<boolean> {
+    if (!this.executionRouter.hasBackend(route.backend, route.node)) {
+      this.pendingArchivedThreadReleases.delete(threadId);
+      return true;
+    }
+    this.executionRouter.registerThreadBackend(threadId, route.backend, route.node);
+    try {
+      await this.executionRouter.releaseThread(threadId);
+      this.pendingArchivedThreadReleases.delete(threadId);
+      return true;
+    } catch (error) {
+      this.pendingArchivedThreadReleases.set(threadId, { actorId, route });
+      this.reportProblem(actorId, error);
+      return false;
+    }
+  }
+
   needsTurnEndAdvance(taskId: string): boolean {
     const role = this.store.actors.membership(taskId)?.role;
     if (role === 'coordinator') {
@@ -532,7 +564,9 @@ export class ActorReconciler {
             await this.outbox.flush(this.store.actors.task(id));
             return;
           }
-          if (this.projects.rotateIfThresholdReached(task)) {
+          const rotated = this.projects.rotateIfThresholdReached(task);
+          if (rotated) {
+            await this.releaseArchivedThread(task.id, rotated.threadId, rotated.route);
             await this.outbox.flush(this.store.actors.task(id));
             return;
           }
@@ -644,13 +678,14 @@ export class ActorReconciler {
     }
   }
 
-  private sweep(taskId: string): Promise<void> {
+  private sweep(taskId: string, prefetchedTask?: Task): Promise<void> {
     const existing = this.sweeps.get(taskId);
     if (existing) return existing;
     const work = Promise.resolve().then(async () => {
       const retryRelease = this.pendingThreadReleases.has(taskId);
-      if (!retryRelease && this.store.actors.isCompleted(taskId) && this.store.actors.task(taskId).executionStatus !== 'running') {
-        const now = Date.now();
+      const task = prefetchedTask ?? this.store.actors.task(taskId);
+      const now = Date.now();
+      if (!retryRelease && this.store.actors.isCompleted(taskId) && task.executionStatus !== 'running') {
         const hasInput = this.store.mailbox.hasInputs(taskId, { statuses: ['pending', 'delivering', 'uncertain', 'failed', 'held'] });
         const hasOutput = this.store.outbox.hasActionableOutputs(taskId, now);
         if (!hasInput && !hasOutput && now - (this.settledCompletedAt.get(taskId) ?? 0) < 10_000) return;
@@ -661,19 +696,20 @@ export class ActorReconciler {
         this.settledCompletedAt.delete(taskId);
       }
       if (this.lifecycle.isStopping() || this.lanes.has(taskId)) return;
-      const task = this.store.actors.task(taskId);
-      const now = Date.now();
       if (!retryRelease && task.status === 'failed'
         && !this.store.mailbox.inputs(taskId, { statuses: ['pending'] }).some(input => isContinuationProvenance(input.provenance)
           && (task.recovery.lastUserInputSeq === null ? input.message.createdAt > task.updatedAt : input.seq > task.recovery.lastUserInputSeq))
         && !this.store.outbox.hasActionableOutputs(taskId, now)) return;
-      const needsContractRotation = this.store.actors.membership(taskId)?.role === 'coordinator'
-        && task.threadId !== null
-        && this.store.actors.toolContractVersion(taskId) < CURRENT_TOOL_CONTRACT_VERSION;
-      if (!retryRelease && !needsContractRotation && task.status === 'idle' && task.executionStatus === 'completed'
-        && !this.store.mailbox.hasInputs(taskId, { statuses: ['pending', 'delivering', 'uncertain', 'held'] })
-        && !this.store.outbox.hasActionableOutputs(taskId, now)
-        && !this.store.outbox.approvals(taskId).some(item => ['processing', 'uncertain', 'pending'].includes(item.status))) return;
+      if (!retryRelease && task.status === 'idle' && task.executionStatus === 'completed'
+        && task.recovery.nextAttemptAt === null) {
+        const needsContractRotation = this.store.actors.membership(taskId)?.role === 'coordinator'
+          && task.threadId !== null
+          && this.store.actors.toolContractVersion(taskId) < CURRENT_TOOL_CONTRACT_VERSION;
+        if (!needsContractRotation
+          && !this.store.mailbox.hasInputs(taskId, { statuses: ['pending', 'delivering', 'uncertain', 'held'] })
+          && !this.store.outbox.hasActionableOutputs(taskId, now)
+          && !this.store.outbox.approvals(taskId).some(item => ['processing', 'uncertain', 'pending'].includes(item.status))) return;
+      }
       await this.lanes.run(taskId, () => this.advance(taskId));
     });
     this.sweeps.set(taskId, work);
@@ -710,7 +746,8 @@ export class ActorReconciler {
   }
 
   private prioritizeTickTasks(tasks: Task[]): Task[] {
-    const memberships = this.store.actors.allMemberships();
+    if (tasks.length <= 1) return tasks;
+    const memberships = this.store.actors.membershipsByIds(tasks.map(task => task.id));
     const decorated = tasks.map((task, order) => {
       const role = memberships.get(task.id)?.role;
       let tier = 4;
@@ -741,18 +778,25 @@ export class ActorReconciler {
 
   async tick(): Promise<void> {
     if (this.lifecycle.isStopping()) return;
-    this.store.mailbox.fireDueReminders(Date.now());
-    const allTasks = this.store.actors.tasks();
-    this.slots.pruneMissing(new Set(allTasks.map(task => task.id)));
-    const tasks = this.prioritizeTickTasks(this.sweepBatch(allTasks));
+    const now = Date.now();
+    this.store.mailbox.fireDueReminders(now);
+    this.pruneMissingQueuedSlots();
+    const candidateTasks = this.loadCandidateTasks(now, true);
+    const tasks = this.prioritizeTickTasks(this.sweepBatch(candidateTasks));
     let next = 0;
     const worker = async () => {
       while (next < tasks.length) {
         const task = tasks[next++];
-        if (task) await this.sweep(task.id);
+        if (task) await this.sweep(task.id, task);
       }
     };
     await Promise.all(Array.from({ length: Math.min(this.sweepConcurrency, tasks.length) }, () => worker()));
+    if (!this.lifecycle.isStopping() && this.pendingArchivedThreadReleases.size > 0) {
+      for (const [threadId, pending] of [...this.pendingArchivedThreadReleases.entries()]) {
+        if (this.lifecycle.isStopping()) break;
+        await this.releaseArchivedThread(pending.actorId, threadId, pending.route);
+      }
+    }
     if (!this.lifecycle.isStopping() && this.onTickEnd) {
       try {
         await this.onTickEnd();

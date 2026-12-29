@@ -11,7 +11,10 @@ import {
   normalizeLegacyDeliverable,
   uniqueDeliverables,
   type Deliverable,
+  type RuntimeHeartbeat,
 } from '../domain.js';
+
+export type { RuntimeHeartbeat };
 
 export const SCHEMA_VERSION = 11;
 
@@ -629,6 +632,7 @@ const diagnosticMessageLimit = 8_192;
 
 const userVersionRow = z.object({ user_version: z.number() });
 const dataVersionRow = z.object({ data_version: z.number() });
+const totalChangesRow = z.object({ count: z.number() });
 const tableNameRow = z.object({ name: z.string() });
 const columnNameRow = z.object({ name: z.string() });
 const diagnosticRow = z.object({ created_at: z.number(), scope: z.string(), message: z.string() });
@@ -639,14 +643,6 @@ const runtimeStateRow = z.object({
   started_at: z.number(),
   last_heartbeat_at: z.number(),
 });
-
-export interface RuntimeHeartbeat {
-  pid: number;
-  status: 'running' | 'stopped';
-  intervalMs: number;
-  startedAt: number;
-  lastSeenAt: number;
-}
 
 export interface DiagnosticEntry {
   created_at: number;
@@ -1833,6 +1829,9 @@ export class ControlPlaneDatabase {
   private readonly rollbackListeners = new Set<() => void>();
   private transactionDepth = 0;
   private savepointSeq = 0;
+  private heartbeatRowChanges = 0;
+  private lastBusinessMutationVersion = 0;
+  private closed = false;
 
   constructor(readonly dataDir: string, options: { readOnly?: boolean } = {}) {
     this.readOnly = options.readOnly ?? false;
@@ -2126,11 +2125,11 @@ export class ControlPlaneDatabase {
   }
 
   isAvailable(): boolean {
-    return this.db !== null;
+    return this.db !== null && !this.closed;
   }
 
   private requireDb(): DatabaseSync {
-    if (!this.db) {
+    if (!this.db || this.closed) {
       throw new Error(`Database is unavailable at ${this.dataDir}`);
     }
     return this.db;
@@ -2198,25 +2197,42 @@ export class ControlPlaneDatabase {
   }
 
   dataVersion(): number {
-    if (!this.db) return 0;
+    if (!this.db || this.closed) return 0;
     return dataVersionRow.parse(this.prepare('PRAGMA data_version').get()).data_version;
   }
 
+  private totalChanges(): number {
+    if (!this.db || this.closed) return 0;
+    return totalChangesRow.parse(this.prepare('SELECT total_changes() AS count').get()).count;
+  }
+
+  businessMutationVersion(): number {
+    if (!this.db || this.closed) return this.lastBusinessMutationVersion;
+    this.lastBusinessMutationVersion = this.totalChanges() - this.heartbeatRowChanges;
+    return this.lastBusinessMutationVersion;
+  }
+
   saveHeartbeat(status: 'running' | 'stopped', intervalMs: number): void {
-    const now = Date.now();
-    this.prepare(`
-      INSERT INTO runtime_state (singleton, pid, status, poll_interval_ms, started_at, last_heartbeat_at)
-      VALUES (1, ?, ?, ?, ?, ?)
-      ON CONFLICT(singleton) DO UPDATE SET
-        pid = excluded.pid,
-        status = excluded.status,
-        poll_interval_ms = excluded.poll_interval_ms,
-        last_heartbeat_at = excluded.last_heartbeat_at
-    `).run(process.pid, status, intervalMs, now, now);
+    const before = this.totalChanges();
+    try {
+      const now = Date.now();
+      this.prepare(`
+        INSERT INTO runtime_state (singleton, pid, status, poll_interval_ms, started_at, last_heartbeat_at)
+        VALUES (1, ?, ?, ?, ?, ?)
+        ON CONFLICT(singleton) DO UPDATE SET
+          pid = excluded.pid,
+          status = excluded.status,
+          poll_interval_ms = excluded.poll_interval_ms,
+          last_heartbeat_at = excluded.last_heartbeat_at
+      `).run(process.pid, status, intervalMs, now, now);
+    } finally {
+      const after = this.totalChanges();
+      this.heartbeatRowChanges += Math.max(0, after - before);
+    }
   }
 
   heartbeat(): RuntimeHeartbeat | null {
-    if (!this.db) return null;
+    if (!this.isAvailable()) return null;
     const row = this.prepare('SELECT pid, status, poll_interval_ms, started_at, last_heartbeat_at FROM runtime_state WHERE singleton = 1').get();
     if (!row) return null;
     const parsed = runtimeStateRow.parse(row);
@@ -2248,13 +2264,19 @@ export class ControlPlaneDatabase {
   }
 
   diagnostics(): DiagnosticEntry[] {
-    if (!this.db) return [];
+    if (!this.isAvailable()) return [];
     return this.prepare('SELECT last_created_at AS created_at, scope, message FROM diagnostic_rollups ORDER BY last_created_at DESC LIMIT ?')
       .all(diagnosticReadLimit)
       .map(row => diagnosticRow.parse(row));
   }
 
   close(): void {
+    if (this.db && !this.closed) {
+      try {
+        this.lastBusinessMutationVersion = this.totalChanges() - this.heartbeatRowChanges;
+      } catch {}
+      this.closed = true;
+    }
     this.statements.clear();
     this.db?.close();
     this.releaseLock();

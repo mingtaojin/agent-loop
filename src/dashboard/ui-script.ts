@@ -3071,7 +3071,11 @@ function connectL3Stream() {
     const mapped = {
       id,
       actorId: ev.taskId || '',
-      actorTitle: snapshotIndex.taskById.get(ev.taskId)?.title || ev.taskId || '',
+      actorTitle: snapshotIndex.taskById.get(ev.taskId)?.title
+        || (drawerDetail?.task?.id === ev.taskId ? (drawerDetail.task.displayTitle || drawerDetail.task.title) : '')
+        || drawerDetail?.workers?.find?.(w => w.id === ev.taskId)?.displayTitle
+        || resolveDrawerSupervisoryItem()?.title
+        || ev.taskId || '',
       kind: ev.kind === 'tool_start' || ev.kind === 'tool_end' ? 'tool' : 'execution',
       type: ev.type || (ev.kind === 'tool_start' || ev.kind === 'tool_end' ? 'TOOL_CALL' : ev.kind === 'error' ? 'BLOCKER' : 'NARRATIVE'),
       label: ev.label || ev.kind || '事件',
@@ -5037,8 +5041,8 @@ function renderDrawer(fromPoll) {
   const body = $('dr-body');
   const item = resolveDrawerSupervisoryItem();
   const title = drawerTarget.kind === 'business'
-    ? (drawerDetail?.businessTask?.title || snapshotIndex.businessById.get(drawerTarget.businessTaskId)?.title || drawerTarget.businessTaskId)
-    : (drawerDetail?.task?.displayTitle || drawerDetail?.task?.title || snapshotIndex.taskById.get(drawerTarget.taskId)?.displayTitle || snapshotIndex.taskById.get(drawerTarget.taskId)?.title || drawerTarget.taskId);
+    ? (drawerDetail?.businessTask?.title || snapshotIndex.businessById.get(drawerTarget.businessTaskId)?.title || item?.title || drawerTarget.businessTaskId)
+    : (drawerDetail?.task?.displayTitle || drawerDetail?.task?.title || snapshotIndex.taskById.get(drawerTarget.taskId)?.displayTitle || snapshotIndex.taskById.get(drawerTarget.taskId)?.title || item?.title || drawerTarget.taskId);
   const sup = drawerTarget.kind === 'business'
     ? (drawerDetail?.businessTask?.supervisory || item?.supervisory)
     : (drawerDetail?.task?.supervisory || item?.supervisory);
@@ -6060,6 +6064,10 @@ async function refreshSnapshot(force) {
       if (nowHeader && Number.isFinite(Number(nowHeader)) && snapshot) {
         snapshot.now = Number(nowHeader);
         snapshotReceivedAt = Date.now();
+      }
+      const hbSeenHeader = getHeaderValue(response.headers, 'x-dashboard-runtime-last-seen');
+      if (hbSeenHeader && hbSeenHeader.trim() !== '' && Number.isFinite(Number(hbSeenHeader)) && snapshot && snapshot.runtime) {
+        snapshot.runtime.lastSeenAt = Number(hbSeenHeader);
       }
       renderHealthAndTopbar();
       return;

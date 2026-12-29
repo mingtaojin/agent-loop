@@ -1056,3 +1056,88 @@ test('host MCP tool mirror tool_end closes watchdog open tool without persisting
   });
   assert.equal(h.loop.watchdog.get(worker.id), null);
 });
+
+test('watchdog.check tracks running stalls, preserves interrupted stalls, and prunes completed actors without scanning all actors', async t => {
+  const h = await createHarness({
+    inactivityWarnMs: 5 * 60_000,
+    stuckToolWarnMs: 10 * 60_000,
+    hardTimeoutMs: 20 * 60_000,
+    hardAction: 'interrupt_and_report',
+  });
+  t.after(() => h.cleanup());
+
+  const worker = await dispatchWorker(h.loop, 'Scoped watchdog check');
+  assert.ok(worker.threadId && worker.turnId);
+  const coordId = h.loop.store.actors.coordinatorIdForProject('fixture')!;
+  const coord = h.loop.store.actors.task(coordId);
+  for (let i = 0; i < 60; i++) {
+    const id = `settled-watchdog-worker-${i}`;
+    h.loop.store.actors.createWorker({
+      id,
+      projectId: 'fixture',
+      sourceId: `dispatch:fixture:settled-wd-${i}`,
+      prompt: `historical worker ${i}`,
+      dispatchedAt: h.now(),
+      dispatchRequestId: `req-settled-wd-${i}`,
+      dispatchedByActorId: coordId,
+      contextDirectory: coord.contextDirectory,
+      skillPath: null,
+      execution: { backend: 'codex', node: 'local', model: 'gpt-5.4', reasoningEffort: 'high' },
+    });
+    const historical = h.loop.store.actors.task(id);
+    historical.status = 'idle';
+    historical.executionStatus = 'completed';
+    h.loop.store.actors.saveTask(historical);
+    h.loop.store.actors.recordCompletion({
+      taskId: id,
+      callerId: coordId,
+      projectId: 'fixture',
+      requestId: `settled-wd-finish-${i}`,
+      outcome: 'delivered',
+      summary: 'done',
+      deliveryReferences: [],
+      inboxSequence: 0,
+      pendingInputIds: [],
+      at: h.now(),
+    });
+  }
+
+  emit(h.codex, { threadId: worker.threadId, turnId: worker.turnId, kind: 'turn_start', createdAt: h.now() });
+
+  const originalTasks = h.loop.store.actors.tasks.bind(h.loop.store.actors);
+  let fullTasksScans = 0;
+  h.loop.store.actors.tasks = () => {
+    fullTasksScans++;
+    return originalTasks();
+  };
+
+  h.advanceClock(6 * 60_000);
+  await h.loop.watchdog.check();
+  assert.equal(fullTasksScans, 0);
+  assert.equal(h.loop.watchdog.get(worker.id)?.level, 'warn');
+
+  h.advanceClock(15 * 60_000);
+  await h.loop.watchdog.check();
+  assert.equal(fullTasksScans, 0);
+  assert.equal(h.loop.watchdog.get(worker.id)?.level, 'interrupted');
+
+  await h.loop.watchdog.check();
+  assert.equal(fullTasksScans, 0);
+  assert.equal(h.loop.watchdog.get(worker.id)?.level, 'interrupted');
+
+  h.loop.store.actors.recordCompletion({
+    taskId: worker.id,
+    callerId: coordId,
+    projectId: 'fixture',
+    requestId: 'wd-worker-finish',
+    outcome: 'delivered',
+    summary: 'finished',
+    deliveryReferences: [],
+    inboxSequence: 0,
+    pendingInputIds: [],
+    at: h.now(),
+  });
+  await h.loop.watchdog.check();
+  assert.equal(fullTasksScans, 0);
+  assert.equal(h.loop.watchdog.get(worker.id), null);
+});
