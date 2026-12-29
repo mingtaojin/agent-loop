@@ -1,5 +1,6 @@
 import type { Config } from '../config.js';
 import {
+  boundWorkerProfile,
   executionProfileRoute,
   executionProfileSchema,
   executionRouteKey,
@@ -158,7 +159,9 @@ export class ExecutionMigrator {
         const oldThreadId = latest.threadId;
         const oldThreadRoute = persistedThreadRoute(latest);
         const oldThreadLabel = oldThreadRoute ? executionRouteKey(oldThreadRoute.backend, oldThreadRoute.node) : null;
-        const fromProfile = member.role === 'worker' ? (latest.workerExecution?.profile ?? null) : null;
+        const fromProfile = member.role === 'worker'
+          ? (latest.workerExecution ? boundWorkerProfile(latest.workerExecution) : null)
+          : null;
 
         const generation = this.store.actors.commitExecutionMigration({
           actorId: latest.id,

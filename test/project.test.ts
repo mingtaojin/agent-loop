@@ -98,7 +98,8 @@ function fixture(t: TestContext) {
         dispatchedByActorId: coordinatorId,
         contextDirectory: join(directory, 'tasks', workerId),
         skillPath: null,
-        execution: testExecution.worker,
+        capability: testExecution.worker,
+        placement: { kind: 'bound', node: 'local' },
         issueId: issueId ?? null,
       });
     },

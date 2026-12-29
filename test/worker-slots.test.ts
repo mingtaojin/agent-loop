@@ -10,7 +10,9 @@ import { deriveActorOperational } from '../src/dashboard/view-model.js';
 import { RetryableCreationError, type PendingRequest } from '../src/domain.js';
 import {
   isWorkerSlotQueuedReason,
+  normalizeExecutionNode,
   resolveWorkerSlotLimit,
+  workerCapabilityFromProfile,
   type ExecutionCapabilities,
 } from '../src/execution.js';
 import { tickWithCoordinator } from './coordinated-runtime.js';
@@ -642,7 +644,8 @@ test('tick excludes settled completed historical workers while advancing every a
       dispatchedByActorId: fx.coordinatorId,
       contextDirectory: fx.root,
       skillPath: null,
-      execution: fx.codexProfile,
+      capability: workerCapabilityFromProfile(fx.codexProfile),
+      placement: { kind: 'bound', node: 'local' },
       createdAt: baseTime + i,
     });
     const settled = fx.loop.store.actors.task(id);
@@ -871,7 +874,8 @@ test('workerSlotStatus matches routes, limits, running, reserved, and queued wor
       dispatchedByActorId: fx.coordinatorId,
       contextDirectory: fx.root,
       skillPath: null,
-      execution: profile,
+      capability: workerCapabilityFromProfile(profile),
+      placement: { kind: 'bound', node: normalizeExecutionNode('node' in profile ? profile.node : undefined) },
       createdAt: baseTime + i,
     });
     const settled = fx.loop.store.actors.task(id);

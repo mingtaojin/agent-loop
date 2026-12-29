@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { normalizeExecutionNode, workerExecutionIdentitySchema } from './execution.js';
+import {
+  DEFAULT_EXECUTION_NODE,
+  normalizeExecutionNode,
+  workerExecutionIdentitySchema,
+  workerNodePoolSchema,
+} from './execution.js';
 import {
   GITHUB_IGNORE_AUTHOR_MAX_LENGTH,
   GITHUB_IGNORE_AUTHORS_MAX,
@@ -13,6 +18,7 @@ import {
   decisionIdSchema,
   epochMillisecondsSchema,
   idSchema,
+  isNativeWaitRequestKind,
   recordSchema,
   recordScopeSchema,
   textSchema,
@@ -70,6 +76,7 @@ export {
   derivedSubStatusLabel,
   epochMillisecondsSchema,
   idSchema,
+  isNativeWaitRequestKind,
   normalizeLegacyDeliverable,
   projectNoteKindSchema,
   projectNoteStatusSchema,
@@ -174,11 +181,16 @@ export const projectConfigSchema = z.strictObject({
   repositories: z.array(collectionRepositorySchema).max(1_000),
   instructions: z.string().max(131_072).default(''),
   githubFilter: githubCommentFilterSchema.optional(),
+  nodePool: workerNodePoolSchema.optional(),
 }).refine(
   value => new Set(value.repositories.map(repository => repository.name.toLowerCase())).size === value.repositories.length,
   'Duplicate project repository',
 );
 export type ProjectConfig = z.infer<typeof projectConfigSchema>;
+
+export function resolveProjectNodePool(project: Pick<ProjectConfig, 'nodePool'>): readonly string[] {
+  return project.nodePool ?? [DEFAULT_EXECUTION_NODE];
+}
 
 export const sourceSchema = z.object({
   id: z.string(), repository: z.string(), number: z.number().int().positive(), url: z.string(),
@@ -475,6 +487,22 @@ export const taskSchema = Object.assign(
     pick: taskObjectSchema.pick.bind(taskObjectSchema),
   },
 );
+
+export function isWorkerAwaitingNativeInput(task: Pick<Task, 'requests'>): boolean {
+  return task.requests.some(request => isNativeWaitRequestKind(request.kind));
+}
+
+export function doesWorkerOccupyNodeSlot(
+  task: Pick<Task, 'status' | 'executionStatus' | 'requests'>,
+): boolean {
+  return task.status === 'running' && task.executionStatus === 'running' && !isWorkerAwaitingNativeInput(task);
+}
+
+export function isWorkerSuspendedOnNativeInput(
+  task: Pick<Task, 'status' | 'executionStatus' | 'requests'>,
+): boolean {
+  return task.status === 'running' && task.executionStatus === 'running' && isWorkerAwaitingNativeInput(task);
+}
 
 export interface AgentOutput {
   id: string;

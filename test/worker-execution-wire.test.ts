@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { configSchema, ExecutionConfigWatcher } from '../src/config.js';
+import { boundWorkerProfile } from '../src/execution.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { CodexAppServer } from './helpers/codex.js';
 import { FeishuFake, GitHubFake } from './fakes.js';
@@ -131,7 +132,8 @@ test('real Codex adapter sends the saved pair on start, resume and every turn af
   }));
   await loop.lanes.drain();
   await loop.tick();
-  assert.deepEqual(loop.store.actors.task(newWorker.taskId).workerExecution?.profile, profileA);
+  const newWorkerExec = loop.store.actors.task(newWorker.taskId).workerExecution;
+  assert.deepEqual(newWorkerExec ? boundWorkerProfile(newWorkerExec) : null, profileA);
   await assert.rejects(loop.projectCall(coordinator, {
     tool: 'manage_worker',
     arguments: { ...dispatchCall.arguments, requestId: 'deleted-pair' },

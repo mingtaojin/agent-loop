@@ -57,7 +57,7 @@ import {
   type WorkerSlotStatusSource,
 } from '../domain.js';
 import { extractHostToolMirrorName } from '../tools.js';
-import { allowedReasoningEfforts, normalizeExecutionNode, type ExecutionProfile, type ReasoningEffort } from '../execution.js';
+import { allowedReasoningEfforts, boundWorkerNode, normalizeExecutionNode, type ExecutionProfile, type ReasoningEffort } from '../execution.js';
 import { parseStoredExecutionPlan, type VisibleExecution } from '../execution-events.js';
 import {
   WORKBENCH_APPROVAL_CHAT_ID,
@@ -1777,15 +1777,15 @@ export class ProjectDashboardReader {
       role: params.role ?? (task.source.kind === 'coordinator' ? 'coordinator' : 'worker'),
       explicitTitle,
     });
-    const profile = task.workerExecution?.profile ?? null;
+    const workerExec = task.workerExecution ?? null;
     let execution: DashboardExecutionIdentity | null = null;
-    if (profile) {
+    if (workerExec) {
       execution = {
-        backend: profile.backend,
-        node: normalizeExecutionNode(profile.node),
-        model: profile.model,
-        reasoningEffort: profile.reasoningEffort,
-        allowedEfforts: [...allowedReasoningEfforts(profile.backend, profile.model)],
+        backend: workerExec.capability.backend,
+        node: normalizeExecutionNode(boundWorkerNode(workerExec) ?? task.threadNode),
+        model: workerExec.capability.model,
+        reasoningEffort: workerExec.capability.reasoningEffort,
+        allowedEfforts: [...allowedReasoningEfforts(workerExec.capability.backend, workerExec.capability.model)],
       };
     } else if (params.role === 'coordinator' && this.coordinatorExecution) {
       const allowed = allowedReasoningEfforts(this.coordinatorExecution.backend, this.coordinatorExecution.model);

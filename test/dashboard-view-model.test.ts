@@ -563,7 +563,7 @@ test('ProjectDashboardReader projects execution profile, interruptCards, nextRem
   const workerA = store.actors.createWorker({
     id: 'w-approval', projectId: 'app', sourceId: 'w-a:src', prompt: 'Run migration',
     dispatchedAt: 20, dispatchRequestId: 'req-a', dispatchedByActorId: coord.id,
-    contextDirectory: root, skillPath: null, execution: testExecution.worker, createdAt: 20,
+    contextDirectory: root, skillPath: null, capability: testExecution.worker, placement: { kind: 'bound', node: 'local' }, createdAt: 20,
   });
   const req: PendingRequest = {
     id: 'req-ddl', threadId: 'thr-a', turnId: 'turn-a', kind: 'approval', prompt: 'Approve DDL migration',
@@ -582,7 +582,7 @@ test('ProjectDashboardReader projects execution profile, interruptCards, nextRem
   const workerB = store.actors.createWorker({
     id: 'w-reminded', projectId: 'app', sourceId: 'w-b:src', prompt: 'Follow up CI',
     dispatchedAt: 30, dispatchRequestId: 'req-b', dispatchedByActorId: coord.id,
-    contextDirectory: root, skillPath: null, execution: testExecution.worker, createdAt: 30,
+    contextDirectory: root, skillPath: null, capability: testExecution.worker, placement: { kind: 'bound', node: 'local' }, createdAt: 30,
   });
   store.actors.saveTask({ ...workerB, status: 'idle', executionStatus: 'idle', chatId: null, updatedAt: 200 });
   const dueAt = new Date(2026, 7, 15, 14, 30).getTime();

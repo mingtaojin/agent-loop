@@ -26,7 +26,8 @@ async function fixture(t: TestContext) {
     dispatchedByActorId: coordinator.id,
     contextDirectory: root,
     skillPath: null,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
     createdAt: 1,
   });
   const task: Task = {

@@ -170,7 +170,7 @@ test('v10 -> v11 migration adds structured waiting columns, keeps legacy waiting
 
   const versionRow = upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number };
   assert.equal(versionRow.user_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 11);
+  assert.equal(SCHEMA_VERSION, 12);
   assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 4);
 
   // Idle coordinator upgraded to tool contract v4 and rotated

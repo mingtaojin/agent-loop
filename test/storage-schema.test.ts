@@ -145,12 +145,12 @@ const PROJECT_DECISIONS_DDL = `CREATE TABLE project_decisions (
   CHECK ((status = 'open' AND resolution_json IS NULL) OR (status != 'open' AND resolution_json IS NOT NULL))
 ) STRICT;`;
 
-async function createVersionedDatabase(dir: string, version: 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11): Promise<void> {
-  if (version === 11) {
+async function createVersionedDatabase(dir: string, version: 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12): Promise<void> {
+  if (version === 12) {
     new ControlPlaneStore(dir).close();
     return;
   }
-  if (version === 10 || version === 9) {
+  if (version === 11 || version === 10 || version === 9) {
     new ControlPlaneStore(dir).close();
     const db = new DatabaseSync(join(dir, 'tasks.sqlite'));
     try {
@@ -222,16 +222,16 @@ function downgradeExecutionEventsToV6(db: DatabaseSync): void {
   `);
 }
 
-test('fresh v11 database creates exact 28 STRICT tables with user_version=11, v11 columns, CHECK constraints, and indexes', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v11-schema-'));
+test('fresh v12 database creates exact 28 STRICT tables with user_version=12, v12 columns, CHECK constraints, and indexes', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v12-schema-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const store = new ControlPlaneStore(dir);
   t.after(() => store.close());
 
   const versionRow = store.db.prepare('PRAGMA user_version').get() as { user_version: number };
-  assert.equal(versionRow.user_version, 11);
-  assert.equal(SCHEMA_VERSION, 11);
+  assert.equal(versionRow.user_version, 12);
+  assert.equal(SCHEMA_VERSION, 12);
 
   const tables = store.db.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string; sql: string }>;
   assert.deepEqual(
@@ -245,7 +245,7 @@ test('fresh v11 database creates exact 28 STRICT tables with user_version=11, v1
   assert.equal(tables.some(row => ['meta', 'tasks', 'diagnostics'].includes(row.name)), false);
 
   const columns = (table: string) => (store.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(row => row.name);
-  for (const col of ['execution_node', 'thread_node', 'display_title', 'superseded_by_actor_id', 'authorization_json', 'tool_contract_version']) {
+  for (const col of ['execution_node', 'thread_node', 'display_title', 'superseded_by_actor_id', 'authorization_json', 'tool_contract_version', 'candidate_nodes_json', 'queue_priority', 'queued_at']) {
     assert.ok(columns('actors').includes(col), `actors missing ${col}`);
   }
   assert.ok(columns('actor_completions').includes('superseded_by_actor_id'));
@@ -306,7 +306,7 @@ test('fresh v11 database creates exact 28 STRICT tables with user_version=11, v1
 });
 
 test('incompatible schema versions, stray meta table, missing tables, or corrupted CHECK constraints fail fast and release owner lock', async t => {
-  const cases: Array<{ name: string; seed: 'none' | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11; setup: (db: DatabaseSync) => void; expectedFound: number; readOnly?: boolean }> = [
+  const cases: Array<{ name: string; seed: 'none' | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12; setup: (db: DatabaseSync) => void; expectedFound: number; readOnly?: boolean }> = [
     {
       name: 'old user_version=3 database',
       seed: 'none',
@@ -316,10 +316,15 @@ test('incompatible schema versions, stray meta table, missing tables, or corrupt
       },
       expectedFound: 3,
     },
+    { name: 'v12 database with stray meta table', seed: 12, setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 12 },
+    { name: 'v12 database missing business_task_issues table', seed: 12, setup: db => db.exec('DROP TABLE business_task_issues'), expectedFound: 12 },
+    { name: 'v12 database missing business_task_dependencies table', seed: 12, setup: db => db.exec('DROP TABLE business_task_dependencies'), expectedFound: 12 },
+    { name: 'corrupted v12 database missing plan_update in execution_events CHECK', seed: 12, setup: db => downgradeExecutionEventsToV6(db), expectedFound: 12 },
     { name: 'v11 database with stray meta table', seed: 11, setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 11 },
     { name: 'v11 database missing business_task_issues table', seed: 11, setup: db => db.exec('DROP TABLE business_task_issues'), expectedFound: 11 },
     { name: 'v11 database missing business_task_dependencies table', seed: 11, setup: db => db.exec('DROP TABLE business_task_dependencies'), expectedFound: 11 },
     { name: 'corrupted v11 database missing plan_update in execution_events CHECK', seed: 11, setup: db => downgradeExecutionEventsToV6(db), expectedFound: 11 },
+    { name: 'read-only open of an unmigrated v11 database', seed: 11, setup: () => undefined, expectedFound: 11, readOnly: true },
     { name: 'v10 database with stray meta table', seed: 10, setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 10 },
     { name: 'v10 database missing business_task_issues table', seed: 10, setup: db => db.exec('DROP TABLE business_task_issues'), expectedFound: 10 },
     { name: 'v10 database missing business_task_dependencies table', seed: 10, setup: db => db.exec('DROP TABLE business_task_dependencies'), expectedFound: 10 },
@@ -454,7 +459,8 @@ test('v9 relational constraints enforce actor roles, business task invariants, d
     dispatchedByActorId: coordinator.id,
     contextDirectory: join(dir, 'ctx-worker-1'),
     skillPath: null,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
   });
   assert.equal(worker.source.kind === 'dispatch' ? worker.source.title : null, '实现任务 1');
   assert.throws(

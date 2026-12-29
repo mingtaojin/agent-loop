@@ -507,6 +507,10 @@ export type ActorRuntimeStatus = 'pending' | 'running' | 'idle' | 'paused' | 'fa
 export type ActorExecutionStatus = 'unbound' | 'idle' | 'running' | 'completed' | 'interrupted' | 'failed' | 'unknown';
 export type WorkerPendingRequestKind = 'question' | 'approval' | 'permissions' | 'unsupported';
 
+export function isNativeWaitRequestKind(kind: WorkerPendingRequestKind): boolean {
+  return kind === 'approval' || kind === 'permissions' || kind === 'question';
+}
+
 export type WatchdogStallKind = 'inactivity' | 'stuck_tool';
 export type WatchdogStallLevel = 'warn' | 'hard_warn' | 'interrupted';
 

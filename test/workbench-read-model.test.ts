@@ -178,7 +178,8 @@ test('AGY streaming emits agent_start on segment start and streams through LiveE
     id: 'agy-worker', projectId: 'app', sourceId: 'agy-worker:src', prompt: 'Stream AGY response',
     dispatchedAt: 2, dispatchRequestId: 'req-agy-1', dispatchedByActorId: coord.id,
     contextDirectory: root, skillPath: null,
-    execution: { backend: 'agy', node: 'local', model: 'gemini-4-carbon', reasoningEffort: 'low' },
+    capability: { backend: 'agy', model: 'gemini-4-carbon', reasoningEffort: 'low' },
+    placement: { kind: 'bound', node: 'local' },
     createdAt: 2,
   });
 
@@ -281,7 +282,7 @@ test('bidirectional messages, typed delivery audit, uncertain barrier attention,
   const worker = store.actors.createWorker({
     id: 'worker-no-group', projectId: 'app', sourceId: 'worker-no-group:src', prompt: '修复数据库索引',
     dispatchedAt: 110, dispatchRequestId: 'req-w1', dispatchedByActorId: coord.id,
-    contextDirectory: root, skillPath: null, execution: testExecution.worker, createdAt: 110,
+    contextDirectory: root, skillPath: null, capability: testExecution.worker, placement: { kind: 'bound', node: 'local' }, createdAt: 110,
   });
   const pendingReq: PendingRequest = {
     id: 'req-approve-1', threadId: 'thr-w1', turnId: 'turn-w1', kind: 'approval', prompt: '允许执行迁移脚本？',
@@ -304,7 +305,7 @@ test('bidirectional messages, typed delivery audit, uncertain barrier attention,
   const workerBarrierOnly = store.actors.createWorker({
     id: 'worker-barrier', projectId: 'app', sourceId: 'worker-barrier:src', prompt: '校验投递屏障',
     dispatchedAt: 120, dispatchRequestId: 'req-w2', dispatchedByActorId: coord.id,
-    contextDirectory: root, skillPath: null, execution: testExecution.worker, createdAt: 120,
+    contextDirectory: root, skillPath: null, capability: testExecution.worker, placement: { kind: 'bound', node: 'local' }, createdAt: 120,
   });
   store.actors.saveTask({
     ...workerBarrierOnly,
@@ -480,17 +481,17 @@ test('/api/events?businessTaskId multiplexes existing and newly assigned workers
   const w1 = store.actors.createWorker({
     id: 'w1', projectId: 'app', sourceId: 'w1:src', prompt: 'Worker 1',
     dispatchedAt: 2, dispatchRequestId: 'r1', dispatchedByActorId: coord.id,
-    contextDirectory: root, skillPath: null, execution: testExecution.worker, createdAt: 2,
+    contextDirectory: root, skillPath: null, capability: testExecution.worker, placement: { kind: 'bound', node: 'local' }, createdAt: 2,
   });
   const w2 = store.actors.createWorker({
     id: 'w2', projectId: 'app', sourceId: 'w2:src', prompt: 'Worker 2',
     dispatchedAt: 3, dispatchRequestId: 'r2', dispatchedByActorId: coord.id,
-    contextDirectory: root, skillPath: null, execution: testExecution.worker, createdAt: 3,
+    contextDirectory: root, skillPath: null, capability: testExecution.worker, placement: { kind: 'bound', node: 'local' }, createdAt: 3,
   });
   const outsider = store.actors.createWorker({
     id: 'w-other', projectId: 'app', sourceId: 'w-other:src', prompt: 'Outsider',
     dispatchedAt: 4, dispatchRequestId: 'r3', dispatchedByActorId: coord.id,
-    contextDirectory: root, skillPath: null, execution: testExecution.worker, createdAt: 4,
+    contextDirectory: root, skillPath: null, capability: testExecution.worker, placement: { kind: 'bound', node: 'local' }, createdAt: 4,
   });
 
   const { businessTask: biz } = store.projects.createBusinessTask({

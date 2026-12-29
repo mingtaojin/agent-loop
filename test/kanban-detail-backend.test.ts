@@ -199,7 +199,7 @@ test('POST /api/tasks/:taskId/reasoning-effort updates worker & coordinator effo
     reasoningEffort: 'medium',
     allowedEfforts: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'],
   });
-  assert.equal(fx.loop.store.actors.task(worker.id).workerExecution?.profile.reasoningEffort, 'medium');
+  assert.equal(fx.loop.store.actors.task(worker.id).workerExecution?.capability.reasoningEffort, 'medium');
 
   const wRepeat = await postJson(
     `${fx.dashboard.url}/api/tasks/${encodeURIComponent(worker.id)}/reasoning-effort`,
@@ -247,7 +247,7 @@ test('POST /api/tasks/:taskId/reasoning-effort updates worker & coordinator effo
     { reasoningEffort: 'default', idempotencyKey: 'eff-bad-1' },
   );
   assert.equal(invalidCodex.status, 400);
-  assert.equal(fx.loop.store.actors.task(worker.id).workerExecution?.profile.reasoningEffort, 'medium');
+  assert.equal(fx.loop.store.actors.task(worker.id).workerExecution?.capability.reasoningEffort, 'medium');
 
   const agyWorker = fx.loop.store.actors.createWorker({
     id: 'worker-agy-3tier',
@@ -259,14 +259,15 @@ test('POST /api/tasks/:taskId/reasoning-effort updates worker & coordinator effo
     dispatchedByActorId: fx.coordinatorTaskId,
     contextDirectory: join(fx.root, 'tasks', 'worker-agy-3tier'),
     skillPath: null,
-    execution: { backend: 'agy', model: 'claude-opus-5-5', reasoningEffort: 'high' },
+    capability: { backend: 'agy', model: 'claude-opus-5-5', reasoningEffort: 'high' },
+    placement: { kind: 'bound', node: 'local' },
   });
   const invalidAgy = await postJson(
     `${fx.dashboard.url}/api/tasks/${encodeURIComponent(agyWorker.id)}/reasoning-effort`,
     { reasoningEffort: 'xhigh', idempotencyKey: 'eff-bad-agy' },
   );
   assert.equal(invalidAgy.status, 400);
-  assert.equal(fx.loop.store.actors.task(agyWorker.id).workerExecution?.profile.reasoningEffort, 'high');
+  assert.equal(fx.loop.store.actors.task(agyWorker.id).workerExecution?.capability.reasoningEffort, 'high');
 
   const notFound = await postJson(
     `${fx.dashboard.url}/api/tasks/non-existent-task/reasoning-effort`,
@@ -301,7 +302,8 @@ test('appendCompletionMilestones deduplicates latest completion across completio
     dispatchedByActorId: coord.id,
     contextDirectory: root,
     skillPath: null,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
     createdAt: 200,
   });
   const { businessTask: biz } = store.projects.createBusinessTask({
@@ -387,7 +389,8 @@ test('directChats and directChat project chronological user follow-ups and assis
     dispatchedByActorId: coord.id,
     contextDirectory: root,
     skillPath: null,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
     createdAt: 200,
   });
   store.actors.saveTask({ ...worker, threadId: 'thr-w', threadBackend: 'codex', threadNode: 'local', status: 'idle', executionStatus: 'idle', updatedAt: 250 });
@@ -521,7 +524,8 @@ test('milestones filter internal decision packets and worker direct workbench fo
     dispatchedByActorId: coord.id,
     contextDirectory: root,
     skillPath: null,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
     createdAt: 200,
   });
   const { businessTask: biz } = store.projects.createBusinessTask({
@@ -696,7 +700,8 @@ test('completed workers under active business task classify as queued_waiting/aw
     dispatchedByActorId: coord.id,
     contextDirectory: root,
     skillPath: null,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
     createdAt: 200,
   });
   store.actors.saveTask({ ...worker, status: 'idle', executionStatus: 'completed', updatedAt: 500 });

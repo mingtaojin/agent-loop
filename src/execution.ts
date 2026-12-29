@@ -124,6 +124,88 @@ export function executionProfileRoute(profile: ExecutionProfile): ExecutionRoute
   return { backend: profile.backend, node: normalizeExecutionNode(profile.node) };
 }
 
+export const workerCapabilityProfileSchema = z.strictObject({
+  backend: z.string().trim().min(1),
+  model: z.string().trim().min(1),
+  reasoningEffort: reasoningEffortSchema,
+});
+export type WorkerCapabilityProfile = z.infer<typeof workerCapabilityProfileSchema>;
+
+export function sameWorkerCapabilityProfile(
+  left: WorkerCapabilityProfile,
+  right: WorkerCapabilityProfile,
+): boolean {
+  return left.backend === right.backend
+    && left.model === right.model
+    && left.reasoningEffort === right.reasoningEffort;
+}
+
+export function workerCapabilityFromProfile(
+  profile: ExecutionProfile,
+): WorkerCapabilityProfile {
+  return {
+    backend: profile.backend,
+    model: profile.model,
+    reasoningEffort: profile.reasoningEffort,
+  };
+}
+
+export function workerCapabilityAllowlist(
+  execution: { readonly worker: readonly ExecutionProfile[] },
+): WorkerCapabilityProfile[] {
+  const seen = new Set<string>();
+  const result: WorkerCapabilityProfile[] = [];
+  for (const profile of execution.worker) {
+    const capability = workerCapabilityFromProfile(profile);
+    const identity = JSON.stringify([capability.backend, capability.model, capability.reasoningEffort]);
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    result.push(capability);
+  }
+  return result;
+}
+
+export const workerNodePoolSchema = z.array(executionNodeNameSchema).min(1).max(64)
+  .superRefine((nodes, context) => {
+    const seen = new Set<string>();
+    for (const [index, node] of nodes.entries()) {
+      if (seen.has(node)) {
+        context.addIssue({ code: 'custom', path: [index], message: `Duplicate execution node "${node}" in node pool` });
+      }
+      seen.add(node);
+    }
+  });
+export type WorkerNodePool = z.infer<typeof workerNodePoolSchema>;
+
+export const workerQueuePrioritySchema = z.enum(['high', 'normal', 'low']);
+export type WorkerQueuePriority = z.infer<typeof workerQueuePrioritySchema>;
+
+export const workerEffectiveSlotPrioritySchema = z.enum(['user_followup', 'high', 'normal', 'low']);
+export type WorkerEffectiveSlotPriority = z.infer<typeof workerEffectiveSlotPrioritySchema>;
+
+const WORKER_SLOT_PRIORITY_RANKS: Readonly<Record<WorkerEffectiveSlotPriority, 0 | 1 | 2 | 3>> = {
+  user_followup: 0,
+  high: 1,
+  normal: 2,
+  low: 3,
+};
+
+export function workerSlotPriorityRank(priority: WorkerEffectiveSlotPriority): 0 | 1 | 2 | 3 {
+  return WORKER_SLOT_PRIORITY_RANKS[priority];
+}
+
+export const workerPlacementSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('unbound'),
+    candidateNodes: workerNodePoolSchema.nullable(),
+  }),
+  z.strictObject({
+    kind: z.literal('bound'),
+    node: executionNodeNameSchema,
+  }),
+]);
+export type WorkerPlacement = z.infer<typeof workerPlacementSchema>;
+
 export const workerExecutionMigrationSchema = z.strictObject({
   from: executionProfileSchema,
   to: executionProfileSchema,
@@ -137,11 +219,30 @@ export const workerExecutionMigrationSchema = z.strictObject({
 export type WorkerExecutionMigration = z.infer<typeof workerExecutionMigrationSchema>;
 
 export const workerExecutionIdentitySchema = z.strictObject({
-  profile: executionProfileSchema,
+  capability: workerCapabilityProfileSchema,
+  placement: workerPlacementSchema,
+  queuePriority: workerQueuePrioritySchema.default('normal'),
+  queuedAt: z.number().int().nonnegative(),
   source: z.strictObject({ kind: z.literal('dispatch'), coordinatorTaskId: z.string().min(1), requestId: z.string().min(1) }),
   migrations: z.array(workerExecutionMigrationSchema).optional(),
 });
 export type WorkerExecutionIdentity = z.infer<typeof workerExecutionIdentitySchema>;
+
+export function boundWorkerProfile(identity: WorkerExecutionIdentity): ExecutionProfile | null {
+  if (identity.placement.kind !== 'bound') return null;
+  return identity.placement.node === DEFAULT_EXECUTION_NODE
+    ? { ...identity.capability }
+    : { ...identity.capability, node: identity.placement.node };
+}
+
+export function boundWorkerNode(identity: WorkerExecutionIdentity): string | null {
+  return identity.placement.kind === 'bound' ? identity.placement.node : null;
+}
+
+export function boundWorkerRoute(identity: WorkerExecutionIdentity): ExecutionRoute | null {
+  const profile = boundWorkerProfile(identity);
+  return profile ? executionProfileRoute(profile) : null;
+}
 
 export const workerExecutionProfilesSchema = z.array(executionProfileSchema).min(1)
   .superRefine((profiles, context) => {
@@ -255,6 +356,34 @@ export function validateMaxConcurrentWorkersConfig(
     }
   }
   return errors;
+}
+
+export function resolvePhysicalNodeSlotLimit(
+  execution: {
+    readonly maxConcurrentWorkers?: MaxConcurrentWorkersConfig;
+    readonly nodes?: Readonly<Record<string, ExecutionNodeConfig>>;
+  },
+  node: string,
+): number | null {
+  const normalizedNode = normalizeExecutionNode(node);
+  if (normalizedNode !== DEFAULT_EXECUTION_NODE) {
+    const nodeLimit = execution.nodes?.[normalizedNode]?.maxConcurrentWorkers;
+    if (nodeLimit !== undefined) return nodeLimit;
+  }
+  const configured = execution.maxConcurrentWorkers;
+  if (configured !== undefined && typeof configured !== 'number') {
+    if (configured[normalizedNode] !== undefined) return configured[normalizedNode]!;
+  }
+  if (typeof configured === 'number') {
+    return configured;
+  }
+  return null;
+}
+
+export function configuredPhysicalNodes(
+  execution: { readonly nodes?: Readonly<Record<string, ExecutionNodeConfig>> },
+): string[] {
+  return [DEFAULT_EXECUTION_NODE, ...Object.keys(execution.nodes ?? {}).sort()];
 }
 
 export function resolveWorkerSlotLimit(
@@ -460,6 +589,10 @@ export function validateExecutionProfileForBackend(role: string, profile: Execut
       throw error;
     }
   }
+}
+
+export function validateWorkerCapabilityProfile(role: string, capability: WorkerCapabilityProfile): void {
+  validateExecutionProfileForBackend(role, capability);
 }
 
 export function assertSupportedExecutionBackends(config: ExecutionConfig): void {

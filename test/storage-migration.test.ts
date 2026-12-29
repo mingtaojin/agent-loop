@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { businessTaskIdSchema, CURRENT_TOOL_CONTRACT_VERSION, SchemaVersionMismatchError } from '../src/domain.js';
 import { createPlanUpdateEvent, parseStoredExecutionPlan } from '../src/execution-events.js';
 import { ControlPlaneStore, SCHEMA_VERSION } from '../src/storage/index.js';
+import { boundWorkerProfile } from '../src/execution.js';
 import { createV4Database } from './schema-v4.js';
 
 function seedV4State(db: DatabaseSync): void {
@@ -276,7 +277,7 @@ test('read-write open chains v4 -> v5 -> v6 -> v7 -> v8 -> v9 upgrade in place a
   assert.equal(store.actors.toolContractVersion('coord'), 1);
 
   const workerA = store.actors.task('worker-a');
-  assert.deepEqual(workerA.workerExecution?.profile, { backend: 'agy', model: 'gemini-4-neon', reasoningEffort: 'high' });
+  assert.deepEqual(workerA.workerExecution ? boundWorkerProfile(workerA.workerExecution) : null, { backend: 'agy', model: 'gemini-4-neon', reasoningEffort: 'high' });
   assert.equal(workerA.threadNode, 'local');
   assert.deepEqual(store.actors.readExecutionEvents('worker-a').map(event => event.text), ['Finished A']);
 
@@ -313,9 +314,10 @@ test('read-write open chains v4 -> v5 -> v6 -> v7 -> v8 -> v9 upgrade in place a
   const remote = store.actors.createWorker({
     id: 'worker-neo', projectId: 'p1', sourceId: 'project:p1:dispatch:coord:req-neo', prompt: 'Do remotely',
     dispatchedAt: 4, dispatchRequestId: 'req-neo', dispatchedByActorId: 'coord', contextDirectory: '/data/tasks/worker-neo', skillPath: null,
-    execution: { backend: 'agy', node: 'neo', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    capability: { backend: 'agy', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    placement: { kind: 'bound', node: 'neo' },
   });
-  assert.deepEqual(remote.workerExecution?.profile, { backend: 'agy', node: 'neo', model: 'gemini-4-neon', reasoningEffort: 'high' });
+  assert.deepEqual(remote.workerExecution ? boundWorkerProfile(remote.workerExecution) : null, { backend: 'agy', node: 'neo', model: 'gemini-4-neon', reasoningEffort: 'high' });
   store.actors.saveTask({ ...remote, threadId: 'thread-neo', threadBackend: 'agy', threadNode: 'neo', status: 'idle', executionStatus: 'idle', updatedAt: 5 });
   assert.deepEqual(store.actors.resolveThreadRoute('thread-neo'), { backend: 'agy', node: 'neo' });
   const upgradedColumns = columnsByTable(store.db);
@@ -823,8 +825,8 @@ for (const version of [4, 5, 6, 7, 8] as const) {
   });
 }
 
-test('fresh v9 constraints pair thread routes and bind execution nodes to worker roles', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v9-node-constraints-'));
+test('fresh v12 constraints pair thread routes, enforce thread_node matching execution_node, and allow unbound workers without threads', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v12-node-constraints-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = new ControlPlaneStore(dir);
   t.after(() => store.close());
@@ -833,14 +835,20 @@ test('fresh v9 constraints pair thread routes and bind execution nodes to worker
   const worker = store.actors.createWorker({
     id: 'worker', projectId: 'p1', sourceId: 'project:p1:dispatch:coord:req', prompt: 'Work', dispatchedAt: 1, dispatchRequestId: 'req',
     dispatchedByActorId: 'coord', contextDirectory: '/data/worker', skillPath: null,
-    execution: { backend: 'agy', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    capability: { backend: 'agy', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    placement: { kind: 'bound', node: 'local' },
   });
   assert.equal((store.db.prepare("SELECT execution_node FROM actors WHERE id = 'worker'").get() as { execution_node: string }).execution_node, 'local');
 
   assert.throws(() => store.db.prepare("UPDATE actors SET execution_node = 'neo' WHERE id = 'coord'").run(), /CHECK constraint failed/);
-  assert.throws(() => store.db.prepare("UPDATE actors SET execution_node = NULL WHERE id = 'worker'").run(), /CHECK constraint failed/);
+  // Unbound worker without thread_id is valid in v12, but attaching a thread while unbound or mismatched is forbidden
+  store.db.prepare("UPDATE actors SET execution_node = NULL WHERE id = 'worker'").run();
+  assert.throws(() => store.db.prepare("UPDATE actors SET thread_id = 't', thread_backend = 'agy', thread_node = 'local' WHERE id = 'worker'").run(), /CHECK constraint failed/);
+  store.db.prepare("UPDATE actors SET execution_node = 'local' WHERE id = 'worker'").run();
   assert.throws(() => store.db.prepare("UPDATE actors SET thread_id = 't', thread_backend = 'agy' WHERE id = 'worker'").run(), /CHECK constraint failed/);
   assert.throws(() => store.db.prepare("UPDATE actors SET thread_node = 'neo' WHERE id = 'worker'").run(), /CHECK constraint failed/);
-  store.db.prepare("UPDATE actors SET thread_id = 't', thread_backend = 'agy', thread_node = 'neo' WHERE id = 'worker'").run();
+  assert.throws(() => store.db.prepare("UPDATE actors SET thread_id = 't', thread_backend = 'agy', thread_node = 'neo' WHERE id = 'worker'").run(), /CHECK constraint failed/);
+  store.db.prepare("UPDATE actors SET execution_node = 'neo', thread_id = 't', thread_backend = 'agy', thread_node = 'neo' WHERE id = 'worker'").run();
   assert.equal(store.actors.task(worker.id).threadNode, 'neo');
+  assert.throws(() => store.db.prepare("UPDATE actors SET execution_node = NULL WHERE id = 'worker'").run(), /CHECK constraint failed/);
 });

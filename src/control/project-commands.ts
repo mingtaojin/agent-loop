@@ -35,12 +35,15 @@ import {
   type WorkerSlotStatusSource,
 } from '../domain.js';
 import {
+  boundWorkerNode,
+  boundWorkerProfile,
   DEFAULT_EXECUTION_NODE,
   isSupportedExecutionBackend,
   normalizeExecutionNode,
   remoteProjectDirectory,
   sameExecutionProfile,
   validateExecutionProfileForBackend,
+  workerCapabilityFromProfile,
   type ExecutionProfile,
   type ExecutionRoute,
 } from '../execution.js';
@@ -296,7 +299,8 @@ export class ProjectCommandService {
       }
       return base;
     }
-    return this.store.actors.task(taskId).workerExecution?.profile ?? null;
+    const workerExec = this.store.actors.task(taskId).workerExecution;
+    return workerExec ? boundWorkerProfile(workerExec) : null;
   }
 
   private workerExecutionProfile(selection: ExecutionProfile): ExecutionProfile {
@@ -721,7 +725,7 @@ export class ProjectCommandService {
                 assignmentStatus: w.assignmentStatus,
                 runtimeStatus: w.task.status,
                 ...(w.task.executionStatus !== w.task.status ? { executionStatus: w.task.executionStatus } : {}),
-                node: normalizeExecutionNode(w.task.workerExecution?.profile.node ?? w.task.threadNode),
+                node: normalizeExecutionNode((w.task.workerExecution ? boundWorkerNode(w.task.workerExecution) : null) ?? w.task.threadNode),
               })),
             }
           : {}),
@@ -1488,7 +1492,8 @@ export class ProjectCommandService {
           dispatchedByActorId: callerId,
           contextDirectory: join(this.settings.dataDir, 'tasks', workerId),
           skillPath: this.settings.engineering?.skillPath ?? null,
-          execution,
+          capability: workerCapabilityFromProfile(execution),
+          placement: { kind: 'bound', node: normalizeExecutionNode(execution.node) },
           issueId: linkedIssueId,
           businessTaskId: business.id,
           predecessorActorId: args.predecessorWorkerId ?? args.supersedeWorkerId ?? null,
@@ -1808,7 +1813,7 @@ export class ProjectCommandService {
                     runtimeStatus: row.task.status,
                     ...(row.task.executionStatus !== row.task.status ? { executionStatus: row.task.executionStatus } : {}),
                     assignmentStatus: row.assignmentStatus,
-                    node: normalizeExecutionNode(row.task.workerExecution?.profile.node ?? row.task.threadNode),
+                    node: normalizeExecutionNode((row.task.workerExecution ? boundWorkerNode(row.task.workerExecution) : null) ?? row.task.threadNode),
                     ...(row.pendingRequest
                       ? {
                           pendingRequest: {
@@ -1918,8 +1923,8 @@ export class ProjectCommandService {
           assignmentStatus: row.assignmentStatus,
           completion: row.completion,
           authorization: this.store.actors.workerAuthorization(row.task.id),
-          node: normalizeExecutionNode(row.task.workerExecution?.profile.node ?? row.task.threadNode),
-          model: row.task.workerExecution?.profile.model ?? null,
+          node: normalizeExecutionNode((row.task.workerExecution ? boundWorkerNode(row.task.workerExecution) : null) ?? row.task.threadNode),
+          model: row.task.workerExecution?.capability.model ?? null,
           execution: this.executionProfile(row.task.id),
           ...(row.task.workerExecution ? { executionSource: row.task.workerExecution.source } : {}),
           requests: row.task.requests.map(request => ({ id: request.id, kind: request.kind, prompt: request.prompt })),

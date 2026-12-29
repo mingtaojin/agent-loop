@@ -16,7 +16,7 @@ import {
 
 export type { RuntimeHeartbeat };
 
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
 
 const V5_REQUIRED_TABLES = [
   'runtime_state',
@@ -123,6 +123,16 @@ const V11_REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
     ...V9_REQUIRED_COLUMNS.business_tasks!,
     'waiting_category',
     'waiting_summary',
+  ],
+};
+
+const V12_REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
+  ...V11_REQUIRED_COLUMNS,
+  actors: [
+    ...V11_REQUIRED_COLUMNS.actors!,
+    'candidate_nodes_json',
+    'queue_priority',
+    'queued_at',
   ],
 };
 
@@ -314,6 +324,118 @@ function actorsTableDdlV9(tableName: string): string {
       AND execution_model IS NOT NULL
       AND execution_effort IS NOT NULL
       AND execution_node IS NOT NULL
+    )
+  )
+) STRICT;`;
+}
+
+function actorsTableDdlV12(tableName: string): string {
+  return `CREATE TABLE ${tableName} (
+  id                              TEXT    PRIMARY KEY,
+  project_id                      TEXT    NOT NULL REFERENCES projects(id),
+  source_id                       TEXT    NOT NULL UNIQUE,
+  role                            TEXT    NOT NULL CHECK (role IN ('coordinator', 'worker')),
+  context_directory               TEXT    NOT NULL,
+  skill_path                      TEXT,
+  lifecycle_status                TEXT    NOT NULL CHECK (lifecycle_status IN ('pending', 'running', 'idle', 'paused', 'failed')),
+  execution_status                TEXT    NOT NULL CHECK (execution_status IN ('unbound', 'idle', 'running', 'completed', 'interrupted', 'failed', 'unknown')),
+  reason                          TEXT,
+
+  coordinator_prompt              TEXT,
+
+  display_title                   TEXT    CHECK (display_title IS NULL OR length(trim(display_title)) > 0),
+  delegation_prompt               TEXT,
+  dispatched_at                   INTEGER,
+  dispatch_request_id             TEXT,
+  dispatched_by_actor_id          TEXT    REFERENCES actors(id),
+  issue_id                        TEXT,
+  business_task_id                TEXT    REFERENCES business_tasks(id),
+  predecessor_actor_id            TEXT    REFERENCES actors(id),
+  superseded_by_actor_id          TEXT    REFERENCES actors(id),
+  authorization_json              TEXT,
+  execution_backend               TEXT    CHECK (execution_backend IS NULL OR execution_backend IN ('codex', 'agy')),
+  execution_model                 TEXT,
+  execution_effort                TEXT    CHECK (execution_effort IS NULL OR execution_effort IN ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh')),
+  execution_node                  TEXT    CHECK (execution_node IS NULL OR length(trim(execution_node)) > 0),
+  candidate_nodes_json            TEXT    CHECK (candidate_nodes_json IS NULL OR length(trim(candidate_nodes_json)) > 0),
+  queue_priority                  TEXT    NOT NULL DEFAULT 'normal' CHECK (queue_priority IN ('high', 'normal', 'low')),
+  queued_at                       INTEGER CHECK (queued_at IS NULL OR queued_at >= 0),
+
+  chat_id                         TEXT    UNIQUE,
+  group_generation                INTEGER NOT NULL DEFAULT 0 CHECK (group_generation >= 0),
+
+  thread_id                       TEXT    UNIQUE,
+  thread_backend                  TEXT    CHECK (thread_backend IS NULL OR thread_backend IN ('codex', 'agy')),
+  thread_node                     TEXT    CHECK (thread_node IS NULL OR length(trim(thread_node)) > 0),
+  turn_id                         TEXT,
+  last_handled_turn_id            TEXT,
+  session_generation              INTEGER NOT NULL DEFAULT 0 CHECK (session_generation >= 0),
+  last_rotated_generation         INTEGER,
+  session_turn_count              INTEGER NOT NULL DEFAULT 0 CHECK (session_turn_count >= 0),
+  last_counted_turn_id            TEXT,
+  delivered_instructions_hash     TEXT,
+  last_final_summary              TEXT,
+  tool_contract_version           INTEGER NOT NULL DEFAULT ${CURRENT_TOOL_CONTRACT_VERSION} CHECK (tool_contract_version >= 1),
+
+  completion_state                TEXT    NOT NULL DEFAULT 'active' CHECK (completion_state IN ('active', 'delivered', 'superseded', 'terminated')),
+
+  recovery_attempts               INTEGER NOT NULL DEFAULT 0 CHECK (recovery_attempts >= 0),
+  recovery_next_attempt_at        INTEGER,
+  recovery_last_error             TEXT,
+  recovery_interrupted_turn_id    TEXT,
+  recovery_last_continuation_seq  INTEGER,
+
+  created_at                      INTEGER NOT NULL,
+  updated_at                      INTEGER NOT NULL,
+
+  FOREIGN KEY (project_id, issue_id) REFERENCES project_issues(project_id, issue_id),
+  CHECK (
+    (thread_id IS NULL AND thread_backend IS NULL AND thread_node IS NULL)
+    OR (thread_id IS NOT NULL AND thread_backend IS NOT NULL AND thread_node IS NOT NULL)
+  ),
+  CHECK (
+    role != 'worker'
+    OR thread_id IS NULL
+    OR (execution_node IS NOT NULL AND execution_node = thread_node)
+  ),
+  CHECK (
+    superseded_by_actor_id IS NULL
+    OR (role = 'worker' AND completion_state = 'superseded')
+  ),
+  CHECK (
+    (
+      role = 'coordinator'
+      AND coordinator_prompt IS NOT NULL AND length(trim(coordinator_prompt)) > 0
+      AND display_title IS NULL
+      AND delegation_prompt IS NULL
+      AND dispatched_at IS NULL
+      AND dispatch_request_id IS NULL
+      AND dispatched_by_actor_id IS NULL
+      AND issue_id IS NULL
+      AND business_task_id IS NULL
+      AND predecessor_actor_id IS NULL
+      AND superseded_by_actor_id IS NULL
+      AND authorization_json IS NULL
+      AND execution_backend IS NULL
+      AND execution_model IS NULL
+      AND (execution_effort IS NULL OR execution_effort IN ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'))
+      AND execution_node IS NULL
+      AND candidate_nodes_json IS NULL
+      AND queue_priority = 'normal'
+      AND queued_at IS NULL
+      AND completion_state = 'active'
+    )
+    OR (
+      role = 'worker'
+      AND coordinator_prompt IS NULL
+      AND delegation_prompt IS NOT NULL AND length(trim(delegation_prompt)) > 0
+      AND dispatched_at IS NOT NULL
+      AND dispatch_request_id IS NOT NULL
+      AND dispatched_by_actor_id IS NOT NULL
+      AND execution_backend IS NOT NULL
+      AND execution_model IS NOT NULL
+      AND execution_effort IS NOT NULL
+      AND queued_at IS NOT NULL
     )
   )
 ) STRICT;`;
@@ -782,7 +904,7 @@ ${BUSINESS_TASK_ISSUES_INDEXES_DDL}
 ${businessTaskDependenciesTableDdl('business_task_dependencies')}
 ${BUSINESS_TASK_DEPENDENCIES_INDEXES_DDL}
 
-${actorsTableDdlV9('actors')}
+${actorsTableDdlV12('actors')}
 ${ACTORS_INDEXES_DDL}
 
 ${businessTaskEventsTableDdlV9('business_task_events')}
@@ -1821,6 +1943,61 @@ function migrateV10ToV11(db: DatabaseSync): void {
   }
 }
 
+function migrateV11ToV12(db: DatabaseSync): void {
+  db.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec('DROP TABLE IF EXISTS actors__v12;');
+      db.exec(actorsTableDdlV12('actors__v12'));
+      db.exec(`
+        INSERT INTO actors__v12 (
+          id, project_id, source_id, role, context_directory, skill_path, lifecycle_status, execution_status, reason,
+          coordinator_prompt, display_title, delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+          issue_id, business_task_id, predecessor_actor_id, superseded_by_actor_id, authorization_json,
+          execution_backend, execution_model, execution_effort, execution_node,
+          candidate_nodes_json, queue_priority, queued_at,
+          chat_id, group_generation, thread_id, thread_backend, thread_node, turn_id, last_handled_turn_id,
+          session_generation, last_rotated_generation, session_turn_count, last_counted_turn_id,
+          delivered_instructions_hash, last_final_summary, tool_contract_version, completion_state,
+          recovery_attempts, recovery_next_attempt_at, recovery_last_error, recovery_interrupted_turn_id,
+          recovery_last_continuation_seq, created_at, updated_at
+        )
+        SELECT
+          id, project_id, source_id, role, context_directory, skill_path, lifecycle_status, execution_status, reason,
+          coordinator_prompt, display_title, delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
+          issue_id, business_task_id, predecessor_actor_id, superseded_by_actor_id, authorization_json,
+          execution_backend, execution_model, execution_effort,
+          CASE WHEN role = 'worker' AND thread_id IS NOT NULL THEN thread_node ELSE execution_node END,
+          NULL,
+          'normal',
+          CASE WHEN role = 'worker' THEN MAX(0, dispatched_at) ELSE NULL END,
+          chat_id, group_generation, thread_id, thread_backend, thread_node, turn_id, last_handled_turn_id,
+          session_generation, last_rotated_generation, session_turn_count, last_counted_turn_id,
+          delivered_instructions_hash, last_final_summary, tool_contract_version, completion_state,
+          recovery_attempts, recovery_next_attempt_at, recovery_last_error, recovery_interrupted_turn_id,
+          recovery_last_continuation_seq, created_at, updated_at
+        FROM actors;
+        DROP TABLE actors;
+        ALTER TABLE actors__v12 RENAME TO actors;
+      `);
+      db.exec(ACTORS_INDEXES_DDL);
+
+      const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
+      if (fkViolations.length > 0) {
+        throw new Error(`v11 to v12 migration violated foreign key integrity (${fkViolations.length} issues)`);
+      }
+      db.exec('PRAGMA user_version = 12');
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
+  } finally {
+    try { db.exec('PRAGMA foreign_keys = ON;'); } catch {}
+  }
+}
+
 export class ControlPlaneDatabase {
   private readonly db: DatabaseSync | null;
   private readonly lock: DatabaseSync | null;
@@ -1895,6 +2072,33 @@ export class ControlPlaneDatabase {
     }
   }
 
+  private assertV11TableConstraints(db: DatabaseSync, version: number): void {
+    const actorsTable = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='actors'").get() as { sql?: unknown } | undefined;
+    if (typeof actorsTable?.sql !== 'string' || !actorsTable.sql.includes("'superseded'")) {
+      throw new SchemaVersionMismatchError(
+        `Corrupted or incompatible v${version} database schema in ${this.dataDir} (actors CHECK constraint missing 'superseded'). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+        version,
+        SCHEMA_VERSION,
+      );
+    }
+    const receiptsTable = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='action_receipts'").get() as { sql?: unknown } | undefined;
+    if (typeof receiptsTable?.sql !== 'string' || !receiptsTable.sql.includes("'manage_business_task'")) {
+      throw new SchemaVersionMismatchError(
+        `Corrupted or incompatible v${version} database schema in ${this.dataDir} (action_receipts CHECK constraint missing v9 tool names). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+        version,
+        SCHEMA_VERSION,
+      );
+    }
+    const businessTasksTable = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='business_tasks'").get() as { sql?: unknown } | undefined;
+    if (typeof businessTasksTable?.sql !== 'string' || !businessTasksTable.sql.includes("'merge_batch'")) {
+      throw new SchemaVersionMismatchError(
+        `Corrupted or incompatible v${version} database schema in ${this.dataDir} (business_tasks CHECK constraint missing v11 waiting_category). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+        version,
+        SCHEMA_VERSION,
+      );
+    }
+  }
+
   private initializeOrVerifySchema(db: DatabaseSync): void {
     const version = userVersionRow.parse(db.prepare('PRAGMA user_version').get()).user_version;
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
@@ -1923,32 +2127,37 @@ export class ControlPlaneDatabase {
 
     if (version === SCHEMA_VERSION) {
       this.assertRequiredTables(tables, version, REQUIRED_TABLES, REQUIRED_TABLE_SET);
+      this.assertRequiredColumns(db, version, V12_REQUIRED_COLUMNS);
+      this.assertV8TableConstraints(db, version);
+      this.assertV11TableConstraints(db, version);
+      const actorsTable = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='actors'").get() as { sql?: unknown } | undefined;
+      if (
+        typeof actorsTable?.sql !== 'string'
+        || !actorsTable.sql.includes('execution_node = thread_node')
+        || !actorsTable.sql.includes('queue_priority')
+      ) {
+        throw new SchemaVersionMismatchError(
+          `Corrupted or incompatible v${version} database schema in ${this.dataDir} (actors CHECK constraint missing v12 placement/queue invariants). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+          version,
+          SCHEMA_VERSION,
+        );
+      }
+      return;
+    }
+
+    if (version === 11) {
+      if (this.readOnly) {
+        throw new SchemaVersionMismatchError(
+          `Database at ${this.dataDir} uses schema v11; start Agent Loop read-write once to upgrade it to v${SCHEMA_VERSION}.`,
+          version,
+          SCHEMA_VERSION,
+        );
+      }
+      this.assertRequiredTables(tables, version, REQUIRED_TABLES, REQUIRED_TABLE_SET);
       this.assertRequiredColumns(db, version, V11_REQUIRED_COLUMNS);
       this.assertV8TableConstraints(db, version);
-      const actorsTable = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='actors'").get() as { sql?: unknown } | undefined;
-      if (typeof actorsTable?.sql !== 'string' || !actorsTable.sql.includes("'superseded'")) {
-        throw new SchemaVersionMismatchError(
-          `Corrupted or incompatible v${version} database schema in ${this.dataDir} (actors CHECK constraint missing 'superseded'). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
-          version,
-          SCHEMA_VERSION,
-        );
-      }
-      const receiptsTable = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='action_receipts'").get() as { sql?: unknown } | undefined;
-      if (typeof receiptsTable?.sql !== 'string' || !receiptsTable.sql.includes("'manage_business_task'")) {
-        throw new SchemaVersionMismatchError(
-          `Corrupted or incompatible v${version} database schema in ${this.dataDir} (action_receipts CHECK constraint missing v9 tool names). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
-          version,
-          SCHEMA_VERSION,
-        );
-      }
-      const businessTasksTable = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='business_tasks'").get() as { sql?: unknown } | undefined;
-      if (typeof businessTasksTable?.sql !== 'string' || !businessTasksTable.sql.includes("'merge_batch'")) {
-        throw new SchemaVersionMismatchError(
-          `Corrupted or incompatible v${version} database schema in ${this.dataDir} (business_tasks CHECK constraint missing v11 waiting_category). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
-          version,
-          SCHEMA_VERSION,
-        );
-      }
+      this.assertV11TableConstraints(db, version);
+      migrateV11ToV12(db);
       return;
     }
 
@@ -1964,6 +2173,7 @@ export class ControlPlaneDatabase {
       this.assertRequiredColumns(db, version, V9_REQUIRED_COLUMNS);
       this.assertV8TableConstraints(db, version);
       migrateV10ToV11(db);
+      migrateV11ToV12(db);
       return;
     }
 
@@ -1980,6 +2190,7 @@ export class ControlPlaneDatabase {
       this.assertV8TableConstraints(db, version);
       migrateV9ToV10(db);
       migrateV10ToV11(db);
+      migrateV11ToV12(db);
       return;
     }
 
@@ -1997,6 +2208,7 @@ export class ControlPlaneDatabase {
       migrateV8ToV9(db);
       migrateV9ToV10(db);
       migrateV10ToV11(db);
+      migrateV11ToV12(db);
       return;
     }
 
@@ -2022,6 +2234,7 @@ export class ControlPlaneDatabase {
       migrateV8ToV9(db);
       migrateV9ToV10(db);
       migrateV10ToV11(db);
+      migrateV11ToV12(db);
       return;
     }
 
@@ -2040,6 +2253,7 @@ export class ControlPlaneDatabase {
       migrateV8ToV9(db);
       migrateV9ToV10(db);
       migrateV10ToV11(db);
+      migrateV11ToV12(db);
       return;
     }
 
@@ -2059,6 +2273,7 @@ export class ControlPlaneDatabase {
       migrateV8ToV9(db);
       migrateV9ToV10(db);
       migrateV10ToV11(db);
+      migrateV11ToV12(db);
       return;
     }
 
@@ -2078,11 +2293,12 @@ export class ControlPlaneDatabase {
       migrateV8ToV9(db);
       migrateV9ToV10(db);
       migrateV10ToV11(db);
+      migrateV11ToV12(db);
       return;
     }
 
     throw new SchemaVersionMismatchError(
-      `Unsupported database schema in ${this.dataDir} (found user_version=${version}, expected ${SCHEMA_VERSION}). Only v4, v5, v6, v7, v8, v9, and v10 databases upgrade automatically. Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+      `Unsupported database schema in ${this.dataDir} (found user_version=${version}, expected ${SCHEMA_VERSION}). Only v4, v5, v6, v7, v8, v9, v10, and v11 databases upgrade automatically. Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
       version,
       SCHEMA_VERSION,
     );

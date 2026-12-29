@@ -292,7 +292,7 @@ test('replacePendingRequests preserves observed_at, reader projects supervisory 
   const wAcc = store.actors.createWorker({
     id: 'w-acc', projectId: 'p1', sourceId: 'w:acc', prompt: '实现功能 A',
     dispatchedAt: 2_100, dispatchRequestId: 'req-acc', dispatchedByActorId: coord.id,
-    businessTaskId: bizAcc.id, contextDirectory: root, skillPath: null, execution: testExecution.worker, createdAt: 2_100,
+    businessTaskId: bizAcc.id, contextDirectory: root, skillPath: null, capability: testExecution.worker, placement: { kind: 'bound', node: 'local' }, createdAt: 2_100,
   });
   store.projects.assignBusinessTask('p1', bizAcc.id, wAcc.id, coord.id);
   store.actors.saveTask({ ...wAcc, status: 'idle', executionStatus: 'completed', updatedAt: 2_800 });
@@ -314,7 +314,7 @@ test('replacePendingRequests preserves observed_at, reader projects supervisory 
   const wSolo = store.actors.createWorker({
     id: 'w-solo', projectId: 'p1', sourceId: 'w:solo', prompt: '压测远端节点',
     dispatchedAt: 3_000, dispatchRequestId: 'req-solo', dispatchedByActorId: coord.id,
-    contextDirectory: root, skillPath: null, execution: testExecution.worker, createdAt: 3_000,
+    contextDirectory: root, skillPath: null, capability: testExecution.worker, placement: { kind: 'bound', node: 'local' }, createdAt: 3_000,
   });
   const req = {
     id: 'req-99', threadId: 'thr-solo', turnId: 'turn-1', kind: 'approval' as const,

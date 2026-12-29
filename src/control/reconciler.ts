@@ -3,6 +3,7 @@ import { mkdir } from 'node:fs/promises';
 import type { Config } from '../config.js';
 import { CURRENT_TOOL_CONTRACT_VERSION, errorMessage, isContinuationProvenance, isRetryableCreationError, TurnChangedError, type ExecutionSnapshot, type Task } from '../domain.js';
 import {
+  boundWorkerProfile,
   executionProfileRoute,
   executionRouteKey,
   formatWorkerSlotQueuedReason,
@@ -87,7 +88,8 @@ export class ActorReconciler {
     if (task.threadId && task.threadBackend) {
       return this.prompts.threadRoute(task);
     }
-    const profile = task.workerExecution?.profile ?? this.projects.executionProfile(task.id);
+    const profile = (task.workerExecution ? boundWorkerProfile(task.workerExecution) : null)
+      ?? this.projects.executionProfile(task.id);
     return profile ? executionProfileRoute(profile) : null;
   }
 

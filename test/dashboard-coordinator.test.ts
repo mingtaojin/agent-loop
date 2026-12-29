@@ -42,7 +42,8 @@ function seedWorker(store: ControlPlaneStore, projectId: string, coordinatorId: 
     dispatchedByActorId: coordinatorId,
     contextDirectory: '/tmp/' + id,
     skillPath: null,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
     createdAt: now,
   });
   const next: Task = {

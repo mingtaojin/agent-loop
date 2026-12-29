@@ -413,7 +413,7 @@ test('cold-start restart backfills lastActivityAt and openTools from persisted e
   const workerWithTool = store.actors.createWorker({
     id: 'w-tool', projectId: 'fixture', sourceId: 'w-tool:src', prompt: 'Tool task',
     dispatchedAt: t0, dispatchRequestId: 'r-1', dispatchedByActorId: coord.id,
-    contextDirectory: join(dataDir, 'tasks', 'w-tool'), skillPath: null, execution: testExecution.worker, createdAt: t0,
+    contextDirectory: join(dataDir, 'tasks', 'w-tool'), skillPath: null, capability: testExecution.worker, placement: { kind: 'bound', node: 'local' }, createdAt: t0,
   });
   // Simulate restart recover() refreshing updatedAt to t0 + 24m even though real tool_start happened at t0 + 1m.
   store.actors.saveTask({
@@ -443,7 +443,7 @@ test('cold-start restart backfills lastActivityAt and openTools from persisted e
   const workerNoEvents = store.actors.createWorker({
     id: 'w-fallback', projectId: 'fixture', sourceId: 'w-fb:src', prompt: 'Fallback task',
     dispatchedAt: t0, dispatchRequestId: 'r-2', dispatchedByActorId: coord.id,
-    contextDirectory: join(dataDir, 'tasks', 'w-fallback'), skillPath: null, execution: testExecution.worker, createdAt: t0,
+    contextDirectory: join(dataDir, 'tasks', 'w-fallback'), skillPath: null, capability: testExecution.worker, placement: { kind: 'bound', node: 'local' }, createdAt: t0,
   });
   store.actors.saveTask({
     ...workerNoEvents, status: 'running', executionStatus: 'running',
@@ -1082,7 +1082,8 @@ test('watchdog.check tracks running stalls, preserves interrupted stalls, and pr
       dispatchedByActorId: coordId,
       contextDirectory: coord.contextDirectory,
       skillPath: null,
-      execution: { backend: 'codex', node: 'local', model: 'gpt-5.4', reasoningEffort: 'high' },
+      capability: { backend: 'codex', model: 'gpt-5.4', reasoningEffort: 'high' },
+      placement: { kind: 'bound', node: 'local' },
     });
     const historical = h.loop.store.actors.task(id);
     historical.status = 'idle';

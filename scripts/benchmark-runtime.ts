@@ -161,7 +161,7 @@ try {
         : store.actors.createWorker({
           id, projectId: project.id, sourceId: `source-${id}`,
           prompt: `Retained local request ${id}`, dispatchedAt: epoch, dispatchRequestId: `req-${id}`,
-          dispatchedByActorId: coordinatorId, contextDirectory, skillPath: null, execution: workerProfile, createdAt: epoch,
+          dispatchedByActorId: coordinatorId, contextDirectory, skillPath: null, capability: workerProfile, placement: { kind: 'bound', node: 'local' }, createdAt: epoch,
         });
       if (index === 0) coordinatorId = created.id;
       const task: Task = {

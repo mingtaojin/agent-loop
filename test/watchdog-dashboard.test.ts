@@ -250,7 +250,7 @@ test('ProjectDashboardReader and startDashboard invalidate ETag on watchdog tran
   const worker = store.actors.createWorker({
     id: 'w-1', projectId: 'app', sourceId: 'w-1:src', prompt: 'Build release',
     dispatchedAt: 20, dispatchRequestId: 'req-1', dispatchedByActorId: coord.id,
-    contextDirectory: root, skillPath: null, execution: testExecution.worker, createdAt: 20,
+    contextDirectory: root, skillPath: null, capability: testExecution.worker, placement: { kind: 'bound', node: 'local' }, createdAt: 20,
   });
   store.actors.saveTask({
     ...worker, status: 'running', executionStatus: 'running',

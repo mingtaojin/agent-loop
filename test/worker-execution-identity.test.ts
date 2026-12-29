@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { test, type TestContext } from 'node:test';
 import { configSchema } from '../src/config.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
-import type { ExecutionProfile } from '../src/execution.js';
+import { boundWorkerProfile, workerCapabilityFromProfile, type ExecutionProfile } from '../src/execution.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
 import { instructWorker } from './coordinated-runtime.js';
 import type { ExecutionPort } from '../src/ports.js';
@@ -73,7 +73,7 @@ async function dispatch(f: Awaited<ReturnType<typeof fixture>>, execution?: Exec
 test('worker dispatch accepts only complete allowlisted execution profiles', async t => {
   const f = await fixture(t);
   const worker = await dispatch(f, workerB);
-  assert.deepEqual(worker.workerExecution?.profile, workerB);
+  assert.deepEqual(worker.workerExecution ? boundWorkerProfile(worker.workerExecution) : null, workerB);
   assert.equal(f.codex.created.at(-1)?.model, workerB.model);
   await assert.rejects(dispatch(f, { ...workerA, model: workerB.model }), /outside the configured allowlist/);
   await assert.rejects(dispatch(f), /execution/);
@@ -86,7 +86,7 @@ test('a saved Worker identity survives allowlist deletion and restart', async t 
   f.config.execution.worker = [workerA];
   await f.restart(); await f.loop.tick();
   const restored = f.loop.store.actors.task(worker.id);
-  assert.deepEqual(restored.workerExecution?.profile, workerB);
+  assert.deepEqual(restored.workerExecution ? boundWorkerProfile(restored.workerExecution) : null, workerB);
   assert.equal(f.codex.created.length, created);
   const calls = f.codex.observations.filter(call => call.threadId === worker.threadId);
   assert.ok(calls.length > 0);
@@ -109,7 +109,7 @@ test('saved execution identity cannot be changed or deleted through task persist
     },
   }), /different content/);
   const changed = structuredClone(worker);
-  changed.workerExecution!.profile = workerB;
+  changed.workerExecution!.capability = workerCapabilityFromProfile(workerB);
   assert.throws(() => f.loop.store.actors.saveTask(changed), /immutable/);
   delete changed.workerExecution;
   assert.throws(() => f.loop.store.actors.saveTask(changed), /immutable/);
@@ -140,7 +140,7 @@ test('saved Worker pair remains fixed across multiple turns, pause and explicit 
   await f.loop.control(worker.id, 'resume'); await f.loop.tick();
   const migrated = f.loop.store.actors.task(worker.id);
   assert.notEqual(migrated.threadId, worker.threadId);
-  assert.deepEqual(migrated.workerExecution?.profile, workerA);
+  assert.deepEqual(migrated.workerExecution ? boundWorkerProfile(migrated.workerExecution) : null, workerA);
   assert.equal(migrated.workerExecution?.source.kind, 'dispatch');
   assert.equal(migrated.workerExecution?.migrations?.length, 1);
   assert.equal(f.codex.created.at(-1)?.model, workerA.model);
@@ -172,6 +172,7 @@ test('dispatch receipt failure rolls back atomically and committed retries prese
   f.config.execution.worker = [workerA];
   await f.restart();
   assert.deepEqual(await f.loop.projectCall(f.coordinatorTask.id, call), firstReceipt);
-  assert.deepEqual(f.loop.store.actors.task(accepted.id).workerExecution?.profile, workerB);
+  const acceptedExec = f.loop.store.actors.task(accepted.id).workerExecution;
+  assert.deepEqual(acceptedExec ? boundWorkerProfile(acceptedExec) : null, workerB);
   assert.equal(f.loop.tasks().filter(task => f.loop.store.projects.membership(task.id)?.role === 'worker').length, 1);
 });
