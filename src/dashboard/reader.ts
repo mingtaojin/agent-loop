@@ -1828,6 +1828,7 @@ export class ProjectDashboardReader {
       latestCompletionSummary,
       latestCompletionRefCount,
       latestCompletionAt: latestWorkerCompletedAt,
+      idleActiveWorkerCount,
       currentPlan: bestPlan,
     });
 

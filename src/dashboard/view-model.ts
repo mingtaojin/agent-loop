@@ -1255,6 +1255,7 @@ export interface DecisionSummaryInput {
   latestCompletionSummary?: string | null;
   latestCompletionRefCount?: number;
   latestCompletionAt?: number | null;
+  idleActiveWorkerCount?: number;
   currentPlan?: ActorPlanView | null;
 }
 
@@ -1410,6 +1411,14 @@ export function deriveDecisionSummary(input: DecisionSummaryInput): DecisionSumm
   }
 
   if (sup.status === 'queued_waiting' && sup.subStatus === 'awaiting_coordinator') {
+    if ((input.idleActiveWorkerCount ?? 0) > 0) {
+      return {
+        text: cleanSummarySentence(sup.detail ?? '在用执行者已停下，等待协调者推进或收口'),
+        sourceKind: 'waiting_condition',
+        sourceLabel: '闲置待推进',
+        updatedAt: sup.agingSinceAt,
+      };
+    }
     const cleaned = cleanSummarySentence(input.latestCompletionSummary ?? '');
     const refSuffix = (input.latestCompletionRefCount ?? 0) > 0 ? `（含 ${input.latestCompletionRefCount} 项交付引用）` : '';
     return {
