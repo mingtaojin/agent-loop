@@ -6,6 +6,7 @@ import {
   ProjectRepository,
   type ActionReceipt,
   type ActiveTrackedIssue,
+  type ActiveWatchTarget,
   type ArchiveProjectNoteInput,
   type CloseBusinessTaskInput,
   type CloseBusinessTaskResult,
@@ -24,6 +25,10 @@ import {
   type ResolvedDependencyNotice,
   type UpdateBusinessTaskInput,
   type UpsertProjectNoteInput,
+  type WatchCommentRecordResult,
+  type WatchCommentView,
+  type WatchTargetSyncResult,
+  type WatchingBusinessTaskSummary,
 } from './project-repo.js';
 
 export {
@@ -40,6 +45,7 @@ export {
   WORKBENCH_APPROVAL_CHAT_ID,
   type ActionReceipt,
   type ActiveTrackedIssue,
+  type ActiveWatchTarget,
   type ActorDeliveryAlertCounts,
   type ApprovalActionRow,
   type ArchivedThreadRecord,
@@ -83,6 +89,10 @@ export {
   type UncertainBarrierReleaseResult,
   type UpdateBusinessTaskInput,
   type UpsertProjectNoteInput,
+  type WatchCommentRecordResult,
+  type WatchCommentView,
+  type WatchTargetSyncResult,
+  type WatchingBusinessTaskSummary,
   type WorkerDelivery,
 };
 

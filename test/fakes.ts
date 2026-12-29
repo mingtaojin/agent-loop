@@ -32,6 +32,7 @@ export class GitHubFake implements GitHubPort {
   listFailureAfter: number | null = null;
   listError: Error | null = null;
   getError: Error | null = null;
+  getErrorFor: ((repository: string, number: number) => Error | null) | null = null;
   commentsError: Error | null = null;
   repositoryCommentsError: Error | null = null;
 
@@ -43,7 +44,7 @@ export class GitHubFake implements GitHubPort {
       ...(options?.since !== undefined ? { since: options.since } : {}),
     });
     if (this.commentsError) throw this.commentsError;
-    const sourceId = options?.sourceId ?? this.sources.find(item => item.repository === repository && item.number === number)?.id;
+    const sourceId = options?.sourceId ?? this.sources.find(item => item.repository.toLowerCase() === repository.toLowerCase() && item.number === number)?.id;
     for (const comment of this.sourceComments.filter(item => item.sourceId === sourceId && matchesSince(item.updatedAt, options?.since))) {
       yield structuredClone(comment);
     }
@@ -108,8 +109,10 @@ export class GitHubFake implements GitHubPort {
 
   async get(repository: string, number: number): Promise<Source> {
     this.getCalls.push({ repository, number });
+    const targetedError = this.getErrorFor?.(repository, number) ?? null;
+    if (targetedError) throw targetedError;
     if (this.getError) throw this.getError;
-    const source = this.sources.find(item => item.repository === repository && item.number === number);
+    const source = this.sources.find(item => item.repository.toLowerCase() === repository.toLowerCase() && item.number === number);
     if (!source) throw new Error('Issue unavailable');
     return structuredClone(source);
   }
