@@ -76,13 +76,43 @@ import type { ControlPlaneDatabase } from './database.js';
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 const issueFingerprint = (source: Source) => digest({
-  ...source,
+  id: source.id,
+  repository: source.repository,
+  number: source.number,
+  url: source.url,
+  title: source.title,
+  body: source.body,
+  state: source.state,
   assignees: [...new Set(source.assignees)].sort(),
   labels: [...new Set(source.labels)].sort(),
-  updatedAt: undefined,
+  nativeType: source.nativeType,
+  isPullRequest: source.isPullRequest,
 });
 
-const commentFingerprint = (comment: SourceComment) => digest({ ...comment, updatedAt: undefined });
+const legacyPr123IssueFingerprint = (source: Source) => digest({
+  id: source.id,
+  repository: source.repository,
+  number: source.number,
+  url: source.url,
+  title: source.title,
+  body: source.body,
+  state: source.state,
+  assignees: [...new Set(source.assignees)].sort(),
+  labels: [...new Set(source.labels)].sort(),
+  nativeType: source.nativeType,
+  isPullRequest: source.isPullRequest,
+  draft: source.draft ?? false,
+  mergedAt: source.mergedAt ?? null,
+});
+
+const commentFingerprint = (comment: SourceComment) => digest({
+  id: comment.id,
+  sourceId: comment.sourceId,
+  url: comment.url,
+  author: comment.author,
+  body: comment.body,
+  createdAt: comment.createdAt,
+});
 const older = (incoming: string, current: string) => Date.parse(incoming) < Date.parse(current);
 
 function escapeLikePattern(value: string): string {
@@ -965,12 +995,14 @@ export class ProjectRepository {
       throw new Error('Project issue identity cannot change');
     }
     const incomingHash = issueFingerprint(incoming);
+    const legacyPr123Hash = legacyPr123IssueFingerprint(incoming);
     const revisions = this.db.prepare(
       "SELECT * FROM github_revisions WHERE project_id = ? AND object_kind = 'issue' AND object_id = ? ORDER BY revision_seq ASC",
     ).all(projectId, incoming.id).map(raw => revisionRowSchema.parse(raw));
     const observed = revisions.find(rev => {
       const snap = ledgerSourceSchema.parse(JSON.parse(rev.snapshot_json));
-      return snap.updatedAt === incoming.updatedAt && rev.content_hash === incomingHash;
+      return snap.updatedAt === incoming.updatedAt
+        && (rev.content_hash === incomingHash || rev.content_hash === legacyPr123Hash);
     });
     if (current && current.match_status === 'tracked' && older(incoming.updatedAt, current.updated_at)) {
       const latest = revisions.at(-1);
@@ -978,7 +1010,9 @@ export class ProjectRepository {
       return { changed: false, eventId: observed?.event_id ?? latest!.event_id };
     }
     const wasTracked = current?.match_status === 'tracked';
-    const changed = !wasTracked || current.content_hash !== incomingHash;
+    const matchesExistingHash = wasTracked
+      && (current.content_hash === incomingHash || current.content_hash === legacyPr123Hash);
+    const changed = !matchesExistingHash;
     const now = Date.now();
     const nextSeq = changed ? (current?.revision_seq ?? 0) + 1 : current!.revision_seq;
     const eventId = changed

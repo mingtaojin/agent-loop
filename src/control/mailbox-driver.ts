@@ -22,7 +22,44 @@ const ISOLATED_AGENT_CATEGORIES = new Set([
   'native_request',
 ]);
 
-type BatchPartition = 'plain_text' | 'direct_worker_followup' | 'worker_user';
+const EXTERNAL_GITHUB_FEED_CATEGORIES = new Set([
+  'github_issue',
+  'github_comment',
+  'github_watch_update',
+  'github_watch_comment',
+]);
+
+export function isExternalGitHubFeed(input: Inbox): boolean {
+  return input.provenance.kind === 'github_issue'
+    || input.provenance.kind === 'github_comment'
+    || (input.provenance.kind === 'agent' && EXTERNAL_GITHUB_FEED_CATEGORIES.has(input.provenance.category));
+}
+
+export function orderPendingMailboxInputs(inputs: readonly Inbox[], role: ProjectRole | null): Inbox[] {
+  if (role !== 'coordinator') return [...inputs];
+  if (inputs.some(input => input.status === 'delivering' || input.status === 'uncertain')) {
+    return [...inputs];
+  }
+  const tier0: Inbox[] = [];
+  const tier1: Inbox[] = [];
+  const tier2: Inbox[] = [];
+  for (const input of inputs) {
+    if (
+      input.status !== 'pending'
+      || input.provenance.kind === 'recovery'
+      || (input.provenance.kind === 'agent' && input.provenance.category === 'project_start')
+    ) {
+      tier0.push(input);
+    } else if (isExternalGitHubFeed(input)) {
+      tier2.push(input);
+    } else {
+      tier1.push(input);
+    }
+  }
+  return [...tier0, ...tier1, ...tier2];
+}
+
+type BatchPartition = 'plain_text' | 'direct_worker_followup' | 'worker_user' | 'external_github_feed';
 
 export function batchPartitionFor(input: Inbox, role: ProjectRole | null): BatchPartition | null {
   if (input.status !== 'pending') return null;
@@ -33,6 +70,9 @@ export function batchPartitionFor(input: Inbox, role: ProjectRole | null): Batch
   }
   if (input.provenance.kind === 'user' && input.id.startsWith('dashboard:decision:')) {
     return null;
+  }
+  if (role === 'coordinator' && isExternalGitHubFeed(input)) {
+    return 'external_github_feed';
   }
   if (role === 'worker' && input.provenance.kind === 'user') {
     return input.id.startsWith('dashboard:') ? 'direct_worker_followup' : 'worker_user';
@@ -197,7 +237,8 @@ export class MailboxDriver {
   async drain(task: Task, helpers: MailboxDrainHelpers): Promise<void> {
     this.prompts.requireMember(task);
     const threadId = task.threadId;
-    const inputs = this.pendingInputs(task.id);
+    const member = this.store.actors.membership(task.id);
+    const inputs = orderPendingMailboxInputs(this.pendingInputs(task.id), member?.role ?? null);
     let reconciledSeenIds: Set<string> | null = null;
     for (let index = 0; index < inputs.length; index++) {
       const input = inputs[index]!;
@@ -231,7 +272,6 @@ export class MailboxDriver {
         continue;
       }
       const snapshot = await helpers.observation(task);
-      const member = this.store.actors.membership(task.id);
       const role = member?.role ?? null;
       const agentSender = input.provenance.kind === 'agent_message' ? input.provenance.fromTaskId : null;
       const agentQuestion = agentSender !== null && this.store.actors.membership(agentSender)?.role === 'coordinator';
