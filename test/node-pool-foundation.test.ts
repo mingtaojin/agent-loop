@@ -191,7 +191,6 @@ test('worker capability profiles, placement union, priority ranking, and bound h
   });
   assert.deepEqual(cap, { backend: 'agy', model: 'gemini-4-neon', reasoningEffort: 'high' });
 
-  // Strict schema rejects node field on capability profile
   assert.equal(
     workerCapabilityProfileSchema.safeParse({ backend: 'agy', node: 'neo', model: 'gemini-4-neon', reasoningEffort: 'high' }).success,
     false,
@@ -205,7 +204,6 @@ test('worker capability profiles, placement union, priority ranking, and bound h
     true,
   );
 
-  // Deduplicates legacy worker configs sharing capability across nodes while preserving order
   const deduped = workerCapabilityAllowlist({
     worker: [
       { backend: 'agy', model: 'gemini-4-neon', reasoningEffort: 'high' },
@@ -220,7 +218,6 @@ test('worker capability profiles, placement union, priority ranking, and bound h
     { backend: 'agy', model: 'claude-opus-5-5', reasoningEffort: 'high' },
   ]);
 
-  // Capability validation delegates to backend/effort rules
   assert.doesNotThrow(() => validateWorkerCapabilityProfile('worker', { backend: 'agy', model: 'claude-opus-5-5', reasoningEffort: 'high' }));
   assert.throws(
     () => validateWorkerCapabilityProfile('worker', { backend: 'agy', model: 'claude-opus-5-5', reasoningEffort: 'xhigh' }),
@@ -235,13 +232,11 @@ test('worker capability profiles, placement union, priority ranking, and bound h
     /Unsupported execution backend/,
   );
 
-  // Node pool schema enforces non-empty unique valid names
   assert.deepEqual(workerNodePoolSchema.parse(['neo', 'local']), ['neo', 'local']);
   assert.equal(workerNodePoolSchema.safeParse([]).success, false);
   assert.equal(workerNodePoolSchema.safeParse(['neo', 'neo']).success, false);
   assert.equal(workerNodePoolSchema.safeParse(['UPPER']).success, false);
 
-  // Four-tier priority ranking order
   const ordered = workerEffectiveSlotPrioritySchema.options.map(p => [p, workerSlotPriorityRank(p)] as const);
   assert.deepEqual(ordered, [
     ['user_followup', 0],
@@ -250,7 +245,6 @@ test('worker capability profiles, placement union, priority ranking, and bound h
     ['low', 3],
   ]);
 
-  // Placement discriminated union and boundWorker* helpers
   assert.equal(workerPlacementSchema.safeParse({ kind: 'unbound', candidateNodes: null }).success, true);
   assert.equal(workerPlacementSchema.safeParse({ kind: 'unbound', candidateNodes: ['neo', 'local'] }).success, true);
   assert.equal(workerPlacementSchema.safeParse({ kind: 'bound', node: 'neo' }).success, true);
@@ -299,7 +293,6 @@ test('resolvePhysicalNodeSlotLimit, configuredPhysicalNodes, project nodePool va
   assert.deepEqual(configuredPhysicalNodes({}), ['local']);
   assert.deepEqual(configuredPhysicalNodes({ nodes }), ['local', 'neo', 'zeta']);
 
-  // Precedence: remote node.maxConcurrentWorkers > record[node] > scalar > null
   assert.equal(resolvePhysicalNodeSlotLimit({ nodes, maxConcurrentWorkers: { local: 2, neo: 9, zeta: 3 } }, 'neo'), 4);
   assert.equal(resolvePhysicalNodeSlotLimit({ nodes, maxConcurrentWorkers: { local: 2, neo: 9, zeta: 3 } }, 'zeta'), 3);
   assert.equal(resolvePhysicalNodeSlotLimit({ nodes, maxConcurrentWorkers: { local: 2, neo: 9, zeta: 3 } }, 'local'), 2);
@@ -311,7 +304,6 @@ test('resolvePhysicalNodeSlotLimit, configuredPhysicalNodes, project nodePool va
   assert.equal(resolvePhysicalNodeSlotLimit({ nodes }, 'local'), null);
   assert.equal(resolvePhysicalNodeSlotLimit({ maxConcurrentWorkers: { 'agy@neo': 1 } }, 'neo'), null);
 
-  // Project default nodePool resolution
   const defaultProj = projectConfigSchema.parse({ id: 'p-default', name: 'Default', directory: '/tmp/p1', repositories: [] });
   assert.deepEqual(resolveProjectNodePool(defaultProj), ['local']);
   const pooledProj = projectConfigSchema.parse({
@@ -323,7 +315,6 @@ test('resolvePhysicalNodeSlotLimit, configuredPhysicalNodes, project nodePool va
   });
   assert.deepEqual(resolveProjectNodePool(pooledProj), ['neo', 'local']);
 
-  // Valid config with remote node in project.nodePool backed by node-free agy worker capability
   const validConfig = configSchema.parse({
     feishu: { userOpenId: 'owner' },
     projects: [
@@ -345,7 +336,6 @@ test('resolvePhysicalNodeSlotLimit, configuredPhysicalNodes, project nodePool va
   assert.deepEqual(validConfig.projects[0]?.nodePool, ['neo', 'local']);
   assert.deepEqual(validConfig.projects[1]?.nodePool, ['local']);
 
-  // Rejects undeclared remote node in project.nodePool
   const undeclaredResult = configSchema.safeParse({
     feishu: { userOpenId: 'owner' },
     projects: [{ id: 'p1', name: 'P1', directory: '/tmp/p1', repositories: [], nodePool: ['ghost', 'local'] }],
@@ -357,7 +347,6 @@ test('resolvePhysicalNodeSlotLimit, configuredPhysicalNodes, project nodePool va
   assert.equal(undeclaredResult.success, false);
   assert.match(undeclaredResult.error.issues[0]!.message, /undeclared execution node "ghost"/);
 
-  // Rejects remote node in project.nodePool when no agy worker capability is configured
   const noAgyResult = configSchema.safeParse({
     feishu: { userOpenId: 'owner' },
     projects: [{ id: 'p1', name: 'P1', directory: '/tmp/p1', repositories: [], nodePool: ['neo', 'local'] }],
@@ -371,7 +360,6 @@ test('resolvePhysicalNodeSlotLimit, configuredPhysicalNodes, project nodePool va
   assert.equal(noAgyResult.success, false);
   assert.match(noAgyResult.error.issues[0]!.message, /backend "agy"/);
 
-  // Hot-reload updates and clears project.nodePool cleanly
   const target = structuredClone(validConfig);
   const nextReordered = configSchema.parse({
     feishu: { userOpenId: 'owner' },
@@ -471,7 +459,6 @@ test('schema v11 -> v12 migration preserves legacy bound workers, enforces DB in
     `);
   });
 
-  // Read-only open rejects unmigrated v11 database cleanly
   assert.throws(
     () => new ControlPlaneStore(dir, { readOnly: true }),
     error => error instanceof SchemaVersionMismatchError && error.foundVersion === 11 && error.expectedVersion === SCHEMA_VERSION,
@@ -482,7 +469,6 @@ test('schema v11 -> v12 migration preserves legacy bound workers, enforces DB in
   assert.equal((store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 12);
   assert.equal(SCHEMA_VERSION, 12);
 
-  // Legacy workers remain bound with queuedAt = dispatchedAt and queuePriority = 'normal'
   const wLocal = store.actors.task('worker-local-running');
   assert.deepEqual(wLocal.workerExecution?.placement, { kind: 'bound', node: 'local' });
   assert.equal(wLocal.workerExecution?.queuePriority, 'normal');
@@ -495,7 +481,6 @@ test('schema v11 -> v12 migration preserves legacy bound workers, enforces DB in
   assert.equal(wNeo.workerExecution?.queuedAt, 900);
   assert.deepEqual(boundWorkerProfile(wNeo.workerExecution!), { backend: 'agy', node: 'neo', model: 'gemini-4-neon', reasoningEffort: 'high' });
 
-  // Idle coordinator rotates to current tool contract version while retaining NULL placement/queue fields
   const rawCoord = store.db.prepare(
     "SELECT execution_node, candidate_nodes_json, queue_priority, queued_at, thread_id, thread_node, tool_contract_version FROM actors WHERE id = 'coord'",
   ).get() as Record<string, unknown>;
@@ -510,7 +495,6 @@ test('schema v11 -> v12 migration preserves legacy bound workers, enforces DB in
   });
   assert.deepEqual(store.actors.archivedThread('thr-coord')?.node, 'local');
 
-  // New unbound worker persists execution_node = NULL and round-trips across reopen
   const unbound = store.actors.createWorker({
     id: 'worker-unbound',
     projectId: 'p1',
@@ -536,7 +520,6 @@ test('schema v11 -> v12 migration preserves legacy bound workers, enforces DB in
     null,
   );
 
-  // DB CHECK invariants
   assert.throws(
     () => store.db.prepare("UPDATE actors SET thread_id = 'thr-bad', thread_backend = 'agy', thread_node = 'neo' WHERE id = 'worker-unbound'").run(),
     /CHECK constraint failed/,
@@ -577,7 +560,6 @@ test('schema v11 -> v12 migration preserves legacy bound workers, enforces DB in
     /CHECK constraint failed/,
   );
 
-  // Parity with fresh v12 schema
   const freshDir = await mkdtemp(join(tmpdir(), 'agent-loop-v12-fresh-'));
   t.after(() => rm(freshDir, { recursive: true, force: true }));
   const fresh = new ControlPlaneStore(freshDir);
@@ -585,7 +567,6 @@ test('schema v11 -> v12 migration preserves legacy bound workers, enforces DB in
   assert.deepEqual(columnsByTable(store.db), columnsByTable(fresh.db));
   assert.deepEqual(indexesByName(store.db), indexesByName(fresh.db));
 
-  // Rollback check on broken foreign keys during v11 -> v12 upgrade
   const brokenDir = await mkdtemp(join(tmpdir(), 'agent-loop-v11-abort-'));
   t.after(() => rm(brokenDir, { recursive: true, force: true }));
   createRealV11Database(brokenDir);
@@ -651,7 +632,6 @@ test('ActorRepository atomic primitives: bind, unbind, updateQueuedWorker, reset
     createdAt: 1_000,
   }, 'source', { kind: 'agent', projectId: 'proj-a', taskId: coordA.id, eventId: 'req-queued', category: 'delegation' });
 
-  // 1. updateQueuedWorker: priority, candidateNodes, prompt (+ initial mailbox), hold & unhold
   const updated1 = store.actors.updateQueuedWorker(queued.id, {
     priority: 'high',
     candidateNodes: ['neo'],
@@ -668,7 +648,6 @@ test('ActorRepository atomic primitives: bind, unbind, updateQueuedWorker, reset
   assert.equal(initialMailAfterHold?.status, 'held');
   assert.equal(initialMailAfterHold?.message.text, 'Updated brief while queued');
 
-  // Updating prompt while held still updates the held initial mailbox text
   const updatedWhileHeld = store.actors.updateQueuedWorker(queued.id, {
     prompt: 'Revised brief while held',
     candidateNodes: null,
@@ -676,7 +655,6 @@ test('ActorRepository atomic primitives: bind, unbind, updateQueuedWorker, reset
   assert.deepEqual(updatedWhileHeld.workerExecution?.placement, { kind: 'unbound', candidateNodes: null });
   assert.equal(store.mailbox.input(queued.id, `project:${queued.id}:initial`)?.message.text, 'Revised brief while held');
 
-  // Unhold transitions paused -> pending, resets queuedAt to resume timestamp, and restores held mailbox -> pending
   const resumed = store.actors.updateQueuedWorker(queued.id, { hold: false, candidateNodes: ['neo', 'local'] }, 3_000);
   assert.equal(resumed.status, 'pending');
   assert.equal(resumed.reason, null);
@@ -684,16 +662,13 @@ test('ActorRepository atomic primitives: bind, unbind, updateQueuedWorker, reset
   assert.deepEqual(resumed.workerExecution?.placement, { kind: 'unbound', candidateNodes: ['neo', 'local'] });
   assert.equal(store.mailbox.input(queued.id, `project:${queued.id}:initial`)?.status, 'pending');
 
-  // Unhold while already pending is idempotent and preserves queuedAt
   const unholdAgain = store.actors.updateQueuedWorker(queued.id, { hold: false }, 3_500);
   assert.equal(unholdAgain.workerExecution?.queuedAt, 3_000);
 
-  // Validation rejects blank prompt or duplicate candidateNodes without partial writes
   assert.throws(() => store.actors.updateQueuedWorker(queued.id, { priority: 'low', prompt: '   ' }, 3_600));
   assert.throws(() => store.actors.updateQueuedWorker(queued.id, { priority: 'low', candidateNodes: ['neo', 'neo'] }, 3_600));
   assert.equal(store.actors.task(queued.id).workerExecution?.queuePriority, 'high');
 
-  // Concurrent saveTask does not overwrite queuePriority / placement mutated via atomic repository methods
   const staleSnapshot = structuredClone(store.actors.task(queued.id));
   store.actors.updateQueuedWorker(queued.id, { priority: 'low' }, 3_700);
   staleSnapshot.reason = '排队等待节点槽位（neo：1/1）';
@@ -703,28 +678,23 @@ test('ActorRepository atomic primitives: bind, unbind, updateQueuedWorker, reset
   assert.equal(afterStaleSave.reason, '排队等待节点槽位（neo：1/1）');
   assert.equal(afterStaleSave.workerExecution?.queuePriority, 'low');
 
-  // resetWorkerQueuedAt updates worker queuedAt and leaves coordinator untouched
   store.actors.resetWorkerQueuedAt(queued.id, 4_200);
   assert.equal(store.actors.task(queued.id).workerExecution?.queuedAt, 4_200);
   assert.doesNotThrow(() => store.actors.resetWorkerQueuedAt(coordA.id, 4_200));
 
-  // 2. bindWorkerNode & unbindWorkerNode before and after thread creation
   const bound = store.actors.bindWorkerNode(queued.id, 'neo', 5_000);
   assert.deepEqual(bound.workerExecution?.placement, { kind: 'bound', node: 'neo' });
   assert.throws(() => store.actors.bindWorkerNode(queued.id, 'local', 5_100), /already bound/);
   assert.throws(() => store.actors.bindWorkerNode(coordA.id, 'local', 5_100), /non-worker/);
   assert.throws(() => store.actors.updateQueuedWorker(queued.id, { priority: 'high' }, 5_100), /already bound/);
 
-  // Unbind before thread exists succeeds and restores original candidateNodes narrowing
   const unboundAgain = store.actors.unbindWorkerNode(queued.id, 5_200);
   assert.deepEqual(unboundAgain.workerExecution?.placement, { kind: 'unbound', candidateNodes: ['neo', 'local'] });
-  // Idempotent second unbind before thread exists
   assert.deepEqual(store.actors.unbindWorkerNode(queued.id, 5_250).workerExecution?.placement, {
     kind: 'unbound',
     candidateNodes: ['neo', 'local'],
   });
 
-  // Bind again and attach thread -> unbind must now throw
   const rebound = store.actors.bindWorkerNode(queued.id, 'neo', 5_300);
   store.actors.saveTask({
     ...rebound,
@@ -739,7 +709,6 @@ test('ActorRepository atomic primitives: bind, unbind, updateQueuedWorker, reset
   assert.throws(() => store.actors.unbindWorkerNode(queued.id, 5_500), /already exists/);
   assert.deepEqual(store.actors.task(queued.id).workerExecution?.placement, { kind: 'bound', node: 'neo' });
 
-  // Completed unbound worker rejects updateQueuedWorker
   const completedUnbound = store.actors.createWorker({
     id: 'w-done-unbound',
     projectId: 'proj-a',
@@ -768,7 +737,6 @@ test('ActorRepository atomic primitives: bind, unbind, updateQueuedWorker, reset
   assert.throws(() => store.actors.updateQueuedWorker(completedUnbound.id, { priority: 'high' }, 6_200), /finished worker/);
   assert.throws(() => store.actors.updateQueuedWorker(coordA.id, { priority: 'high' }, 6_200), /Only queued workers/);
 
-  // 3. workerSlotPhysicalNodesAndRunning across projects, backends, nodes, and native-wait requests
   const wLocalActive = store.actors.createWorker({
     id: 'w-local-active',
     projectId: 'proj-a',
@@ -898,7 +866,6 @@ test('ActorRepository atomic primitives: bind, unbind, updateQueuedWorker, reset
     updatedAt: 7_041,
   });
 
-  // Bound worker transitioning to running before thread_id exists resolves node via execution_node
   const wBoundNoThread = store.actors.createWorker({
     id: 'w-neo-starting',
     projectId: 'proj-b',
@@ -920,7 +887,6 @@ test('ActorRepository atomic primitives: bind, unbind, updateQueuedWorker, reset
     updatedAt: 7_051,
   });
 
-  // Coordinator running and paused/idle workers must not be included
   store.actors.saveTask({
     ...coordA,
     status: 'running',

@@ -74,7 +74,6 @@ async function createMultiProjectPoolFixture(
     recovery: { maxAttempts: 2, retryDelayMs: 5, maxRetryDelayMs: 100 },
     execution: {
       coordinator: testExecution.coordinator,
-      // Include legacy duplicate node profile to verify allowlist deduplication
       worker: [codexCap, agyCap, agyLegacyNeoProfile],
       ...(options.localCap !== undefined ? { maxConcurrentWorkers: { local: options.localCap } } : {}),
       nodes: {
@@ -241,13 +240,11 @@ async function createMultiProjectPoolFixture(
 test('physical-node cap is shared across projects and backends on local', async t => {
   const fx = await createMultiProjectPoolFixture(t, { localCap: 2, neoCap: 1 });
 
-  // Project 1 (agent-loop) runs 1 codex worker on local; Project 2 (opentest) runs 1 agy worker narrowed to local
   const alCodex = await fx.dispatch(fx.agentLoopCoord, 'al-codex-1', 'Agent Loop codex', { execution: fx.codexCap });
   const otAgyLocal = await fx.dispatch(fx.openTestCoord, 'ot-agy-local-1', 'OpenTest agy on local', {
     execution: fx.agyCap,
     candidateNodes: ['local'],
   });
-  // Third worker on local (from agent-loop using agy) MUST queue even though agy on local only has 1 running
   const alAgyQueued = await fx.dispatch(fx.agentLoopCoord, 'al-agy-2', 'Agent Loop agy queued', { execution: fx.agyCap });
 
   await fx.loop.tick();
@@ -266,7 +263,6 @@ test('physical-node cap is shared across projects and backends on local', async 
   assert.deepEqual(localSnap.runningByProject, { 'agent-loop': 1, opentest: 1 });
   assert.deepEqual(snap.sharedQueue.map(q => q.taskId), [alAgyQueued.taskId]);
 
-  // Complete codex worker -> queued agy worker immediately takes the freed local slot
   fx.emitTurnEnd(fx.codex, fx.loop.store.actors.task(alCodex.taskId).threadId!, 'Codex done');
   await fx.waitUntil(
     () => fx.loop.store.actors.task(alAgyQueued.taskId).status === 'running',
@@ -278,7 +274,6 @@ test('physical-node cap is shared across projects and backends on local', async 
 test('project default nodePool late binding eliminates head-of-line blocking and preserves permanent node affinity', async t => {
   const fx = await createMultiProjectPoolFixture(t, { localCap: 1, neoCap: 2, opentestPool: ['neo', 'local'] });
 
-  // Dispatch 4 node-free workers to opentest (pool order: neo -> local)
   const w1 = await fx.dispatch(fx.openTestCoord, 'pool-1', 'Pool worker 1');
   const w2 = await fx.dispatch(fx.openTestCoord, 'pool-2', 'Pool worker 2');
   const w3 = await fx.dispatch(fx.openTestCoord, 'pool-3', 'Pool worker 3');
@@ -295,7 +290,6 @@ test('project default nodePool late binding eliminates head-of-line blocking and
   assert.deepEqual(w4Before.workerExecution?.placement, { kind: 'unbound', candidateNodes: null });
   assert.deepEqual(fx.loop.workerSlotStatus().sharedQueue.map(q => q.taskId), [w4.taskId]);
 
-  // local finishes first -> w4 dynamically binds to local immediately without waiting on neo!
   fx.emitTurnEnd(fx.agyLocal, fx.loop.store.actors.task(w3.taskId).threadId!, 'W3 done on local');
   await fx.waitUntil(
     () => fx.loop.store.actors.task(w4.taskId).status === 'running',
@@ -305,7 +299,6 @@ test('project default nodePool late binding eliminates head-of-line blocking and
   assert.equal(boundWorkerNode(w4Bound.workerExecution!), 'local');
   assert.equal(w4Bound.threadNode, 'local');
 
-  // Now free both neo workers and finish w4; follow-up on w4 stays permanently pinned to local!
   fx.emitTurnEnd(fx.agyNeo, fx.loop.store.actors.task(w1.taskId).threadId!, 'W1 done');
   fx.emitTurnEnd(fx.agyNeo, fx.loop.store.actors.task(w2.taskId).threadId!, 'W2 done');
   fx.emitTurnEnd(fx.agyLocal, w4Bound.threadId!, 'W4 first turn done');
@@ -335,17 +328,14 @@ test('project default nodePool late binding eliminates head-of-line blocking and
 test('per-dispatch narrowing constrains placement and rejects out-of-bounds or incompatible nodes synchronously', async t => {
   const fx = await createMultiProjectPoolFixture(t, { localCap: 1, neoCap: 2, opentestPool: ['neo', 'local'] });
 
-  // Fill local, leave neo completely empty (0/2)
   const localBlocker = await fx.dispatch(fx.agentLoopCoord, 'narrow-block', 'Block local', { execution: fx.agyCap });
   await fx.loop.tick();
   assert.equal(fx.loop.store.actors.task(localBlocker.taskId).status, 'running');
 
-  // Narrow via candidateNodes: ['local'] -> must queue on local, never spill onto idle neo
   const narrowed = await fx.dispatch(fx.openTestCoord, 'narrow-local', 'Must run on local', {
     execution: fx.agyCap,
     candidateNodes: ['local'],
   });
-  // Legacy single-node shortcut via execution.node: 'local' -> also narrows to ['local']
   const legacyNarrowed = await fx.dispatch(fx.openTestCoord, 'narrow-legacy-local', 'Legacy local pin', {
     execution: { ...fx.agyCap, node: 'local' },
   });
@@ -363,7 +353,6 @@ test('per-dispatch narrowing constrains placement and rejects out-of-bounds or i
   });
   assert.equal(fx.agyNeo.created.length, 0, 'Narrowed local workers must never schedule on neo');
 
-  // Out-of-bounds rejection: agent-loop (nodePool: ['local']) cannot dispatch to neo
   await assert.rejects(
     fx.dispatch(fx.agentLoopCoord, 'oob-1', 'Try neo via candidateNodes', { candidateNodes: ['neo'] }),
     /outside project "agent-loop" nodePool/,
@@ -375,7 +364,6 @@ test('per-dispatch narrowing constrains placement and rejects out-of-bounds or i
     /outside project "agent-loop" nodePool/,
   );
 
-  // Remote backend incompatibility: codex cannot narrow to remote node neo
   await assert.rejects(
     fx.dispatch(fx.openTestCoord, 'bad-backend', 'Codex on neo', {
       execution: fx.codexCap,
@@ -384,7 +372,6 @@ test('per-dispatch narrowing constrains placement and rejects out-of-bounds or i
     /remote SSH nodes support only agy/,
   );
 
-  // Conflicting execution.node and candidateNodes rejected at tool schema boundary
   assert.equal(
     coordinatorToolCallSchema.safeParse({
       tool: 'manage_worker',
@@ -405,7 +392,6 @@ test('per-dispatch narrowing constrains placement and rejects out-of-bounds or i
 test('clean creation failure automatically fails over to next healthy node while uncertain failure permanently locks bound node', async t => {
   const fx = await createMultiProjectPoolFixture(t, { localCap: 2, neoCap: 2, opentestPool: ['neo', 'local'] });
 
-  // 1. Clean failure on neo -> immediately unbinds and fails over to available local slot!
   const origNeoCreate = fx.agyNeo.createThread.bind(fx.agyNeo);
   let failMode: 'none' | 'clean' | 'uncertain' = 'clean';
   fx.agyNeo.createThread = async input => {
@@ -428,7 +414,6 @@ test('clean creation failure automatically fails over to next healthy node while
   assert.equal(boundWorkerNode(afterFailover.workerExecution!), 'local');
   assert.equal(fx.agyLocal.created.length, 1);
 
-  // 2. Uncertain failure on neo -> MUST stay permanently bound to neo and NEVER double-launch on local!
   const localCreatedBefore = fx.agyLocal.created.length;
   failMode = 'uncertain';
   const wUncertain = await fx.dispatch(fx.openTestCoord, 'uncertain-1', 'Uncertain creation');
@@ -443,7 +428,6 @@ test('clean creation failure automatically fails over to next healthy node while
 test('native approval and native question release physical-node slots immediately and resume without re-queueing while blocking new normal work during overshoot', async t => {
   const fx = await createMultiProjectPoolFixture(t, { localCap: 1, neoCap: 1, opentestPool: ['local'], agentLoopPool: ['local'] });
 
-  // Part A: Native approval release + immediate recovery
   const w1 = await fx.dispatch(fx.agentLoopCoord, 'appr-w1', 'Worker 1 approval', { execution: fx.codexCap });
   const w2 = await fx.dispatch(fx.agentLoopCoord, 'appr-w2', 'Worker 2 waiting on local', { execution: fx.codexCap });
   await fx.loop.tick();
@@ -452,7 +436,6 @@ test('native approval and native question release physical-node slots immediatel
   assert.equal(w1Task.status, 'running');
   assert.equal(fx.loop.store.actors.task(w2.taskId).status, 'pending');
 
-  // Inject native approval request on w1 -> next tick detects request, releases local slot, and immediately starts w2!
   const w1Thread = w1Task.threadId!;
   const w1Turn = fx.codex.snapshot(w1Thread).turnId!;
   const approvalReq: PendingRequest = {
@@ -477,12 +460,10 @@ test('native approval and native question release physical-node slots immediatel
   assert.deepEqual(midSnap.runningTaskIds, [w2.taskId]);
   assert.deepEqual(midSnap.suspendedTaskIds, [w1.taskId]);
 
-  // Queue w3 while w2 runs
   const w3 = await fx.dispatch(fx.agentLoopCoord, 'appr-w3', 'Worker 3 blocked during overshoot', { execution: fx.codexCap });
   await fx.loop.tick();
   assert.equal(fx.loop.store.actors.task(w3.taskId).status, 'pending');
 
-  // Owner approves w1 -> w1 resumes IMMEDIATELY (no re-queueing), briefly 2/1 on local, while w3 stays blocked!
   await fx.loop.workbench.respondApproval({
     taskId: w1.taskId,
     requestId: approvalReq.id,
@@ -503,7 +484,6 @@ test('native approval and native question release physical-node slots immediatel
   await fx.loop.tick();
   assert.equal(fx.loop.store.actors.task(w3.taskId).status, 'pending', 'w3 must stay queued during 2/1 overshoot');
 
-  // Finish w1 -> occupancy drops to 1/1 -> w3 still waits; finish w2 -> occupancy drops to 0/1 -> w3 starts!
   fx.emitTurnEnd(fx.codex, w1Thread, 'W1 completed');
   await fx.waitUntil(() => fx.loop.store.actors.task(w1.taskId).status === 'idle', 'w1 settles');
   assert.equal(fx.loop.store.actors.task(w3.taskId).status, 'pending', 'w3 must wait at 1/1');
@@ -511,7 +491,6 @@ test('native approval and native question release physical-node slots immediatel
   fx.emitTurnEnd(fx.codex, fx.loop.store.actors.task(w2.taskId).threadId!, 'W2 completed');
   await fx.waitUntil(() => fx.loop.store.actors.task(w3.taskId).status === 'running', 'w3 starts once local drops to 0/1');
 
-  // Part B: Native question release + immediate recovery without re-queueing
   const w4 = await fx.dispatch(fx.agentLoopCoord, 'quest-w4', 'Worker 4 waiting on question slot', { execution: fx.codexCap });
   await fx.loop.tick();
   assert.equal(fx.loop.store.actors.task(w4.taskId).status, 'pending');
@@ -540,7 +519,6 @@ test('native approval and native question release physical-node slots immediatel
   await fx.loop.tick();
   assert.equal(fx.loop.store.actors.task(w5.taskId).status, 'pending');
 
-  // Owner replies directly to w3's native question -> immediate resume (2/1 overshoot), w5 stays queued!
   await fx.loop.workbench.sendWorkerMessage({
     taskId: w3.taskId,
     text: 'Use release/v2 branch.',
@@ -562,14 +540,12 @@ test('native approval and native question release physical-node slots immediatel
 test('4-tier priority ordering, FIFO within tier, and narrow-pool anti-starvation', async t => {
   const fx = await createMultiProjectPoolFixture(t, { localCap: 1, neoCap: 1, opentestPool: ['neo', 'local'], agentLoopPool: ['local'] });
 
-  // Fill both neo and local first
   const neoBlocker = await fx.dispatch(fx.openTestCoord, 'prio-neo-0', 'Block neo', { candidateNodes: ['neo'] });
   const localBlocker = await fx.dispatch(fx.agentLoopCoord, 'prio-loc-0', 'Block local', { execution: fx.agyCap });
   await fx.loop.tick();
   assert.equal(fx.loop.store.actors.task(neoBlocker.taskId).status, 'running');
   assert.equal(fx.loop.store.actors.task(localBlocker.taskId).status, 'running');
 
-  // Queue low -> normal (narrow early) -> normal (wide late) -> high on local/pool
   const wLow = await fx.dispatch(fx.agentLoopCoord, 'prio-low', 'Low priority', { execution: fx.agyCap, priority: 'low' });
   await delay(5);
   const wNarrowEarly = await fx.dispatch(fx.agentLoopCoord, 'prio-narrow-early', 'Narrow early normal', { execution: fx.agyCap, priority: 'normal' });
@@ -579,30 +555,25 @@ test('4-tier priority ordering, FIFO within tier, and narrow-pool anti-starvatio
   const wHigh = await fx.dispatch(fx.agentLoopCoord, 'prio-high', 'High priority', { execution: fx.agyCap, priority: 'high' });
   await fx.loop.tick();
 
-  // Verify sharedQueue order: high -> narrowEarly -> wideLate -> low
   assert.deepEqual(
     fx.loop.workerSlotStatus().sharedQueue.map(q => q.taskId),
     [wHigh.taskId, wNarrowEarly.taskId, wWideLate.taskId, wLow.taskId],
   );
 
-  // Release local #1 -> high MUST win
   fx.emitTurnEnd(fx.agyLocal, fx.loop.store.actors.task(localBlocker.taskId).threadId!, 'Local blocker done');
   await fx.waitUntil(() => fx.loop.store.actors.task(wHigh.taskId).status === 'running', 'high priority wins first local opening');
   assert.equal(fx.loop.store.actors.task(wNarrowEarly.taskId).status, 'pending');
 
-  // Release local #2 -> narrowEarly MUST win over wideLate (FIFO, no starvation!)
   fx.emitTurnEnd(fx.agyLocal, fx.loop.store.actors.task(wHigh.taskId).threadId!, 'High done');
   await fx.waitUntil(() => fx.loop.store.actors.task(wNarrowEarly.taskId).status === 'running', 'narrow-pool early normal wins over wide-pool late normal');
   assert.equal(fx.loop.store.actors.task(wWideLate.taskId).status, 'pending');
   assert.equal(fx.loop.store.actors.task(wLow.taskId).status, 'pending');
 
-  // Release neo -> wideLate binds to neo while low stays waiting on local
   fx.emitTurnEnd(fx.agyNeo, fx.loop.store.actors.task(neoBlocker.taskId).threadId!, 'Neo blocker done');
   await fx.waitUntil(() => fx.loop.store.actors.task(wWideLate.taskId).status === 'running', 'wideLate takes freed neo slot');
   assert.equal(boundWorkerNode(fx.loop.store.actors.task(wWideLate.taskId).workerExecution!), 'neo');
   assert.equal(fx.loop.store.actors.task(wLow.taskId).status, 'pending');
 
-  // Release local #3 -> low finally runs
   fx.emitTurnEnd(fx.agyLocal, fx.loop.store.actors.task(wNarrowEarly.taskId).threadId!, 'NarrowEarly done');
   await fx.waitUntil(() => fx.loop.store.actors.task(wLow.taskId).status === 'running', 'low runs after normal finishes');
 });
@@ -616,7 +587,6 @@ test('coordinator intervention via manage_worker(action: update_queued) supports
   assert.equal(fx.loop.store.actors.task(blockerNeo.taskId).status, 'running');
   assert.equal(fx.loop.store.actors.task(blockerLocal.taskId).status, 'running');
 
-  // Bound worker rejects update_queued with conflict error
   await assert.rejects(
     fx.loop.projectCall(fx.openTestCoord, {
       tool: 'manage_worker',
@@ -630,13 +600,11 @@ test('coordinator intervention via manage_worker(action: update_queued) supports
     ProjectCommandConflictError,
   );
 
-  // Queue wA (early normal) and wB (later normal)
   const wA = await fx.dispatch(fx.openTestCoord, 'uq-wa', 'Original prompt A', { candidateNodes: ['local'] });
   await delay(5);
   const wB = await fx.dispatch(fx.openTestCoord, 'uq-wb', 'Original prompt B', { candidateNodes: ['local'] });
   await fx.loop.tick();
 
-  // Promote wB to high and revise its prompt so it jumps ahead of wA and runs with the revised prompt
   await fx.loop.projectCall(fx.openTestCoord, {
     tool: 'manage_worker',
     arguments: {
@@ -649,7 +617,6 @@ test('coordinator intervention via manage_worker(action: update_queued) supports
   });
   await fx.loop.lanes.drain();
 
-  // Hold wA out of queue, then queue wC
   await fx.loop.projectCall(fx.openTestCoord, {
     tool: 'manage_worker',
     arguments: {
@@ -667,7 +634,6 @@ test('coordinator intervention via manage_worker(action: update_queued) supports
   const wC = await fx.dispatch(fx.openTestCoord, 'uq-wc', 'Prompt C', { candidateNodes: ['local'] });
   await delay(5);
 
-  // Unhold wA -> resets queuedAt to current time so wC (queued earlier) now precedes wA!
   await fx.loop.projectCall(fx.openTestCoord, {
     tool: 'manage_worker',
     arguments: {
@@ -685,7 +651,6 @@ test('coordinator intervention via manage_worker(action: update_queued) supports
     'unhold must reset queuedAt to resume time',
   );
 
-  // Free local -> wB (high) runs FIRST and receives its revised prompt directly!
   fx.emitTurnEnd(fx.agyLocal, fx.loop.store.actors.task(blockerLocal.taskId).threadId!, 'Local free');
   await fx.waitUntil(() => fx.loop.store.actors.task(wB.taskId).status === 'running', 'promoted wB jumps ahead');
   const wBThread = fx.loop.store.actors.task(wB.taskId).threadId!;
@@ -695,12 +660,10 @@ test('coordinator intervention via manage_worker(action: update_queued) supports
     'wB first turn must receive revised prompt directly',
   );
 
-  // Free neo -> wA (which widened candidateNodes to ['neo', 'local']) now binds to neo!
   fx.emitTurnEnd(fx.agyNeo, fx.loop.store.actors.task(blockerNeo.taskId).threadId!, 'Neo free');
   await fx.waitUntil(() => fx.loop.store.actors.task(wA.taskId).status === 'running', 'wA uses updated candidateNodes on neo');
   assert.equal(boundWorkerNode(fx.loop.store.actors.task(wA.taskId).workerExecution!), 'neo');
 
-  // Out-of-bounds candidateNodes in update_queued rejected synchronously
   await assert.rejects(
     fx.loop.projectCall(fx.agentLoopCoord, {
       tool: 'manage_worker',
@@ -718,7 +681,6 @@ test('coordinator intervention via manage_worker(action: update_queued) supports
 test('two-phase restart recovery reconciles bound workers before scheduling unbound queued workers without overshoot', async t => {
   const fx = await createMultiProjectPoolFixture(t, { localCap: 1, neoCap: 2, opentestPool: ['neo'] });
 
-  // 2 bound running workers on neo (cap=2) + 2 unbound queued workers on neo
   const w1 = await fx.dispatch(fx.openTestCoord, 'rec-1', 'Bound neo 1');
   const w2 = await fx.dispatch(fx.openTestCoord, 'rec-2', 'Bound neo 2');
   const w3 = await fx.dispatch(fx.openTestCoord, 'rec-3', 'Unbound neo 3', { priority: 'normal' });
@@ -730,7 +692,6 @@ test('two-phase restart recovery reconciles bound workers before scheduling unbo
   assert.equal(fx.loop.store.actors.task(w3.taskId).status, 'pending');
   assert.equal(fx.loop.store.actors.task(w4.taskId).status, 'pending');
 
-  // Restart while w1 & w2 are still running on neo -> zero overshoot, both w3 & w4 stay unbound queued
   const neoCreatedBefore = fx.agyNeo.created.length;
   await fx.restart();
   assert.equal(fx.agyNeo.created.length, neoCreatedBefore, 'Restart must not launch unbound workers when bound workers fill cap');
@@ -739,8 +700,6 @@ test('two-phase restart recovery reconciles bound workers before scheduling unbo
   assert.deepEqual(fx.loop.store.actors.task(w3.taskId).workerExecution?.placement, { kind: 'unbound', candidateNodes: null });
   assert.deepEqual(fx.loop.store.actors.task(w4.taskId).workerExecution?.placement, { kind: 'unbound', candidateNodes: null });
 
-  // Now simulate w1 completing while control plane is down -> on restart Phase 1 reconciles w1 to idle,
-  // then Phase 2 schedules ONLY high-priority w4 (not w3) onto the 1 freed neo slot!
   fx.agyNeo.complete(fx.loop.store.actors.task(w1.taskId).threadId!, 'Finished during downtime');
   await fx.restart();
   assert.equal(fx.loop.store.actors.task(w1.taskId).status, 'idle');
@@ -754,7 +713,6 @@ test('two-phase restart recovery reconciles bound workers before scheduling unbo
 test('hot reload raises/lowers caps safely, updates default-pool unbound workers, and fails narrowed workers whose node was removed', async t => {
   const fx = await createMultiProjectPoolFixture(t, { localCap: 1, neoCap: 1, opentestPool: ['neo'] });
 
-  // Fill neo (1/1), queue 1 default-pool worker and 1 narrowed ['neo'] worker
   const wRun = await fx.dispatch(fx.openTestCoord, 'hr-run', 'Running on neo');
   const wDefault = await fx.dispatch(fx.openTestCoord, 'hr-default', 'Default pool worker');
   const wNarrow = await fx.dispatch(fx.openTestCoord, 'hr-narrow', 'Narrowed neo worker', { candidateNodes: ['neo'] });
@@ -763,10 +721,6 @@ test('hot reload raises/lowers caps safely, updates default-pool unbound workers
   assert.equal(fx.loop.store.actors.task(wDefault.taskId).status, 'pending');
   assert.equal(fx.loop.store.actors.task(wNarrow.taskId).status, 'pending');
 
-  // 1. Hot-reload project nodePool from ['neo'] to ['local']:
-  //    - wRun stays running on neo (permanent affinity, not killed!)
-  //    - wDefault dynamically follows new default pool ['local'] and starts immediately on free local!
-  //    - wNarrow (narrowed to ['neo'], now removed from opentest nodePool) fails cleanly & notifies coordinator!
   const coordInputsBefore = fx.loop.store.mailbox.inputs(fx.openTestCoord).length;
   const nextConfig1 = configSchema.parse({
     ...fx.config,
@@ -789,7 +743,6 @@ test('hot reload raises/lowers caps safely, updates default-pool unbound workers
     'Coordinator must be notified when narrowed node becomes unavailable',
   );
 
-  // 2. Lowering cap does not kill running worker, and raising cap wakes queued worker immediately
   const wQueuedLocal = await fx.dispatch(fx.openTestCoord, 'hr-q-local', 'Queued on local');
   await fx.loop.tick();
   assert.equal(fx.loop.store.actors.task(wQueuedLocal.taskId).status, 'pending');
@@ -802,7 +755,6 @@ test('hot reload raises/lowers caps safely, updates default-pool unbound workers
   await fx.loop.onConfigReload();
   await fx.waitUntil(() => fx.loop.store.actors.task(wQueuedLocal.taskId).status === 'running', 'raising local cap wakes queued worker');
 
-  // Now lower local cap back to 1 -> both running workers keep running, third worker is blocked
   const nextLower = configSchema.parse({
     ...fx.config,
     execution: { ...fx.config.execution, maxConcurrentWorkers: { local: 1 } },
@@ -824,7 +776,6 @@ test('coordinator context and project_board expose node-free capability profiles
   const wUnbound = await fx.dispatch(fx.openTestCoord, 'ctx-unbound', 'Unbound waiting', { priority: 'high' });
   await fx.loop.tick();
 
-  // Put wBound into native approval wait to verify suspendedTaskIds exposure
   const wBoundThread = fx.loop.store.actors.task(wBound.taskId).threadId!;
   const wBoundTurn = fx.agyNeo.snapshot(wBoundThread).turnId!;
   fx.agyNeo.snapshot(wBoundThread).requests = [{
@@ -838,9 +789,6 @@ test('coordinator context and project_board expose node-free capability profiles
     payload: {},
     isBlocking: true,
   }];
-  // Re-block neo with another worker? Wait: when wBound suspends, wUnbound will grab neo!
-  // So hold wUnbound first if we want to inspect BOTH suspendedTaskIds AND an unbound worker at the same time,
-  // or dispatch a 4th unbound worker wUnbound2!
   const wUnbound2 = await fx.dispatch(fx.openTestCoord, 'ctx-unbound-2', 'Still unbound after wUnbound takes neo', { priority: 'low' });
   await fx.loop.tick();
   await fx.waitUntil(() => fx.loop.store.actors.task(wUnbound.taskId).status === 'running', 'wUnbound takes neo while wBound suspended');
@@ -899,7 +847,6 @@ test('coordinator context and project_board expose node-free capability profiles
   assert.deepEqual(unboundRow.candidateNodes, ['neo', 'local']);
   assert.equal(unboundRow.queuePriority, 'low');
 
-  // Task detail also exposes unbound placement metadata cleanly
   const detail = await fx.loop.projectCall(fx.openTestCoord, {
     tool: 'project_board',
     arguments: { view: 'task_detail', businessTaskId: wUnbound2.businessTaskId },
@@ -909,7 +856,6 @@ test('coordinator context and project_board expose node-free capability profiles
   assert.deepEqual(detail.workers[0]?.candidateNodes, ['neo', 'local']);
   assert.equal(detail.workers[0]?.queuePriority, 'low');
 
-  // Hot context includes projectNodePool, deduplicated capability profiles, and physical-node slots
   const hotContext = fx.loop.projects.context(fx.openTestCoord);
   assert.match(hotContext, /项目默认候选节点池（数据）：\["neo","local"\]/);
   assert.match(hotContext, /各物理机实时 Worker 槽位与共享队列/);

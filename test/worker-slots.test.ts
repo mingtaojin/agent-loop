@@ -232,7 +232,6 @@ test('maxConcurrentWorkers accepts only physical nodes, rejects legacy per-backe
   });
   assert.equal(resolvePhysicalNodeSlotLimit(legacy.execution, 'local'), null);
 
-  // Precedence: remote node inline > map[node] > scalar > null
   const layered = configSchema.parse({
     execution: {
       coordinator: testExecution.coordinator,
@@ -255,7 +254,6 @@ test('maxConcurrentWorkers accepts only physical nodes, rejects legacy per-backe
   assert.equal(resolvePhysicalNodeSlotLimit(layered.execution, 'local'), 4);
   assert.equal(resolvePhysicalNodeSlotLimit(layered.execution, 'neo'), 3);
 
-  // Reject legacy per-backend route keys and undeclared nodes cleanly at boundary
   for (const invalidMap of [
     { codex: 1 },
     { agy: 2 },
@@ -281,7 +279,6 @@ test('maxConcurrentWorkers accepts only physical nodes, rejects legacy per-backe
     feishu: { userOpenId: 'owner' },
   }).success, false);
 
-  // Queued reason helpers match both new physical-node prefix and legacy node prefix
   assert.equal(isWorkerSlotQueuedReason('排队等待物理机槽位（neo：4/4，高优先级排队中）'), true);
   assert.equal(isWorkerSlotQueuedReason('排队等待节点槽位（agy@neo：2/2）'), true);
   assert.equal(isWorkerSlotQueuedReason('普通原因'), false);
@@ -376,7 +373,6 @@ test('enforces physical-node worker caps shared across backends, never limits co
     neoMaxConcurrentWorkers: 1,
   });
 
-  // local cap=2 is shared across codex AND agy!
   const localCodex1 = await fx.dispatch('w-lc-1', 'Codex local 1', fx.codexProfile, { candidateNodes: ['local'] });
   const localAgy1 = await fx.dispatch('w-la-1', 'AGY local 1', fx.agyLocalProfile, { candidateNodes: ['local'] });
   const localQueued = await fx.dispatch('w-la-2', 'AGY local 2 queued', fx.agyLocalProfile, { candidateNodes: ['local'] });
@@ -411,7 +407,6 @@ test('enforces physical-node worker caps shared across backends, never limits co
   assert.equal(opView.status, 'idle');
   assert.equal(opView.subLabel, '排队等待槽位');
 
-  // Coordinator on local is NEVER blocked even though local worker cap (2/2) is full
   const coordStartsBefore = fx.codex.starts.length;
   await fx.loop.workbench.sendCoordinatorMessage({
     projectId: 'slot-proj',

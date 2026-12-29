@@ -841,7 +841,6 @@ test('fresh v12 constraints pair thread routes, enforce thread_node matching exe
   assert.equal((store.db.prepare("SELECT execution_node FROM actors WHERE id = 'worker'").get() as { execution_node: string }).execution_node, 'local');
 
   assert.throws(() => store.db.prepare("UPDATE actors SET execution_node = 'neo' WHERE id = 'coord'").run(), /CHECK constraint failed/);
-  // Unbound worker without thread_id is valid in v12, but attaching a thread while unbound or mismatched is forbidden
   store.db.prepare("UPDATE actors SET execution_node = NULL WHERE id = 'worker'").run();
   assert.throws(() => store.db.prepare("UPDATE actors SET thread_id = 't', thread_backend = 'agy', thread_node = 'local' WHERE id = 'worker'").run(), /CHECK constraint failed/);
   store.db.prepare("UPDATE actors SET execution_node = 'local' WHERE id = 'worker'").run();

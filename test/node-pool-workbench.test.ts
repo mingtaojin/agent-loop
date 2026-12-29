@@ -246,7 +246,6 @@ test('dashboard snapshot, task detail, and business detail expose unbound placem
   });
   store.projects.assignBusinessTask('opentest', biz.id, unboundDefault.id, coord.id);
 
-  // 1. /api/snapshot?view=workbench exposes unbound workers cleanly and physical-node workerSlots
   const snapRes = await fetch(`${dashboard.url}/api/snapshot?view=workbench`);
   assert.equal(snapRes.status, 200);
   const snap = await snapRes.json() as {
@@ -293,7 +292,6 @@ test('dashboard snapshot, task detail, and business detail expose unbound placem
   assert.equal(snap.supervisory.workerSlots.nodes[0]?.queued.length, 1);
   assert.deepEqual(snap.supervisory.workerSlots.sharedQueue.map(q => q.taskId), ['w-unbound-default', 'w-unbound-narrow']);
 
-  // 2. /api/tasks/:id and /api/business-tasks/:id match the same unbound contract
   const taskDetail = await (await fetch(`${dashboard.url}/api/tasks/${encodeURIComponent(unboundDefault.id)}`)).json() as {
     task: { execution: Record<string, unknown> | null };
   };
@@ -309,7 +307,6 @@ test('dashboard snapshot, task detail, and business detail expose unbound placem
   assert.equal(bizDetail.workers[0]?.execution?.placementStatus, 'unbound');
   assert.deepEqual(bizDetail.workers[0]?.execution?.candidateNodes, ['neo', 'local']);
 
-  // 3. Once the worker binds to neo and starts running, all APIs transition to bound 'neo'
   store.actors.bindWorkerNode(unboundDefault.id, 'neo', 9_000);
   store.actors.saveTask({
     ...store.actors.task(unboundDefault.id),
@@ -770,7 +767,6 @@ test('workbench UI renders physical-node slots, overshoot, cross-project breakdo
   runInContext(dashboardScript, context);
   await flush();
 
-  // 1. Task list row shows honest 待分配 (neo/local) and never fakes local or null
   const listRow = getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-pool')!;
   const rowBadge = listRow.descendants().find(el => el.classList.contains('node-badge'))!;
   assert.ok(rowBadge);
@@ -782,7 +778,6 @@ test('workbench UI renders physical-node slots, overshoot, cross-project breakdo
   assert.notEqual(rowBadge.textContent, 'local');
   assert.doesNotMatch(rowBadge.textContent, /\bnull\b/i);
 
-  // 2. Board card shows compact 待分配 without local/null
   getEl('view-board-btn').click();
   const boardBadge = getEl('board-host').descendants().find(el => el.classList.contains('node-badge'))!;
   assert.ok(boardBadge);
@@ -790,7 +785,6 @@ test('workbench UI renders physical-node slots, overshoot, cross-project breakdo
   assert.equal(boardBadge.dataset.placementStatus, 'unbound');
   getEl('view-list-btn').click();
 
-  // 3. Drawer header, worker list bar, effort popover, composer bar, and diagnostics tab all show 待分配
   listRow.descendants().find(el => el.classList.contains('m-row'))!.click();
   await flush();
 
@@ -802,7 +796,6 @@ test('workbench UI renders physical-node slots, overshoot, cross-project breakdo
   const workerBarBadge = workerBar.descendants().find(el => el.classList.contains('node-badge'))!;
   assert.equal(workerBarBadge.textContent, '待分配 (neo/local)');
 
-  // Open effort popover on unbound worker and verify it shows 待分配 rather than null or 本机
   const effortChip = workerBar.descendants().find(el => el.classList.contains('model-chip'))!;
   effortChip.click();
   const popover = docBody.descendants().find(el => el.id === 'effort-popover')!;
@@ -815,7 +808,6 @@ test('workbench UI renders physical-node slots, overshoot, cross-project breakdo
   assert.equal(footBadge.textContent, '待分配');
   assert.equal(footBadge.dataset.placementStatus, 'unbound');
 
-  // Diagnostics tab shows agy @ 待分配 (neo/local) and candidate pool, never @ local or @ null
   getEl('dr-head').descendants().find(el => el.id === 'drawer-tab-diagnostics')!.click();
   const diagText = getEl('dr-body').textContent;
   assert.match(diagText, /agy @ 待分配 \(neo\/local\)/);
@@ -823,7 +815,6 @@ test('workbench UI renders physical-node slots, overshoot, cross-project breakdo
   assert.doesNotMatch(diagText, /agy @ local|agy @ null/);
   getEl('dr-head').descendants().find(el => el.id === 'drawer-tab-overview')!.click();
 
-  // 4. Coordinators & Physical-Node Slots modal renders occupancy, overshoot, cross-project breakdown, suspended, bound queue, and shared wait pool
   getEl('open-coord-btn').click();
   const modalBody = getEl('coord-modal-body');
   const modalText = modalBody.textContent;
@@ -844,7 +835,6 @@ test('workbench UI renders physical-node slots, overshoot, cross-project breakdo
   const overshootBar = modalBody.descendants().find(el => el.classList.contains('overshoot'));
   assert.ok(overshootBar, 'overshoot physical node must style bar fill with overshoot class');
 
-  // Empty shared wait pool renders compact muted note
   sharedQueueEmpty = true;
   workerBoundNode = 'neo';
   await (context as unknown as { refreshSnapshot: (force: boolean) => Promise<void> }).refreshSnapshot(true);
@@ -852,7 +842,6 @@ test('workbench UI renders physical-node slots, overshoot, cross-project breakdo
   assert.match(getEl('coord-modal-body').textContent, /当前无待分配节点的共享排队任务/);
   getEl('coord-close-btn').click();
 
-  // 5. After worker binds to neo, list row, drawer header, worker bar, composer, and diagnostics reflect neo
   await (context as unknown as { reloadDrawerDetail: () => Promise<void> }).reloadDrawerDetail();
   await flush();
   const boundRowBadge = getEl('board-host').descendants().find(el => el.dataset.itemId === 'biz:biz-pool')!
