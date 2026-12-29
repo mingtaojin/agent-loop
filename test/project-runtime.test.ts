@@ -9,13 +9,13 @@ import { promisify } from 'node:util';
 import { z } from 'zod';
 import { configSchema, ExecutionConfigWatcher } from '../src/config.js';
 import { inspectCoordinatorPrompts } from '../src/control/coordinator-prompts.js';
-import { sourceCommentSchema, type IncomingMessage, type PendingRequest, type Source } from '../src/domain.js';
+import { CURRENT_TOOL_CONTRACT_VERSION, sourceCommentSchema, type IncomingMessage, type PendingRequest, type Source } from '../src/domain.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { FeishuApiError, GroupCreationRejected, type ExecutionPort } from '../src/ports.js';
 import { groupGeneration, retireTaskGroup, GroupManager } from '../src/control/group-manager.js';
 import { agentMessageMaxChars, type ProjectToolCall } from '../src/tools.js';
 import { projectStateSchema } from '../src/domain.js';
-import type { ReasoningEffort } from '../src/execution.js';
+import { executionRouteKey, type ExecutionProfile, type ReasoningEffort } from '../src/execution.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import { CodexFake, FeishuFake, GitHubFake, issue } from './fakes.js';
 
@@ -1636,6 +1636,7 @@ test('coordinator automatically unbinds and archives its session when idle at tu
   assert.equal(rotatedIdle.threadId, null);
   assert.equal(f.loop.store.actors.archivedThread(firstThread)?.actorId, coordinator.id);
   assert.equal(f.loop.store.actors.sessionGeneration(coordinator.id), 1);
+  assert.deepEqual(f.codex.releasedThreads, [firstThread]);
   const startsWhileIdle = f.codex.starts.length;
   assert.equal(f.codex.created.length, 1);
 
@@ -1647,4 +1648,202 @@ test('coordinator automatically unbinds and archives its session when idle at tu
   const latestStart = f.codex.starts.at(-1);
   assert.equal(latestStart?.deliveryId, 'post-rotate-event');
   assert.ok((latestStart?.additionalContext ?? '').includes('协调者会话代次：1'));
+  await f.idleCoordinator();
+  assert.deepEqual(f.codex.releasedThreads, [firstThread]);
+});
+
+test('coordinator rotation releases archived thread on its bound (backend, node) route without releasing the next generation thread', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'agent-coord-rotate-route-')));
+  const dataDir = join(root, 'data');
+  const projectDir = join(root, 'proj');
+  await mkdir(projectDir, { recursive: true });
+
+  const coordProfile: ExecutionProfile = { backend: 'agy', node: 'neo', model: 'gemini-4-neon', reasoningEffort: 'high' };
+  const workerProfile: ExecutionProfile = { backend: 'codex', model: 'test-worker', reasoningEffort: 'xhigh' };
+  const config = configSchema.parse({
+    dataDir,
+    feishu: { userOpenId: 'owner' },
+    recovery: { maxAttempts: 2, retryDelayMs: 1 },
+    projects: [{ id: 'app', name: 'Application', directory: projectDir, repositories: [] }],
+    execution: {
+      coordinator: coordProfile,
+      worker: [workerProfile],
+      nodes: {
+        neo: {
+          transport: 'ssh',
+          sshTarget: 'neo',
+          remoteHome: '/Users/an',
+          remoteDataDir: '/Users/an/.agent-loop-remote',
+          projectDirectories: { app: '/Users/an/IdeaProjects/app' },
+          agy: { executable: '/Users/an/.local/bin/agy' },
+        },
+      },
+      backends: {
+        agy: {
+          mcpHost: '0.0.0.0',
+          mcpPublicHost: '192.168.4.5',
+        },
+      },
+    },
+  });
+
+  const github = new GitHubFake();
+  const feishu = new FeishuFake();
+  const codex = new CodexFake();
+  const localAgy = new CodexFake();
+  const neoAgy = new CodexFake();
+  const loop = new ControlPlaneRuntime(
+    config,
+    {
+      github,
+      feishu,
+      backends: { codex, agy: localAgy },
+      routes: { [executionRouteKey('agy', 'neo')]: neoAgy },
+      remoteFiles: {
+        ensureDirectory: async () => {},
+        stageFile: async () => {},
+      },
+    },
+    new ControlPlaneStore(dataDir),
+  );
+  t.after(async () => {
+    await loop.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  loop.projects.coordinatorTurnLimit = 2;
+  await loop.collect();
+  await loop.tick();
+
+  const coordId = loop.store.projects.project('app')!.coordinatorTaskId;
+  const firstThread = loop.store.actors.task(coordId).threadId!;
+  assert.ok(firstThread);
+  assert.equal(loop.store.actors.task(coordId).threadBackend, 'agy');
+  assert.equal(loop.store.actors.task(coordId).threadNode, 'neo');
+
+  neoAgy.complete(firstThread, null);
+  await loop.tick();
+  assert.equal(loop.store.actors.task(coordId).threadId, firstThread);
+  assert.deepEqual(neoAgy.releasedThreads, []);
+
+  await loop.receive({
+    id: 'neo-turn-2',
+    chatId: loop.store.actors.task(coordId).chatId!,
+    chatType: 'group',
+    senderId: 'owner',
+    text: 'Second turn on remote route.',
+    attachments: [],
+    createdAt: Date.now(),
+  });
+  neoAgy.complete(firstThread, null);
+  await loop.tick();
+
+  const rotated = loop.store.actors.task(coordId);
+  assert.equal(rotated.status, 'idle');
+  assert.equal(rotated.threadId, null);
+  assert.deepEqual(neoAgy.releasedThreads, [firstThread]);
+  assert.deepEqual(localAgy.releasedThreads, []);
+  assert.deepEqual(codex.releasedThreads, []);
+
+  await loop.receive({
+    id: 'neo-turn-3',
+    chatId: rotated.chatId!,
+    chatType: 'group',
+    senderId: 'owner',
+    text: 'New turn after rotation.',
+    attachments: [],
+    createdAt: Date.now(),
+  });
+  const secondThread = loop.store.actors.task(coordId).threadId!;
+  assert.ok(secondThread && secondThread !== firstThread);
+  neoAgy.complete(secondThread, null);
+  await loop.tick();
+
+  assert.equal(loop.store.actors.task(coordId).threadId, secondThread);
+  assert.deepEqual(neoAgy.releasedThreads, [firstThread]);
+  assert.deepEqual(localAgy.releasedThreads, []);
+  assert.deepEqual(codex.releasedThreads, []);
+});
+
+test('transient releaseThread failure during coordinator rotation keeps rotation durable, records diagnostic, and retries on tick even after rebinding', async t => {
+  const f = await fixture(t);
+  f.loop.projects.coordinatorTurnLimit = 1;
+  const coordinator = await f.initialize();
+  const firstThread = coordinator.threadId!;
+  assert.ok(firstThread);
+
+  f.codex.releaseErrors.set(firstThread, new Error('transient session/close rpc timeout'));
+  const sentBefore = f.feishu.sent.length;
+  await f.idleCoordinator();
+
+  const rotatedIdle = f.loop.store.actors.task(coordinator.id);
+  assert.equal(rotatedIdle.status, 'idle');
+  assert.equal(rotatedIdle.threadId, null);
+  assert.equal(f.loop.store.actors.archivedThread(firstThread)?.actorId, coordinator.id);
+  assert.equal(f.loop.store.actors.sessionGeneration(coordinator.id), 1);
+  assert.deepEqual(f.codex.releasedThreads, []);
+  assert.equal(f.feishu.sent.length, sentBefore, 'transient release failure must not emit failure notice');
+  assert.ok(
+    f.loop.store.diagnostics().some(entry =>
+      entry.scope === coordinator.id && entry.message.includes('transient session/close rpc timeout')),
+  );
+
+  // Retry succeeds on subsequent tick while task.threadId is still null
+  f.codex.releaseErrors.delete(firstThread);
+  await f.loop.tick();
+  assert.deepEqual(f.codex.releasedThreads, [firstThread]);
+
+  // Subsequent tick is idempotent and does not re-release
+  await f.loop.tick();
+  assert.deepEqual(f.codex.releasedThreads, [firstThread]);
+
+  // Trigger a second rotation with a transient failure, then rebind coordinator to a newer generation before retry
+  await f.loop.receive(f.message('gen-2-turn', 'Trigger second generation.', coordinator.chatId!));
+  const secondThread = f.loop.store.actors.task(coordinator.id).threadId!;
+  assert.ok(secondThread && secondThread !== firstThread);
+
+  f.codex.releaseErrors.set(secondThread, new Error('transient close error gen-2'));
+  await f.idleCoordinator();
+  assert.equal(f.loop.store.actors.task(coordinator.id).threadId, null);
+  assert.equal(f.loop.store.actors.sessionGeneration(coordinator.id), 2);
+  assert.deepEqual(f.codex.releasedThreads, [firstThread]);
+  assert.ok(
+    f.loop.store.diagnostics().some(entry =>
+      entry.scope === coordinator.id && entry.message.includes('transient close error gen-2')),
+  );
+
+  // New turn arrives and binds coordinator to generation 2's fresh thread BEFORE secondThread release succeeds
+  await f.loop.receive(f.message('gen-3-turn', 'Bind newer generation thread.', coordinator.chatId!));
+  const thirdThread = f.loop.store.actors.task(coordinator.id).threadId!;
+  assert.ok(thirdThread && thirdThread !== secondThread && thirdThread !== firstThread);
+
+  f.codex.releaseErrors.delete(secondThread);
+  await f.loop.tick();
+  assert.deepEqual(f.codex.releasedThreads, [firstThread, secondThread]);
+  assert.equal(f.loop.store.actors.task(coordinator.id).threadId, thirdThread);
+});
+
+test('forced coordinator rotation on outdated toolContractVersion releases archived thread', async t => {
+  const f = await fixture(t);
+  const coordinator = await f.initialize();
+  const firstThread = coordinator.threadId!;
+  assert.ok(firstThread);
+
+  await f.idleCoordinator();
+  assert.equal(f.loop.store.actors.task(coordinator.id).threadId, firstThread);
+  assert.deepEqual(f.codex.releasedThreads, []);
+
+  f.loop.store.db.prepare('UPDATE actors SET tool_contract_version = ? WHERE id = ?')
+    .run(CURRENT_TOOL_CONTRACT_VERSION - 1, coordinator.id);
+  await f.loop.tick();
+
+  const rotated = f.loop.store.actors.task(coordinator.id);
+  assert.equal(rotated.status, 'idle');
+  assert.equal(rotated.threadId, null);
+  assert.equal(f.loop.store.actors.toolContractVersion(coordinator.id), CURRENT_TOOL_CONTRACT_VERSION);
+  assert.equal(f.loop.store.actors.archivedThread(firstThread)?.actorId, coordinator.id);
+  assert.deepEqual(f.codex.releasedThreads, [firstThread]);
+
+  await f.loop.tick();
+  assert.deepEqual(f.codex.releasedThreads, [firstThread]);
 });
