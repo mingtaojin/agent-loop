@@ -654,12 +654,19 @@ function formatDurationShort(ms: number): string {
   return minutes > 0 ? `${hours}h${minutes}m` : `${hours}h`;
 }
 
-function formatWatchdogDetail(watchdog: WatchdogStallState, durationText: string): string {
+export function formatWatchdogDetail(watchdog: WatchdogStallState, durationText: string): string {
+  const message = watchdog.message?.trim() ?? '';
   if (watchdog.stuckTool) {
-    const cmd = watchdog.stuckTool.text ? ` (${watchdog.stuckTool.text})` : '';
-    return `工具「${watchdog.stuckTool.label}」${cmd} 已持续 ${durationText} 未结束 · ${watchdog.message}`;
+    const label = watchdog.stuckTool.label;
+    const text = watchdog.stuckTool.text;
+    if (message.length > 0 && message.includes(label) && (!text || message.includes(text))) {
+      return message;
+    }
+    const cmd = text ? ` (${text})` : '';
+    const prefix = `工具「${label}」${cmd} 已持续 ${durationText} 未结束`;
+    return message ? `${prefix} · ${message}` : prefix;
   }
-  return watchdog.message || `已连续 ${durationText} 无任何活动`;
+  return message || `已连续 ${durationText} 无任何活动`;
 }
 
 function formatReminderClock(epochMs: number): string {

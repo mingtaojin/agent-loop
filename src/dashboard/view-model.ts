@@ -5,6 +5,7 @@ import type {
 import {
   closureOutcomeLabel,
   deriveBusinessTaskState,
+  formatWatchdogDetail,
   waitingCategoryLabel,
   type BusinessTaskClosureOutcome,
   type BusinessTaskDeclaredStatus,
@@ -308,14 +309,6 @@ export function formatStallDuration(ms: number): string {
   return minutes > 0 ? `${hours}h${minutes}m` : `${hours}h`;
 }
 
-function buildStallDetail(watchdog: WatchdogStallState, durationText: string): string {
-  if (watchdog.stuckTool) {
-    const cmd = watchdog.stuckTool.text ? ` (${watchdog.stuckTool.text})` : '';
-    return `工具「${watchdog.stuckTool.label}」${cmd} 已持续 ${durationText} 未结束 · ${watchdog.message}`;
-  }
-  return watchdog.message || `已连续 ${durationText} 无任何活动`;
-}
-
 function stallPriority(stall: ActorStallView | null | undefined): number {
   if (!stall) return 0;
   if (stall.level === 'hard_warn') return 3;
@@ -564,7 +557,7 @@ export function deriveActorOperational(input: ActorOperationalInput): ActorOpera
         lastActivityAt: wd.lastActivityAt,
         idleMs: wd.idleMs,
         label,
-        detail: buildStallDetail(wd, dur),
+        detail: formatWatchdogDetail(wd, dur),
         stuckTool: wd.stuckTool,
         interruptedAt: null,
       };
@@ -1027,7 +1020,7 @@ export function deriveActorSupervisory(input: ActorSupervisoryInput): Supervisor
         tone: 'err',
         requiresTriage: true,
         agingSinceAt: wd.sinceAt,
-        detail: buildStallDetail(wd, dur),
+        detail: formatWatchdogDetail(wd, dur),
       };
     }
     if (wd && wd.level === 'warn') {
@@ -1040,7 +1033,7 @@ export function deriveActorSupervisory(input: ActorSupervisoryInput): Supervisor
         tone: 'warn',
         requiresTriage: false,
         agingSinceAt: wd.sinceAt,
-        detail: buildStallDetail(wd, dur),
+        detail: formatWatchdogDetail(wd, dur),
       };
     }
     return {

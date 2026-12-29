@@ -9,11 +9,13 @@ import { ProjectDashboardReader } from '../src/dashboard/reader.js';
 import { startDashboard } from '../src/dashboard/server.js';
 import {
   deriveActorOperational,
+  deriveActorSupervisory,
   deriveBusinessRollup,
   formatStallDuration,
   type ActorOperationalInput,
   type BusinessRollupTaskInput,
 } from '../src/dashboard/view-model.js';
+import { formatWatchdogDetail } from '../src/project-model.js';
 import type { WatchdogStallState, WatchdogStatusSource } from '../src/domain.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import { MockNodeList } from './helpers/dom-node-list.js';
@@ -576,4 +578,55 @@ test('dashboard CSS defines all 6 stall tokens across dark, graphite, and light 
     assert.doesNotMatch(asset, /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/);
     assert.doesNotMatch(asset, /\sstyle\s*=/i);
   }
+});
+
+test('formatWatchdogDetail does not duplicate stuck tool prefix when watchdog message already describes it', () => {
+  const fullMessage = '工具「命令 · in_progress」（$ npm test）已持续 20m 未返回结束事件（最近活动 17:23）。';
+  const stallWithFullMessage: WatchdogStallState = {
+    taskId: 'w-dup',
+    threadId: 'thr-dup',
+    turnId: 'turn-dup',
+    kind: 'stuck_tool',
+    level: 'warn',
+    sinceAt: 1000,
+    lastActivityAt: 1000,
+    detectedAt: 2000,
+    idleMs: 20 * 60_000,
+    stuckTool: { itemId: 'cmd-dup', label: '命令 · in_progress', text: '$ npm test', startedAt: 1000 },
+    interruptedAt: null,
+    message: fullMessage,
+  };
+
+  assert.equal(formatWatchdogDetail(stallWithFullMessage, '20m'), fullMessage);
+
+  const op = deriveActorOperational(actorInput({ watchdog: stallWithFullMessage }));
+  assert.equal(op.stall?.detail, fullMessage);
+
+  const sup = deriveActorSupervisory({
+    status: 'running',
+    executionStatus: 'running',
+    formalCompletion: 'active',
+    reason: null,
+    requests: [],
+    recovery: { attempts: 0, lastError: null },
+    uncertainBarrierCount: 0,
+    oldestUncertainBarrierAt: null,
+    openDecisions: [],
+    nextReminder: null,
+    watchdog: stallWithFullMessage,
+    updatedAt: 2000,
+  });
+  assert.equal(sup.detail, fullMessage);
+
+  // Short or empty messages without tool context still get the tool prefix.
+  const shortStall: WatchdogStallState = { ...stallWithFullMessage, message: '工具持续无结束回报' };
+  assert.equal(
+    formatWatchdogDetail(shortStall, '20m'),
+    '工具「命令 · in_progress」 ($ npm test) 已持续 20m 未结束 · 工具持续无结束回报',
+  );
+  const emptyMsgStall: WatchdogStallState = { ...stallWithFullMessage, message: '' };
+  assert.equal(
+    formatWatchdogDetail(emptyMsgStall, '20m'),
+    '工具「命令 · in_progress」 ($ npm test) 已持续 20m 未结束',
+  );
 });

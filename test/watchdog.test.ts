@@ -956,3 +956,103 @@ test('stuck_tool hard_warn downgrades immediately to warn when live output resum
   assert.equal(afterOutput.kind, 'stuck_tool');
   assert.ok(h.loop.watchdog.revision() > revBefore);
 });
+
+test('host MCP tool mirror tool_end closes watchdog open tool without persisting mirror events', async t => {
+  const h = await createHarness({
+    inactivityWarnMs: 15 * 60_000,
+    stuckToolWarnMs: 20 * 60_000,
+    hardTimeoutMs: 45 * 60_000,
+    hardAction: 'warn_only',
+  });
+  t.after(() => h.cleanup());
+
+  const worker = await dispatchWorker(h.loop, 'Verify host MCP mirror pairing');
+  assert.ok(worker.threadId && worker.turnId);
+  const eventsBefore = h.loop.store.actors.readExecutionEvents(worker.id).length;
+
+  // Simulate AGY emitting mirror tool_start, host executing project_board, then AGY emitting mirror tool_end.
+  emit(h.codex, {
+    threadId: worker.threadId,
+    turnId: worker.turnId,
+    itemId: 'call_mirror_pb_1',
+    kind: 'tool_start',
+    label: '命令 · in_progress',
+    text: '$ MCP Tool project_board',
+    createdAt: h.now(),
+  });
+  await h.loop.projectCall(
+    worker.id,
+    { tool: 'project_board', arguments: { view: 'my_task', offset: 0, limit: 20 } },
+    undefined,
+    { threadId: worker.threadId, turnId: worker.turnId, connectionEpoch: 'epoch-1' },
+    'mcp:host-pb-1',
+  );
+  emit(h.codex, {
+    threadId: worker.threadId,
+    turnId: worker.turnId,
+    itemId: 'call_mirror_pb_1',
+    kind: 'tool_end',
+    label: '命令 · completed',
+    text: '$ MCP Tool project_board',
+    createdAt: h.now() + 500,
+  });
+
+  // Only the structured host-tool event is persisted; mirror start/end remain deduplicated.
+  const persisted = h.loop.store.actors.readExecutionEvents(worker.id);
+  assert.equal(persisted.length, eventsBefore + 1);
+  assert.ok(persisted.at(-1)?.itemId?.startsWith('host-tool:'));
+
+  // Worker keeps working normally past stuckToolWarnMs (20m). Watchdog must NOT falsely flag project_board as stuck.
+  for (let i = 1; i <= 5; i++) {
+    h.advanceClock(5 * 60_000);
+    emit(h.codex, {
+      threadId: worker.threadId,
+      turnId: worker.turnId,
+      itemId: `real_cmd_${i}`,
+      kind: 'tool_start',
+      label: '命令 · in_progress',
+      text: `$ echo step ${i}`,
+      createdAt: h.now(),
+    });
+    emit(h.codex, {
+      threadId: worker.threadId,
+      turnId: worker.turnId,
+      itemId: `real_cmd_${i}`,
+      kind: 'tool_end',
+      label: '命令 · completed',
+      text: `$ echo step ${i}`,
+      createdAt: h.now() + 1_000,
+    });
+    await h.loop.tick();
+    assert.equal(h.loop.watchdog.get(worker.id), null, `should not stall at +${i * 5}m`);
+  }
+  assert.equal(coordinatorWatchdogInputs(h.loop).length, 0);
+
+  // If a mirrored host tool genuinely never ends, watchdog still flags it and clears when mirror tool_end arrives.
+  emit(h.codex, {
+    threadId: worker.threadId,
+    turnId: worker.turnId,
+    itemId: 'call_mirror_stuck_2',
+    kind: 'tool_start',
+    label: '命令 · in_progress',
+    text: '$ MCP Tool project_board',
+    createdAt: h.now(),
+  });
+  h.advanceClock(21 * 60_000);
+  await h.loop.tick();
+  const genuineStall = h.loop.watchdog.get(worker.id);
+  assert.ok(genuineStall);
+  assert.equal(genuineStall.kind, 'stuck_tool');
+  assert.equal(genuineStall.stuckTool?.itemId, 'call_mirror_stuck_2');
+
+  emit(h.codex, {
+    threadId: worker.threadId,
+    turnId: worker.turnId,
+    itemId: 'call_mirror_stuck_2',
+    kind: 'tool_end',
+    label: '命令 · completed',
+    text: '$ MCP Tool project_board',
+    createdAt: h.now() + 1_000,
+  });
+  assert.equal(h.loop.watchdog.get(worker.id), null);
+});
