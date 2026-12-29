@@ -80,6 +80,10 @@ export class WorkerSlotScheduler {
     return this.queuedByTaskId.size > 0;
   }
 
+  queuedTaskIds(): string[] {
+    return [...this.queuedByTaskId.keys()];
+  }
+
   queuedRouteKeys(): string[] {
     const keys = new Set<string>();
     for (const entry of this.queuedByTaskId.values()) {
@@ -208,25 +212,22 @@ export class WorkerSlotScheduler {
     }
   }
 
-  snapshot(
-    tasks: readonly Task[],
-    memberships: ReadonlyMap<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }>,
-    resolveRoute: (task: Task) => ExecutionRoute | null,
+  snapshotFromSummary(
+    routes: readonly ExecutionRoute[],
+    runningWorkers: ReadonlyArray<{ id: string; route: ExecutionRoute }>,
   ): WorkerRouteSlotSnapshot[] {
     const routeByKey = new Map<string, ExecutionRoute>();
     const runningByKey = new Map<string, string[]>();
 
-    for (const task of tasks) {
-      if (memberships.get(task.id)?.role !== 'worker') continue;
-      const route = resolveRoute(task);
-      if (!route) continue;
-      const key = executionRouteKey(route.backend, route.node);
-      routeByKey.set(key, route);
-      if (task.status === 'running' && task.executionStatus === 'running') {
-        const list = runningByKey.get(key) ?? [];
-        list.push(task.id);
-        runningByKey.set(key, list);
-      }
+    for (const route of routes) {
+      routeByKey.set(executionRouteKey(route.backend, route.node), route);
+    }
+    for (const worker of runningWorkers) {
+      const key = executionRouteKey(worker.route.backend, worker.route.node);
+      routeByKey.set(key, worker.route);
+      const list = runningByKey.get(key) ?? [];
+      list.push(worker.id);
+      runningByKey.set(key, list);
     }
 
     for (const key of this.reservedByRoute.keys()) {
@@ -247,5 +248,26 @@ export class WorkerSlotScheduler {
         queued: this.queuedEntries(routeKey),
       };
     });
+  }
+
+  snapshot(
+    tasks: readonly Task[],
+    memberships: ReadonlyMap<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }>,
+    resolveRoute: (task: Task) => ExecutionRoute | null,
+  ): WorkerRouteSlotSnapshot[] {
+    const routes: ExecutionRoute[] = [];
+    const runningWorkers: Array<{ id: string; route: ExecutionRoute }> = [];
+
+    for (const task of tasks) {
+      if (memberships.get(task.id)?.role !== 'worker') continue;
+      const route = resolveRoute(task);
+      if (!route) continue;
+      routes.push(route);
+      if (task.status === 'running' && task.executionStatus === 'running') {
+        runningWorkers.push({ id: task.id, route });
+      }
+    }
+
+    return this.snapshotFromSummary(routes, runningWorkers);
   }
 }

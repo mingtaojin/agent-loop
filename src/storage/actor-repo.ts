@@ -731,41 +731,179 @@ export class ActorRepository {
     return rows.map(row => this.hydrateTask(actorRowSchema.parse(row), pendingByActor, migrationsByActor));
   }
 
+  tickCandidateActorIds(now: number, approvalBackoffMs = 30_000): string[] {
+    if (!this.db.isAvailable()) return [];
+    const rows = this.db.prepare(`
+      SELECT id AS actor_id FROM actors
+      WHERE role = 'coordinator'
+         OR lifecycle_status IN ('pending', 'running')
+         OR execution_status = 'running'
+         OR recovery_next_attempt_at IS NOT NULL
+         OR (completion_state = 'active' AND lifecycle_status = 'idle' AND execution_status != 'completed')
+      UNION
+      SELECT DISTINCT actor_id FROM actor_mailbox WHERE status IN ('pending', 'delivering', 'uncertain', 'held')
+      UNION
+      SELECT DISTINCT actor_id FROM actor_outbox WHERE status IN ('pending', 'sending')
+      UNION
+      SELECT DISTINCT c.actor_id
+      FROM interrupt_cards c
+      CROSS JOIN actor_outbox o
+      WHERE o.actor_id = c.actor_id
+        AND o.status = 'uncertain'
+        AND o.interrupt_card_id = c.id
+        AND o.kind = 'approval_card'
+        AND (? - COALESCE(c.last_attempt_at, 0)) >= ?
+      UNION
+      SELECT DISTINCT actor_id FROM approval_actions WHERE status IN ('pending', 'processing', 'uncertain')
+      UNION
+      SELECT DISTINCT actor_id FROM actor_pending_requests
+    `).all(now, approvalBackoffMs) as Array<{ actor_id: string }>;
+    return rows.map(row => row.actor_id);
+  }
+
+  tasksByIdsOrdered(actorIds: readonly string[]): Task[] {
+    if (!this.db.isAvailable() || !actorIds.length) return [];
+    const unique = [...new Set(actorIds)];
+    const chunkSize = 500;
+    const rawRows: Array<{ _rowid: number; created_at: number; row: unknown }> = [];
+
+    for (let offset = 0; offset < unique.length; offset += chunkSize) {
+      const slice = unique.slice(offset, offset + chunkSize);
+      const placeholders = slice.map(() => '?').join(',');
+      const rows = this.db.prepare(
+        `SELECT rowid AS _rowid, * FROM actors WHERE id IN (${placeholders}) ORDER BY created_at ASC, rowid ASC`,
+      ).all(...slice) as Array<{ _rowid: number; created_at: number }>;
+      for (const row of rows) {
+        rawRows.push({ _rowid: row._rowid, created_at: row.created_at, row });
+      }
+    }
+    if (!rawRows.length) return [];
+    if (unique.length > chunkSize) {
+      rawRows.sort((left, right) => (left.created_at - right.created_at) || (left._rowid - right._rowid));
+    }
+
+    const foundIds = rawRows.map(entry => (entry.row as { id: string }).id);
+    const pendingByActor = new Map<string, PendingRequest[]>();
+    const migrationsByActor = new Map<string, WorkerExecutionMigration[]>();
+
+    for (let offset = 0; offset < foundIds.length; offset += chunkSize) {
+      const slice = foundIds.slice(offset, offset + chunkSize);
+      const placeholders = slice.map(() => '?').join(',');
+      const pendingRows = this.db.prepare(
+        `SELECT * FROM actor_pending_requests WHERE actor_id IN (${placeholders}) ORDER BY actor_id ASC, observed_at ASC, request_id ASC`,
+      ).all(...slice);
+      for (const raw of pendingRows) {
+        const actorId = (raw as { actor_id: string }).actor_id;
+        const list = pendingByActor.get(actorId);
+        const req = this.parsePendingRequestRow(raw);
+        if (list) list.push(req);
+        else pendingByActor.set(actorId, [req]);
+      }
+      const migrationRows = this.db.prepare(
+        `SELECT * FROM execution_migrations WHERE actor_id IN (${placeholders}) ORDER BY actor_id ASC, migrated_at ASC, new_generation ASC`,
+      ).all(...slice);
+      for (const raw of migrationRows) {
+        const actorId = (raw as { actor_id: string }).actor_id;
+        const parsed = this.parseWorkerMigrationRow(raw);
+        if (!parsed) continue;
+        const list = migrationsByActor.get(actorId);
+        if (list) list.push(parsed);
+        else migrationsByActor.set(actorId, [parsed]);
+      }
+    }
+
+    return rawRows.map(entry => this.hydrateTask(actorRowSchema.parse(entry.row), pendingByActor, migrationsByActor));
+  }
+
   tasksByIds(actorIds: readonly string[]): Map<string, Task> {
     const map = new Map<string, Task>();
-    if (!this.db.isAvailable() || !actorIds.length) return map;
-    const unique = [...new Set(actorIds)];
-    const placeholders = unique.map(() => '?').join(',');
-    const rows = this.db.prepare(`SELECT * FROM actors WHERE id IN (${placeholders})`).all(...unique);
-    if (!rows.length) return map;
-    const pendingByActor = new Map<string, PendingRequest[]>();
-    const pendingRows = this.db.prepare(
-      `SELECT * FROM actor_pending_requests WHERE actor_id IN (${placeholders}) ORDER BY actor_id ASC, observed_at ASC, request_id ASC`,
-    ).all(...unique);
-    for (const raw of pendingRows) {
-      const actorId = (raw as { actor_id: string }).actor_id;
-      const list = pendingByActor.get(actorId);
-      const req = this.parsePendingRequestRow(raw);
-      if (list) list.push(req);
-      else pendingByActor.set(actorId, [req]);
-    }
-    const migrationsByActor = new Map<string, WorkerExecutionMigration[]>();
-    const migrationRows = this.db.prepare(
-      `SELECT * FROM execution_migrations WHERE actor_id IN (${placeholders}) ORDER BY actor_id ASC, migrated_at ASC, new_generation ASC`,
-    ).all(...unique);
-    for (const raw of migrationRows) {
-      const actorId = (raw as { actor_id: string }).actor_id;
-      const parsed = this.parseWorkerMigrationRow(raw);
-      if (!parsed) continue;
-      const list = migrationsByActor.get(actorId);
-      if (list) list.push(parsed);
-      else migrationsByActor.set(actorId, [parsed]);
-    }
-    for (const raw of rows) {
-      const parsed = this.hydrateTask(actorRowSchema.parse(raw), pendingByActor, migrationsByActor);
-      map.set(parsed.id, parsed);
+    for (const task of this.tasksByIdsOrdered(actorIds)) {
+      map.set(task.id, task);
     }
     return map;
+  }
+
+  existingActorIds(actorIds: readonly string[]): Set<string> {
+    const set = new Set<string>();
+    if (!this.db.isAvailable() || !actorIds.length) return set;
+    const unique = [...new Set(actorIds)];
+    const chunkSize = 500;
+    for (let offset = 0; offset < unique.length; offset += chunkSize) {
+      const slice = unique.slice(offset, offset + chunkSize);
+      const placeholders = slice.map(() => '?').join(',');
+      const rows = this.db.prepare(`SELECT id FROM actors WHERE id IN (${placeholders})`).all(...slice) as Array<{ id: string }>;
+      for (const row of rows) set.add(row.id);
+    }
+    return set;
+  }
+
+  membershipsByIds(actorIds: readonly string[]): Map<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }> {
+    const map = new Map<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }>();
+    if (!this.db.isAvailable() || !actorIds.length) return map;
+    const unique = [...new Set(actorIds)];
+    const chunkSize = 500;
+    for (let offset = 0; offset < unique.length; offset += chunkSize) {
+      const slice = unique.slice(offset, offset + chunkSize);
+      const placeholders = slice.map(() => '?').join(',');
+      const rows = this.db.prepare(
+        `SELECT id, project_id, role, issue_id FROM actors WHERE id IN (${placeholders})`,
+      ).all(...slice) as Array<{
+        id: string;
+        project_id: string;
+        role: 'coordinator' | 'worker';
+        issue_id: string | null;
+      }>;
+      for (const row of rows) {
+        map.set(row.id, {
+          projectId: row.project_id,
+          role: row.role,
+          ...(row.issue_id !== null ? { issueId: row.issue_id } : {}),
+        });
+      }
+    }
+    return map;
+  }
+
+  workerSlotRoutesAndRunning(): { routes: ExecutionRoute[]; runningWorkers: Array<{ id: string; route: ExecutionRoute }> } {
+    if (!this.db.isAvailable()) return { routes: [], runningWorkers: [] };
+    const routeRows = this.db.prepare(`
+      SELECT DISTINCT
+        CASE WHEN thread_id IS NOT NULL AND thread_backend IS NOT NULL THEN thread_backend ELSE execution_backend END AS backend,
+        CASE WHEN thread_id IS NOT NULL AND thread_backend IS NOT NULL THEN COALESCE(thread_node, 'local') ELSE COALESCE(execution_node, 'local') END AS node
+      FROM actors
+      WHERE role = 'worker'
+    `).all() as Array<{ backend: string | null; node: string | null }>;
+
+    const routes: ExecutionRoute[] = [];
+    for (const row of routeRows) {
+      if (isSupportedExecutionBackend(row.backend)) {
+        routes.push({ backend: row.backend, node: normalizeExecutionNode(row.node) });
+      }
+    }
+
+    const runningRows = this.db.prepare(`
+      SELECT
+        id,
+        CASE WHEN thread_id IS NOT NULL AND thread_backend IS NOT NULL THEN thread_backend ELSE execution_backend END AS backend,
+        CASE WHEN thread_id IS NOT NULL AND thread_backend IS NOT NULL THEN COALESCE(thread_node, 'local') ELSE COALESCE(execution_node, 'local') END AS node
+      FROM actors
+      WHERE role = 'worker'
+        AND lifecycle_status = 'running'
+        AND execution_status = 'running'
+      ORDER BY created_at ASC, rowid ASC
+    `).all() as Array<{ id: string; backend: string | null; node: string | null }>;
+
+    const runningWorkers: Array<{ id: string; route: ExecutionRoute }> = [];
+    for (const row of runningRows) {
+      if (isSupportedExecutionBackend(row.backend)) {
+        runningWorkers.push({
+          id: row.id,
+          route: { backend: row.backend, node: normalizeExecutionNode(row.node) },
+        });
+      }
+    }
+
+    return { routes, runningWorkers };
   }
 
   allMemberships(): Map<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }> {
