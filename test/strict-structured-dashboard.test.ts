@@ -110,18 +110,19 @@ test('v9 -> v10 migration converts all legacy string deliverables (including rem
   ];
 
   const raw = new DatabaseSync(join(dir, 'tasks.sqlite'));
+  raw.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;');
+  raw.exec('DROP TABLE IF EXISTS project_watch_comments; DROP TABLE IF EXISTS business_task_watches; DROP TABLE IF EXISTS project_watch_targets;');
   raw.prepare('UPDATE actors SET tool_contract_version = 2 WHERE id = ?').run(coord.id);
   raw.prepare('UPDATE business_tasks SET deliverables_json = ? WHERE id = ?').run(JSON.stringify(legacyBizDeliverables), biz.id);
   raw.prepare('UPDATE actor_completions SET delivery_references_json = ? WHERE actor_id = ?').run(JSON.stringify(legacyCompletionRefs), worker.id);
-  raw.exec('PRAGMA user_version = 9;');
+  raw.exec('PRAGMA user_version = 9; COMMIT; PRAGMA foreign_keys = ON;');
   raw.close();
 
-  // Open read-write -> triggers v9 -> v10 -> v11 migration
   const upgraded = new ControlPlaneStore(dir);
   const versionRow = upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number };
   assert.equal(versionRow.user_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 11);
-  assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 4);
+  assert.equal(SCHEMA_VERSION, 12);
+  assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 5);
 
   // Idle coordinator rotated to upgrade to current tool contract version
   assert.equal(upgraded.actors.toolContractVersion(coord.id), CURRENT_TOOL_CONTRACT_VERSION);

@@ -38,7 +38,10 @@ const issueSchema = z.object({
   labels: z.array(z.union([z.string(), z.object({ name: z.string() })])),
   type: z.object({ name: z.string() }).nullish(),
   updated_at: z.string(),
-  pull_request: z.object({}).optional(),
+  draft: z.boolean().nullish(),
+  pull_request: z.object({
+    merged_at: z.string().nullable().optional(),
+  }).optional(),
 });
 
 const commentSchema = z.object({
@@ -68,6 +71,8 @@ function source(raw: z.infer<typeof issueSchema>, repository: string): Source {
     nativeType: raw.type?.name ?? null,
     updatedAt: raw.updated_at,
     isPullRequest: raw.pull_request !== undefined,
+    draft: raw.draft ?? false,
+    mergedAt: raw.pull_request?.merged_at ?? null,
   };
 }
 
@@ -263,7 +268,6 @@ export class GitHubAdapter implements GitHubPort {
     let sourceId = options?.sourceId;
     if (!sourceId) {
       const issue = await this.get(repository, number);
-      if (issue.isPullRequest) throw new Error('GitHub comment collection only accepts Issues');
       sourceId = issue.id;
     }
     const url = new URL(`repos/${repository}/issues/${number}/comments?per_page=100`, this.apiUrl);

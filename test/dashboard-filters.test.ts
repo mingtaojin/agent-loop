@@ -272,6 +272,7 @@ function makeBusiness(
     summary,
     deliverables: [],
     issueIds: [],
+    watches: [],
     dependencies: [],
     dependents: [],
     idleActiveWorkerCount: workers.filter(w => w.lifecycle.kind !== 'completed' && w.status !== 'running' && w.executionStatus !== 'running').length,

@@ -9,6 +9,7 @@ import {
   decisionOptionSchema,
   deliverableInputSchema,
   epochMillisecondsSchema,
+  externalWatchRefInputSchema,
   idSchema,
   projectNoteKindSchema,
   projectNoteStatusSchema,
@@ -122,6 +123,8 @@ const waitingSummaryArgSchema = businessTaskWaitingSummaryInputSchema
   .describe('Required when status is "waiting": concise one-line wait condition (<= 80 chars) stating ONLY what or whom is being waited on (e.g. "等 test-perf 实机两轮验收", "等 OpenTest#2052 修复合入"). Put completed progress in "summary" and optional extra wait details in "statusNote".')
   .optional();
 
+const watchRefsArgSchema = z.array(externalWatchRefInputSchema).max(50);
+
 const createBusinessTaskActionSchema = z.strictObject({
   action: z.literal('create'),
   requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
@@ -134,6 +137,7 @@ const createBusinessTaskActionSchema = z.strictObject({
   summary: z.string().max(16_384).describe('Optional one-sentence current progress summary for the owner.').optional(),
   deliverables: z.array(deliverableInputSchema).max(200).describe('Optional initial structured deliverables (kind + ref + label/url/meta).').optional(),
   issueIds: z.array(idSchema).max(100).describe('Optional tracked project GitHub issueIds referenced by this task (many-to-many).').optional(),
+  watchRefs: watchRefsArgSchema.describe('Optional external GitHub Issue/PR references to watch for state changes and comments (accepts "owner/repo#123", GitHub issue/PR URL, or { repository, number }).').optional(),
   waitForTaskIds: z.array(businessTaskIdSchema).max(50).describe('Optional business task IDs that must close before this task resumes (valid only when status is "waiting").').optional(),
   source: businessTaskSourceInputSchema.default({ kind: 'manual' }).describe('Provenance record for this task (not unique identity). Defaults to manual.'),
 }).superRefine((value, ctx) => {
@@ -200,6 +204,9 @@ const updateBusinessTaskActionSchema = z.strictObject({
   addDeliverables: z.array(deliverableInputSchema).max(200).describe('Append unique structured deliverables (mutually exclusive with deliverables).').optional(),
   issueIds: z.array(idSchema).max(100).describe('Replace referenced issueIds list (mutually exclusive with addIssueIds).').optional(),
   addIssueIds: z.array(idSchema).max(100).describe('Append unique tracked issueIds (mutually exclusive with issueIds).').optional(),
+  watchRefs: watchRefsArgSchema.describe('Replace external GitHub Issue/PR watch references (mutually exclusive with addWatchRefs/removeWatchRefs).').optional(),
+  addWatchRefs: watchRefsArgSchema.describe('Append unique external GitHub Issue/PR watch references (mutually exclusive with watchRefs).').optional(),
+  removeWatchRefs: watchRefsArgSchema.describe('Remove matching external GitHub Issue/PR watch references (mutually exclusive with watchRefs).').optional(),
   waitForTaskIds: z.array(businessTaskIdSchema).max(50).describe('Replace active prerequisite business task IDs (non-empty requires effective status "waiting"; must not create cycles).').optional(),
 }).superRefine((value, ctx) => {
   if (value.deliverables !== undefined && value.addDeliverables !== undefined) {
@@ -214,6 +221,13 @@ const updateBusinessTaskActionSchema = z.strictObject({
       code: 'custom',
       path: ['addIssueIds'],
       message: 'Specify either issueIds or addIssueIds, not both',
+    });
+  }
+  if (value.watchRefs !== undefined && (value.addWatchRefs !== undefined || value.removeWatchRefs !== undefined)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: [value.addWatchRefs !== undefined ? 'addWatchRefs' : 'removeWatchRefs'],
+      message: 'Specify either watchRefs or addWatchRefs/removeWatchRefs, not both',
     });
   }
   if (value.status !== undefined && value.status !== 'waiting') {
@@ -293,6 +307,7 @@ const reopenBusinessTaskActionSchema = z.strictObject({
   waitingSummary: waitingSummaryArgSchema,
   summary: z.string().trim().min(1).max(16_384).describe('Required reason for reopening the business task.'),
   statusNote: z.string().max(16_384).describe('Required when status is "blocked". Optional supplementary detail when status is "waiting".').optional(),
+  watchRefs: watchRefsArgSchema.describe('Optional external GitHub Issue/PR watch references to replace existing watches on reopen; omit to keep existing watches and re-arm non-merged targets.').optional(),
   waitForTaskIds: z.array(businessTaskIdSchema).max(50).describe('Optional prerequisite business task IDs (valid only when status is "waiting").').optional(),
 }).superRefine((value, ctx) => {
   if (value.status !== 'waiting') {
@@ -355,6 +370,7 @@ const dispatchNewTaskSchema = z.strictObject({
   goal: z.string().max(131_072).describe('Optional objective and acceptance scope.').optional(),
   summary: z.string().max(16_384).describe('Optional initial one-sentence summary.').optional(),
   issueIds: z.array(idSchema).max(100).describe('Optional tracked project GitHub issueIds referenced by this task.').optional(),
+  watchRefs: watchRefsArgSchema.describe('Optional external GitHub Issue/PR references to watch for state changes and comments.').optional(),
   source: businessTaskSourceInputSchema.default({ kind: 'manual' }).describe('Provenance record for the new business task. Defaults to manual.'),
 });
 
@@ -406,8 +422,18 @@ const finishWorkerTaskUpdateSchema = z.strictObject({
   summary: z.string().max(16_384).describe('Updated business task summary.').optional(),
   statusNote: z.string().max(16_384).describe('Required when status is "blocked". Optional supplementary detail when status is "waiting".').optional(),
   addDeliverables: z.array(deliverableInputSchema).max(200).describe('Optional structured deliverables to append to the business task.').optional(),
+  watchRefs: watchRefsArgSchema.describe('Replace external GitHub Issue/PR watch references (mutually exclusive with addWatchRefs/removeWatchRefs).').optional(),
+  addWatchRefs: watchRefsArgSchema.describe('Append unique external GitHub Issue/PR watch references (mutually exclusive with watchRefs).').optional(),
+  removeWatchRefs: watchRefsArgSchema.describe('Remove matching external GitHub Issue/PR watch references (mutually exclusive with watchRefs).').optional(),
   waitForTaskIds: z.array(businessTaskIdSchema).max(50).describe('Optional prerequisite business task IDs (non-empty requires effective status "waiting").').optional(),
 }).superRefine((value, ctx) => {
+  if (value.watchRefs !== undefined && (value.addWatchRefs !== undefined || value.removeWatchRefs !== undefined)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: [value.addWatchRefs !== undefined ? 'addWatchRefs' : 'removeWatchRefs'],
+      message: 'Specify either watchRefs or addWatchRefs/removeWatchRefs, not both',
+    });
+  }
   if (value.status !== undefined && value.status !== 'waiting') {
     if (value.waitingCategory !== undefined) {
       ctx.addIssue({
@@ -641,7 +667,7 @@ const coordinatorToolDescriptions: Readonly<Record<CoordinatorHostToolName, stri
   send_group_message: 'Send text for people to your currently bound project group. This does not deliver an Agent input. Coordinator replies to users require this tool. Returns the original output ID and its current delivery state. Keep requestId stable for identical retries.',
   manage_reminder: 'Schedule or cancel a one-shot self-wakeup reminder delivered back to your mailbox when due. Keep requestId stable for identical retries.',
   project_board: 'Read-only query over authoritative project state: active board, untriaged open GitHub issues, single business task detail, archived tasks, issues, comments, message delivery receipts, or rules/notes. Grants no write permissions.',
-  manage_business_task: 'Create, update, close, or reopen business tasks—the single authoritative work unit. Maintain explicit title, goal, declared status (open/waiting/blocked/closed), waiting/blocking statusNote, prerequisite waitForTaskIds, summary, deliverables, and linked GitHub issueIds. Keep requestId stable for identical retries.',
+  manage_business_task: 'Create, update, close, or reopen business tasks—the single authoritative work unit. Maintain explicit title, goal, declared status (open/waiting/blocked/closed), waiting/blocking statusNote, prerequisite waitForTaskIds, summary, deliverables, linked GitHub issueIds, and explicit external GitHub Issue/PR watchRefs (watchRefs/addWatchRefs/removeWatchRefs). Keep requestId stable for identical retries.',
   manage_worker: 'Dispatch, finish, or explicitly reopen Worker assignments. Every dispatched Worker must belong to an existing or atomically created business task, may atomically supersede a prior Worker on the same task, and finishing a Worker can atomically update or close its business task. Keep requestId stable for identical retries.',
   manage_decision: 'Request or resolve structured human decisions awaiting owner confirmation and optional Feishu group mirroring. Bind decisions to a businessTaskId whenever applicable and keep titles concise. Keep requestId stable for identical retries.',
   manage_project_rule: 'Upsert or archive persistent project rules (injected into hot context) and reference notes (queried on demand) by key without global version locking. Do not use rules/notes to duplicate active task ledgers. Keep requestId stable for identical retries.',
