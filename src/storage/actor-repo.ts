@@ -761,6 +761,18 @@ export class ActorRepository {
     return rows.map(row => row.actor_id);
   }
 
+  runningTurnActorIds(): string[] {
+    if (!this.db.isAvailable()) return [];
+    const rows = this.db.prepare(`
+      SELECT id FROM actors
+      WHERE lifecycle_status = 'running'
+        AND execution_status = 'running'
+        AND thread_id IS NOT NULL
+        AND turn_id IS NOT NULL
+    `).all() as Array<{ id: string }>;
+    return rows.map(row => row.id);
+  }
+
   tasksByIdsOrdered(actorIds: readonly string[]): Task[] {
     if (!this.db.isAvailable() || !actorIds.length) return [];
     const unique = [...new Set(actorIds)];

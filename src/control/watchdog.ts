@@ -369,7 +369,11 @@ export class ControlPlaneWatchdog implements WatchdogStatusSource {
     }
 
     const now = nowMs ?? this.now();
-    const tasks = this.store.actors.tasks();
+    const candidateIds = new Set<string>(this.store.actors.runningTurnActorIds());
+    for (const id of this.trackers.keys()) candidateIds.add(id);
+    for (const id of this.turnStates.keys()) candidateIds.add(id);
+    for (const id of this.stalls.keys()) candidateIds.add(id);
+    const tasks = candidateIds.size > 0 ? this.store.actors.tasksByIdsOrdered([...candidateIds]) : [];
     const existingIds = new Set(tasks.map(task => task.id));
 
     for (const id of [...this.trackers.keys()]) {
