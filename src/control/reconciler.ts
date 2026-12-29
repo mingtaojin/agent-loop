@@ -142,6 +142,7 @@ export class ActorReconciler {
   }
 
   workerSlotStatus(): WorkerRouteSlotSnapshot[] {
+    if (!this.store.isAvailable()) return [];
     const tasks = this.store.actors.tasks();
     const memberships = this.store.actors.allMemberships();
     this.slots.pruneMissing(new Set(tasks.map(task => task.id)));

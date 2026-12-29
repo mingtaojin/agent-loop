@@ -214,3 +214,296 @@ test('snapshot failures show disconnect notice and stale heartbeat while recover
   assert.equal(page.element('notice-bar').hidden, true);
   assert.match(page.element('connection-text').textContent, /在线/);
 });
+
+test('304 snapshot polls refresh runtime.lastSeenAt from x-dashboard-runtime-last-seen so topbar stays healthy past 45s', async () => {
+  const elements = new Map<string, Element>();
+  const element = (id: string) => {
+    let result = elements.get(id);
+    if (!result) { result = new Element('div'); result.id = id; elements.set(id, result); }
+    return result;
+  };
+  let now = 10_000;
+  let serverLastSeen = 9_500;
+  let freezeHeartbeat = false;
+  const context = createContext({
+    document: {
+      documentElement: new Element('html'),
+      getElementById: element,
+      createElement: (tag = '') => new Element(tag),
+      createDocumentFragment: () => new Element('fragment'),
+      querySelectorAll: () => new MockNodeList<Element>(),
+      addEventListener() {},
+      activeElement: null,
+    },
+    Date: class extends Date { static override now() { return now; } },
+    window: { addEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {} },
+    fetch: async (url: string, init?: { headers?: Record<string, string> }) => {
+      assert.ok(url.startsWith('/api/snapshot'));
+      if (!freezeHeartbeat) serverLastSeen = now - 500;
+      const inm = init?.headers?.['if-none-match'];
+      if (inm === '"snap:workbench:v1"') {
+        return {
+          ok: true,
+          status: 304,
+          headers: new Map([
+            ['etag', '"snap:workbench:v1"'],
+            ['x-dashboard-now', String(now)],
+            ['x-dashboard-runtime-last-seen', String(serverLastSeen)],
+          ]),
+          json: async () => { throw new Error('304 has no body'); },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([
+          ['etag', '"snap:workbench:v1"'],
+          ['x-dashboard-now', String(now)],
+          ['x-dashboard-runtime-last-seen', String(serverLastSeen)],
+        ]),
+        json: async () => ({
+          tasks: [],
+          projects: [],
+          businessTasks: [],
+          unassociatedWorkers: [],
+          decisions: [],
+          supervisory: { counts: { needs_decision: 0, blocked: 0, in_progress: 0, queued_waiting: 0, archived: 0 }, items: [], coordinators: [], workerSlots: [], recentReceipts: [] },
+          now,
+          runtime: { pid: 77, status: 'running', lastSeenAt: serverLastSeen, intervalMs: 2_000 },
+          dataDir: '/test',
+          interactive: false,
+        }),
+      };
+    },
+  });
+  runInContext(dashboardScript, context);
+  const settle = async () => { for (let i = 0; i < 4; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
+  await settle();
+  assert.match(element('runtime-status').textContent, /控制面正常 \(PID 77\)/);
+
+  // Advance 60 seconds across 304 polls: topbar must remain healthy because x-dashboard-runtime-last-seen updates runtime.lastSeenAt.
+  for (let i = 0; i < 30; i++) {
+    now += 2_000;
+    await runInContext('refreshSnapshot(false)', context);
+  }
+  assert.match(element('runtime-status').textContent, /控制面正常 \(PID 77\)/);
+  assert.equal(element('connection-dot').classList.contains('ok'), true);
+
+  // If the server stops advancing x-dashboard-runtime-last-seen for >45s, topbar correctly flags stale heartbeat.
+  freezeHeartbeat = true;
+  now += 50_000;
+  await runInContext('refreshSnapshot(false)', context);
+  assert.match(element('runtime-status').textContent, /心跳陈旧/);
+  assert.equal(element('connection-dot').classList.contains('warn'), true);
+});
+
+test('opening an archived business task or archived worker from slimmed workbench snapshot shows item title immediately and loads full detail', async () => {
+  const elements = new Map<string, Element>();
+  const element = (id: string) => {
+    let result = elements.get(id);
+    if (!result) { result = new Element('div'); result.id = id; elements.set(id, result); }
+    return result;
+  };
+  const gates: { releaseBizDetail: (() => void) | null; releaseWorkerDetail: (() => void) | null } = {
+    releaseBizDetail: null,
+    releaseWorkerDetail: null,
+  };
+  const archivedBizItem = {
+    id: 'biz:biz-arch-1',
+    kind: 'business_task',
+    projectId: 'p1',
+    projectName: 'Core',
+    businessTaskId: 'biz-arch-1',
+    actorId: 'w-arch-biz',
+    coordinatorTaskId: 'coord-1',
+    title: '历史结单业务任务',
+    sourceLabel: '手动建档',
+    sourceUrl: null,
+    version: 3,
+    supervisory: { status: 'archived', subStatus: 'delivered', subLabel: '已交付', rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: 1000, detail: '已交付并归档' },
+    decisionSummary: { text: '已交付并归档', sourceKind: 'archive', sourceLabel: '归档结论', updatedAt: 1000 },
+    node: 'local',
+    backend: 'codex',
+    model: 'gpt-5',
+    planProgress: null,
+    workersCount: 1,
+    activeWorkerCount: 0,
+    idleActiveWorkerCount: 0,
+    declaredStatus: 'closed',
+    derivedSubStatus: null,
+    waitingCategory: null,
+    waitingSummary: null,
+    waitingReason: null,
+    unsatisfiedDependencyCount: 0,
+    activeDependencyTitles: [],
+    openDecisionCount: 0,
+    updatedAt: 1000,
+    inlineAction: null,
+  };
+  const archivedWorkerItem = {
+    id: 'worker:w-arch-solo',
+    kind: 'standalone_worker',
+    projectId: 'p1',
+    projectName: 'Core',
+    businessTaskId: null,
+    actorId: 'w-arch-solo',
+    coordinatorTaskId: 'coord-1',
+    title: '历史独立归档执行者',
+    sourceLabel: '派单',
+    sourceUrl: null,
+    version: null,
+    supervisory: { status: 'archived', subStatus: 'delivered', subLabel: '已交付', rank: 1, tone: 'calm', requiresTriage: false, agingSinceAt: 900, detail: '独立任务已完工' },
+    decisionSummary: { text: '独立任务已完工', sourceKind: 'archive', sourceLabel: '归档结论', updatedAt: 900 },
+    node: 'local',
+    backend: 'codex',
+    model: 'gpt-5',
+    planProgress: null,
+    workersCount: 1,
+    activeWorkerCount: 0,
+    idleActiveWorkerCount: 0,
+    declaredStatus: null,
+    derivedSubStatus: null,
+    waitingCategory: null,
+    waitingSummary: null,
+    waitingReason: null,
+    unsatisfiedDependencyCount: 0,
+    activeDependencyTitles: [],
+    openDecisionCount: 0,
+    updatedAt: 900,
+    inlineAction: null,
+  };
+
+  const context = createContext({
+    document: {
+      documentElement: new Element('html'),
+      getElementById: element,
+      createElement: (tag = '') => new Element(tag),
+      createDocumentFragment: () => new Element('fragment'),
+      querySelectorAll: () => new MockNodeList<Element>(),
+      addEventListener() {},
+      activeElement: null,
+    },
+    window: { addEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {}, innerWidth: 1440 },
+    fetch: async (url: string) => {
+      if (url.startsWith('/api/snapshot')) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({
+            now: 10_000,
+            runtime: { pid: 10, status: 'running', lastSeenAt: 9_500, intervalMs: 2000 },
+            dataDir: '/test',
+            interactive: false,
+            projects: [{ id: 'p1', name: 'Core', directory: '/core', coordinatorTaskId: 'coord-1', members: [], tasks: [] }],
+            tasks: [],
+            businessTasks: [],
+            unassociatedWorkers: [],
+            decisions: [],
+            supervisory: {
+              counts: { needs_decision: 0, blocked: 0, in_progress: 0, queued_waiting: 0, archived: 2 },
+              items: [archivedBizItem, archivedWorkerItem],
+              coordinators: [],
+              workerSlots: [],
+              recentReceipts: [],
+            },
+          }),
+        };
+      }
+      if (url.startsWith('/api/business-tasks/biz-arch-1')) {
+        await new Promise<void>(resolve => { gates.releaseBizDetail = resolve; });
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({
+            businessTask: {
+              id: 'biz-arch-1',
+              projectId: 'p1',
+              title: '历史结单业务任务',
+              declaredStatus: 'closed',
+              closureOutcome: 'delivered',
+              summary: '完整归档交付结论',
+              deliverables: [],
+              dependencies: [],
+              dependents: [],
+              version: 3,
+              project: { id: 'p1', name: 'Core', directory: '/core' },
+              supervisory: archivedBizItem.supervisory,
+              decisionSummary: { text: '完整归档交付结论', sourceKind: 'archive', sourceLabel: '归档结论', updatedAt: 1000 },
+              updatedAt: 1000,
+            },
+            workers: [],
+            decisions: [],
+            milestones: [],
+            directChats: {},
+            cursor: '0:0',
+            deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+            timeline: [],
+          }),
+        };
+      }
+      if (url.startsWith('/api/tasks/w-arch-solo')) {
+        await new Promise<void>(resolve => { gates.releaseWorkerDetail = resolve; });
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({
+            task: {
+              id: 'w-arch-solo',
+              projectId: 'p1',
+              role: 'worker',
+              title: '历史独立归档执行者',
+              displayTitle: '历史独立归档执行者',
+              status: 'idle',
+              executionStatus: 'completed',
+              lifecycle: { kind: 'completed', outcome: 'delivered', summary: '独立任务交付完成', deliveryReferences: [], at: 900, pendingInputIds: [] },
+              completion: { kind: 'completed', outcome: 'delivered', summary: '独立任务交付完成', deliveryReferences: [], at: 900, pendingInputIds: [] },
+              supervisory: archivedWorkerItem.supervisory,
+              decisionSummary: { text: '独立任务交付完成', sourceKind: 'archive', sourceLabel: '归档结论', updatedAt: 900 },
+              updatedAt: 900,
+            },
+            threadId: null,
+            cursor: '0:0',
+            history: { kind: 'available' },
+            timeline: [],
+            inputs: [],
+            outputs: [],
+            messages: [],
+            directChat: [],
+            decisions: [],
+            milestones: [],
+            deliveryAudit: { filteredNoGroupCount: 0, retiredBindingCount: 0, uncertainBarrierCount: 0, failedCount: 0, releasedBarrierCount: 0, items: [] },
+            diagnostics: [],
+          }),
+        };
+      }
+      throw new Error('Unexpected fetch: ' + url);
+    },
+  });
+
+  runInContext(dashboardScript, context);
+  const settle = async () => { for (let i = 0; i < 4; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
+  await settle();
+
+  // Open archived business task drawer: while loading, header title must immediately use supervisory item title (not raw ID).
+  runInContext('openItemDrawer(snapshotIndex.itemById.get("biz:biz-arch-1"), "overview")', context);
+  await settle();
+  assert.match(element('dr-head').textContent, /历史结单业务任务/);
+  assert.doesNotMatch(element('dr-head').textContent, /biz-arch-1/);
+  assert.ok(gates.releaseBizDetail);
+  gates.releaseBizDetail();
+  await settle();
+  assert.match(element('dr-body').textContent, /完整归档交付结论/);
+
+  // Open archived standalone worker drawer: while loading, header title must immediately use supervisory item title (not raw ID).
+  runInContext('openItemDrawer(snapshotIndex.itemById.get("worker:w-arch-solo"), "overview")', context);
+  await settle();
+  assert.match(element('dr-head').textContent, /历史独立归档执行者/);
+  assert.doesNotMatch(element('dr-head').textContent, /w-arch-solo/);
+  assert.ok(gates.releaseWorkerDetail);
+  gates.releaseWorkerDetail();
+  await settle();
+  assert.match(element('dr-body').textContent, /独立任务交付完成/);
+});

@@ -695,6 +695,15 @@ function compactOperational(
 }
 
 export function toWorkbenchOverview(overview: DashboardOverview): DashboardOverview {
+  const isActiveOrAttentionCard = (card: ProjectTaskCard): boolean =>
+    card.supervisory.status !== 'archived'
+    || card.lifecycle.kind !== 'completed'
+    || card.status === 'running'
+    || card.executionStatus === 'running'
+    || card.pendingRequests.length > 0
+    || card.openDecisions.length > 0
+    || card.uncertainBarrierCount > 0
+    || card.failedInputCount > 0;
   const compactCard = (card: ProjectTaskCard): ProjectTaskCard => {
     const lifecycle = compactLifecycle(card.lifecycle);
     const keepGuidance = card.operational.status === 'attention' || card.operational.status === 'failed';
@@ -710,9 +719,16 @@ export function toWorkbenchOverview(overview: DashboardOverview): DashboardOverv
       operational: compactOperational(card.operational, keepGuidance),
     };
   };
-  const compactTasks = overview.tasks.map(compactCard);
+  const activeBusinessTasks = overview.businessTasks.filter(biz => biz.declaredStatus !== 'closed');
+  const activeBusinessWorkerIds = new Set<string>();
+  for (const biz of activeBusinessTasks) {
+    for (const worker of biz.workers) activeBusinessWorkerIds.add(worker.id);
+  }
+  const compactTasks = overview.tasks
+    .filter(card => card.role === 'coordinator' || activeBusinessWorkerIds.has(card.id) || isActiveOrAttentionCard(card))
+    .map(compactCard);
   const compactById = new Map(compactTasks.map(card => [card.id, card]));
-  const compactBusinessTasks = overview.businessTasks.map(biz => ({
+  const compactBusinessTasks = activeBusinessTasks.map(biz => ({
     ...biz,
     workers: biz.workers.map(worker => ({
       ...worker,
@@ -720,6 +736,17 @@ export function toWorkbenchOverview(overview: DashboardOverview): DashboardOverv
       summary: { kind: 'no-record' as const, source: '', text: '', at: null },
     })),
   }));
+  const compactSupervisoryItems = overview.supervisory.items.map(item =>
+    item.supervisory.status === 'archived' && item.supervisory.detail && item.supervisory.detail.length > 240
+      ? {
+          ...item,
+          supervisory: {
+            ...item.supervisory,
+            detail: compactText(item.supervisory.detail),
+          },
+        }
+      : item,
+  );
   return {
     tasks: compactTasks,
     projects: overview.projects.map(project => ({
@@ -734,9 +761,14 @@ export function toWorkbenchOverview(overview: DashboardOverview): DashboardOverv
       tasks: [],
     })),
     businessTasks: compactBusinessTasks,
-    unassociatedWorkers: overview.unassociatedWorkers.map(card => compactById.get(card.id) ?? compactCard(card)),
+    unassociatedWorkers: overview.unassociatedWorkers
+      .filter(isActiveOrAttentionCard)
+      .map(card => compactById.get(card.id) ?? compactCard(card)),
     decisions: overview.decisions,
-    supervisory: overview.supervisory,
+    supervisory: {
+      ...overview.supervisory,
+      items: compactSupervisoryItems,
+    },
   };
 }
 
@@ -2528,11 +2560,13 @@ export class ProjectDashboardReader {
       return this.card(task, context, ownership?.issueId ?? null);
     });
     const tasksByProject = new Map<string, ProjectTaskCard[]>();
-    for (const card of projected) {
-      if (!card.projectId) continue;
-      const list = tasksByProject.get(card.projectId);
-      if (list) list.push(card);
-      else tasksByProject.set(card.projectId, [card]);
+    if (!light) {
+      for (const card of projected) {
+        if (!card.projectId) continue;
+        const list = tasksByProject.get(card.projectId);
+        if (list) list.push(card);
+        else tasksByProject.set(card.projectId, [card]);
+      }
     }
     const projects = [...context.projects.values()].sort((a, b) => a.name.localeCompare(b.name)).map(state => {
       const ruleStats = this.projectRuleStats(state.id);
@@ -2544,8 +2578,10 @@ export class ProjectDashboardReader {
         triageIssueCount: this.filteredTriageIssues(state.id).length,
         activeRuleCount: ruleStats.activeRules,
         activeNoteCount: ruleStats.activeNotes,
-        members: state.members,
-        tasks: (tasksByProject.get(state.id) ?? []).sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)),
+        members: light ? [] : state.members,
+        tasks: light
+          ? []
+          : (tasksByProject.get(state.id) ?? []).sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id)),
       };
     });
     const byTask = new Map(projected.map(task => [task.id, task]));

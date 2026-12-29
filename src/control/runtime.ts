@@ -1,6 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import type { Config } from '../config.js';
-import { errorMessage, type ApprovalAction, type IncomingMessage, type Task, type WorkerSlotStatusSource } from '../domain.js';
+import {
+  errorMessage,
+  type ApprovalAction,
+  type IncomingMessage,
+  type RuntimeHeartbeat,
+  type RuntimeHeartbeatSource,
+  type Task,
+  type WorkerSlotStatusSource,
+} from '../domain.js';
 import { DEFAULT_EXECUTION_NODE, type ExecutionBackend, type ExecutionRoute } from '../execution.js';
 import { executionTextLimit, type ExecutionEvent } from '../execution-events.js';
 import type { ExecutionPort, FeishuPort, GitHubPort, RemoteFilesPort, TurnIdentity } from '../ports.js';
@@ -100,6 +108,7 @@ export class ControlPlaneRuntime {
   readonly projects: ProjectCommandService;
   readonly watchdog: ControlPlaneWatchdog;
   readonly workerSlots: WorkerSlotStatusSource;
+  readonly heartbeatSource: RuntimeHeartbeatSource;
   readonly workbench: WorkbenchCommands;
   readonly lanes = new KeyedLaneQueue();
   private readonly groups: GroupManager;
@@ -112,6 +121,9 @@ export class ControlPlaneRuntime {
   private readonly githubIngress: GitHubIngress;
   private readonly feishuIngress: FeishuIngress;
   private readonly timers: ReturnType<typeof setInterval>[] = [];
+  private latestHeartbeat: RuntimeHeartbeat | null = null;
+  private lastPersistedHeartbeatAt = 0;
+  private lastPersistedHeartbeatStatus: 'running' | 'stopped' | null = null;
   private running = false;
   private started = false;
   private stopping = false;
@@ -195,6 +207,10 @@ export class ControlPlaneRuntime {
       queuedFor: taskId => this.reconciler.workerSlotQueuedFor(taskId),
       snapshot: () => this.reconciler.workerSlotStatus(),
     };
+    this.heartbeatSource = {
+      current: () => this.latestHeartbeat,
+      businessMutationVersion: () => this.store.businessMutationVersion(),
+    };
     this.projects.bindRuntimeSignals({
       watchdog: this.watchdog,
       workerSlots: this.workerSlots,
@@ -275,7 +291,23 @@ export class ControlPlaneRuntime {
   }
 
   private heartbeat(status: 'running' | 'stopped'): void {
-    this.store.saveHeartbeat(status, this.config.executionPollMs);
+    const now = Date.now();
+    const startedAt = status === 'running'
+      ? (this.latestHeartbeat?.status === 'running' ? this.latestHeartbeat.startedAt : now)
+      : (this.latestHeartbeat?.startedAt ?? now);
+    this.latestHeartbeat = {
+      pid: process.pid,
+      status,
+      intervalMs: this.config.executionPollMs,
+      startedAt,
+      lastSeenAt: now,
+    };
+    const persistIntervalMs = Math.max(this.config.executionPollMs, 10_000);
+    if (status !== this.lastPersistedHeartbeatStatus || now - this.lastPersistedHeartbeatAt >= persistIntervalMs) {
+      this.store.saveHeartbeat(status, this.config.executionPollMs);
+      this.lastPersistedHeartbeatAt = now;
+      this.lastPersistedHeartbeatStatus = status;
+    }
   }
 
   tasks(): Task[] {
