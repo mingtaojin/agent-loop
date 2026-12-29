@@ -101,7 +101,6 @@ test('schema v11 -> v12 migration creates watch tables, preserves existing tasks
   });
   initial.close();
 
-  // Downgrade DB to v11 shape (28 tables, user_version=11, contract v4)
   const raw = new DatabaseSync(join(dir, 'tasks.sqlite'));
   raw.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;');
   raw.exec('DROP TABLE project_watch_comments; DROP TABLE business_task_watches; DROP TABLE project_watch_targets;');
@@ -109,7 +108,6 @@ test('schema v11 -> v12 migration creates watch tables, preserves existing tasks
   raw.exec('PRAGMA user_version = 11; COMMIT; PRAGMA foreign_keys = ON;');
   raw.close();
 
-  // Read-only open rejects unmigrated v11 database cleanly
   assert.throws(
     () => new ControlPlaneStore(dir, { readOnly: true }),
     error => error instanceof SchemaVersionMismatchError
@@ -117,7 +115,6 @@ test('schema v11 -> v12 migration creates watch tables, preserves existing tasks
       && error.expectedVersion === SCHEMA_VERSION,
   );
 
-  // Read-write open migrates v11 -> v12 automatically
   const upgraded = new ControlPlaneStore(dir);
   t.after(() => upgraded.close());
 
@@ -125,11 +122,9 @@ test('schema v11 -> v12 migration creates watch tables, preserves existing tasks
   assert.equal(SCHEMA_VERSION, 12);
   assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 5);
 
-  // Idle coordinator rotated and upgraded to tool contract v5
   assert.equal(upgraded.actors.toolContractVersion(coord.id), 5);
   assert.equal(upgraded.actors.task(coord.id).threadId, null);
 
-  // Existing business tasks, issues, and comments are preserved with empty watches
   const migratedTask = upgraded.projects.getBusinessTask('p1', existingTask.id);
   assert.equal(migratedTask.title, 'Existing v11 waiting task');
   assert.deepEqual(migratedTask.issueIds, [trackedIssue.id]);
@@ -138,7 +133,6 @@ test('schema v11 -> v12 migration creates watch tables, preserves existing tasks
   assert.equal(projectState?.issues.length, 1);
   assert.equal(projectState?.comments.length, 1);
 
-  // New watch tables accept writes immediately after migration
   const withWatch = upgraded.projects.updateBusinessTask({
     projectId: 'p1',
     businessTaskId: existingTask.id,
@@ -166,10 +160,8 @@ test('boundary watch ref parsing, deduplication, state derivation, and tool cont
   );
   const parsedPrUrl = externalWatchRefInputSchema.parse('https://github.com/crysound/OpenTest/pull/1582/files?w=1#diff-123');
   assert.deepEqual(parsedPrUrl, { repository: 'crysound/OpenTest', number: 1582, kindHint: 'pull_request' });
-  // Re-parsing parsed output (as done across adapter -> ProjectCommandService) must be idempotent
   assert.deepEqual(externalWatchRefInputSchema.parse(parsedPrUrl), parsedPrUrl);
 
-  // Case-insensitive deduplication preserves first occurrence
   const deduped = uniqueExternalWatchRefs([
     externalWatchRefInputSchema.parse('CrySound/OpenTest#2052'),
     externalWatchRefInputSchema.parse('https://github.com/crysound/opentest/issues/2052'),
@@ -180,7 +172,6 @@ test('boundary watch ref parsing, deduplication, state derivation, and tool cont
     'crysound/OpenTest#2053',
   ]);
 
-  // Invalid inputs rejected at boundary
   for (const invalid of [
     '',
     '   ',
@@ -201,7 +192,6 @@ test('boundary watch ref parsing, deduplication, state derivation, and tool cont
     assert.equal(externalWatchRefInputSchema.safeParse(invalid).success, false, JSON.stringify(invalid));
   }
 
-  // Pure state derivation
   assert.deepEqual(deriveWatchRemoteState({ isPullRequest: false, state: 'open' }), { kind: 'issue', remoteState: 'open' });
   assert.deepEqual(deriveWatchRemoteState({ isPullRequest: false, state: 'closed' }), { kind: 'issue', remoteState: 'closed' });
   assert.deepEqual(deriveWatchRemoteState({ isPullRequest: true, state: 'open', draft: true, mergedAt: null }), { kind: 'pull_request', remoteState: 'draft' });
@@ -209,7 +199,6 @@ test('boundary watch ref parsing, deduplication, state derivation, and tool cont
   assert.deepEqual(deriveWatchRemoteState({ isPullRequest: true, state: 'closed', draft: false, mergedAt: '2026-11-04T05:00:00Z' }), { kind: 'pull_request', remoteState: 'merged' });
   assert.deepEqual(deriveWatchRemoteState({ isPullRequest: true, state: 'closed', draft: false, mergedAt: null }), { kind: 'pull_request', remoteState: 'closed' });
 
-  // Mutual exclusion in tool contracts
   assert.equal(manageBusinessTaskArgsSchema.safeParse({
     action: 'update',
     requestId: 'u-bad-1',
@@ -268,8 +257,6 @@ test('external issue, PR (draft->open->merged and open->closed), cross-repo targ
   await loop.projects.ensure();
   const coordId = loop.store.projects.routing('proj')!.coordinatorTaskId;
 
-  // Seed external targets:
-  // 1. Unassigned issue in configured repo (never matches owner intake)
   const colleagueIssue = issue(301, {
     id: 'ext-issue-301',
     repository: 'example/project',
@@ -278,7 +265,6 @@ test('external issue, PR (draft->open->merged and open->closed), cross-repo targ
     labels: ['bug'],
     updatedAt: '2026-11-04T01:00:00Z',
   });
-  // 2. Draft PR in configured repo
   const draftPr = issue(302, {
     id: 'ext-pr-302',
     repository: 'example/project',
@@ -291,7 +277,6 @@ test('external issue, PR (draft->open->merged and open->closed), cross-repo targ
     labels: ['release'],
     updatedAt: '2026-11-04T01:00:00Z',
   });
-  // 3. Cross-repo PR NOT in project.repositories (will close unmerged)
   const crossRepoPr = issue(77, {
     id: 'ext-cross-pr-77',
     repository: 'upstream/sdk',
@@ -304,7 +289,6 @@ test('external issue, PR (draft->open->merged and open->closed), cross-repo targ
     labels: [],
     updatedAt: '2026-11-04T01:00:00Z',
   });
-  // 4. Already merged PR attached at baseline (terminal-at-baseline rule)
   const alreadyMergedPr = issue(88, {
     id: 'ext-merged-pr-88',
     repository: 'upstream/sdk',
@@ -320,7 +304,6 @@ test('external issue, PR (draft->open->merged and open->closed), cross-repo targ
   });
 
   github.sources = [colleagueIssue, draftPr, crossRepoPr, alreadyMergedPr];
-  // Historical comments already present before watching — MUST NOT flood coordinator on baseline!
   github.sourceComments = [
     {
       id: 'hist-301-1',
@@ -342,7 +325,6 @@ test('external issue, PR (draft->open->merged and open->closed), cross-repo targ
     },
   ];
 
-  // Create business task watching all 4 targets (using mixed ref formats)
   const created = z.object({ businessTask: businessTaskSchema }).parse(await callCoordinatorTool(loop, coordId, {
     tool: 'manage_business_task',
     arguments: {
@@ -365,10 +347,8 @@ test('external issue, PR (draft->open->merged and open->closed), cross-repo targ
   assert.equal(created.businessTask.watches.length, 4);
   assert.ok(created.businessTask.watches.every(w => w.syncStatus === 'pending'));
 
-  // Poll 1: baseline hydration
   await loop.collect();
 
-  // Intake triage MUST remain completely clean (0 triage issues, 0 intake events)
   assert.equal(intakeEvents(loop.store, coordId).length, 0);
   const triageBoard = z.object({ total: z.number() }).parse(await callCoordinatorTool(loop, coordId, {
     tool: 'project_board',
@@ -376,7 +356,6 @@ test('external issue, PR (draft->open->merged and open->closed), cross-repo targ
   }));
   assert.equal(triageBoard.total, 0);
 
-  // Baseline notifications: ONLY ONE event for already-merged PR #88 (baselineTerminal: true), ZERO for open targets, ZERO historical comment floods!
   const afterBaseline = watchEvents(loop.store, coordId);
   assert.equal(afterBaseline.length, 1);
   assert.equal(afterBaseline[0]?.provenance.kind === 'agent' ? afterBaseline[0].provenance.category : null, 'github_watch_update');
@@ -392,7 +371,6 @@ test('external issue, PR (draft->open->merged and open->closed), cross-repo targ
     waitingSummary: '等 #301/#302 与 upstream/sdk PR 落地',
   }]);
 
-  // Verify synced watch views on business task
   const afterPoll1Task = loop.store.projects.getBusinessTask('proj', btId);
   const byRef = new Map(afterPoll1Task.watches.map(w => [w.ref, w]));
   assert.equal(byRef.get('example/project#301')?.remoteState, 'open');
@@ -403,27 +381,21 @@ test('external issue, PR (draft->open->merged and open->closed), cross-repo targ
   assert.equal(byRef.get('upstream/sdk#88')?.remoteState, 'merged');
   assert.equal(byRef.get('upstream/sdk#88')?.syncStatus, 'terminal');
 
-  // Historical comment WAS stored locally in watch comments (visible in task_detail), just not spammed to mailbox
   assert.equal(loop.store.projects.listWatchComments('proj', 'example/project', 301).length, 1);
 
-  // Poll 2: steady-state with NO changes -> zero new events
   await loop.collect();
   assert.equal(watchEvents(loop.store, coordId).length, 1);
 
-  // Poll 3: transitions + noise comment + genuine new comment + closing comment on same poll as merge/close
-  // - draftPr (#302): draft -> open (ready for review)
   github.sources[1] = issue(302, {
     ...draftPr,
     draft: false,
     updatedAt: '2026-11-04T02:00:00Z',
   });
-  // - colleagueIssue (#301): label added + noise comments (ignored) + real colleague comment
   github.sources[0] = issue(301, {
     ...colleagueIssue,
     labels: ['bug', 'fixed-in-branch'],
     updatedAt: '2026-11-04T02:01:00Z',
   });
-  // - crossRepoPr (#77): closed unmerged WITH a closing comment posted in the exact same poll
   github.sources[2] = issue(77, {
     ...crossRepoPr,
     state: 'closed',
@@ -472,12 +444,6 @@ test('external issue, PR (draft->open->merged and open->closed), cross-repo targ
   await loop.collect();
 
   const poll3Events = watchEvents(loop.store, coordId).slice(1);
-  // Expect 5 new events:
-  // 1) #301 update (labels changed)
-  // 2) #301 comment (real-301-2; noise comments filtered!)
-  // 3) #302 update (draft -> open)
-  // 4) upstream/sdk#77 update (open -> closed)
-  // 5) upstream/sdk#77 closing comment (closing-77-1 captured before marking terminal!)
   assert.equal(poll3Events.length, 5);
   const summaries = poll3Events.map(ev => {
     const category = ev.provenance.kind === 'agent' ? ev.provenance.category : '';
@@ -497,7 +463,6 @@ test('external issue, PR (draft->open->merged and open->closed), cross-repo targ
   assert.ok(summaries.some(s => s.category === 'github_watch_comment' && s.watchRef === 'upstream/sdk#77' && s.commentId === 'closing-77-1'));
   assert.equal(summaries.some(s => s.commentId === 'noise-author-1' || s.commentId === 'noise-pattern-1'), false);
 
-  // Now merge PR #302 (open -> merged)
   github.sources[1] = issue(302, {
     ...draftPr,
     draft: false,
@@ -513,7 +478,6 @@ test('external issue, PR (draft->open->merged and open->closed), cross-repo targ
   assert.equal(mergePayload.previousRemoteState, 'open');
   assert.equal(mergePayload.remoteState, 'merged');
 
-  // Verify coordinator hot context & project_board (active + task_detail) expose watches and recent comments
   const hotCtx = loop.projects.context(coordId);
   assert.match(hotCtx, /"ref":"example\/project#302","kind":"pull_request","status":"merged"/);
   assert.match(hotCtx, /"ref":"upstream\/sdk#77","kind":"pull_request","status":"closed"/);
@@ -575,7 +539,6 @@ test('watch deduplicates with intake-tracked issues/comments, stops polling when
   await loop.projects.ensure();
   const coordId = loop.store.projects.routing('proj')!.coordinatorTaskId;
 
-  // Start as unassigned external issue + one cross-repo watch
   const sharedIssue = issue(401, {
     id: 'issue-401',
     repository: 'example/project',
@@ -593,7 +556,6 @@ test('watch deduplicates with intake-tracked issues/comments, stops polling when
   });
   github.sources = [sharedIssue, extIssue];
 
-  // Create business task via manage_worker(dispatch.newTask.watchRefs)
   const dispatched = z.object({ taskId: z.string(), businessTaskId: businessTaskIdSchema }).parse(await callCoordinatorTool(loop, coordId, {
     tool: 'manage_worker',
     arguments: {
@@ -611,13 +573,10 @@ test('watch deduplicates with intake-tracked issues/comments, stops polling when
   }));
   const btId = dispatched.businessTaskId;
 
-  // Poll 1: baseline
   await loop.collect();
   assert.equal(intakeEvents(loop.store, coordId).length, 0);
   assert.equal(watchEvents(loop.store, coordId).length, 0);
 
-  // Poll 2: #401 is reassigned to 'owner' -> intake tracks it AND emits github_issue.
-  // Watch sync updates watch metadata, but MUST NOT emit a duplicate github_watch_update!
   github.sources[0] = issue(401, {
     ...sharedIssue,
     assignees: ['owner'],
@@ -639,7 +598,6 @@ test('watch deduplicates with intake-tracked issues/comments, stops polling when
   const watch401 = loop.store.projects.getBusinessTask('proj', btId).watches.find(w => w.ref === 'example/project#401');
   assert.deepEqual(watch401?.assignees, ['owner'], 'watch snapshot still stays up-to-date');
 
-  // Finish worker and update watches via manage_worker(finish.taskUpdate)
   await callCoordinatorTool(loop, coordId, {
     tool: 'manage_worker',
     arguments: {
@@ -662,7 +620,6 @@ test('watch deduplicates with intake-tracked issues/comments, stops polling when
     ['upstream/other#501'],
   );
 
-  // Close the business task -> polling of upstream/other#501 MUST stop completely
   await loop.projectCall(coordId, {
     tool: 'manage_business_task',
     arguments: {
@@ -686,7 +643,6 @@ test('watch deduplicates with intake-tracked issues/comments, stops polling when
   assert.equal(github.commentCalls.filter(c => c.repository === 'upstream/other').length, commentCallsBeforeClosedPoll);
   assert.equal(watchEvents(loop.store, coordId).length, 0);
 
-  // Reopen the business task without watchRefs -> retains existing watches and resumes polling
   await loop.projectCall(coordId, {
     tool: 'manage_business_task',
     arguments: {
@@ -759,7 +715,6 @@ test('watch error resilience: 404 records error without coordinator spam, backs 
   }));
   const btId = created.businessTask.id;
 
-  // Poll 1: ext/missing#404 fails (not found), ext/ok#10 still succeeds cleanly!
   await loop.collect();
   assert.equal(watchEvents(loop.store, coordId).length, 0, '404 must NOT spam coordinator mailbox');
   const afterErr = loop.store.projects.getBusinessTask('proj', btId);
@@ -771,13 +726,11 @@ test('watch error resilience: 404 records error without coordinator spam, backs 
   assert.equal(wOk?.remoteState, 'open');
   assert.ok(loop.store.diagnostics().some(d => d.scope === 'watch:proj:ext/missing#404'));
 
-  // Poll 2 before backoff elapses (+30s < 60s): ext/missing#404 is skipped!
   nowMs += 30_000;
   const missingGetsBeforeBackoff = github.getCalls.filter(c => c.repository === 'ext/missing').length;
   await loop.collect();
   assert.equal(github.getCalls.filter(c => c.repository === 'ext/missing').length, missingGetsBeforeBackoff);
 
-  // Poll 3 after backoff elapses (+31s -> total +61s >= 60s) and target becomes available -> recovers!
   nowMs += 31_000;
   github.sources.push(issue(404, {
     id: 'recovered-404',
@@ -793,7 +746,6 @@ test('watch error resilience: 404 records error without coordinator spam, backs 
   assert.equal(afterRecover?.lastError, null);
   assert.equal(afterRecover?.title, 'Recovered external issue');
 
-  // Rate limit on first watch short-circuits immediately without hitting subsequent watches
   const okGetsBeforeRateLimit = github.getCalls.filter(c => c.repository === 'ext/ok').length;
   github.getErrorFor = (repo) => (repo === 'ext/missing' ? new GitHubRateLimitError(429, nowMs + 60_000) : null);
   await loop.collect();

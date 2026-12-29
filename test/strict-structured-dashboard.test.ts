@@ -118,7 +118,6 @@ test('v9 -> v10 migration converts all legacy string deliverables (including rem
   raw.exec('PRAGMA user_version = 9; COMMIT; PRAGMA foreign_keys = ON;');
   raw.close();
 
-  // Open read-write -> triggers v9 -> v10 -> v11 -> v12 migration
   const upgraded = new ControlPlaneStore(dir);
   const versionRow = upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number };
   assert.equal(versionRow.user_version, SCHEMA_VERSION);

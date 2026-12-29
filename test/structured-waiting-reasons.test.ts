@@ -174,7 +174,6 @@ test('v10 -> v11 migration adds structured waiting columns, keeps legacy waiting
   assert.equal(SCHEMA_VERSION, 12);
   assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 5);
 
-  // Idle coordinator upgraded to current tool contract and rotated
   assert.equal(upgraded.actors.toolContractVersion(coord.id), CURRENT_TOOL_CONTRACT_VERSION);
   assert.equal(upgraded.actors.task(coord.id).threadId, null);
 

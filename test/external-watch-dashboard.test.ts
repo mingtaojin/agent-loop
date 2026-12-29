@@ -107,7 +107,6 @@ test('reader projects all external watch states (pending/open/draft/merged/close
     createdAt: 1_000,
   });
 
-  // Standalone worker (unassociated with any business task)
   store.actors.createWorker({
     id: 'worker-standalone',
     projectId: 'opentest',
@@ -123,7 +122,6 @@ test('reader projects all external watch states (pending/open/draft/merged/close
     createdAt: 1_050,
   });
 
-  // Coordinator project-level open decision (creates coordinator_item)
   store.projects.createDecision({
     projectId: 'opentest',
     coordinatorTaskId: coord.id,
@@ -154,8 +152,6 @@ test('reader projects all external watch states (pending/open/draft/merged/close
     now: 1_100,
   });
 
-  // Leave #2070 as pending (unsynced)
-  // Sync #2073 as open Issue
   store.projects.recordWatchTargetSync('opentest', issue(2073, {
     id: 'gh-2073',
     repository: 'crysound/OpenTest',
@@ -166,7 +162,6 @@ test('reader projects all external watch states (pending/open/draft/merged/close
     updatedAt: '2026-12-28T01:00:00Z',
   }), { now: 1_200 });
 
-  // Sync #2178 as draft PR
   store.projects.recordWatchTargetSync('opentest', issue(2178, {
     id: 'gh-2178',
     repository: 'crysound/OpenTest',
@@ -179,7 +174,6 @@ test('reader projects all external watch states (pending/open/draft/merged/close
     updatedAt: '2026-12-28T01:05:00Z',
   }), { now: 1_210 });
 
-  // Sync #2179 as merged PR
   store.projects.recordWatchTargetSync('opentest', issue(2179, {
     id: 'gh-2179',
     repository: 'crysound/OpenTest',
@@ -192,7 +186,6 @@ test('reader projects all external watch states (pending/open/draft/merged/close
     updatedAt: '2026-12-28T01:10:00Z',
   }), { now: 1_220 });
 
-  // Sync #2080 as closed Issue
   store.projects.recordWatchTargetSync('opentest', issue(2080, {
     id: 'gh-2080',
     repository: 'crysound/OpenTest',
@@ -203,7 +196,6 @@ test('reader projects all external watch states (pending/open/draft/merged/close
     updatedAt: '2026-12-28T01:15:00Z',
   }), { now: 1_230 });
 
-  // Sync upstream/sdk#99 then record sync error (syncStatus='error' must win over remoteState='open')
   store.projects.recordWatchTargetSync('opentest', issue(99, {
     id: 'gh-sdk-99',
     repository: 'upstream/sdk',
@@ -217,7 +209,6 @@ test('reader projects all external watch states (pending/open/draft/merged/close
   }), { now: 1_240 });
   store.projects.recordWatchTargetError('opentest', 'upstream/sdk', 99, 'HTTP 403 Forbidden (rate limit)', 1_250);
 
-  // Enqueue coordinator watch update/comment inbox events to verify timeline labels
   store.mailbox.receive(coord.id, {
     id: 'watch-ev-update',
     chatId: 'project:opentest',
@@ -345,10 +336,8 @@ test('reader projects all external watch states (pending/open/draft/merged/close
     lastError: 'HTTP 403 Forbidden (rate limit)',
   });
 
-  // summarizeExternalWatch matches detail.businessTask.watches projection
   assert.deepEqual(detail.businessTask.watches.map(summarizeExternalWatch), bizItem.watches);
 
-  // Standalone worker and coordinator items always project empty watches
   const standaloneItem = overview.supervisory.items.find(it => it.kind === 'standalone_worker');
   assert.ok(standaloneItem);
   assert.deepEqual(standaloneItem.watches, []);
@@ -356,14 +345,12 @@ test('reader projects all external watch states (pending/open/draft/merged/close
   assert.ok(coordItem);
   assert.deepEqual(coordItem.watches, []);
 
-  // Coordinator timeline labels github_watch_update / github_watch_comment cleanly
   const coordTimeline = reader.timeline(coord.id);
   const updateEntry = coordTimeline.find(e => e.id === 'input:watch-ev-update');
   const commentEntry = coordTimeline.find(e => e.id === 'input:watch-ev-comment');
   assert.equal(updateEntry?.label, '外部监听状态变更');
   assert.equal(commentEntry?.label, '外部监听新评论');
 
-  // Host tool trace summaries format watchRefs / addWatchRefs / removeWatchRefs cleanly
   const createTrace = dashboardEvent({
     key: 'trace-watch-create',
     seq: 1,
@@ -468,7 +455,6 @@ test('dashboard HTTP endpoints and VM UI render watch micro-tags, overflow pill,
     createdAt: 1_000,
   });
 
-  // Task A: 3 external watches (verifies 2 visible micro-tags + "+1" overflow, PR open -> merged live transition, and error tooltip)
   const { businessTask: taskWatched } = store.projects.createBusinessTask({
     projectId: 'opentest',
     coordinatorTaskId: coord.id,
@@ -509,7 +495,6 @@ test('dashboard HTTP endpoints and VM UI render watch micro-tags, overflow pill,
 
   store.projects.recordWatchTargetError('opentest', 'upstream/sdk', 404, 'HTTP 404 Not Found', 1_220);
 
-  // Task B: No external watches (used to verify search narrows results accurately)
   store.projects.createBusinessTask({
     projectId: 'opentest',
     coordinatorTaskId: coord.id,
@@ -522,7 +507,6 @@ test('dashboard HTTP endpoints and VM UI render watch micro-tags, overflow pill,
   const server = await startDashboard({ dataDir: dir, port: 0, host: '127.0.0.1' });
   t.after(() => server.close());
 
-  // Verify live HTTP endpoints directly
   const workbenchRes = await fetch(`${server.url}/api/snapshot?view=workbench`);
   assert.equal(workbenchRes.status, 200);
   const workbenchJson = await workbenchRes.json() as {
@@ -550,7 +534,6 @@ test('dashboard HTTP endpoints and VM UI render watch micro-tags, overflow pill,
   assert.equal(detailWatchesByRef.get('crysound/OpenTest#2178')?.kind, 'pull_request');
   assert.equal(detailWatchesByRef.get('upstream/sdk#404')?.lastError, 'HTTP 404 Not Found');
 
-  // Boot real dashboardScript in VM DOM wired directly to the live HTTP server
   const elements = new Map<string, DomEl>();
   const getEl = (id: string) => {
     let el = elements.get(id);
@@ -628,7 +611,6 @@ test('dashboard HTTP endpoints and VM UI render watch micro-tags, overflow pill,
   const watchedRow = boardHost.descendants().find(el => el.dataset.itemId === `biz:${taskWatched.id}`);
   assert.ok(watchedRow, 'expected watched business task row to render');
 
-  // 1. Row renders 2 clickable watch micro-tags + "+1" overflow pill
   const watchMicroTags = watchedRow.descendants().filter(el => el.className.includes('micro-tag watch'));
   assert.equal(watchMicroTags.length, 3);
 
@@ -650,7 +632,6 @@ test('dashboard HTTP endpoints and VM UI render watch micro-tags, overflow pill,
   assert.ok(prMicroTag.className.includes('tone-info'));
   assert.match(prMicroTag.title, /crysound\/OpenTest#2178 — 修复计权标签与导出状态（开启）/);
 
-  // Clicking watch micro-tag calls stopPropagation so row drawer does not open
   let stopped = false;
   prMicroTag.click({ stopPropagation: () => { stopped = true; } });
   assert.equal(stopped, true);
@@ -661,7 +642,6 @@ test('dashboard HTTP endpoints and VM UI render watch micro-tags, overflow pill,
   assert.ok(overflowTag.className.includes('tone-calm'));
   assert.match(overflowTag.title, /upstream\/sdk#404.*同步异常：HTTP 404 Not Found/);
 
-  // 2. Open detail drawer and verify [data-section="external-watches"] strip & chips
   const detailBtn = watchedRow.descendants().find(el => el.tagName === 'button' && el.textContent === '详情');
   assert.ok(detailBtn);
   detailBtn.click();
@@ -700,7 +680,6 @@ test('dashboard HTTP endpoints and VM UI render watch micro-tags, overflow pill,
   assert.match(errChip.textContent, /同步异常/);
   assert.match(errChip.title, /HTTP 404 Not Found/);
 
-  // 3. Search filter matches watched refs (#2073, OpenTest#2178) and watched PR title
   const searchInput = getEl('search-input');
   searchInput.value = '#2073';
   searchInput.dispatch('input');
@@ -724,7 +703,6 @@ test('dashboard HTTP endpoints and VM UI render watch micro-tags, overflow pill,
   searchInput.dispatch('input');
   await flush(4);
 
-  // 4. Transition watched PR open -> merged in SQLite, then trigger dashboard poll -> row re-renders immediately
   store.projects.recordWatchTargetSync('opentest', issue(2178, {
     id: 'gh-pr-2178',
     repository: 'crysound/OpenTest',
