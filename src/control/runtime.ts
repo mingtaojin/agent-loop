@@ -235,7 +235,7 @@ export class ControlPlaneRuntime {
           && (event.kind === 'tool_start' || event.kind === 'tool_end')
           && extractHostToolMirrorName(event.text) !== null;
         if (isHostToolMirror) {
-          if (event.kind === 'tool_start' && !isReconciledReplay) {
+          if (!isReconciledReplay) {
             try { this.watchdog.recordEvent(taskId, event); }
             catch (error) { this.problem('watchdog:' + taskId, error); }
           }
