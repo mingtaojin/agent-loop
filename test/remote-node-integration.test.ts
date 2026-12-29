@@ -326,7 +326,7 @@ async function createMultiNodeFixture(t: TestContext) {
 
   const config = configSchema.parse({
     dataDir,
-    projects: [{ id: 'opentest', name: 'OpenTest', directory: projectDir, repositories: [] }],
+    projects: [{ id: 'opentest', name: 'OpenTest', directory: projectDir, repositories: [], nodePool: ['local', 'neo'] }],
     feishu: { userOpenId: 'owner-1' },
     engineering: { skillPath: skillFile },
     execution: {
@@ -555,7 +555,7 @@ test('CLI doctor reports configured remote nodes and migrate-execution supports 
   await mkdir(projectDir, { recursive: true });
   await writeFile(configPath, JSON.stringify({
     dataDir,
-    projects: [{ id: 'opentest', name: 'OpenTest', directory: projectDir, repositories: [] }],
+    projects: [{ id: 'opentest', name: 'OpenTest', directory: projectDir, repositories: [], nodePool: ['local', 'neo'] }],
     feishu: { userOpenId: 'owner-1' },
     execution: {
       coordinator: { backend: 'agy', model: 'gemini-4-neon', reasoningEffort: 'high' },

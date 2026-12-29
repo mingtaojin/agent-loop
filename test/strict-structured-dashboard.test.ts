@@ -122,7 +122,7 @@ test('v9 -> v10 migration converts all legacy string deliverables (including rem
   const versionRow = upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number };
   assert.equal(versionRow.user_version, SCHEMA_VERSION);
   assert.equal(SCHEMA_VERSION, 12);
-  assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 4);
+  assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 5);
 
   // Idle coordinator rotated to upgrade to current tool contract version
   assert.equal(upgraded.actors.toolContractVersion(coord.id), CURRENT_TOOL_CONTRACT_VERSION);

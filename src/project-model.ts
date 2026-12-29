@@ -1,7 +1,14 @@
 import { z } from 'zod';
-import { isWorkerSlotQueuedReason } from './execution.js';
+import {
+  formatWorkerSlotQueuedReason,
+  isWorkerSlotQueuedReason,
+  type WorkerSlotNodePressure,
+  type WorkerSlotQueuedInfo,
+} from './execution.js';
 
-export const CURRENT_TOOL_CONTRACT_VERSION = 4;
+export type { WorkerSlotNodePressure, WorkerSlotQueuedInfo };
+
+export const CURRENT_TOOL_CONTRACT_VERSION = 5;
 export const WAITING_SUMMARY_MAX_LENGTH = 80;
 
 export const idSchema = z.string().min(1).max(512)
@@ -536,15 +543,6 @@ export interface WatchdogStallState {
   message: string;
 }
 
-export interface WorkerSlotQueuedInfo {
-  readonly taskId: string;
-  readonly routeKey: string;
-  readonly priority: 'user_followup' | 'normal';
-  readonly queuedAt: number;
-  readonly activeCount: number;
-  readonly limit: number;
-}
-
 export interface WorkerSignalSnapshot {
   readonly taskId: string;
   readonly assignmentStatus: WorkerAssignmentStatus;
@@ -949,8 +947,8 @@ export function deriveBusinessTaskState(input: DeriveBusinessTaskStateInput): De
     if (slotQueuedWorker) {
       const q = slotQueuedWorker.slotQueued;
       const detail = q
-        ? `排队等待 ${q.routeKey} 并发槽位（${q.activeCount}/${q.limit}${q.priority === 'user_followup' ? ' · 追问优先' : ''}）`
-        : (slotQueuedWorker.reason?.trim() || '排队等待节点并发槽位');
+        ? formatWorkerSlotQueuedReason(q)
+        : (slotQueuedWorker.reason?.trim() || '排队等待物理机槽位');
       return {
         declaredStatus: 'open',
         derivedSubStatus,

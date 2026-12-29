@@ -1,13 +1,17 @@
 import type { Config } from '../config.js';
 import {
   boundWorkerProfile,
+  DEFAULT_EXECUTION_NODE,
   executionProfileRoute,
   executionProfileSchema,
   executionRouteKey,
   isSupportedExecutionBackend,
   normalizeExecutionNode,
   sameExecutionProfile,
+  sameWorkerCapabilityProfile,
   validateExecutionProfileForBackend,
+  workerCapabilityAllowlist,
+  workerCapabilityFromProfile,
   type ExecutionProfile,
   type ExecutionRoute,
 } from '../execution.js';
@@ -95,15 +99,24 @@ export class ExecutionMigrator {
       if (!this.projects.config(task.id)) throw new Error('The execution project is unavailable');
 
       validateExecutionProfileForBackend(member.role, targetProfile);
+      const targetRoute = executionProfileRoute(targetProfile);
       if (member.role === 'worker') {
-        if (!this.config.execution.worker.some(candidate => sameExecutionProfile(candidate, targetProfile))) {
+        const targetCapability = workerCapabilityFromProfile(targetProfile);
+        if (!workerCapabilityAllowlist(this.config.execution).some(candidate => sameWorkerCapabilityProfile(candidate, targetCapability))) {
           throw new Error('Target execution profile is outside the configured worker allowlist');
+        }
+        if (targetRoute.node !== DEFAULT_EXECUTION_NODE) {
+          if (!this.config.execution.nodes?.[targetRoute.node]) {
+            throw new Error(`Target execution node "${targetRoute.node}" is not declared in execution.nodes`);
+          }
+          if (targetRoute.backend !== 'agy') {
+            throw new Error(`Target backend "${targetRoute.backend}" is not supported on remote node "${targetRoute.node}"`);
+          }
         }
       } else if (!sameExecutionProfile(this.config.execution.coordinator, targetProfile)) {
         throw new Error('Target execution profile must match the configured coordinator profile');
       }
 
-      const targetRoute = executionProfileRoute(targetProfile);
       if (!this.executionRouter.hasBackend(targetRoute.backend, targetRoute.node)) {
         throw new Error(`Execution backend "${executionRouteKey(targetRoute.backend, targetRoute.node)}" is not registered`);
       }

@@ -164,14 +164,13 @@ test('dispatch receipt failure rolls back atomically and committed retries prese
   await assert.rejects(f.loop.projectCall(f.coordinatorTask.id, call), /Receipt write failed/);
   assert.equal(f.loop.tasks().filter(task => f.loop.store.projects.membership(task.id)?.role === 'worker').length, 0);
 
-  const firstReceipt = z.object({ taskId: z.string(), businessTaskId: z.string() }).parse(
-    await f.loop.projectCall(f.coordinatorTask.id, call),
-  );
+  const rawFirstReceipt = await f.loop.projectCall(f.coordinatorTask.id, call);
+  const firstReceipt = z.object({ taskId: z.string(), businessTaskId: z.string() }).parse(rawFirstReceipt);
   await f.loop.lanes.drain();
   const accepted = f.loop.store.actors.task(firstReceipt.taskId);
   f.config.execution.worker = [workerA];
   await f.restart();
-  assert.deepEqual(await f.loop.projectCall(f.coordinatorTask.id, call), firstReceipt);
+  assert.deepEqual(await f.loop.projectCall(f.coordinatorTask.id, call), rawFirstReceipt);
   const acceptedExec = f.loop.store.actors.task(accepted.id).workerExecution;
   assert.deepEqual(acceptedExec ? boundWorkerProfile(acceptedExec) : null, workerB);
   assert.equal(f.loop.tasks().filter(task => f.loop.store.projects.membership(task.id)?.role === 'worker').length, 1);

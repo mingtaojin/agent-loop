@@ -20,7 +20,7 @@ import {
   type WorkerAssignmentStatus,
   type WorkerSlotQueuedInfo,
 } from '../project-model.js';
-import { isWorkerSlotQueuedReason } from '../execution.js';
+import { formatWorkerSlotQueuedReason, isWorkerSlotQueuedReason } from '../execution.js';
 import {
   parseStoredExecutionPlan,
   type PlanStepStatus,
@@ -1063,7 +1063,6 @@ export function deriveActorSupervisory(input: ActorSupervisoryInput): Supervisor
 
   if (input.slotQueued) {
     const q = input.slotQueued;
-    const prio = q.priority === 'user_followup' ? ' · 追问优先' : '';
     return {
       status: 'queued_waiting',
       subStatus: 'slot_queued',
@@ -1072,7 +1071,7 @@ export function deriveActorSupervisory(input: ActorSupervisoryInput): Supervisor
       tone: 'calm',
       requiresTriage: false,
       agingSinceAt: q.queuedAt,
-      detail: `排队等待 ${q.routeKey} 并发槽位（${q.activeCount}/${q.limit}${prio}）`,
+      detail: formatWorkerSlotQueuedReason(q),
     };
   }
 

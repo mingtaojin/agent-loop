@@ -9,7 +9,7 @@ import { configSchema } from '../src/config.js';
 import { reminderSchema, UncertainOperationError } from '../src/domain.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import type { ExecutionPort } from '../src/ports.js';
-import type { ProjectToolCall } from '../src/tools.js';
+import type { ProjectToolCallInput } from '../src/tools.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
 import { testExecution } from './test-config.js';
@@ -21,7 +21,7 @@ class ReminderCodexFake extends CodexFake {
   projectHandler: Parameters<NonNullable<ExecutionPort['setProjectHandler']>>[0] | null = null;
   loseToolAck = false;
   setProjectHandler(handler: Parameters<NonNullable<ExecutionPort['setProjectHandler']>>[0]): void { this.projectHandler = handler; }
-  async invokeTool(threadId: string, call: ProjectToolCall): Promise<unknown> {
+  async invokeTool(threadId: string, call: ProjectToolCallInput): Promise<unknown> {
     const snapshot = this.snapshot(threadId);
     assert.ok(this.projectHandler && snapshot.turnId);
     const args = call.arguments as Record<string, unknown>;
@@ -62,7 +62,7 @@ async function fixture(t: TestContext, secondProject = false) {
     const project = loop.store.projects.project(projectId); assert.ok(project);
     return loop.store.actors.task(project.coordinatorTaskId);
   };
-  const invoke = async (taskId: string, call: ProjectToolCall) => {
+  const invoke = async (taskId: string, call: ProjectToolCallInput) => {
     const task = loop.store.actors.task(taskId); assert.ok(task.threadId);
     return codex.invokeTool(task.threadId, call);
   };
@@ -267,8 +267,8 @@ test('reminders are owner-only in task context, reject invalid actions, and vali
   const mid = await f.schedule(caller, 'mid', 0);
   const high = await f.schedule(caller, 'high', 8_640_000_000_000_000);
   assert.deepEqual(f.scheduled(caller).map(item => item.id), [low.id, mid.id, high.id]);
-  await assert.rejects(f.invoke(caller, { tool: 'manage_reminder', arguments: { action: 'list' } } as unknown as ProjectToolCall));
-  await assert.rejects(f.invoke(caller, { tool: 'project_action', arguments: { action: 'list_reminders' } } as unknown as ProjectToolCall));
+  await assert.rejects(f.invoke(caller, { tool: 'manage_reminder', arguments: { action: 'list' } } as unknown as ProjectToolCallInput));
+  await assert.rejects(f.invoke(caller, { tool: 'project_action', arguments: { action: 'list_reminders' } } as unknown as ProjectToolCallInput));
   assert.ok(f.codex.projectHandler && worker.threadId);
   const snapshot = f.codex.snapshot(worker.threadId); assert.ok(snapshot.turnId);
   await assert.rejects(f.codex.projectHandler({

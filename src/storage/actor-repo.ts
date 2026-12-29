@@ -1122,48 +1122,6 @@ export class ActorRepository {
     return { runningWorkers, suspendedWorkers };
   }
 
-  workerSlotRoutesAndRunning(): { routes: ExecutionRoute[]; runningWorkers: Array<{ id: string; route: ExecutionRoute }> } {
-    if (!this.db.isAvailable()) return { routes: [], runningWorkers: [] };
-    const routeRows = this.db.prepare(`
-      SELECT DISTINCT
-        CASE WHEN thread_id IS NOT NULL AND thread_backend IS NOT NULL THEN thread_backend ELSE execution_backend END AS backend,
-        CASE WHEN thread_id IS NOT NULL AND thread_backend IS NOT NULL THEN COALESCE(thread_node, 'local') ELSE COALESCE(execution_node, 'local') END AS node
-      FROM actors
-      WHERE role = 'worker'
-    `).all() as Array<{ backend: string | null; node: string | null }>;
-
-    const routes: ExecutionRoute[] = [];
-    for (const row of routeRows) {
-      if (isSupportedExecutionBackend(row.backend)) {
-        routes.push({ backend: row.backend, node: normalizeExecutionNode(row.node) });
-      }
-    }
-
-    const runningRows = this.db.prepare(`
-      SELECT
-        id,
-        CASE WHEN thread_id IS NOT NULL AND thread_backend IS NOT NULL THEN thread_backend ELSE execution_backend END AS backend,
-        CASE WHEN thread_id IS NOT NULL AND thread_backend IS NOT NULL THEN COALESCE(thread_node, 'local') ELSE COALESCE(execution_node, 'local') END AS node
-      FROM actors
-      WHERE role = 'worker'
-        AND lifecycle_status = 'running'
-        AND execution_status = 'running'
-      ORDER BY created_at ASC, rowid ASC
-    `).all() as Array<{ id: string; backend: string | null; node: string | null }>;
-
-    const runningWorkers: Array<{ id: string; route: ExecutionRoute }> = [];
-    for (const row of runningRows) {
-      if (isSupportedExecutionBackend(row.backend)) {
-        runningWorkers.push({
-          id: row.id,
-          route: { backend: row.backend, node: normalizeExecutionNode(row.node) },
-        });
-      }
-    }
-
-    return { routes, runningWorkers };
-  }
-
   allMemberships(): Map<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }> {
     const map = new Map<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }>();
     if (!this.db.isAvailable()) return map;

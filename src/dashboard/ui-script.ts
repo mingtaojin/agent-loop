@@ -114,7 +114,7 @@ let supView = {
   counts: { needs_decision: 0, blocked: 0, in_progress: 0, queued_waiting: 0, archived: 0 },
   items: [],
   coordinators: [],
-  workerSlots: [],
+  workerSlots: { nodes: [], sharedQueue: [] },
   recentReceipts: [],
 };
 let snapshotIndex = {
@@ -1025,7 +1025,7 @@ function buildFallbackSupervisory(snap) {
     };
   });
 
-  return { counts, items, coordinators, workerSlots: [], recentReceipts: [] };
+  return { counts, items, coordinators, workerSlots: { nodes: [], sharedQueue: [] }, recentReceipts: [] };
 }
 
 function rebuildIndexes() {
@@ -5380,17 +5380,20 @@ function renderCoordModalBody(fromPoll) {
     }
   }
 
-  const slots = supView.workerSlots || [];
+  const rawSlots = supView.workerSlots;
+  const slots = Array.isArray(rawSlots) ? rawSlots : (rawSlots?.nodes || []);
+  const sharedQueue = Array.isArray(rawSlots) ? [] : (rawSlots?.sharedQueue || []);
   frag.append(node('div', 'form-label', 'Worker 并发槽位与排队负载 (' + slots.length + ')'));
-  if (slots.length === 0) {
-    frag.append(node('div', 'muted-note', '当前无并发槽位占用或未启用路由上限。'));
+  if (slots.length === 0 && sharedQueue.length === 0) {
+    frag.append(node('div', 'muted-note', '当前无并发槽位占用或未启用物理机上限。'));
   } else {
     for (const s of slots) {
       const row = node('div', 'slot-row tnum');
       const active = (s.runningTaskIds?.length || 0) + (s.reservedTaskIds?.length || 0);
       const limit = s.limit;
+      const suspended = s.suspendedTaskIds?.length || 0;
       const queued = s.queued?.length || 0;
-      row.append(node('span', 'mono', s.routeKey));
+      row.append(node('span', 'mono', s.node || s.routeKey));
       const right = node('div', 'slot-bar-wrap');
       if (limit && limit > 0) {
         const bar = node('div', 'slot-bar');
@@ -5402,9 +5405,18 @@ function renderCoordModalBody(fromPoll) {
       } else {
         right.append(node('span', '', active + ' 运行中（不限额）'));
       }
+      if (suspended > 0) right.append(node('span', 'pill calm', '待审批/问答 ' + suspended));
       if (queued > 0) right.append(node('span', 'pill warn', '排队 ' + queued));
       row.append(right);
       frag.append(row);
+    }
+    if (sharedQueue.length > 0) {
+      const sharedRow = node('div', 'slot-row tnum');
+      sharedRow.append(node('span', 'mono', 'sharedQueue'));
+      const right = node('div', 'slot-bar-wrap');
+      right.append(node('span', 'pill warn', '待绑定排队 ' + sharedQueue.length));
+      sharedRow.append(right);
+      frag.append(sharedRow);
     }
   }
 

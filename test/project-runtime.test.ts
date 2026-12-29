@@ -13,7 +13,7 @@ import { CURRENT_TOOL_CONTRACT_VERSION, sourceCommentSchema, type IncomingMessag
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { FeishuApiError, GroupCreationRejected, type ExecutionPort } from '../src/ports.js';
 import { groupGeneration, retireTaskGroup, GroupManager } from '../src/control/group-manager.js';
-import { agentMessageMaxChars, type ProjectToolCall } from '../src/tools.js';
+import { agentMessageMaxChars, type ProjectToolCallInput } from '../src/tools.js';
 import { projectStateSchema } from '../src/domain.js';
 import { executionRouteKey, type ExecutionProfile, type ReasoningEffort } from '../src/execution.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
@@ -31,7 +31,7 @@ class ProjectCodexFake extends CodexFake {
   }
 }
 
-async function nativeToolCall(f: Awaited<ReturnType<typeof fixture>>, taskId: string, call: ProjectToolCall) {
+async function nativeToolCall(f: Awaited<ReturnType<typeof fixture>>, taskId: string, call: ProjectToolCallInput) {
   const task = f.loop.store.actors.task(taskId);
   assert.ok(task.threadId && f.codex.projectHandler);
   const snapshot = f.codex.snapshot(task.threadId);
@@ -501,7 +501,7 @@ test('dispatch is idempotent under concurrent requests and restart, rejects conf
         source: { kind: 'issue' as const, issueId: f.github.sources[0]!.id },
       },
     },
-  } satisfies ProjectToolCall;
+  } satisfies ProjectToolCallInput;
   const [first, duplicate] = await Promise.all([f.loop.projectCall(coordinator.id, call), f.loop.projectCall(coordinator.id, call)]);
   assert.deepEqual(first, duplicate);
   const { taskId } = dispatchReceipt.parse(first);
@@ -542,7 +542,7 @@ test('a failed dispatch receipt write rolls back worker and business task atomic
       execution: testExecution.worker,
       newTask: { title: 'Export contract check', source: { kind: 'manual' as const } },
     },
-  } satisfies ProjectToolCall;
+  } satisfies ProjectToolCallInput;
   t.mock.method(f.loop.store.projects, 'saveReceipt', () => { throw new Error('Simulated receipt write failure'); }, { times: 1 });
   await assert.rejects(f.loop.projectCall(coordinator.id, call), /Simulated receipt write failure/);
   assert.equal(f.state().members.filter(member => member.role === 'worker').length, 0);
@@ -578,7 +578,7 @@ test('new Issue comments reach only the coordinator until explicitly sent to the
     arguments: { view: 'comments', status: 'active', offset: 0, limit: 20 },
   }));
   assert.deepEqual(page.items, [comment]);
-  const action: ProjectToolCall = { tool: 'send_agent_message', arguments: { requestId: 'forward-13', taskId: worker.id, text: `Source ${comment.url}, author ${comment.author}. Check this new evidence within the existing scope. ${comment.body}` } };
+  const action: ProjectToolCallInput = { tool: 'send_agent_message', arguments: { requestId: 'forward-13', taskId: worker.id, text: `Source ${comment.url}, author ${comment.author}. Check this new evidence within the existing scope. ${comment.body}` } };
   await f.loop.projectCall(f.coordinator().id, action); await f.loop.projectCall(f.coordinator().id, action); await f.loop.tick();
   await eventually(() => assert.equal(f.messages(worker.id)[0]?.status, 'delivered'));
   const forwarded = f.messages(worker.id); assert.equal(forwarded.length, 1);
@@ -596,7 +596,7 @@ test('background coordinator events stay local until an idempotent explicit grou
   f.loop.projects.event('app', 'github-background', 'GitHub Issue facts', coordinator.id, 'github_issue');
   await f.loop.tick();
   const running = f.loop.store.actors.task(coordinator.id); assert.equal(running.status, 'running'); assert.ok(running.threadId);
-  const announcement: ProjectToolCall = { tool: 'send_group_message', arguments: { requestId: 'announce-background', text: '需要补充测试环境证据。' } };
+  const announcement: ProjectToolCallInput = { tool: 'send_group_message', arguments: { requestId: 'announce-background', text: '需要补充测试环境证据。' } };
   await f.loop.projectCall(coordinator.id, announcement);
   f.codex.complete(running.threadId, 'Internal background assessment.');
   await f.loop.tick();
@@ -663,7 +663,7 @@ test('native Worker questions wake the coordinator and its answer resumes that W
 test('manage_project_rule upserts and archives without expectedVersion, persists across restart, and paginates via project_board rules', async t => {
   const f = await fixture(t); await f.initialize();
   const worker = await f.dispatch('record-author', 'Investigate the acceptance contract.');
-  const first: ProjectToolCall = {
+  const first: ProjectToolCallInput = {
     tool: 'manage_project_rule',
     arguments: {
       action: 'upsert',
@@ -805,7 +805,7 @@ test('configured coordinator and Worker use the shared role profiles', async t =
 
 test('dispatch persisted before launch is recovered once and an uncertain accepted input is never resent', async t => {
   const f = await fixture(t); await f.initialize();
-  const call: ProjectToolCall = {
+  const call: ProjectToolCallInput = {
     tool: 'manage_worker',
     arguments: {
       action: 'dispatch',
@@ -837,7 +837,7 @@ test('project and role permissions reject cross-project messages, foreign Issues
   const worker = await f.dispatch('app-worker', 'Investigate application export.', { issueId: appIssue.id });
   const foreign = await f.dispatch('docs-worker', 'Investigate documentation.', { callerId: docs.id, issueId: docsIssue.id });
   const before = f.loop.store.mailbox.inputs(foreign.id).length;
-  const forbidden: { caller: string; call: ProjectToolCall }[] = [
+  const forbidden: { caller: string; call: ProjectToolCallInput }[] = [
     {
       caller: app.id,
       call: {
@@ -1127,7 +1127,7 @@ for (const kind of ['result', 'question', 'update'] as const) for (const running
     if (!running) await f.idleCoordinator();
     const requestId = await requestReport(f, worker.id, `formal-${kind}`);
     const coordinator = f.coordinator(), starts = f.codex.starts.length, steers = f.codex.steers.length;
-    const action: ProjectToolCall = { tool: 'send_agent_message', arguments: { requestId, text: `Formal ${kind} with evidence docs/findings.md.`, taskId: f.coordinator().id } };
+    const action: ProjectToolCallInput = { tool: 'send_agent_message', arguments: { requestId, text: `Formal ${kind} with evidence docs/findings.md.`, taskId: f.coordinator().id } };
     await f.loop.projectCall(worker.id, action); await f.loop.projectCall(worker.id, action); await f.loop.tick();
     assert.equal(f.messages(coordinator.id).length, 1);
     await eventually(() => assert.equal(f.messages(coordinator.id)[0]?.status, 'delivered'));
@@ -1166,7 +1166,7 @@ test('an acknowledged report with a lost delivery response reconciles once after
   const f = await fixture(t); await f.initialize();
   const worker = await f.dispatch('lost-report-ack', 'Investigate.'); await f.idleCoordinator();
   const requestId = await requestReport(f, worker.id, 'stable-report');
-  const action: ProjectToolCall = { tool: 'send_agent_message', arguments: { requestId, text: 'Evidence is in docs/result.md.', taskId: f.coordinator().id } };
+  const action: ProjectToolCallInput = { tool: 'send_agent_message', arguments: { requestId, text: 'Evidence is in docs/result.md.', taskId: f.coordinator().id } };
   const starts = f.codex.starts.length;
   f.codex.loseInputAck = true;
   await f.loop.projectCall(worker.id, action); await f.loop.tick();
@@ -1243,7 +1243,7 @@ test('project polling and task instructions retain routing without reading full 
   assert.equal(f.events(worker.id, 'github_comment').length, 0);
 });
 
-async function nativeMessage(f: Awaited<ReturnType<typeof fixture>>, taskId: string, call: ProjectToolCall) {
+async function nativeMessage(f: Awaited<ReturnType<typeof fixture>>, taskId: string, call: ProjectToolCallInput) {
   const task = f.loop.store.actors.task(taskId); assert.ok(task.threadId && f.codex.projectHandler);
   const active = await f.codex.activity(task.threadId); assert.equal(active.kind, 'running');
   if (active.kind !== 'running') throw new Error('Expected an active sender');
@@ -1266,7 +1266,7 @@ for (const running of [false, true]) test(`native Agent messages start or steer 
   const worker = await f.dispatch('active-messenger', 'Read the evidence and tell the coordinator.');
   if (!running) await f.idleCoordinator();
   const coordinator = f.coordinator(), originalTurn = f.codex.snapshot(worker.threadId!).turnId;
-  const command: ProjectToolCall = { tool: 'send_agent_message', arguments: { requestId: 'proof', taskId: coordinator.id, text: 'Proof is ready.', references: ['run:71'] } };
+  const command: ProjectToolCallInput = { tool: 'send_agent_message', arguments: { requestId: 'proof', taskId: coordinator.id, text: 'Proof is ready.', references: ['run:71'] } };
   const receipt = agentReceipt.parse(await nativeMessage(f, worker.id, command));
   await eventually(() => assert.equal(f.loop.store.mailbox.input(coordinator.id, receipt.inputId)?.status, 'delivered'));
   assert.equal(f.codex.snapshot(worker.threadId!).turnId, originalTurn);
@@ -1287,7 +1287,7 @@ for (const running of [false, true]) test(`native Agent messages start or steer 
 test('Agent acceptance and operation receipt roll back together, then recover a committed input without sender completion', async t => {
   const f = await fixture(t); await f.initialize();
   const worker = await f.dispatch('transactional-message', 'Send a durable proof.'); await f.idleCoordinator();
-  const command: ProjectToolCall = { tool: 'send_agent_message', arguments: { requestId: 'durable-proof', taskId: f.coordinator().id, text: 'Accepted evidence.' } };
+  const command: ProjectToolCallInput = { tool: 'send_agent_message', arguments: { requestId: 'durable-proof', taskId: f.coordinator().id, text: 'Accepted evidence.' } };
   const receiptWrite = f.loop.store.projects.saveReceipt.bind(f.loop.store.projects);
   f.loop.store.projects.saveReceipt = () => { throw new Error('Crash before receipt commit'); };
   await assert.rejects(nativeMessage(f, worker.id, command), /Crash before receipt commit/);
@@ -1319,7 +1319,7 @@ test('message references preserve actual owner provenance and reject forged sour
   await f.loop.receive(owner);
   const reference = { messageId: owner.id, chatId: owner.chatId, senderId: owner.senderId };
   const references = [reference];
-  const command: ProjectToolCall = { tool: 'send_agent_message', arguments: { requestId: 'source-proof', taskId: worker.id, text: 'User restricted this to investigation.', references } };
+  const command: ProjectToolCallInput = { tool: 'send_agent_message', arguments: { requestId: 'source-proof', taskId: worker.id, text: 'User restricted this to investigation.', references } };
   const receipt = agentReceipt.parse(await nativeMessage(f, coordinator.id, command));
   const input = f.loop.store.mailbox.input(worker.id, receipt.inputId); assert.ok(input);
   assert.deepEqual(input.provenance, { kind: 'agent_message', projectId: 'app', fromTaskId: coordinator.id, toTaskId: worker.id, requestId: 'source-proof', references: [], sources: [owner] });
@@ -1358,7 +1358,7 @@ test('retired project_action is rejected for both roles and send_group_message i
 
 test('explicit group receipts track actual sends, preserve uncertainty and pin accepted destinations', async t => {
   const f = await fixture(t); const coordinator = await f.initialize();
-  const command: ProjectToolCall = { tool: 'send_group_message', arguments: { requestId: 'group-proof', text: 'Visible evidence.' } };
+  const command: ProjectToolCallInput = { tool: 'send_group_message', arguments: { requestId: 'group-proof', text: 'Visible evidence.' } };
   const original = f.feishu.send.bind(f.feishu);
   f.feishu.send = async args => { await original(args); return { messageId: `feishu:${args.id}` }; };
   const accepted = groupReceipt.parse(await nativeMessage(f, coordinator.id, command));
@@ -1367,7 +1367,7 @@ test('explicit group receipts track actual sends, preserve uncertainty and pin a
   assert.equal(replay.status, 'sent'); assert.equal(replay.messageId, `feishu:${accepted.outputId}`);
   assert.equal(f.feishu.sent.filter(output => output.id === accepted.outputId).length, 1);
   f.feishu.send = async args => { await original(args); throw new Error('Provider accepted, response lost'); };
-  const uncertain: ProjectToolCall = { tool: 'send_group_message', arguments: { requestId: 'lost-group-ack', text: 'Uncertain delivery.' } };
+  const uncertain: ProjectToolCallInput = { tool: 'send_group_message', arguments: { requestId: 'lost-group-ack', text: 'Uncertain delivery.' } };
   const lost = groupReceipt.parse(await nativeMessage(f, coordinator.id, uncertain));
   await eventually(() => assert.equal(f.loop.store.outbox.outputs(coordinator.id).find(output => output.id === lost.outputId)?.status, 'uncertain'));
   await f.restart();

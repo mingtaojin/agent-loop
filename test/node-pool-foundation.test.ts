@@ -495,17 +495,20 @@ test('schema v11 -> v12 migration preserves legacy bound workers, enforces DB in
   assert.equal(wNeo.workerExecution?.queuedAt, 900);
   assert.deepEqual(boundWorkerProfile(wNeo.workerExecution!), { backend: 'agy', node: 'neo', model: 'gemini-4-neon', reasoningEffort: 'high' });
 
-  // Coordinator retains NULL placement/queue fields and its active thread
+  // Idle coordinator rotates to current tool contract version while retaining NULL placement/queue fields
   const rawCoord = store.db.prepare(
-    "SELECT execution_node, candidate_nodes_json, queue_priority, queued_at, thread_node FROM actors WHERE id = 'coord'",
+    "SELECT execution_node, candidate_nodes_json, queue_priority, queued_at, thread_id, thread_node, tool_contract_version FROM actors WHERE id = 'coord'",
   ).get() as Record<string, unknown>;
   assert.deepEqual({ ...rawCoord }, {
     execution_node: null,
     candidate_nodes_json: null,
     queue_priority: 'normal',
     queued_at: null,
-    thread_node: 'local',
+    thread_id: null,
+    thread_node: null,
+    tool_contract_version: CURRENT_TOOL_CONTRACT_VERSION,
   });
+  assert.deepEqual(store.actors.archivedThread('thr-coord')?.node, 'local');
 
   // New unbound worker persists execution_node = NULL and round-trips across reopen
   const unbound = store.actors.createWorker({

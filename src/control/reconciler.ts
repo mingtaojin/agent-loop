@@ -1,19 +1,36 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import type { Config } from '../config.js';
-import { CURRENT_TOOL_CONTRACT_VERSION, errorMessage, isContinuationProvenance, isRetryableCreationError, TurnChangedError, type ExecutionSnapshot, type Task } from '../domain.js';
 import {
-  boundWorkerProfile,
-  executionProfileRoute,
-  executionRouteKey,
+  CURRENT_TOOL_CONTRACT_VERSION,
+  doesWorkerOccupyNodeSlot,
+  errorMessage,
+  isCleanCreationError,
+  isContinuationProvenance,
+  isRetryableCreationError,
+  isWorkerSuspendedOnNativeInput,
+  resolveProjectNodePool,
+  TurnChangedError,
+  type ExecutionSnapshot,
+  type Task,
+  type WorkerSlotPoolSnapshot,
+} from '../domain.js';
+import {
+  boundWorkerNode,
+  configuredPhysicalNodes,
+  DEFAULT_EXECUTION_NODE,
   formatWorkerSlotQueuedReason,
   InvalidExecutionProfileError,
+  isSupportedExecutionBackend,
   isWorkerSlotQueuedReason,
+  normalizeExecutionNode,
+  workerSlotPriorityRank,
   type ExecutionRoute,
+  type WorkerEffectiveSlotPriority,
 } from '../execution.js';
 import { TaskGroupUnavailable, type FeishuPort, type RunningActivity, type TurnIdentity } from '../ports.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
-import type { ControlPlaneStore, UncertainBarrierReleaseResult } from '../storage/index.js';
+import type { ControlPlaneStore, Inbox, UncertainBarrierReleaseResult } from '../storage/index.js';
 import type { GroupManager } from './group-manager.js';
 import type { InterruptManager } from './interrupt-manager.js';
 import type { KeyedLaneQueue, RuntimeLifecycle } from './lanes.js';
@@ -23,9 +40,8 @@ import type { ProjectCommandService } from './project-commands.js';
 import { sha256Hex, type PromptAssembler } from './prompt-assembler.js';
 import {
   WorkerSlotScheduler,
-  type WorkerRouteSlotSnapshot,
-  type WorkerSlotCheckContext,
-  type WorkerSlotPriority,
+  type WorkerSlotContender,
+  type WorkerSlotTryAcquireContext,
 } from './worker-slots.js';
 
 const recoveryState = () => ({ attempts: 0, nextAttemptAt: null, lastError: null, interruptedTurnId: null, lastUserInputSeq: null });
@@ -48,6 +64,10 @@ export type ControlAction = 'pause' | 'resume' | 'status' | 'release_uncertain' 
 type ThreadReleaseDecision =
   | { kind: 'keep' }
   | { kind: 'release'; reason: 'worker_completed' | 'business_task_closed'; threadId: string };
+
+type WorkerCandidateResolution =
+  | { readonly kind: 'bound'; readonly node: string; readonly available: boolean }
+  | { readonly kind: 'unbound'; readonly rawPool: readonly string[]; readonly eligibleNodes: readonly string[] };
 
 export class ActorReconciler {
   private readonly sweeps = new Map<string, Promise<void>>();
@@ -79,22 +99,45 @@ export class ActorReconciler {
     this.slots = new WorkerSlotScheduler(config);
   }
 
-  private resolveWorkerRouteFor(
-    task: Task,
-    memberships?: ReadonlyMap<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }>,
-  ): ExecutionRoute | null {
-    const role = memberships ? memberships.get(task.id)?.role : this.store.actors.membership(task.id)?.role;
-    if (role !== 'worker') return null;
-    if (task.threadId && task.threadBackend) {
-      return this.prompts.threadRoute(task);
+  private boundNodeOf(task: Task): string | null {
+    if (task.threadId && task.threadNode) {
+      return normalizeExecutionNode(task.threadNode);
     }
-    const profile = (task.workerExecution ? boundWorkerProfile(task.workerExecution) : null)
-      ?? this.projects.executionProfile(task.id);
-    return profile ? executionProfileRoute(profile) : null;
+    return task.workerExecution ? boundWorkerNode(task.workerExecution) : null;
   }
 
-  private resolveWorkerRoute(task: Task): ExecutionRoute | null {
-    return this.resolveWorkerRouteFor(task);
+  private resolveWorkerCandidateNodes(task: Task): WorkerCandidateResolution {
+    if (task.threadId && task.threadNode) {
+      const node = normalizeExecutionNode(task.threadNode);
+      const backend = task.threadBackend ?? task.workerExecution?.capability.backend ?? null;
+      const available = isSupportedExecutionBackend(backend) && this.executionRouter.hasBackend(backend, node);
+      return { kind: 'bound', node, available };
+    }
+    const workerExec = task.workerExecution;
+    if (!workerExec) {
+      return { kind: 'bound', node: DEFAULT_EXECUTION_NODE, available: false };
+    }
+    const backend = workerExec.capability.backend;
+    if (workerExec.placement.kind === 'bound') {
+      const node = normalizeExecutionNode(workerExec.placement.node);
+      const configured = node === DEFAULT_EXECUTION_NODE || Boolean(this.config.execution.nodes?.[node]);
+      const available = configured
+        && isSupportedExecutionBackend(backend)
+        && (node === DEFAULT_EXECUTION_NODE || backend === 'agy')
+        && this.executionRouter.hasBackend(backend, node);
+      return { kind: 'bound', node, available };
+    }
+    const projectConfig = this.projects.config(task.id);
+    const projectPool = projectConfig ? resolveProjectNodePool(projectConfig) : [DEFAULT_EXECUTION_NODE];
+    const projectPoolSet = new Set(projectPool.map(node => normalizeExecutionNode(node)));
+    const rawPool = (workerExec.placement.candidateNodes ?? projectPool).map(node => normalizeExecutionNode(node));
+    const eligibleNodes = rawPool.filter(node =>
+      projectPoolSet.has(node)
+      && (node === DEFAULT_EXECUTION_NODE || (Boolean(this.config.execution.nodes?.[node]) && backend === 'agy'))
+      && isSupportedExecutionBackend(backend)
+      && this.executionRouter.hasBackend(backend, node),
+    );
+    return { kind: 'unbound', rawPool, eligibleNodes };
   }
 
   private clearStaleQueuedReason(task: Task): void {
@@ -103,10 +146,12 @@ export class ActorReconciler {
     this.persist(task);
   }
 
-  private workerSlotPriority(taskId: string): WorkerSlotPriority {
-    const hasPendingUserInput = this.mailbox.pendingInputs(taskId)
-      .some(input => input.status === 'pending' && input.origin === 'user');
-    return hasPendingUserInput ? 'user_followup' : 'normal';
+  private workerSlotPriority(task: Task, pending?: readonly Inbox[]): WorkerEffectiveSlotPriority {
+    const inputs = pending ?? this.mailbox.pendingInputs(task.id);
+    if (inputs.some(input => input.status === 'pending' && input.origin === 'user')) {
+      return 'user_followup';
+    }
+    return task.workerExecution?.queuePriority ?? 'normal';
   }
 
   private pruneMissingQueuedSlots(): void {
@@ -123,30 +168,79 @@ export class ActorReconciler {
     return candidateIds.size > 0 ? this.store.actors.tasksByIdsOrdered([...candidateIds]) : [];
   }
 
-  private buildSlotContext(targetRouteKey: string): WorkerSlotCheckContext {
+  private extractRunnableSlotCandidate(
+    task: Task,
+    memberships: ReadonlyMap<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }>,
+    now: number,
+  ): {
+    task: Task;
+    priority: WorkerEffectiveSlotPriority;
+    queuedAt: number;
+    eligibleNodes: readonly string[];
+    resolution: WorkerCandidateResolution;
+  } | null {
+    if (memberships.get(task.id)?.role !== 'worker') return null;
+    if (doesWorkerOccupyNodeSlot(task) || isWorkerSuspendedOnNativeInput(task)) return null;
+    if (task.status === 'paused' || task.status === 'failed') return null;
+    if (task.recovery.nextAttemptAt !== null && task.recovery.nextAttemptAt > now) return null;
+    if (this.mailbox.hasUnknownInput(task)) return null;
+
+    const pending = this.mailbox.pendingInputs(task.id);
+    const hasPendingOrHeldInput = pending.some(input => input.status === 'pending' || input.status === 'held');
+    if (this.store.actors.isCompleted(task.id)) {
+      const hasContinuation = pending.some(input => input.status === 'pending' && isContinuationProvenance(input.provenance));
+      if (!hasContinuation) return null;
+    }
+
+    const needsWork = task.status === 'pending' || hasPendingOrHeldInput;
+    if (!needsWork) return null;
+
+    const resolution = this.resolveWorkerCandidateNodes(task);
+    const eligibleNodes = resolution.kind === 'bound'
+      ? (resolution.available ? [resolution.node] : [])
+      : resolution.eligibleNodes;
+    const priority = this.workerSlotPriority(task, pending);
+    const queuedAt = task.workerExecution?.queuedAt ?? task.createdAt;
+    return { task, priority, queuedAt, eligibleNodes, resolution };
+  }
+
+  private buildSlotContext(targetNodes: readonly string[]): WorkerSlotTryAcquireContext {
     const now = Date.now();
+    const targetNodeSet = new Set(targetNodes.map(node => normalizeExecutionNode(node)));
+    const runningByNode = new Map<string, Set<string>>();
+    const occupancy = this.store.actors.workerSlotPhysicalNodesAndRunning();
+    for (const worker of occupancy.runningWorkers) {
+      const node = normalizeExecutionNode(worker.node);
+      let set = runningByNode.get(node);
+      if (!set) {
+        set = new Set<string>();
+        runningByNode.set(node, set);
+      }
+      set.add(worker.id);
+    }
+
+    const pendingContendersByNode = new Map<string, WorkerSlotContender[]>();
     const tasks = this.loadCandidateTasks(now);
     const memberships = this.store.actors.membershipsByIds(tasks.map(task => task.id));
-    const runningTaskIds = new Set<string>();
-    const pendingUserFollowUpTaskIds = new Set<string>();
 
-    for (const candidate of tasks) {
-      const route = this.resolveWorkerRouteFor(candidate, memberships);
-      if (!route || executionRouteKey(route.backend, route.node) !== targetRouteKey) continue;
-
-      if (candidate.status === 'running' && candidate.executionStatus === 'running') {
-        runningTaskIds.add(candidate.id);
-        continue;
-      }
-      if (candidate.status === 'paused' || candidate.status === 'failed') continue;
-      if (candidate.recovery.nextAttemptAt !== null && candidate.recovery.nextAttemptAt > now) continue;
-      if (this.mailbox.hasUnknownInput(candidate)) continue;
-      if (this.workerSlotPriority(candidate.id) === 'user_followup') {
-        pendingUserFollowUpTaskIds.add(candidate.id);
+    for (const task of tasks) {
+      if (this.slots.isReservedAnywhere(task.id)) continue;
+      const candidate = this.extractRunnableSlotCandidate(task, memberships, now);
+      if (!candidate || candidate.eligibleNodes.length === 0) continue;
+      const contender: WorkerSlotContender = {
+        taskId: candidate.task.id,
+        priority: candidate.priority,
+        queuedAt: candidate.queuedAt,
+      };
+      for (const node of candidate.eligibleNodes) {
+        if (!targetNodeSet.has(node)) continue;
+        const list = pendingContendersByNode.get(node) ?? [];
+        list.push(contender);
+        pendingContendersByNode.set(node, list);
       }
     }
 
-    return { runningTaskIds, pendingUserFollowUpTaskIds, now };
+    return { runningByNode, pendingContendersByNode, now };
   }
 
   workerSlotRevision(): number {
@@ -157,129 +251,164 @@ export class ActorReconciler {
     return this.slots.queuedEntry(taskId);
   }
 
-  workerSlotStatus(): WorkerRouteSlotSnapshot[] {
-    if (!this.store.isAvailable()) return [];
+  workerSlotStatus(): WorkerSlotPoolSnapshot {
+    if (!this.store.isAvailable()) return { nodes: [], sharedQueue: [] };
     this.pruneMissingQueuedSlots();
-    const { routes, runningWorkers } = this.store.actors.workerSlotRoutesAndRunning();
-    return this.slots.snapshotFromSummary(routes, runningWorkers);
+    const configuredNodes = configuredPhysicalNodes(this.config.execution);
+    const occupancy = this.store.actors.workerSlotPhysicalNodesAndRunning();
+    return this.slots.snapshotFromOccupancy(configuredNodes, occupancy);
   }
 
-  needsSlotReleaseAdvance(taskId: string, route: ExecutionRoute): boolean {
+  needsSlotReleaseAdvance(taskId: string, node: string): boolean {
     if (this.store.actors.membership(taskId)?.role !== 'worker') return false;
-    const routeKey = executionRouteKey(route.backend, route.node);
-    if (this.slots.hasQueuedForRoute(routeKey)) return true;
-    return this.slots.limitFor(route) !== null;
+    const normalizedNode = normalizeExecutionNode(node);
+    if (this.slots.hasQueuedForNode(normalizedNode)) return true;
+    return this.slots.limitForNode(normalizedNode) !== null;
   }
 
   onWorkerSlotReleased(taskId: string): void {
     const task = this.store.actors.findTask(taskId);
     if (!task) return;
-    const route = this.resolveWorkerRoute(task);
-    if (!route) return;
-    this.scheduleQueuedWorkers(executionRouteKey(route.backend, route.node));
+    const node = this.boundNodeOf(task);
+    if (!node) return;
+    this.scheduleQueuedWorkers(node);
   }
 
-  scheduleQueuedWorkers(
-    routeKey?: string,
-    options?: { excludeTaskId?: string; userFollowUpOnly?: boolean },
-  ): void {
+  onQueuedWorkerUpdated(workerTaskId: string, options?: { hold?: boolean }): void {
+    if (this.lifecycle.isStopping()) return;
+    if (options?.hold === true) {
+      this.slots.clearQueued(workerTaskId);
+      return;
+    }
+    this.slots.clearQueued(workerTaskId);
+    if (this.lifecycle.isRunning() || !this.lifecycle.isStarted()) {
+      void this.lanes.run(workerTaskId, () => this.advance(workerTaskId))
+        .catch(error => this.reportProblem(workerTaskId, error));
+      this.scheduleQueuedWorkers(undefined, { excludeTaskId: workerTaskId });
+    }
+  }
+
+  async onConfigReload(): Promise<void> {
     if (this.lifecycle.isStopping() || (this.lifecycle.isStarted() && !this.lifecycle.isRunning())) return;
     const now = Date.now();
     this.pruneMissingQueuedSlots();
     const tasks = this.loadCandidateTasks(now);
     const memberships = this.store.actors.membershipsByIds(tasks.map(task => task.id));
+    const reevaluateIds: string[] = [];
 
-    const activeByRoute = new Map<string, Set<string>>();
-    const routeObjByKey = new Map<string, ExecutionRoute>();
-    const candidatesByRoute = new Map<string, Array<{
-      task: Task;
-      priority: WorkerSlotPriority;
-      sortTime: number;
-      order: number;
-    }>>();
-
-    for (let index = 0; index < tasks.length; index++) {
-      const task = tasks[index]!;
-      const route = this.resolveWorkerRouteFor(task, memberships);
-      if (!route) continue;
-      const key = executionRouteKey(route.backend, route.node);
-      if (routeKey !== undefined && key !== routeKey) continue;
-      routeObjByKey.set(key, route);
-
-      if (task.status === 'running' && task.executionStatus === 'running') {
-        let active = activeByRoute.get(key);
-        if (!active) {
-          active = new Set<string>();
-          activeByRoute.set(key, active);
-        }
-        active.add(task.id);
-        continue;
-      }
-
-      if (task.id === options?.excludeTaskId) continue;
+    for (const task of tasks) {
+      if (memberships.get(task.id)?.role !== 'worker') continue;
       if (task.status === 'paused' || task.status === 'failed') continue;
-      if (task.recovery.nextAttemptAt !== null && task.recovery.nextAttemptAt > now) continue;
-      if (this.mailbox.hasUnknownInput(task)) continue;
-
-      const pending = this.mailbox.pendingInputs(task.id);
-      const hasPendingInput = pending.some(input => input.status === 'pending');
-      if (this.store.actors.isCompleted(task.id)) {
-        const hasContinuation = pending.some(input => input.status === 'pending' && isContinuationProvenance(input.provenance));
-        if (!hasContinuation) continue;
+      if (this.store.actors.isCompleted(task.id)) continue;
+      if (task.threadId !== null || task.workerExecution?.placement.kind !== 'unbound') continue;
+      const resolution = this.resolveWorkerCandidateNodes(task);
+      if (resolution.kind === 'unbound' && resolution.eligibleNodes.length === 0) {
+        reevaluateIds.push(task.id);
+      } else if (this.slots.queuedEntry(task.id) !== null) {
+        reevaluateIds.push(task.id);
       }
-
-      const queuedEntry = this.slots.queuedEntry(task.id);
-      const isQueuedOrPending = queuedEntry !== null
-        || isWorkerSlotQueuedReason(task.reason)
-        || task.status === 'pending'
-        || hasPendingInput;
-      if (!isQueuedOrPending) continue;
-
-      const priority: WorkerSlotPriority = pending.some(input => input.status === 'pending' && input.origin === 'user')
-        ? 'user_followup'
-        : 'normal';
-      if (options?.userFollowUpOnly && priority !== 'user_followup') continue;
-
-      const sortTime = queuedEntry && queuedEntry.routeKey === key ? queuedEntry.queuedAt : task.createdAt;
-      const list = candidatesByRoute.get(key) ?? [];
-      list.push({ task, priority, sortTime, order: index });
-      candidatesByRoute.set(key, list);
     }
 
-    for (const [key, candidates] of candidatesByRoute) {
-      const route = routeObjByKey.get(key);
-      if (!route) continue;
-      const limit = this.slots.limitFor(route);
-      const active = new Set<string>(activeByRoute.get(key) ?? []);
-      for (const id of this.slots.reservedFor(key)) active.add(id);
-      let activeCount = active.size;
+    for (const taskId of reevaluateIds) {
+      this.slots.clearQueued(taskId);
+    }
 
-      candidates.sort((left, right) => {
-        const leftRank = left.priority === 'user_followup' ? 0 : 1;
-        const rightRank = right.priority === 'user_followup' ? 0 : 1;
-        if (leftRank !== rightRank) return leftRank - rightRank;
-        if (left.sortTime !== right.sortTime) return left.sortTime - right.sortTime;
-        return left.order - right.order;
-      });
+    await Promise.all(
+      reevaluateIds.map(taskId =>
+        this.lanes.run(taskId, () => this.advance(taskId)).catch(error => this.reportProblem(taskId, error)),
+      ),
+    );
+    this.scheduleQueuedWorkers();
+  }
 
-      const pendingUserCount = candidates.filter(candidate => candidate.priority === 'user_followup').length;
-      let launchedUsers = 0;
+  scheduleQueuedWorkers(
+    targetNode?: string,
+    options?: { excludeTaskId?: string; userFollowUpOnly?: boolean },
+  ): void {
+    if (this.lifecycle.isStopping() || (this.lifecycle.isStarted() && !this.lifecycle.isRunning())) return;
+    const normalizedTarget = targetNode !== undefined ? normalizeExecutionNode(targetNode) : undefined;
+    const now = Date.now();
+    this.pruneMissingQueuedSlots();
 
-      for (const candidate of candidates) {
-        if (this.lanes.has(candidate.task.id)) continue;
-        if (limit !== null) {
-          if (candidate.priority === 'user_followup') {
-            if (activeCount >= limit + 1) continue;
-            launchedUsers += 1;
-          } else {
-            const remainingUsers = Math.max(0, pendingUserCount - launchedUsers);
-            if (activeCount + remainingUsers >= limit) continue;
-          }
-        }
-        activeCount += 1;
-        void this.lanes.run(candidate.task.id, () => this.advance(candidate.task.id))
-          .catch(error => this.reportProblem(candidate.task.id, error));
+    const activeByNode = new Map<string, Set<string>>();
+    const occupancy = this.store.actors.workerSlotPhysicalNodesAndRunning();
+    for (const worker of occupancy.runningWorkers) {
+      const node = normalizeExecutionNode(worker.node);
+      let set = activeByNode.get(node);
+      if (!set) {
+        set = new Set<string>();
+        activeByNode.set(node, set);
       }
+      set.add(worker.id);
+    }
+    for (const node of configuredPhysicalNodes(this.config.execution)) {
+      const reserved = this.slots.reservedForNode(node);
+      if (reserved.size === 0) continue;
+      let set = activeByNode.get(node);
+      if (!set) {
+        set = new Set<string>();
+        activeByNode.set(node, set);
+      }
+      for (const id of reserved) set.add(id);
+    }
+
+    const virtualActiveByNode = new Map<string, number>();
+    for (const [node, set] of activeByNode) {
+      virtualActiveByNode.set(node, set.size);
+    }
+
+    const tasks = this.loadCandidateTasks(now);
+    const memberships = this.store.actors.membershipsByIds(tasks.map(task => task.id));
+    const candidates: Array<{
+      task: Task;
+      priority: WorkerEffectiveSlotPriority;
+      queuedAt: number;
+      createdAt: number;
+      eligibleNodes: readonly string[];
+    }> = [];
+
+    for (const task of tasks) {
+      if (task.id === options?.excludeTaskId) continue;
+      if (this.slots.isReservedAnywhere(task.id)) continue;
+      const candidate = this.extractRunnableSlotCandidate(task, memberships, now);
+      if (!candidate || candidate.eligibleNodes.length === 0) continue;
+      if (options?.userFollowUpOnly && candidate.priority !== 'user_followup') continue;
+      candidates.push({
+        task: candidate.task,
+        priority: candidate.priority,
+        queuedAt: candidate.queuedAt,
+        createdAt: candidate.task.createdAt,
+        eligibleNodes: candidate.eligibleNodes,
+      });
+    }
+
+    candidates.sort((left, right) => {
+      const rankDiff = workerSlotPriorityRank(left.priority) - workerSlotPriorityRank(right.priority);
+      if (rankDiff !== 0) return rankDiff;
+      if (left.queuedAt !== right.queuedAt) return left.queuedAt - right.queuedAt;
+      if (left.createdAt !== right.createdAt) return left.createdAt - right.createdAt;
+      return left.task.id.localeCompare(right.task.id);
+    });
+
+    for (const candidate of candidates) {
+      let chosenNode: string | null = null;
+      for (const node of candidate.eligibleNodes) {
+        const limit = this.slots.limitForNode(node);
+        const activeCount = virtualActiveByNode.get(node) ?? 0;
+        const cap = limit === null ? Number.POSITIVE_INFINITY : (candidate.priority === 'user_followup' ? limit + 1 : limit);
+        if (activeCount < cap) {
+          chosenNode = node;
+          break;
+        }
+      }
+      if (chosenNode === null) continue;
+      virtualActiveByNode.set(chosenNode, (virtualActiveByNode.get(chosenNode) ?? 0) + 1);
+
+      if (normalizedTarget !== undefined && !candidate.eligibleNodes.includes(normalizedTarget)) continue;
+      if (this.lanes.has(candidate.task.id)) continue;
+
+      void this.lanes.run(candidate.task.id, () => this.advance(candidate.task.id))
+        .catch(error => this.reportProblem(candidate.task.id, error));
     }
   }
 
@@ -443,37 +572,45 @@ export class ActorReconciler {
   async advance(id: string, reconcile = false): Promise<void> {
     let task = this.store.actors.task(id);
     const isWorker = this.store.actors.membership(id)?.role === 'worker';
-    const initialRoute = isWorker ? this.resolveWorkerRoute(task) : null;
-    const initialRouteKey = initialRoute ? executionRouteKey(initialRoute.backend, initialRoute.node) : null;
-    const wasOccupyingSlot = isWorker && task.status === 'running' && task.executionStatus === 'running';
-    let reservedRouteKey: string | null = null;
+    const initialBoundNode = isWorker ? this.boundNodeOf(task) : null;
+    const wasOccupyingSlot = isWorker && doesWorkerOccupyNodeSlot(task);
+    let reservedNode: string | null = null;
 
-    const acquireWorkerSlotIfNeeded = (currentTask: Task): boolean => {
+    const acquireBoundWorkerSlotIfNeeded = (currentTask: Task): boolean => {
       if (!isWorker) return true;
-      if (reservedRouteKey !== null) return true;
-      const route = this.resolveWorkerRoute(currentTask);
-      if (!route) return true;
-      const routeKey = executionRouteKey(route.backend, route.node);
-      const priority = this.workerSlotPriority(currentTask.id);
-      const decision = this.slots.tryAcquire(currentTask.id, route, priority, this.buildSlotContext(routeKey));
+      if (reservedNode !== null) return true;
+      const boundNode = this.boundNodeOf(currentTask);
+      if (!boundNode) return true;
+      const priority = this.workerSlotPriority(currentTask);
+      const queuedAt = currentTask.workerExecution?.queuedAt ?? currentTask.createdAt;
+      const decision = this.slots.tryAcquire({
+        taskId: currentTask.id,
+        boundNode,
+        candidateNodes: [boundNode],
+        priority,
+        queuedAt,
+        context: this.buildSlotContext([boundNode]),
+      });
       if (decision.kind === 'acquired') {
         if (decision.reserved) {
-          reservedRouteKey = decision.routeKey;
+          reservedNode = decision.node;
         }
         return true;
       }
-      const queuedReason = formatWorkerSlotQueuedReason(
-        decision.routeKey,
-        decision.activeCount,
-        decision.limit,
-        decision.priority,
-      );
+      const queuedReason = formatWorkerSlotQueuedReason({
+        node: boundNode,
+        candidateNodes: decision.candidateNodes,
+        priority: decision.priority,
+        nodeStatuses: decision.nodeStatuses,
+      });
       if (currentTask.reason !== queuedReason) {
         currentTask.reason = queuedReason;
         this.persist(currentTask);
       }
       if (decision.preemptedByUserFollowUp) {
-        this.scheduleQueuedWorkers(decision.routeKey, { excludeTaskId: currentTask.id, userFollowUpOnly: true });
+        this.scheduleQueuedWorkers(boundNode, { excludeTaskId: currentTask.id, userFollowUpOnly: true });
+      } else if (decision.preemptedByHigherPriority) {
+        this.scheduleQueuedWorkers(boundNode, { excludeTaskId: currentTask.id });
       }
       return false;
     };
@@ -525,38 +662,161 @@ export class ActorReconciler {
           await this.outbox.flush(task);
           return;
         }
+
         const needsSetup = task.status === 'pending'
           || (task.status === 'idle' && !task.threadId && this.mailbox.pendingInputs(task.id).some(input => input.status === 'pending' || input.status === 'held'));
-        if (needsSetup && !task.threadId) {
-          if (!acquireWorkerSlotIfNeeded(task)) {
+
+        if (isWorker && needsSetup && !task.threadId && task.workerExecution?.placement.kind === 'unbound') {
+          const resolution = this.resolveWorkerCandidateNodes(task);
+          if (resolution.kind === 'unbound' && resolution.eligibleNodes.length === 0) {
+            this.slots.clearQueued(id);
+            task.status = 'failed';
+            task.executionStatus = 'failed';
+            task.reason = `候选物理机不可用或已从配置移除（${resolution.rawPool.join(', ')}）`;
+            task.recovery.nextAttemptAt = null;
+            task.recovery.lastError = task.reason;
+            this.persist(task);
+            this.projects.observe(task, 'placement:unavailable', task.reason, 'execution_status');
             await this.outbox.flush(this.store.actors.task(id));
             return;
           }
-        }
-        if (task.recovery.nextAttemptAt !== null) {
-          task.recovery.attempts++;
-          task.recovery.nextAttemptAt = null;
-          this.persist(task);
-          if (task.threadId) {
-            const route = this.prompts.threadRoute(task);
-            await this.executionRouter.recover(route.backend, route.node);
-          } else {
-            const route = this.prompts.executionRoute(task);
-            if (this.executionRouter.hasBackend(route.backend, route.node)) {
-              await this.executionRouter.recover(route.backend, route.node);
+
+          const eligibleNodes = resolution.kind === 'unbound' ? resolution.eligibleNodes : [resolution.node];
+          const cleanFailedNodes = new Set<string>();
+          let lastCleanError: unknown = null;
+          const hadRecoveryDue = task.recovery.nextAttemptAt !== null;
+          let recoveryAttemptCounted = false;
+          let setupDone = false;
+
+          while (!setupDone) {
+            const remainingNodes = eligibleNodes.filter(node => !cleanFailedNodes.has(node));
+            if (remainingNodes.length === 0) {
+              throw lastCleanError ?? new Error('All candidate execution nodes failed cleanly');
+            }
+
+            const previousQueuedNodes = this.slots.queuedEntry(id)?.candidateNodes ?? [];
+            const priority = this.workerSlotPriority(task);
+            const queuedAt = task.workerExecution!.queuedAt;
+            const decision = this.slots.tryAcquire({
+              taskId: id,
+              boundNode: null,
+              candidateNodes: remainingNodes,
+              priority,
+              queuedAt,
+              context: this.buildSlotContext(remainingNodes),
+            });
+
+            if (decision.kind === 'queued') {
+              const queuedReason = formatWorkerSlotQueuedReason({
+                node: null,
+                candidateNodes: decision.candidateNodes,
+                priority: decision.priority,
+                nodeStatuses: decision.nodeStatuses,
+              });
+              if (task.reason !== queuedReason) {
+                task.reason = queuedReason;
+                this.persist(task);
+              }
+              if (decision.preemptedByUserFollowUp) {
+                this.scheduleQueuedWorkers(undefined, { excludeTaskId: id, userFollowUpOnly: true });
+              } else if (decision.preemptedByHigherPriority) {
+                this.scheduleQueuedWorkers(undefined, { excludeTaskId: id });
+              }
+              await this.outbox.flush(this.store.actors.task(id));
+              return;
+            }
+
+            const targetNode = decision.node;
+            if (decision.reserved) {
+              reservedNode = targetNode;
+            }
+
+            for (const otherNode of previousQueuedNodes) {
+              if (otherNode !== targetNode && this.slots.hasQueuedForNode(otherNode)) {
+                this.scheduleQueuedWorkers(otherNode, { excludeTaskId: id });
+              }
+            }
+
+            task = this.store.actors.bindWorkerNode(id, targetNode, Date.now());
+
+            try {
+              if (hadRecoveryDue && !recoveryAttemptCounted) {
+                task.recovery.attempts++;
+                task.recovery.nextAttemptAt = null;
+                this.persist(task);
+                recoveryAttemptCounted = true;
+                reconcile = true;
+              }
+              if (hadRecoveryDue) {
+                const route = this.prompts.executionRoute(task);
+                if (this.executionRouter.hasBackend(route.backend, route.node)) {
+                  await this.executionRouter.recover(route.backend, route.node);
+                }
+              }
+              const ok = await this.mailbox.setup(task, target => this.persist(target));
+              if (!ok) {
+                await this.outbox.flush(this.store.actors.task(id));
+                return;
+              }
+              task = this.store.actors.task(id);
+              setupDone = true;
+            } catch (error) {
+              if (this.lifecycle.isStopping()) return;
+              const afterFail = this.store.actors.task(id);
+              const generation = this.store.actors.sessionGeneration(id);
+              const threadOpId = `${id}:${generation > 0 ? `thread:${generation}` : 'thread'}`;
+              const canUnbindCleanly = !afterFail.threadId
+                && !this.store.actors.operation(threadOpId)
+                && isCleanCreationError(error);
+              if (canUnbindCleanly) {
+                if (reservedNode === targetNode) {
+                  this.slots.releaseReservation(targetNode, id);
+                  reservedNode = null;
+                }
+                task = this.store.actors.unbindWorkerNode(id, Date.now());
+                cleanFailedNodes.add(targetNode);
+                lastCleanError = error;
+                continue;
+              }
+              throw error;
             }
           }
-          reconcile = true;
+        } else {
+          if (needsSetup && !task.threadId) {
+            if (!acquireBoundWorkerSlotIfNeeded(task)) {
+              await this.outbox.flush(this.store.actors.task(id));
+              return;
+            }
+          }
+          if (task.recovery.nextAttemptAt !== null) {
+            task.recovery.attempts++;
+            task.recovery.nextAttemptAt = null;
+            this.persist(task);
+            if (task.threadId) {
+              const route = this.prompts.threadRoute(task);
+              await this.executionRouter.recover(route.backend, route.node);
+            } else {
+              const route = this.prompts.executionRoute(task);
+              if (this.executionRouter.hasBackend(route.backend, route.node)) {
+                await this.executionRouter.recover(route.backend, route.node);
+              }
+            }
+            reconcile = true;
+          }
+          if (needsSetup && !await this.mailbox.setup(task, target => this.persist(target))) {
+            await this.outbox.flush(this.store.actors.task(id));
+            return;
+          }
+          task = this.store.actors.task(id);
         }
-        if (needsSetup && !await this.mailbox.setup(task, target => this.persist(target))) {
-          await this.outbox.flush(this.store.actors.task(id));
-          return;
-        }
-        task = this.store.actors.task(id);
+
         if (task.threadId) {
-          const snapshot = await this.observation(task, reconcile);
+          let snapshot = await this.observation(task, reconcile);
+          const processedApprovals = await this.interrupts.processApprovals(task, snapshot);
+          if (processedApprovals && task.threadId) {
+            snapshot = await this.observation(task, true);
+          }
           const status = 'kind' in snapshot ? snapshot.kind : snapshot.status;
-          await this.interrupts.processApprovals(task, snapshot);
           await this.observe(task, snapshot);
           task = this.store.actors.task(id);
           if (this.threadReleaseDecision(task).kind === 'release') {
@@ -592,11 +852,13 @@ export class ActorReconciler {
         task = this.store.actors.task(id);
         const allowDrain = !completed || this.hasContinuationInputs(task) || this.mailbox.hasUnknownInput(task);
         if (allowDrain && task.recovery.nextAttemptAt === null) {
+          const hasPendingQuestionReply = task.requests.some(request => request.kind === 'question');
           const needsStartTurnSlot = isWorker
             && task.executionStatus !== 'running'
+            && !hasPendingQuestionReply
             && !this.mailbox.hasUnknownInput(task)
             && this.mailbox.pendingInputs(task.id).some(input => input.status === 'pending' || (task.status !== 'paused' && input.status === 'held'));
-          if (needsStartTurnSlot && !acquireWorkerSlotIfNeeded(task)) {
+          if (needsStartTurnSlot && !acquireBoundWorkerSlotIfNeeded(task)) {
             await this.outbox.flush(this.store.actors.task(id));
             return;
           }
@@ -618,18 +880,18 @@ export class ActorReconciler {
       }
       await this.outbox.flush(this.store.actors.task(id));
     } finally {
-      if (reservedRouteKey !== null) {
-        this.slots.releaseReservation(reservedRouteKey, id);
+      if (reservedNode !== null) {
+        this.slots.releaseReservation(reservedNode, id);
       }
       if (isWorker && !this.lifecycle.isStopping()) {
         const after = this.store.actors.findTask(id);
-        const isNowOccupyingSlot = Boolean(after && after.status === 'running' && after.executionStatus === 'running');
+        const isNowOccupyingSlot = Boolean(after && doesWorkerOccupyNodeSlot(after));
         if (isNowOccupyingSlot) {
           this.slots.clearQueued(id);
         }
-        const releasedKey = reservedRouteKey ?? (wasOccupyingSlot ? initialRouteKey : null);
-        if (releasedKey !== null && !isNowOccupyingSlot) {
-          this.scheduleQueuedWorkers(releasedKey);
+        const releasedNode = reservedNode ?? (wasOccupyingSlot ? initialBoundNode : null);
+        if (releasedNode !== null && !isNowOccupyingSlot) {
+          this.scheduleQueuedWorkers(releasedNode);
         }
       }
     }
@@ -752,20 +1014,20 @@ export class ActorReconciler {
     const memberships = this.store.actors.membershipsByIds(tasks.map(task => task.id));
     const decorated = tasks.map((task, order) => {
       const role = memberships.get(task.id)?.role;
-      let tier = 4;
-      let sortTime = task.createdAt;
+      let tier = 6;
+      let sortTime = task.workerExecution?.queuedAt ?? task.createdAt;
       if (role === 'coordinator') {
         tier = 0;
-      } else if (task.status === 'running' && task.executionStatus === 'running') {
+      } else if (doesWorkerOccupyNodeSlot(task) || isWorkerSuspendedOnNativeInput(task)) {
         tier = 1;
       } else if (task.status !== 'paused' && task.status !== 'failed') {
         const queued = this.slots.queuedEntry(task.id);
-        if (this.workerSlotPriority(task.id) === 'user_followup') {
-          tier = 2;
-          sortTime = queued?.queuedAt ?? task.createdAt;
-        } else if (queued !== null || task.status === 'pending' || this.store.mailbox.hasInputs(task.id, { statuses: ['pending'] })) {
-          tier = 3;
-          sortTime = queued?.queuedAt ?? task.createdAt;
+        const pending = this.mailbox.pendingInputs(task.id);
+        const hasPending = pending.some(input => input.status === 'pending');
+        if (queued !== null || task.status === 'pending' || hasPending) {
+          const effectivePriority = this.workerSlotPriority(task, pending);
+          tier = 2 + workerSlotPriorityRank(effectivePriority);
+          sortTime = task.workerExecution?.queuedAt ?? queued?.queuedAt ?? task.createdAt;
         }
       }
       return { task, tier, sortTime, order };
@@ -808,16 +1070,8 @@ export class ActorReconciler {
     }
   }
 
-  async recover(): Promise<void> {
-    await this.projects.ensure();
-    this.store.mailbox.fireDueReminders(Date.now());
-    const priority = (task: Task) => {
-      if (task.status === 'paused' || task.status === 'failed') return 3;
-      if (this.store.mailbox.inputs(task.id).some(input => input.origin === 'user' && ['pending', 'delivering', 'uncertain'].includes(input.status))) return 0;
-      return task.executionStatus === 'running' ? 1 : 2;
-    };
-    const tasks = this.store.actors.tasks().sort((a, b) => priority(a) - priority(b));
-    await Promise.all(tasks.map(task => this.lanes.run(task.id, async () => {
+  private async recoverOne(task: Task): Promise<void> {
+    await this.lanes.run(task.id, async () => {
       try {
         const current = this.store.actors.task(task.id);
         const completed = this.store.actors.isCompleted(task.id);
@@ -853,7 +1107,53 @@ export class ActorReconciler {
         this.outbox.notify(failed, `任务关联核对失败，保留现场。\n${errorMessage(error)}`, `association:${sha256Hex(errorMessage(error))}`);
         await this.outbox.flush(failed);
       }
-    })));
+    });
+  }
+
+  async recover(): Promise<void> {
+    await this.projects.ensure();
+    this.store.mailbox.fireDueReminders(Date.now());
+    const allTasks = this.store.actors.tasks();
+    const memberships = this.store.actors.membershipsByIds(allTasks.map(task => task.id));
+
+    const phase1Tasks: Task[] = [];
+    const phase2UnboundWorkers: Task[] = [];
+    for (const task of allTasks) {
+      const role = memberships.get(task.id)?.role;
+      const isUnboundWorker = role === 'worker'
+        && task.threadId === null
+        && task.workerExecution?.placement.kind === 'unbound';
+      if (isUnboundWorker) {
+        phase2UnboundWorkers.push(task);
+      } else {
+        phase1Tasks.push(task);
+      }
+    }
+
+    const phase1Priority = (task: Task) => {
+      if (task.status === 'paused' || task.status === 'failed') return 3;
+      if (this.store.mailbox.inputs(task.id).some(input => input.origin === 'user' && ['pending', 'delivering', 'uncertain'].includes(input.status))) return 0;
+      return task.executionStatus === 'running' ? 1 : 2;
+    };
+    phase1Tasks.sort((a, b) => phase1Priority(a) - phase1Priority(b));
+    await Promise.all(phase1Tasks.map(task => this.recoverOne(task)));
+
+    const phase2Decorated = phase2UnboundWorkers.map(task => ({
+      task,
+      priority: this.workerSlotPriority(task),
+      queuedAt: task.workerExecution?.queuedAt ?? task.createdAt,
+    }));
+    phase2Decorated.sort((left, right) => {
+      const rankDiff = workerSlotPriorityRank(left.priority) - workerSlotPriorityRank(right.priority);
+      if (rankDiff !== 0) return rankDiff;
+      if (left.queuedAt !== right.queuedAt) return left.queuedAt - right.queuedAt;
+      if (left.task.createdAt !== right.task.createdAt) return left.task.createdAt - right.task.createdAt;
+      return left.task.id.localeCompare(right.task.id);
+    });
+    for (const entry of phase2Decorated) {
+      if (this.lifecycle.isStopping()) break;
+      await this.recoverOne(entry.task);
+    }
   }
 
   private async pause(task: Task, reason: string): Promise<void> {
@@ -907,22 +1207,21 @@ export class ActorReconciler {
     options?: { reason?: string },
   ): Promise<UncertainBarrierReleaseResult | undefined> {
     let releaseResult: UncertainBarrierReleaseResult | undefined;
-    let releasedRouteKey: string | null = null;
+    let releasedNode: string | null = null;
     try {
       await this.lanes.run(taskId, async () => {
         const task = this.store.actors.task(taskId);
-        const wasRunningWorker = this.store.actors.membership(taskId)?.role === 'worker'
-          && task.status === 'running'
-          && task.executionStatus === 'running';
-        const route = wasRunningWorker ? this.resolveWorkerRoute(task) : null;
+        const isWorker = this.store.actors.membership(taskId)?.role === 'worker';
+        const wasOccupyingSlot = isWorker && doesWorkerOccupyNodeSlot(task);
+        const boundNode = wasOccupyingSlot ? this.boundNodeOf(task) : null;
         if (action === 'pause') {
           this.slots.clearQueued(taskId);
-          if (route) releasedRouteKey = executionRouteKey(route.backend, route.node);
+          if (boundNode) releasedNode = boundNode;
           await this.pause(task, options?.reason?.trim() || 'Operator paused');
           this.onActorControlReset?.(taskId);
         } else if (action === 'interrupt') {
           this.slots.clearQueued(taskId);
-          if (route) releasedRouteKey = executionRouteKey(route.backend, route.node);
+          if (boundNode) releasedNode = boundNode;
           await this.interruptTurn(task, options?.reason?.trim() || 'Operator interrupted active turn');
           return;
         } else if (action === 'status') {
@@ -934,6 +1233,9 @@ export class ActorReconciler {
           releaseResult = this.store.mailbox.releaseUncertainBarrier(task.id, reason);
           if (releaseResult.releasedCount === 0) return;
         } else if (['paused', 'failed'].includes(task.status)) {
+          if (isWorker) {
+            this.store.actors.resetWorkerQueuedAt(task.id, Date.now());
+          }
           task.status = task.threadId ? 'idle' : 'pending';
           task.reason = null;
           task.recovery = recoveryState();
@@ -944,10 +1246,10 @@ export class ActorReconciler {
         await this.advance(taskId);
       });
     } finally {
-      if (releasedRouteKey !== null) {
+      if (releasedNode !== null) {
         const after = this.store.actors.findTask(taskId);
-        if (!after || after.status !== 'running' || after.executionStatus !== 'running') {
-          this.scheduleQueuedWorkers(releasedRouteKey);
+        if (!after || !doesWorkerOccupyNodeSlot(after)) {
+          this.scheduleQueuedWorkers(releasedNode);
         }
       }
     }

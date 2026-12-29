@@ -9,7 +9,7 @@ import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import { businessSourceSchema, businessTaskSchema, type BusinessTask } from '../src/domain.js';
 import { parseFeishuEvent, parseFeishuHistory } from '../src/adapters/feishu.js';
-import { projectToolCallSchema, type BusinessTaskSourceInput, type ProjectToolCall } from '../src/tools.js';
+import { projectToolCallSchema, type BusinessTaskSourceInput, type ProjectToolCallInput } from '../src/tools.js';
 import { CodexFake, FeishuFake, GitHubFake, issue } from './fakes.js';
 import { testExecution } from './test-config.js';
 import { startDashboard } from '../src/dashboard/server.js';
@@ -42,7 +42,7 @@ async function fixture(t: TestContext) {
     assert.ok(state);
     return state.coordinatorTaskId;
   };
-  const call = (value: ProjectToolCall, caller = coordinator()) =>
+  const call = (value: ProjectToolCallInput, caller = coordinator()) =>
     loop.projectCall(caller, projectToolCallSchema.parse(value));
   const rawCall = (value: unknown, caller = coordinator()) =>
     loop.projects.call(caller, value);
@@ -142,7 +142,7 @@ for (const kind of ['image', 'file', 'text'] as const) {
     if (input.provenance.kind === 'user') assert.deepEqual(input.provenance.message, message);
 
     const taskTitle = kind === 'image' ? '处理图片需求' : kind === 'file' ? '阅读需求说明.pdf' : 'Original text control';
-    const request: ProjectToolCall = {
+    const request: ProjectToolCallInput = {
       tool: 'manage_worker',
       arguments: {
         action: 'dispatch',
@@ -153,7 +153,8 @@ for (const kind of ['image', 'file', 'text'] as const) {
         newTask: { title: taskTitle, source: { kind: 'user_input', inputId: message.id } },
       },
     };
-    const firstReceipt = dispatched.parse(await f.call(request));
+    const rawFirstReceipt = await f.call(request);
+    const firstReceipt = dispatched.parse(rawFirstReceipt);
     const business = f.businessTask(firstReceipt.businessTaskId);
     const expectedSource = {
       kind: 'user_input',
@@ -166,7 +167,7 @@ for (const kind of ['image', 'file', 'text'] as const) {
     };
     assert.deepEqual(business.source, expectedSource);
     assert.equal(business.title, taskTitle);
-    assert.deepEqual(await f.call(request), firstReceipt);
+    assert.deepEqual(await f.call(request), rawFirstReceipt);
 
     // Second worker attached to the same business task
     const secondReceipt = await f.dispatchOnTask(business.id, 'second');
@@ -175,7 +176,7 @@ for (const kind of ['image', 'file', 'text'] as const) {
 
     const beforeRestart = f.loop.store.projects.listBusinessTasks('app');
     await f.restart();
-    assert.deepEqual(await f.call(request), firstReceipt);
+    assert.deepEqual(await f.call(request), rawFirstReceipt);
     assert.deepEqual(f.businessTask(business.id).source, expectedSource);
     assert.deepEqual(f.loop.store.projects.listBusinessTasks('app'), beforeRestart);
 
@@ -483,7 +484,7 @@ test('business dispatch and close failures roll back receipt and mutation togeth
   const first = await f.dispatchNew();
   const business = f.businessTask(first.businessTaskId);
   f.loop.store.projects.saveReceipt = (...args) => { save(...args); throw new Error('receipt failed'); };
-  const closeCall: ProjectToolCall = {
+  const closeCall: ProjectToolCallInput = {
     tool: 'manage_business_task',
     arguments: {
       action: 'close',

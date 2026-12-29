@@ -217,7 +217,7 @@ test('coordinator and worker threads receive distinct role-scoped dynamic tool s
 
   const manageWorkerTool = coordinatorTools.find(tool => tool.name === 'manage_worker');
   assert.ok(manageWorkerTool);
-  assert.deepEqual(actionBranches(manageWorkerTool.inputSchema).map(item => item.name).sort(), ['dispatch', 'finish', 'reopen']);
+  assert.deepEqual(actionBranches(manageWorkerTool.inputSchema).map(item => item.name).sort(), ['dispatch', 'finish', 'reopen', 'update_queued']);
   const dispatchBranch = actionBranches(manageWorkerTool.inputSchema).find(item => item.name === 'dispatch')?.branch;
   const dispatchProps = dispatchBranch?.properties as Record<string, { description?: string }> | undefined;
   assert.ok(dispatchProps?.prompt?.description && dispatchProps?.execution?.description && dispatchProps?.title?.description);

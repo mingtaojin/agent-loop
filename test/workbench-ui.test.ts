@@ -232,7 +232,25 @@ function createHarness(options: {
           decisionSummary: { text: '运行正常', sourceKind: 'fallback', sourceLabel: '状态摘要', updatedAt: 9_000 },
           openDecisionCount: decisionOpen ? 1 : 0, pendingApprovalCount: 0, updatedAt: 9_000,
         }],
-        workerSlots: [{ routeKey: 'agy@win-qa', limit: 2, runningTaskIds: ['w-1'], reservedTaskIds: [], queued: [{ taskId: 'w-q', routeKey: 'agy@win-qa', priority: 'normal', queuedAt: 8_000, activeCount: 1, limit: 2 }] }],
+        workerSlots: {
+          nodes: [{
+            node: 'win-qa',
+            limit: 2,
+            runningTaskIds: ['w-1'],
+            runningByProject: { 'proj-1': 1 },
+            reservedTaskIds: [],
+            suspendedTaskIds: [],
+            queued: [{
+              taskId: 'w-q',
+              node: 'win-qa',
+              candidateNodes: ['win-qa'],
+              priority: 'normal',
+              queuedAt: 8_000,
+              nodeStatuses: [{ node: 'win-qa', activeCount: 1, limit: 2 }],
+            }],
+          }],
+          sharedQueue: [],
+        },
         recentReceipts: [],
       },
     };
@@ -398,7 +416,7 @@ test('v3 workbench handles inline barrier release, acceptance lifecycle, dispatc
   h.getEl('open-coord-btn').click();
   assert.equal(h.getEl('coord-modal').hidden, false);
   assert.match(h.getEl('coord-modal-body').textContent, /Gen 3/);
-  assert.match(h.getEl('coord-modal-body').textContent, /agy@win-qa/);
+  assert.match(h.getEl('coord-modal-body').textContent, /win-qa/);
   assert.match(h.getEl('coord-modal-body').textContent, /排队 1/);
   h.getEl('coord-close-btn').click();
   assert.equal(h.getEl('coord-modal').hidden, true);
@@ -641,7 +659,7 @@ test('v3 workbench displays all 4 closure outcome labels, waiting/blocked status
         })),
       ],
       coordinators: [],
-      workerSlots: [],
+      workerSlots: { nodes: [], sharedQueue: [] },
       recentReceipts: [],
     },
   };

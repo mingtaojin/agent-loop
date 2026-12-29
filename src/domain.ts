@@ -130,6 +130,7 @@ export {
   type WorkerFinishOutcome,
   type WorkerPendingRequestKind,
   type WorkerSignalSnapshot,
+  type WorkerSlotNodePressure,
   type WorkerSlotQueuedInfo,
 } from './project-model.js';
 
@@ -528,18 +529,25 @@ export interface WatchdogStatusSource {
   snapshot(): ReadonlyMap<string, WatchdogStallState>;
 }
 
-export interface WorkerRouteSlotInfo {
-  readonly routeKey: string;
+export interface PhysicalNodeSlotInfo {
+  readonly node: string;
   readonly limit: number | null;
   readonly runningTaskIds: readonly string[];
+  readonly runningByProject: Readonly<Record<string, number>>;
   readonly reservedTaskIds: readonly string[];
+  readonly suspendedTaskIds: readonly string[];
   readonly queued: readonly WorkerSlotQueuedInfo[];
+}
+
+export interface WorkerSlotPoolSnapshot {
+  readonly nodes: readonly PhysicalNodeSlotInfo[];
+  readonly sharedQueue: readonly WorkerSlotQueuedInfo[];
 }
 
 export interface WorkerSlotStatusSource {
   revision(): number;
   queuedFor(taskId: string): WorkerSlotQueuedInfo | null;
-  snapshot(): readonly WorkerRouteSlotInfo[];
+  snapshot(): WorkerSlotPoolSnapshot;
 }
 
 export interface RuntimeHeartbeat {

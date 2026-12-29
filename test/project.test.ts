@@ -27,7 +27,7 @@ import {
   workerHostToolNames,
   workerProjectBoardArgsSchema,
   workerToolCallSchema,
-  type CoordinatorToolCall,
+  type CoordinatorToolCallInput,
 } from '../src/tools.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 
@@ -191,7 +191,7 @@ test('v9 host tools enforce strict 8 coordinator vs 3 worker tool contracts and 
     'project_board',
   ]);
 
-  const coordinatorCalls: CoordinatorToolCall[] = [
+  const coordinatorCalls: CoordinatorToolCallInput[] = [
     { tool: 'send_agent_message', arguments: { requestId: 'msg-1', taskId: 'worker-1', text: 'Check tests.' } },
     { tool: 'send_group_message', arguments: { requestId: 'grp-1', text: 'Update owner.' } },
     { tool: 'manage_reminder', arguments: { action: 'schedule', requestId: 'rem-1', dueAt: 1_700_000_000_000, text: 'Recheck.' } },
@@ -226,7 +226,18 @@ test('v9 host tools enforce strict 8 coordinator vs 3 worker tool contracts and 
         title: 'Investigate export',
         prompt: 'Investigate.',
         execution: testExecution.worker,
+        priority: 'normal',
         businessTaskId: businessTaskIdSchema.parse('bt-1'),
+      },
+    },
+    {
+      tool: 'manage_worker',
+      arguments: {
+        action: 'update_queued',
+        requestId: 'w-update-queued',
+        workerTaskId: 'worker-1',
+        priority: 'high',
+        candidateNodes: ['local'],
       },
     },
     {

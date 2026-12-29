@@ -23,7 +23,7 @@ import {
 } from '../execution.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
 import type { ApprovalActionRow, ControlPlaneStore } from '../storage/index.js';
-import type { ProjectToolCall } from '../tools.js';
+import type { ProjectToolCallInput } from '../tools.js';
 import {
   WorkbenchCommandError,
   type WorkbenchApprovalInput,
@@ -144,7 +144,7 @@ export class WorkbenchCommandService implements WorkbenchCommands {
     private readonly lanes: KeyedLaneQueue,
     private readonly lifecycle: RuntimeLifecycle,
     private readonly wakeup: ActorWakeup,
-    private readonly projectCall: (taskId: string, call: ProjectToolCall, options?: ProjectCallOptions) => Promise<unknown>,
+    private readonly projectCall: (taskId: string, call: ProjectToolCallInput, options?: ProjectCallOptions) => Promise<unknown>,
     private readonly reportProblem: (scope: string, error: unknown) => void,
   ) {}
 
@@ -260,7 +260,7 @@ export class WorkbenchCommandService implements WorkbenchCommands {
 
     let rawResult: unknown;
     try {
-      const toolCall: ProjectToolCall = input.lifecycle.kind === 'close'
+      const toolCall: ProjectToolCallInput = input.lifecycle.kind === 'close'
         ? {
             tool: 'manage_business_task',
             arguments: {

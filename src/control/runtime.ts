@@ -7,6 +7,7 @@ import {
   type RuntimeHeartbeat,
   type RuntimeHeartbeatSource,
   type Task,
+  type WorkerSlotPoolSnapshot,
   type WorkerSlotStatusSource,
 } from '../domain.js';
 import { DEFAULT_EXECUTION_NODE, type ExecutionBackend, type ExecutionRoute } from '../execution.js';
@@ -14,7 +15,7 @@ import { executionTextLimit, type ExecutionEvent } from '../execution-events.js'
 import type { ExecutionPort, FeishuPort, GitHubPort, RemoteFilesPort, TurnIdentity } from '../ports.js';
 import { ExecutionRouter } from '../adapters/execution-router.js';
 import { ControlPlaneStore } from '../storage/index.js';
-import { extractHostToolMirrorName, type ProjectToolCall } from '../tools.js';
+import { extractHostToolMirrorName, type ProjectToolCallInput } from '../tools.js';
 import type { WorkbenchCommands } from '../dashboard/commands.js';
 import { LiveExecution } from '../dashboard/live-execution.js';
 import { FeishuIngress } from '../ingress/feishu-ingress.js';
@@ -29,7 +30,6 @@ import { ProjectCommandService, type ProjectCallOptions } from './project-comman
 import { PromptAssembler } from './prompt-assembler.js';
 import { ActorReconciler, type ControlAction } from './reconciler.js';
 import { ControlPlaneWatchdog } from './watchdog.js';
-import type { WorkerRouteSlotSnapshot } from './worker-slots.js';
 import { WorkbenchCommandService } from './workbench-commands.js';
 
 const HOST_TOOL_TRACE_MAX_CHARS = Math.min(executionTextLimit, 8_192);
@@ -268,7 +268,7 @@ export class ControlPlaneRuntime {
         if (event.kind === 'turn_end' && !this.stopping && (this.running || !this.started)
           && (this.store.mailbox.hasInputs(taskId, { statuses: ['pending'] })
             || this.reconciler.needsTurnEndAdvance(taskId)
-            || this.reconciler.needsSlotReleaseAdvance(taskId, route))) {
+            || this.reconciler.needsSlotReleaseAdvance(taskId, route.node))) {
           void this.lanes.run(taskId, () => this.reconciler.advance(taskId)).catch(error => this.problem(taskId, error));
         }
       } catch (error) { this.problem('debug:' + event.threadId, error); }
@@ -318,7 +318,7 @@ export class ControlPlaneRuntime {
     return this.githubIngress.noiseFilterStats();
   }
 
-  workerSlotStatus(): WorkerRouteSlotSnapshot[] {
+  workerSlotStatus(): WorkerSlotPoolSnapshot {
     return this.reconciler.workerSlotStatus();
   }
 
@@ -343,7 +343,7 @@ export class ControlPlaneRuntime {
   private recordHostToolEvent(
     taskId: string,
     identity: TurnIdentity,
-    call: ProjectToolCall,
+    call: ProjectToolCallInput,
     callId: string | undefined,
     outcome: { ok: true; result: unknown } | { ok: false; error: unknown },
   ): void {
@@ -388,7 +388,7 @@ export class ControlPlaneRuntime {
     }
   }
 
-  private schedulePostCallWakeups(taskId: string, call: ProjectToolCall, result: unknown): void {
+  private schedulePostCallWakeups(taskId: string, call: ProjectToolCallInput, result: unknown): void {
     const advanceTargets = new Set<string>();
     const flushTargets = new Set<string>();
     const resultRecord = result && typeof result === 'object' ? (result as Record<string, unknown>) : null;
@@ -416,6 +416,10 @@ export class ControlPlaneRuntime {
           if (typeof resultRecord?.supersededWorkerId === 'string') {
             advanceTargets.add(resultRecord.supersededWorkerId);
           }
+        } else if (call.arguments.action === 'update_queued') {
+          this.reconciler.onQueuedWorkerUpdated(call.arguments.workerTaskId, {
+            ...(call.arguments.hold !== undefined ? { hold: call.arguments.hold } : {}),
+          });
         } else if (call.arguments.action === 'finish') {
           advanceTargets.add(call.arguments.workerTaskId);
           if (call.arguments.closeTask) {
@@ -464,7 +468,7 @@ export class ControlPlaneRuntime {
 
   async projectCall(
     taskId: string,
-    call: ProjectToolCall,
+    call: ProjectToolCallInput,
     assertActive?: () => void,
     identity?: TurnIdentity,
     callId?: string,
@@ -528,7 +532,7 @@ export class ControlPlaneRuntime {
 
   async onConfigReload(): Promise<void> {
     await this.refreshPrompts();
-    this.reconciler.scheduleQueuedWorkers();
+    await this.reconciler.onConfigReload();
   }
 
   start(): Promise<void> {

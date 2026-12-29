@@ -51,8 +51,8 @@ import {
   type WatchdogStatusSource,
   type WorkerAssignmentStatus,
   type WorkerCompletionOutcome,
-  type WorkerRouteSlotInfo,
   type WorkerSignalSnapshot,
+  type WorkerSlotPoolSnapshot,
   type WorkerSlotQueuedInfo,
   type WorkerSlotStatusSource,
 } from '../domain.js';
@@ -340,7 +340,7 @@ export interface SupervisoryOverview {
   counts: Record<SupervisoryStatus, number>;
   items: SupervisoryWorkItem[];
   coordinators: CoordinatorHealthSummary[];
-  workerSlots: WorkerRouteSlotInfo[];
+  workerSlots: WorkerSlotPoolSnapshot;
   recentReceipts: WorkbenchReceiptItem[];
 }
 
@@ -987,7 +987,7 @@ interface DashboardContext {
   nextReminders: Map<string, NextActorReminder>;
   taskTitles: Map<string, string>;
   watchdogStates: ReadonlyMap<string, WatchdogStallState>;
-  workerSlotSnapshot: readonly WorkerRouteSlotInfo[];
+  workerSlotSnapshot: WorkerSlotPoolSnapshot;
   slotQueuedByActor: Map<string, WorkerSlotQueuedInfo>;
 }
 
@@ -1318,12 +1318,15 @@ export class ProjectDashboardReader {
       }));
     }
     const watchdogStates = this.watchdog?.snapshot() ?? new Map<string, WatchdogStallState>();
-    const workerSlotSnapshot = this.workerSlots?.snapshot() ?? [];
+    const workerSlotSnapshot: WorkerSlotPoolSnapshot = this.workerSlots?.snapshot() ?? { nodes: [], sharedQueue: [] };
     const slotQueuedByActor = new Map<string, WorkerSlotQueuedInfo>();
-    for (const route of workerSlotSnapshot) {
-      for (const entry of route.queued) {
+    for (const node of workerSlotSnapshot.nodes) {
+      for (const entry of node.queued) {
         slotQueuedByActor.set(entry.taskId, entry);
       }
+    }
+    for (const entry of workerSlotSnapshot.sharedQueue) {
+      slotQueuedByActor.set(entry.taskId, entry);
     }
     return {
       tasks, projects, issueRefs, ownership, coordinatorChatIds, deliveryAlerts,
@@ -2548,7 +2551,10 @@ export class ProjectDashboardReader {
       counts,
       items,
       coordinators,
-      workerSlots: [...context.workerSlotSnapshot],
+      workerSlots: {
+        nodes: [...context.workerSlotSnapshot.nodes],
+        sharedQueue: [...context.workerSlotSnapshot.sharedQueue],
+      },
       recentReceipts: this.buildRecentReceipts(context),
     };
   }

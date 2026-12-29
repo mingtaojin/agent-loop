@@ -218,7 +218,8 @@ export class InterruptManager {
     }
   }
 
-  async processApprovals(task: Task, snapshot: Pick<ExecutionSnapshot, 'requests'>): Promise<void> {
+  async processApprovals(task: Task, snapshot: Pick<ExecutionSnapshot, 'requests'>): Promise<boolean> {
+    let resolvedAny = false;
     const generation = groupGeneration(this.store, task.id);
     const findCard = (requestId: string, epoch: string) =>
       this.store.outbox.interruptCardForRequest(requestId, { actorId: task.id, connectionEpoch: epoch, groupGeneration: generation })
@@ -270,6 +271,7 @@ export class InterruptManager {
       }
       try {
         const result = await this.executionRouter.respondApproval({ request, decision: action.decision });
+        resolvedAny = true;
         this.store.outbox.markApproval(queued.id, result, result === 'uncertain' ? 'Native approval resolution is unconfirmed' : null);
         if (card) {
           const current = this.store.outbox.interruptCard(card.id);
@@ -306,5 +308,6 @@ export class InterruptManager {
         this.outbox.notify(task, '工具审批结果不确定，已保留操作记录，未自动再次批准。', queued.id);
       }
     }
+    return resolvedAny;
   }
 }

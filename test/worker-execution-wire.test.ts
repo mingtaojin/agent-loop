@@ -91,7 +91,8 @@ test('real Codex adapter sends the saved pair on start, resume and every turn af
       newTask: { title: 'Use this immutable pair', source: { kind: 'manual' as const } },
     },
   };
-  const receipt = z.object({ taskId: z.string(), businessTaskId: z.string() }).parse(await loop.projectCall(coordinator, dispatchCall));
+  const rawReceipt = await loop.projectCall(coordinator, dispatchCall);
+  const receipt = z.object({ taskId: z.string(), businessTaskId: z.string() }).parse(rawReceipt);
   await loop.lanes.drain();
   await loop.tick(); await loop.tick();
   const worker = loop.store.actors.task(receipt.taskId); assert.ok(worker.threadId);
@@ -115,7 +116,7 @@ test('real Codex adapter sends the saved pair on start, resume and every turn af
   for (let attempt = 0; loop.store.mailbox.input(worker.id, third.inputId)?.status !== 'delivered' && attempt < 200; attempt++) await delay(10);
   assert.equal(loop.store.mailbox.input(worker.id, third.inputId)?.status, 'delivered');
   await loop.tick(); await loop.tick();
-  assert.deepEqual(await loop.projectCall(coordinator, dispatchCall), receipt);
+  assert.deepEqual(await loop.projectCall(coordinator, dispatchCall), rawReceipt);
   const rows = (await readFile(log, 'utf8')).trim().split('\n').map(line => requestSchema.parse(JSON.parse(line)));
   const resumes = rows.filter(row => row.method === 'thread/resume' && row.params?.threadId === worker.threadId);
   assert.ok(resumes.length > 0);

@@ -1948,6 +1948,7 @@ function migrateV11ToV12(db: DatabaseSync): void {
   try {
     db.exec('BEGIN IMMEDIATE');
     try {
+      const now = Date.now();
       db.exec('DROP TABLE IF EXISTS actors__v12;');
       db.exec(actorsTableDdlV12('actors__v12'));
       db.exec(`
@@ -1982,6 +1983,15 @@ function migrateV11ToV12(db: DatabaseSync): void {
         ALTER TABLE actors__v12 RENAME TO actors;
       `);
       db.exec(ACTORS_INDEXES_DDL);
+
+      rotateIdleCoordinatorsForV9Contract(db, now);
+      db.prepare(`
+        UPDATE actors
+        SET tool_contract_version = ${CURRENT_TOOL_CONTRACT_VERSION}, updated_at = ?
+        WHERE role = 'coordinator'
+          AND thread_id IS NULL
+          AND tool_contract_version < ${CURRENT_TOOL_CONTRACT_VERSION}
+      `).run(now);
 
       const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
       if (fkViolations.length > 0) {
