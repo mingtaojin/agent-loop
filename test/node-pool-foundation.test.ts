@@ -50,7 +50,7 @@ function makePendingRequest(kind: PendingRequest['kind'], id = `req-${kind}`): P
   };
 }
 
-function createV11ActorsTableDdl(tableName: string): string {
+function createV12ActorsTableDdl(tableName: string): string {
   return `CREATE TABLE ${tableName} (
   id                              TEXT    PRIMARY KEY,
   project_id                      TEXT    NOT NULL REFERENCES projects(id),
@@ -89,7 +89,7 @@ function createV11ActorsTableDdl(tableName: string): string {
   last_counted_turn_id            TEXT,
   delivered_instructions_hash     TEXT,
   last_final_summary              TEXT,
-  tool_contract_version           INTEGER NOT NULL DEFAULT ${CURRENT_TOOL_CONTRACT_VERSION} CHECK (tool_contract_version >= 1),
+  tool_contract_version           INTEGER NOT NULL DEFAULT 5 CHECK (tool_contract_version >= 1),
   completion_state                TEXT    NOT NULL DEFAULT 'active' CHECK (completion_state IN ('active', 'delivered', 'superseded', 'terminated')),
   recovery_attempts               INTEGER NOT NULL DEFAULT 0 CHECK (recovery_attempts >= 0),
   recovery_next_attempt_at        INTEGER,
@@ -143,23 +143,23 @@ function createV11ActorsTableDdl(tableName: string): string {
 ) STRICT;`;
 }
 
-function createRealV11Database(dir: string, seed?: (db: DatabaseSync) => void): void {
+function createRealV12Database(dir: string, seed?: (db: DatabaseSync) => void): void {
   const initial = new ControlPlaneStore(dir);
   initial.close();
   const raw = new DatabaseSync(join(dir, 'tasks.sqlite'));
   try {
     raw.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;');
-    raw.exec(createV11ActorsTableDdl('actors__v11'));
+    raw.exec(createV12ActorsTableDdl('actors__v12'));
     raw.exec(`
       DROP TABLE actors;
-      ALTER TABLE actors__v11 RENAME TO actors;
+      ALTER TABLE actors__v12 RENAME TO actors;
       CREATE UNIQUE INDEX idx_actors_one_coordinator_per_project ON actors (project_id) WHERE role = 'coordinator';
       CREATE UNIQUE INDEX idx_actors_worker_dispatch_unique ON actors (project_id, dispatched_by_actor_id, dispatch_request_id) WHERE role = 'worker';
       CREATE INDEX idx_actors_project_role ON actors (project_id, role, updated_at DESC);
       CREATE INDEX idx_actors_business_task ON actors (business_task_id) WHERE business_task_id IS NOT NULL;
       CREATE INDEX idx_actors_project_issue ON actors (project_id, issue_id) WHERE issue_id IS NOT NULL;
     `);
-    raw.exec('PRAGMA user_version = 11; COMMIT; PRAGMA foreign_keys = ON;');
+    raw.exec('PRAGMA user_version = 12; COMMIT; PRAGMA foreign_keys = ON;');
     if (seed) {
       raw.exec('BEGIN IMMEDIATE;');
       seed(raw);
@@ -419,20 +419,52 @@ test('slot occupancy and native-wait suspension truth functions cover all runtim
   }
 });
 
-test('schema v11 -> v12 migration preserves legacy bound workers, enforces DB invariants, and rolls back cleanly on error', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v11-to-v12-'));
+test('schema v12 -> v13 migration preserves watch tables and legacy bound workers, enforces DB invariants, and rolls back cleanly on error', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v12-to-v13-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
-  createRealV11Database(dir, db => {
+  createRealV12Database(dir, db => {
     db.exec(`
       INSERT INTO projects (id, name, canonical_directory, created_at, updated_at)
         VALUES ('p1', 'P1', '/work/p1', 100, 100);
       INSERT INTO actors (
         id, project_id, source_id, role, context_directory, lifecycle_status, execution_status,
-        coordinator_prompt, thread_id, thread_backend, thread_node, session_generation, created_at, updated_at
+        coordinator_prompt, thread_id, thread_backend, thread_node, session_generation,
+        tool_contract_version, created_at, updated_at
       ) VALUES (
         'coord', 'p1', 'project:p1', 'coordinator', '/data/coord', 'idle', 'idle',
-        'Coordinate p1', 'thr-coord', 'codex', 'local', 1, 100, 100
+        'Coordinate p1', 'thr-coord', 'codex', 'local', 1, 5, 100, 100
+      );
+      INSERT INTO business_tasks (
+        id, project_id, coordinator_actor_id, title, goal, source_kind, source_json,
+        declared_status, waiting_category, waiting_summary, status_note, closure_outcome,
+        summary, deliverables_json, status_updated_at, status_author_actor_id,
+        version, created_at, updated_at
+      ) VALUES (
+        'bt-watch-1', 'p1', 'coord', 'Wait on upstream PR', 'Resume after merge', 'manual', '{"kind":"manual","createdAt":200}',
+        'waiting', 'external', '等上游 PR #42 合入', '', NULL,
+        '本地改动已完成', '[]', 200, 'coord', 1, 200, 200
+      );
+      INSERT INTO project_watch_targets (
+        project_id, repository, repository_norm, number, github_node_id, kind, sync_status, remote_state,
+        url, title, assignees_json, labels_json, updated_at, merged_at, content_hash, revision_seq,
+        comments_hydrated, comments_since, last_synced_at, last_error, created_at, updated_local_at
+      ) VALUES (
+        'p1', 'upstream/lib', 'upstream/lib', 42, 'PR_kwDO42', 'pull_request', 'active', 'open',
+        'https://github.com/upstream/lib/pull/42', 'Upstream fix #42', '["alice"]', '["bug"]',
+        '2026-12-28T10:00:00Z', NULL, 'hash-42', 1, 1, '2026-12-28T10:00:00Z', 300, NULL, 200, 300
+      );
+      INSERT INTO business_task_watches (
+        project_id, business_task_id, repository, repository_norm, number, created_at
+      ) VALUES (
+        'p1', 'bt-watch-1', 'upstream/lib', 'upstream/lib', 42, 200
+      );
+      INSERT INTO project_watch_comments (
+        project_id, repository_norm, number, comment_id, url, author, body,
+        created_at, updated_at, content_hash, revision_seq, observed_at
+      ) VALUES (
+        'p1', 'upstream/lib', 42, 'wc-1', 'https://github.com/upstream/lib/pull/42#issuecomment-1',
+        'bob', 'Looks good to merge', '2026-12-28T10:05:00Z', '2026-12-28T10:05:00Z', 'chash-1', 1, 310
       );
       INSERT INTO actors (
         id, project_id, source_id, role, context_directory, lifecycle_status, execution_status,
@@ -461,13 +493,27 @@ test('schema v11 -> v12 migration preserves legacy bound workers, enforces DB in
 
   assert.throws(
     () => new ControlPlaneStore(dir, { readOnly: true }),
-    error => error instanceof SchemaVersionMismatchError && error.foundVersion === 11 && error.expectedVersion === SCHEMA_VERSION,
+    error => error instanceof SchemaVersionMismatchError
+      && error.foundVersion === 12
+      && error.expectedVersion === SCHEMA_VERSION,
   );
 
   const store = new ControlPlaneStore(dir);
   t.after(() => store.close());
-  assert.equal((store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 12);
-  assert.equal(SCHEMA_VERSION, 12);
+  assert.equal((store.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 13);
+  assert.equal(SCHEMA_VERSION, 13);
+  assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 6);
+
+  const migratedWatchTask = store.projects.findBusinessTask('bt-watch-1');
+  assert.ok(migratedWatchTask);
+  assert.equal(migratedWatchTask.watches.length, 1);
+  assert.equal(migratedWatchTask.watches[0]?.ref, 'upstream/lib#42');
+  assert.equal(migratedWatchTask.watches[0]?.kind, 'pull_request');
+  assert.equal(migratedWatchTask.watches[0]?.remoteState, 'open');
+  assert.equal(migratedWatchTask.watches[0]?.title, 'Upstream fix #42');
+  const migratedWatchComments = store.projects.listWatchComments('p1', 'upstream/lib', 42, 10);
+  assert.equal(migratedWatchComments.length, 1);
+  assert.equal(migratedWatchComments[0]?.body, 'Looks good to merge');
 
   const wLocal = store.actors.task('worker-local-running');
   assert.deepEqual(wLocal.workerExecution?.placement, { kind: 'bound', node: 'local' });
@@ -560,16 +606,16 @@ test('schema v11 -> v12 migration preserves legacy bound workers, enforces DB in
     /CHECK constraint failed/,
   );
 
-  const freshDir = await mkdtemp(join(tmpdir(), 'agent-loop-v12-fresh-'));
+  const freshDir = await mkdtemp(join(tmpdir(), 'agent-loop-v13-fresh-'));
   t.after(() => rm(freshDir, { recursive: true, force: true }));
   const fresh = new ControlPlaneStore(freshDir);
   t.after(() => fresh.close());
   assert.deepEqual(columnsByTable(store.db), columnsByTable(fresh.db));
   assert.deepEqual(indexesByName(store.db), indexesByName(fresh.db));
 
-  const brokenDir = await mkdtemp(join(tmpdir(), 'agent-loop-v11-abort-'));
+  const brokenDir = await mkdtemp(join(tmpdir(), 'agent-loop-v12-abort-'));
   t.after(() => rm(brokenDir, { recursive: true, force: true }));
-  createRealV11Database(brokenDir);
+  createRealV12Database(brokenDir);
   const corrupt = new DatabaseSync(join(brokenDir, 'tasks.sqlite'));
   corrupt.exec(`
     PRAGMA foreign_keys = OFF;
@@ -581,12 +627,12 @@ test('schema v11 -> v12 migration preserves legacy bound workers, enforces DB in
   corrupt.close();
   assert.throws(() => new ControlPlaneStore(brokenDir), /foreign key integrity/);
   const checkRaw = new DatabaseSync(join(brokenDir, 'tasks.sqlite'));
-  assert.equal((checkRaw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 11);
+  assert.equal((checkRaw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 12);
   checkRaw.exec("DELETE FROM execution_events WHERE actor_id = 'missing-actor'");
   checkRaw.close();
   const recovered = new ControlPlaneStore(brokenDir);
   t.after(() => recovered.close());
-  assert.equal((recovered.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 12);
+  assert.equal((recovered.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 13);
 });
 
 test('ActorRepository atomic primitives: bind, unbind, updateQueuedWorker, resetWorkerQueuedAt, and physical-node occupancy', async t => {

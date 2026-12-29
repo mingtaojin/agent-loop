@@ -4,7 +4,7 @@ status: accepted
 
 # 物理机并发槽位与候选节点池延迟绑定调度
 
-> **演进关系**：本 ADR 扩展 [ADR 0023](0023-worker-execution-identities.md) 中的 Worker 执行身份模型（将能力档位与物理机归属解耦，已落户 Worker 仍永久保持执行身份与节点亲和性），扩展 [ADR 0028](0028-actor-control-plane-and-relational-storage.md) 与 [ADR 0032](0032-project-management-tools-and-state-model.md) 中的控制平面调度与工具契约（升级至 Schema v12 与 Tool Contract v5），并升级 [ADR 0031](0031-supervisory-workbench-architecture.md) 中的工作台槽位视图与节点状态呈现。
+> **演进关系**：本 ADR 扩展 [ADR 0023](0023-worker-execution-identities.md) 中的 Worker 执行身份模型（将能力档位与物理机归属解耦，已落户 Worker 仍永久保持执行身份与节点亲和性），扩展 [ADR 0028](0028-actor-control-plane-and-relational-storage.md) 与 [ADR 0032](0032-project-management-tools-and-state-model.md) 中的控制平面调度与工具契约（升级至 Schema v13 与 Tool Contract v6），并升级 [ADR 0031](0031-supervisory-workbench-architecture.md) 中的工作台槽位视图与节点状态呈现。
 
 ## 背景
 
@@ -57,11 +57,11 @@ status: accepted
 
 - **两阶段重启恢复**：进程重启时，第一阶段先恢复协调者与已绑定物理机的历史 Worker（按人工追问优先顺序），重建各机真实占用；第二阶段再按四级优先级与 `queuedAt` 顺序唤醒未绑定 Worker，防止新排队的未落户任务在重启瞬间抢占历史任务的物理机槽位。
 - **热重载**：允许在线修改 `execution.maxConcurrentWorkers`、`execution.nodes.<name>.maxConcurrentWorkers` 与 `project.nodePool`，变更生效后立即触发槽位重算；变更远端 SSH 拓扑（如 `sshTarget`）仍要求重启。
-- **Schema v12 与 Tool Contract v5**：SQLite Schema 升级至 v12，为 `actors` 增加 `candidate_nodes_json`、`queue_priority`、`queued_at` 列并将 `execution_node` 放宽为可空；Tool Contract 升级至 v5，空闲协调者自动轮换加载新版工具定义与不含节点的允许能力档位。
+- **Schema v13 与 Tool Contract v6**：在 Schema v12（外部 GitHub 监听表）基础上升级至 Schema v13，为 `actors` 增加 `candidate_nodes_json`、`queue_priority`、`queued_at` 列并将 `execution_node` 放宽为可空；Tool Contract 升级至 v6，空闲协调者自动轮换加载新版工具定义与不含节点的允许能力档位。
 - **工作台诚实呈现**：`DashboardExecutionIdentity.node` 改为 `string | null`，附带 `placementStatus`、`candidateNodes` 与 `queuePriority`；工作台在任务行、看板卡片、抽屉标题、执行者列表、输入框目标栏与排障面板中对未绑定 Worker 统一显示“待分配”，槽位弹窗按物理机展示跨项目占用明细、释放槽位计数、回弹标记、本机排队与跨节点共享等待池。
 
 ## 影响与兼容
 
-- **历史已落户执行者无损保留**：Schema v11 到 v12 迁移将全部存量 Worker 保留为已绑定原物理机（缺省补 `local`），其现有会话、线程与节点亲和性不受影响。
+- **历史已落户执行者无损保留**：Schema v12 到 v13 迁移将全部存量 Worker 保留为已绑定原物理机（`queued_at` 回填为 `dispatched_at`，`queue_priority` 回填为 `normal`），同时完整保留既有 31 张表（含外部监听表）与外键一致性，现有会话、线程与节点亲和性不受影响。
 - **过渡期 `execution.node` 兼容**：派单工具在过渡期内继续接受单节点 `execution.node` 写法，并在边界层等价映射为单元素 `candidateNodes: [node]`（与项目 `nodePool` 做相同的子集校验）；同时传入且值不一致时在边界直接拒绝。
 - **废弃旧按路由键限流**：不再支持在 `execution.maxConcurrentWorkers` 中填写 `codex`、`agy` 或 `agy@<node>` 等路由键，所有限流配置统一收敛到真实物理机名。

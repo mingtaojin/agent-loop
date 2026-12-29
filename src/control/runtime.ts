@@ -98,6 +98,7 @@ export interface ControlPlanePorts {
 
 export interface ControlPlaneRuntimeOptions {
   now?: () => number;
+  watchErrorRetryMs?: number;
   onFilteredGitHubComment?: (entry: GitHubFilteredCommentAuditEntry) => void;
 }
 
@@ -233,7 +234,13 @@ export class ControlPlaneRuntime {
       ports.github,
       this.projects,
       reportProblem,
-      options?.onFilteredGitHubComment ? { onFilteredComment: options.onFilteredGitHubComment } : undefined,
+      options
+        ? {
+            ...(options.onFilteredGitHubComment ? { onFilteredComment: options.onFilteredGitHubComment } : {}),
+            ...(options.now ? { now: options.now } : {}),
+            ...(options.watchErrorRetryMs !== undefined ? { watchErrorRetryMs: options.watchErrorRetryMs } : {}),
+          }
+        : undefined,
     );
     this.feishuIngress = new FeishuIngress(
       config, this.store, ports.feishu, this.groups, this.outbox, this.interrupts, lifecycle, wakeup, reportProblem,

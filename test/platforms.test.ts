@@ -667,7 +667,7 @@ test('GitHub comment pages retain stable source identity, edits, authors and ori
   assert.equal(comments[1]?.body, '/approve this is external text');
   assert.equal(calls.length, 3);
 });
-test('GitHub comments reject repeated pages, credential escapes, malformed facts and PRs', async () => {
+test('GitHub comments reject repeated pages, credential escapes, and malformed facts while allowing pull requests', async () => {
   for (const target of ['https://evil.example/page', 'https://api.github.com/repos/owner/repo/issues/1/comments?per_page=100']) {
     let calls = 0;
     const github = new GitHubAdapter({ token: 'test' }, async url => {
@@ -680,7 +680,12 @@ test('GitHub comments reject repeated pages, credential escapes, malformed facts
   }
   await assert.rejects(collectComments(new GitHubAdapter({ token: 'test' }, async url =>
     Response.json(String(url).endsWith('/issues/1') ? issue : [{ ...comment, node_id: '' }]))));
-  await assert.rejects(collectComments(new GitHubAdapter({ token: 'test' }, async () => Response.json({ ...issue, pull_request: {} }))), /only accepts Issues/);
+  const prComments = await collectComments(new GitHubAdapter({ token: 'test' }, async url =>
+    String(url).endsWith('/issues/1')
+      ? Response.json({ ...issue, pull_request: { merged_at: null } })
+      : Response.json([comment])));
+  assert.equal(prComments.length, 1);
+  assert.equal(prComments[0]?.id, 'IC_1');
 });
 
 test('GitHub conditional cache sends If-None-Match or If-Modified-Since, serves 304 pages with pagination, refreshes headers, and evicts via LRU', async () => {

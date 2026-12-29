@@ -8,7 +8,7 @@ import {
 
 export type { WorkerSlotNodePressure, WorkerSlotQueuedInfo };
 
-export const CURRENT_TOOL_CONTRACT_VERSION = 5;
+export const CURRENT_TOOL_CONTRACT_VERSION = 6;
 export const WAITING_SUMMARY_MAX_LENGTH = 80;
 
 export const idSchema = z.string().min(1).max(512)
@@ -388,6 +388,183 @@ export function normalizeLegacyDeliverable(rawInput: string): Deliverable {
   return { kind: 'note', label: clipDeliverableLabel(raw, 48), ref: raw };
 }
 
+export const repositoryNameSchema = z.string().max(512).regex(/^[\w.-]+\/[\w.-]+$/);
+
+export const watchTargetKindSchema = z.enum(['unknown', 'issue', 'pull_request']);
+export type WatchTargetKind = z.infer<typeof watchTargetKindSchema>;
+
+export const watchSyncStatusSchema = z.enum(['pending', 'active', 'terminal', 'error']);
+export type WatchSyncStatus = z.infer<typeof watchSyncStatusSchema>;
+
+export const watchRemoteStateSchema = z.enum(['open', 'draft', 'merged', 'closed']);
+export type WatchRemoteState = z.infer<typeof watchRemoteStateSchema>;
+
+export const WATCH_REMOTE_STATE_LABELS: Readonly<Record<WatchRemoteState, string>> = {
+  open: '开启',
+  draft: '草稿',
+  merged: '已合并',
+  closed: '已关闭',
+};
+
+export const WATCH_SYNC_STATUS_LABELS: Readonly<Record<WatchSyncStatus, string>> = {
+  pending: '待同步',
+  active: '监听中',
+  terminal: '已终结',
+  error: '同步异常',
+};
+
+export const externalWatchRefSchema = z.strictObject({
+  repository: repositoryNameSchema,
+  number: z.number().int().positive(),
+});
+export type ExternalWatchRef = z.infer<typeof externalWatchRefSchema>;
+
+export interface ParsedExternalWatchRef extends ExternalWatchRef {
+  kindHint?: 'issue' | 'pull_request';
+}
+
+const SHORTHAND_WATCH_REF_RE = /^([\w.-]+\/[\w.-]+)#([1-9]\d*)$/;
+const GITHUB_URL_WATCH_PATH_RE = /^\/([\w.-]+\/[\w.-]+)\/(issues|pull)\/([1-9]\d*)(?:\/.*)?$/;
+
+function parseExternalWatchRefString(raw: string): ParsedExternalWatchRef | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const shorthand = SHORTHAND_WATCH_REF_RE.exec(trimmed);
+  if (shorthand) {
+    const repository = shorthand[1]!;
+    const number = Number(shorthand[2]);
+    if (repository.length <= 512 && Number.isSafeInteger(number) && number > 0) {
+      return { repository, number };
+    }
+    return null;
+  }
+
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (
+    parsedUrl.protocol !== 'https:'
+    || parsedUrl.hostname.toLowerCase() !== 'github.com'
+    || parsedUrl.port !== ''
+    || parsedUrl.username !== ''
+    || parsedUrl.password !== ''
+  ) {
+    return null;
+  }
+  const match = GITHUB_URL_WATCH_PATH_RE.exec(parsedUrl.pathname);
+  if (!match) return null;
+  const repository = match[1]!;
+  const segment = match[2]!;
+  const number = Number(match[3]);
+  if (repository.length > 512 || !Number.isSafeInteger(number) || number <= 0) {
+    return null;
+  }
+  return {
+    repository,
+    number,
+    kindHint: segment === 'pull' ? 'pull_request' : 'issue',
+  };
+}
+
+const externalWatchRefObjectInputSchema = z.strictObject({
+  repository: repositoryNameSchema,
+  number: z.number().int().positive(),
+  kindHint: z.enum(['issue', 'pull_request']).optional(),
+});
+
+export const externalWatchRefInputSchema = z.union([
+  externalWatchRefObjectInputSchema,
+  z.string().trim().min(1).max(2048),
+]).transform((value, ctx): ParsedExternalWatchRef => {
+  if (typeof value !== 'string') {
+    return {
+      repository: value.repository,
+      number: value.number,
+      ...(value.kindHint !== undefined ? { kindHint: value.kindHint } : {}),
+    };
+  }
+  const parsed = parseExternalWatchRefString(value);
+  if (!parsed) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'Invalid GitHub watch ref; expected "owner/repo#123", "https://github.com/owner/repo/issues/123", "https://github.com/owner/repo/pull/123", or { repository, number }',
+    });
+    return z.NEVER;
+  }
+  return parsed;
+});
+export type ExternalWatchRefInput = z.input<typeof externalWatchRefInputSchema>;
+
+export function parseExternalWatchRefInput(input: ExternalWatchRefInput | ParsedExternalWatchRef): ParsedExternalWatchRef {
+  return externalWatchRefInputSchema.parse(input);
+}
+
+export function externalWatchRefKey(ref: Pick<ExternalWatchRef, 'repository' | 'number'>): string {
+  return `${ref.repository.toLowerCase()}#${ref.number}`;
+}
+
+export function uniqueExternalWatchRefs<T extends ExternalWatchRef>(refs: readonly T[]): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const ref of refs) {
+    const key = externalWatchRefKey(ref);
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(ref);
+    }
+  }
+  return out;
+}
+
+export function defaultWatchUrl(repository: string, number: number, kindHint?: WatchTargetKind): string {
+  return `https://github.com/${repository}/${kindHint === 'pull_request' ? 'pull' : 'issues'}/${number}`;
+}
+
+export function deriveWatchRemoteState(source: {
+  isPullRequest: boolean;
+  state: 'open' | 'closed';
+  draft?: boolean | undefined;
+  mergedAt?: string | null | undefined;
+}): { kind: 'issue' | 'pull_request'; remoteState: WatchRemoteState } {
+  if (source.isPullRequest) {
+    const remoteState: WatchRemoteState = source.mergedAt
+      ? 'merged'
+      : source.state === 'closed'
+        ? 'closed'
+        : source.draft
+          ? 'draft'
+          : 'open';
+    return { kind: 'pull_request', remoteState };
+  }
+  return {
+    kind: 'issue',
+    remoteState: source.state === 'closed' ? 'closed' : 'open',
+  };
+}
+
+export const externalWatchViewSchema = z.strictObject({
+  repository: repositoryNameSchema,
+  number: z.number().int().positive(),
+  ref: z.string().min(1).max(540),
+  kind: watchTargetKindSchema,
+  syncStatus: watchSyncStatusSchema,
+  remoteState: watchRemoteStateSchema.nullable(),
+  url: z.string().max(8_192),
+  title: z.string().max(4_096),
+  assignees: z.array(z.string()),
+  labels: z.array(z.string()),
+  updatedAt: z.string().nullable(),
+  mergedAt: z.string().nullable(),
+  lastSyncedAt: epochMillisecondsSchema.nullable(),
+  lastError: z.string().nullable(),
+  createdAt: epochMillisecondsSchema,
+});
+export type ExternalWatchView = z.infer<typeof externalWatchViewSchema>;
+
 export const businessTaskSchema = z.strictObject({
   id: businessTaskIdSchema,
   projectId: businessIdSchema,
@@ -403,6 +580,7 @@ export const businessTaskSchema = z.strictObject({
   summary: z.string().max(16_384),
   deliverables: z.array(deliverableSchema).max(200),
   issueIds: z.array(businessIdSchema),
+  watches: z.array(externalWatchViewSchema).default([]),
   dependencies: z.array(businessTaskDependencySchema),
   workerTaskIds: z.array(businessIdSchema),
   statusUpdatedAt: epochMillisecondsSchema,

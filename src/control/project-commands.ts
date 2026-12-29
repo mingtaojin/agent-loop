@@ -30,6 +30,8 @@ import {
   type SourceComment,
   type Task,
   type TaskCompletionLedger,
+  type WatchRemoteState,
+  type WatchTargetKind,
   type WatchdogStatusSource,
   type WorkerAssignmentStatus,
   type WorkerAuthorization,
@@ -51,7 +53,7 @@ import {
   type WorkerCapabilityProfile,
 } from '../execution.js';
 import type { TurnIdentity } from '../ports.js';
-import type { ControlPlaneStore, Inbox } from '../storage/index.js';
+import type { ControlPlaneStore, Inbox, WatchingBusinessTaskSummary } from '../storage/index.js';
 import {
   coordinatorToolCallSchema,
   workerToolCallSchema,
@@ -256,6 +258,28 @@ export interface ProjectCommandHost {
   verifyGroup(taskId: string): Promise<void>;
 }
 
+export interface WatchUpdateEventInput {
+  projectId: string;
+  eventId: string;
+  source: Source;
+  kind: 'issue' | 'pull_request';
+  previousRemoteState: WatchRemoteState | null;
+  remoteState: WatchRemoteState;
+  baselineTerminal: boolean;
+  watchingTasks: readonly WatchingBusinessTaskSummary[];
+}
+
+export interface WatchCommentEventInput {
+  projectId: string;
+  eventId: string;
+  repository: string;
+  number: number;
+  kind: WatchTargetKind;
+  remoteState: WatchRemoteState | null;
+  comment: SourceComment;
+  watchingTasks: readonly WatchingBusinessTaskSummary[];
+}
+
 export class ProjectCommandService {
   coordinatorTurnLimit = 64;
   private readonly projectLanes = new KeyedLaneQueue();
@@ -427,21 +451,22 @@ export class ProjectCommandService {
     });
   }
 
-  async recordGitHubIssue(source: Source, project: ProjectConfig): Promise<void> {
+  async recordGitHubIssue(source: Source, project: ProjectConfig): Promise<boolean> {
     const tracked = this.store.projects.routing(project.id)?.issues.some(issue => issue.id === source.id) ?? false;
     const repository = project.repositories.find(candidate => candidate.name.toLowerCase() === source.repository.toLowerCase());
     if (!tracked) {
-      if (!repository) return;
+      if (!repository) return false;
       const decision = matchSource(source, repository.criteria);
       if (!decision.matches) {
         await this.initialize(project);
         this.store.projects.recordFilteredIssue(project.id, source, decision.reason);
-        return;
+        return false;
       }
     }
     await this.initialize(project);
     const state = this.store.projects.routing(project.id);
     if (!state) throw new Error('Project is not initialized');
+    let emitted = false;
     this.store.transaction(() => {
       const update = this.store.projects.issue(project.id, source, `project:${project.id}`);
       if (update.changed) {
@@ -452,13 +477,16 @@ export class ProjectCommandService {
           state.coordinatorTaskId,
           'github_issue',
         );
+        emitted = true;
       }
     });
+    return emitted;
   }
 
-  recordGitHubComment(projectId: string, comment: SourceComment): void {
+  recordGitHubComment(projectId: string, comment: SourceComment): boolean {
     const state = this.store.projects.routing(projectId);
-    if (!state) return;
+    if (!state) return false;
+    let emitted = false;
     this.store.transaction(() => {
       const update = this.store.projects.comment(projectId, comment);
       if (update.changed) {
@@ -469,8 +497,54 @@ export class ProjectCommandService {
           state.coordinatorTaskId,
           'github_comment',
         );
+        emitted = true;
       }
     });
+    return emitted;
+  }
+
+  emitWatchUpdate(input: WatchUpdateEventInput): void {
+    const state = this.store.projects.routing(input.projectId);
+    if (!state) return;
+    const watchRef = `${input.source.repository}#${input.source.number}`;
+    const payload = {
+      watchRef,
+      kind: input.kind,
+      previousRemoteState: input.previousRemoteState,
+      remoteState: input.remoteState,
+      baselineTerminal: input.baselineTerminal,
+      source: input.source,
+      watchingBusinessTasks: input.watchingTasks,
+    };
+    const kindText = input.kind === 'pull_request' ? 'PR' : 'Issue';
+    this.event(
+      input.projectId,
+      input.eventId,
+      `Watched external GitHub ${kindText} state update as data (not a new intake triage issue). Check watchingBusinessTasks and update or resume affected tasks.\n${JSON.stringify(payload)}`,
+      state.coordinatorTaskId,
+      'github_watch_update',
+    );
+  }
+
+  emitWatchComment(input: WatchCommentEventInput): void {
+    const state = this.store.projects.routing(input.projectId);
+    if (!state) return;
+    const watchRef = `${input.repository}#${input.number}`;
+    const payload = {
+      watchRef,
+      kind: input.kind,
+      remoteState: input.remoteState,
+      comment: input.comment,
+      watchingBusinessTasks: input.watchingTasks,
+    };
+    const kindText = input.kind === 'pull_request' ? 'PR' : 'Issue';
+    this.event(
+      input.projectId,
+      input.eventId,
+      `Watched external GitHub ${kindText} comment as data (not a new intake triage issue). Check watchingBusinessTasks to assess impact.\n${JSON.stringify(payload)}`,
+      state.coordinatorTaskId,
+      'github_watch_comment',
+    );
   }
 
   observe(task: Task, key: string, text: string, category: 'question' | 'native_request' | 'execution_status'): void {
@@ -790,6 +864,15 @@ export class ProjectCommandService {
             ? { statusNote: singleLineBounded(bt.statusNote, DIGEST_NOTE_LIMIT) }
             : (bt.summary ? { summary: singleLineBounded(bt.summary, DIGEST_NOTE_LIMIT) } : {})),
         ...(bt.issueIds.length ? { issueIds: bt.issueIds } : {}),
+        ...(bt.watches.length > 0
+          ? {
+              watches: bt.watches.map(w => ({
+                ref: w.ref,
+                kind: w.kind,
+                status: w.remoteState ?? w.syncStatus,
+              })),
+            }
+          : {}),
         ...(bt.dependencies.some(d => d.satisfiedAt === null)
           ? {
               activeDependencies: bt.dependencies
@@ -832,6 +915,7 @@ export class ProjectCommandService {
         ...(bt.waitingSummary ? { waitingSummary: singleLineBounded(bt.waitingSummary, OVERFLOW_NOTE_LIMIT) } : {}),
         derivedSubStatus: proj.derived.derivedSubStatus,
         ...(!bt.waitingSummary && bt.statusNote ? { statusNote: singleLineBounded(bt.statusNote, OVERFLOW_NOTE_LIMIT) } : {}),
+        ...(bt.watches.length > 0 ? { watchRefs: bt.watches.map(w => w.ref) } : {}),
         ...(proj.derived.activeWorkerCount > 0 ? { activeWorkerCount: proj.derived.activeWorkerCount } : {}),
         ...(proj.derived.runningWorkerCount > 0 ? { runningWorkerCount: proj.derived.runningWorkerCount } : {}),
       };
@@ -1400,6 +1484,7 @@ export class ProjectCommandService {
           ...(args.summary !== undefined ? { summary: args.summary } : {}),
           ...(args.deliverables !== undefined ? { deliverables: args.deliverables } : {}),
           ...(args.issueIds !== undefined ? { issueIds: args.issueIds } : {}),
+          ...(args.watchRefs !== undefined ? { watchRefs: args.watchRefs } : {}),
           ...(args.waitForTaskIds !== undefined ? { waitForTaskIds: args.waitForTaskIds } : {}),
           source,
           requestId: args.requestId,
@@ -1435,6 +1520,9 @@ export class ProjectCommandService {
           ...(args.addDeliverables !== undefined ? { addDeliverables: args.addDeliverables } : {}),
           ...(args.issueIds !== undefined ? { issueIds: args.issueIds } : {}),
           ...(args.addIssueIds !== undefined ? { addIssueIds: args.addIssueIds } : {}),
+          ...(args.watchRefs !== undefined ? { watchRefs: args.watchRefs } : {}),
+          ...(args.addWatchRefs !== undefined ? { addWatchRefs: args.addWatchRefs } : {}),
+          ...(args.removeWatchRefs !== undefined ? { removeWatchRefs: args.removeWatchRefs } : {}),
           ...(args.waitForTaskIds !== undefined ? { waitForTaskIds: args.waitForTaskIds } : {}),
           now,
         });
@@ -1474,6 +1562,7 @@ export class ProjectCommandService {
           ...(args.waitingCategory !== undefined ? { waitingCategory: args.waitingCategory } : {}),
           ...(args.waitingSummary !== undefined ? { waitingSummary: args.waitingSummary } : {}),
           ...(args.statusNote !== undefined ? { statusNote: args.statusNote } : {}),
+          ...(args.watchRefs !== undefined ? { watchRefs: args.watchRefs } : {}),
           ...(args.waitForTaskIds !== undefined ? { waitForTaskIds: args.waitForTaskIds } : {}),
           requestId: args.requestId,
           ...(expectedVersion !== undefined ? { expectedVersion } : {}),
@@ -1550,6 +1639,7 @@ export class ProjectCommandService {
             status: 'open',
             ...(args.newTask.summary !== undefined ? { summary: args.newTask.summary } : {}),
             ...(args.newTask.issueIds !== undefined ? { issueIds: args.newTask.issueIds } : {}),
+            ...(args.newTask.watchRefs !== undefined ? { watchRefs: args.newTask.watchRefs } : {}),
             source,
             requestId: args.requestId,
             now,
@@ -1739,6 +1829,9 @@ export class ProjectCommandService {
             ...(args.taskUpdate.summary !== undefined ? { summary: args.taskUpdate.summary } : {}),
             ...(args.taskUpdate.statusNote !== undefined ? { statusNote: args.taskUpdate.statusNote } : {}),
             ...(args.taskUpdate.addDeliverables !== undefined ? { addDeliverables: args.taskUpdate.addDeliverables } : {}),
+            ...(args.taskUpdate.watchRefs !== undefined ? { watchRefs: args.taskUpdate.watchRefs } : {}),
+            ...(args.taskUpdate.addWatchRefs !== undefined ? { addWatchRefs: args.taskUpdate.addWatchRefs } : {}),
+            ...(args.taskUpdate.removeWatchRefs !== undefined ? { removeWatchRefs: args.taskUpdate.removeWatchRefs } : {}),
             ...(args.taskUpdate.waitForTaskIds !== undefined ? { waitForTaskIds: args.taskUpdate.waitForTaskIds } : {}),
             now,
           });
@@ -1955,6 +2048,19 @@ export class ProjectCommandService {
                 : (bt.summary ? { summary: singleLineBounded(bt.summary, DIGEST_NOTE_LIMIT) } : {})),
             ...(bt.deliverables.length > 0 ? { deliverableCount: bt.deliverables.length } : {}),
             ...(bt.issueIds.length > 0 ? { issueIds: bt.issueIds } : {}),
+            ...(bt.watches.length > 0
+              ? {
+                  watches: bt.watches.map(w => ({
+                    ref: w.ref,
+                    kind: w.kind,
+                    syncStatus: w.syncStatus,
+                    remoteState: w.remoteState,
+                    url: w.url,
+                    ...(w.title ? { title: singleLineBounded(w.title, DIGEST_NOTE_LIMIT) } : {}),
+                    ...(w.lastError ? { lastError: singleLineBounded(w.lastError, DIGEST_NOTE_LIMIT) } : {}),
+                  })),
+                }
+              : {}),
             ...(activeDependencies.length > 0 ? { activeDependencies } : {}),
             ...(proj.derived.activeWorkerCount > 0 ? { activeWorkerCount: proj.derived.activeWorkerCount } : {}),
             ...(proj.derived.runningWorkerCount > 0 ? { runningWorkerCount: proj.derived.runningWorkerCount } : {}),
@@ -2096,11 +2202,17 @@ export class ProjectCommandService {
           })),
         }));
 
+        const watches = bt.watches.map(watch => ({
+          ...watch,
+          recentComments: this.store.projects.listWatchComments(projectId, watch.repository, watch.number, 5),
+        }));
+
         return {
           ...identity,
           businessTask: bt,
           derived: projection.derived,
           linkedIssues,
+          watches,
           activeDependencies,
           historicalDependencies,
           workers,

@@ -677,7 +677,62 @@ function formatRemaining(expiresAt) {
 }
 
 function safeHttpUrl(url) {
-  return typeof url === 'string' && /^https?:\/\//.test(url) ? url : null;
+  return typeof url === 'string' && /^https?:\/\//i.test(url) ? url : null;
+}
+
+const WATCH_REMOTE_STATE_DISPLAY = {
+  merged: { stateLabel: '已合并', tone: 'ok' },
+  closed: { stateLabel: '已关闭', tone: 'ok' },
+  draft: { stateLabel: '草稿', tone: 'calm' },
+  open: { stateLabel: '开启', tone: 'info' },
+};
+
+function summarizeWatchForUi(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const repository = String(raw.repository || '').trim();
+  const number = Number(raw.number || 0);
+  const ref = String(raw.ref || (repository && number ? repository + '#' + number : '')).trim();
+  if (!ref) return null;
+  const repoShort = repository ? (repository.split('/').pop() || repository) : ref.split('#')[0];
+  const shortLabel = raw.shortLabel || (number > 0 ? repoShort + '#' + number : ref);
+  const syncStatus = String(raw.syncStatus || 'pending');
+  const remoteState = raw.remoteState || null;
+  let stateLabel = raw.stateLabel;
+  let tone = raw.tone;
+  if (!stateLabel || !tone) {
+    const display = syncStatus === 'error'
+      ? { stateLabel: '同步异常', tone: 'err' }
+      : (remoteState && WATCH_REMOTE_STATE_DISPLAY[remoteState])
+        ? WATCH_REMOTE_STATE_DISPLAY[remoteState]
+        : { stateLabel: '待同步', tone: 'warn' };
+    stateLabel = stateLabel || display.stateLabel;
+    tone = tone || display.tone;
+  }
+  return {
+    ref,
+    shortLabel,
+    repository,
+    number,
+    kind: raw.kind || 'unknown',
+    syncStatus,
+    remoteState,
+    stateLabel,
+    tone,
+    url: typeof raw.url === 'string' ? raw.url : '',
+    title: typeof raw.title === 'string' ? raw.title.trim() : '',
+    lastSyncedAt: raw.lastSyncedAt ?? null,
+    lastError: typeof raw.lastError === 'string' && raw.lastError.trim() ? raw.lastError.trim() : null,
+  };
+}
+
+function formatWatchTooltip(w) {
+  return w.ref + (w.title ? ' — ' + w.title : '') + '（' + w.stateLabel + (w.lastError ? '：' + w.lastError : '') + '）';
+}
+
+function formatWatchKindPrefix(kind) {
+  if (kind === 'pull_request') return 'PR ';
+  if (kind === 'issue') return 'Issue ';
+  return '';
 }
 
 function makeIdempotencyKey(prefix) {
@@ -928,6 +983,7 @@ function buildFallbackSupervisory(snap) {
       waitingSummary: String(biz.waitingSummary || '').trim() || null,
       unsatisfiedDependencyCount: activeDepTitles.length,
       activeDependencyTitles: activeDepTitles,
+      watches: (biz.watches || []).map(summarizeWatchForUi).filter(Boolean),
       openDecisionCount: openDecs.length,
       updatedAt: biz.updatedAt || 0,
       inlineAction,
@@ -971,6 +1027,7 @@ function buildFallbackSupervisory(snap) {
       planProgress: w.currentPlan ? { completed: w.currentPlan.completedCount, total: w.currentPlan.totalCount, currentStepTitle: w.currentPlan.currentStepTitle, stalled: Boolean(w.currentPlan.stalled) } : null,
       workersCount: 1,
       activeWorkerCount: sup.status === 'in_progress' ? 1 : 0,
+      watches: [],
       openDecisionCount: 0,
       updatedAt: w.updatedAt || 0,
       inlineAction,
@@ -1000,6 +1057,7 @@ function buildFallbackSupervisory(snap) {
       planProgress: null,
       workersCount: 0,
       activeWorkerCount: 0,
+      watches: [],
       openDecisionCount: 1,
       updatedAt: d.updatedAt || d.createdAt,
       inlineAction: { kind: 'decision', decisionId: d.id, projectId: d.projectId, businessTaskId: null, coordinatorTaskId: d.coordinatorTaskId, title: d.title, summary: d.summary || '', options: d.options || [], createdAt: d.createdAt, feishuBound: true },
@@ -1078,6 +1136,7 @@ function matchesSearch(item, q) {
     item.decisionSummary?.text,
     item.waitingSummary,
     ...(item.activeDependencyTitles || []),
+    ...(item.watches || []).flatMap(w => [w.ref, w.shortLabel, w.title, w.stateLabel]),
     item.supervisory?.subLabel,
     item.node,
     item.placementStatus === 'unbound' ? '待分配' : '',
@@ -2357,6 +2416,33 @@ function buildItemMicroTags(item) {
     if (depTitles.length > 0) depTag.title = '等待前置任务：' + depTitles.join('、');
     tags.push(depTag);
   }
+  const watches = Array.isArray(item.watches)
+    ? item.watches.map(summarizeWatchForUi).filter(Boolean)
+    : [];
+  for (const w of watches.slice(0, 2)) {
+    const safeUrl = safeHttpUrl(w.url);
+    const watchTag = node(
+      safeUrl ? 'a' : 'span',
+      'micro-tag watch tone-' + w.tone + ' tnum',
+      '监听 ' + w.shortLabel + ' · ' + w.stateLabel,
+    );
+    if (safeUrl) {
+      watchTag.href = safeUrl;
+      watchTag.target = '_blank';
+      watchTag.rel = 'noopener noreferrer';
+      watchTag.addEventListener('click', ev => {
+        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+      });
+    }
+    watchTag.dataset.watchRef = w.ref;
+    watchTag.title = formatWatchTooltip(w);
+    tags.push(watchTag);
+  }
+  if (watches.length > 2) {
+    const moreTag = node('span', 'micro-tag watch tone-calm tnum', '+' + (watches.length - 2));
+    moreTag.title = watches.map(formatWatchTooltip).join('\n');
+    tags.push(moreTag);
+  }
   if ((item.activeWorkerCount || 0) > 0) {
     tags.push(node('span', 'micro-tag run tnum', '运行中 ' + item.activeWorkerCount));
   }
@@ -2771,6 +2857,7 @@ function computeBoardHostSig(items) {
       it.waitingSummary,
       it.unsatisfiedDependencyCount,
       (it.activeDependencyTitles || []).join('|'),
+      (it.watches || []).map(w => (w.ref || '') + ':' + (w.syncStatus || '') + ':' + (w.remoteState || '')).join('|'),
       it.updatedAt,
       it.inlineAction?.kind,
       it.inlineAction?.kind === 'decision' ? it.inlineAction.decisionId : it.inlineAction?.requestId || it.inlineAction?.subKind || '',
@@ -3893,6 +3980,38 @@ function renderL2OverviewInto(body) {
         }
         downstreamStrip.append(chipList);
         overviewCard.append(downstreamStrip);
+      }
+
+      const rawWatches = Array.isArray(bizDetailCard.watches) ? bizDetailCard.watches : [];
+      const watches = rawWatches.map(summarizeWatchForUi).filter(Boolean);
+      if (watches.length > 0) {
+        const watchStrip = node('div', 'overview-note-strip tone-calm');
+        watchStrip.dataset.section = 'external-watches';
+        watchStrip.append(node('span', 'overview-note-label', '外部监听'));
+        const chipList = node('div', 'dep-chip-list');
+        for (const w of watches) {
+          const safeUrl = safeHttpUrl(w.url);
+          const chip = node(safeUrl ? 'a' : 'span', 'dep-chip watch-chip tone-' + w.tone);
+          if (safeUrl) {
+            chip.href = safeUrl;
+            chip.target = '_blank';
+            chip.rel = 'noopener noreferrer';
+          }
+          chip.dataset.watchRef = w.ref;
+          chip.title = formatWatchTooltip(w);
+          const dotClass = w.tone === 'calm' ? 'dot' : 'dot ' + w.tone;
+          chip.append(
+            node('span', dotClass),
+            node('span', 'watch-chip-ref tnum', formatWatchKindPrefix(w.kind) + w.shortLabel),
+          );
+          if (w.title) {
+            chip.append(node('span', 'dep-chip-title', w.title));
+          }
+          chip.append(node('span', 'dep-chip-tag', w.stateLabel));
+          chipList.append(chip);
+        }
+        watchStrip.append(chipList);
+        overviewCard.append(watchStrip);
       }
     }
 
@@ -5105,6 +5224,7 @@ function computeDrawerBodySig(item) {
       drawerDetail.businessTask.summary,
       drawerDetail.businessTask.deliverables,
       drawerDetail.businessTask.dependencies,
+      drawerDetail.businessTask.watches,
       drawerDetail.businessTask.supervisory,
       drawerDetail.businessTask.decisionSummary,
     ] : null,

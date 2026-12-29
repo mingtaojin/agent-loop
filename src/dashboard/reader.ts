@@ -30,6 +30,7 @@ import {
   businessTaskWaitingCategorySchema,
   closureOutcomeLabel,
   declaredStatusLabel,
+  externalWatchRefInputSchema,
   matchesProjectIssue,
   presentTaskSource,
   resolveProjectNodePool,
@@ -40,6 +41,7 @@ import {
   type BusinessTaskDerivedSubStatus,
   type BusinessTaskWaitingCategory,
   type Deliverable,
+  type ExternalWatchView,
   type PendingRequest,
   type ProjectConfig,
   type ProjectDecision,
@@ -48,6 +50,9 @@ import {
   type Source,
   type Task,
   type TaskCompletionLedger,
+  type WatchRemoteState,
+  type WatchSyncStatus,
+  type WatchTargetKind,
   type WatchdogStallState,
   type WatchdogStatusSource,
   type WorkerAssignmentStatus,
@@ -275,6 +280,61 @@ export type SupervisoryInlineAction =
     sinceAt: number;
   };
 
+export interface DashboardWatchSummary {
+  ref: string;
+  shortLabel: string;
+  repository: string;
+  number: number;
+  kind: WatchTargetKind;
+  syncStatus: WatchSyncStatus;
+  remoteState: WatchRemoteState | null;
+  stateLabel: string;
+  tone: 'info' | 'ok' | 'warn' | 'err' | 'calm';
+  url: string;
+  title: string;
+  lastSyncedAt: number | null;
+  lastError: string | null;
+}
+
+const WATCH_REMOTE_STATE_DISPLAY: Readonly<Record<WatchRemoteState, { stateLabel: string; tone: DashboardWatchSummary['tone'] }>> = {
+  merged: { stateLabel: '已合并', tone: 'ok' },
+  closed: { stateLabel: '已关闭', tone: 'ok' },
+  draft: { stateLabel: '草稿', tone: 'calm' },
+  open: { stateLabel: '开启', tone: 'info' },
+};
+
+const WATCH_ERROR_DISPLAY: Readonly<{ stateLabel: string; tone: DashboardWatchSummary['tone'] }> = {
+  stateLabel: '同步异常',
+  tone: 'err',
+};
+
+const WATCH_PENDING_DISPLAY: Readonly<{ stateLabel: string; tone: DashboardWatchSummary['tone'] }> = {
+  stateLabel: '待同步',
+  tone: 'warn',
+};
+
+export function summarizeExternalWatch(watch: ExternalWatchView): DashboardWatchSummary {
+  const repoShort = watch.repository.split('/').pop() || watch.repository;
+  const display = watch.syncStatus === 'error'
+    ? WATCH_ERROR_DISPLAY
+    : (watch.remoteState ? WATCH_REMOTE_STATE_DISPLAY[watch.remoteState] : WATCH_PENDING_DISPLAY);
+  return {
+    ref: watch.ref,
+    shortLabel: `${repoShort}#${watch.number}`,
+    repository: watch.repository,
+    number: watch.number,
+    kind: watch.kind,
+    syncStatus: watch.syncStatus,
+    remoteState: watch.remoteState,
+    stateLabel: display.stateLabel,
+    tone: display.tone,
+    url: watch.url,
+    title: watch.title,
+    lastSyncedAt: watch.lastSyncedAt,
+    lastError: watch.lastError,
+  };
+}
+
 export interface SupervisoryWorkItem {
   id: string;
   kind: 'business_task' | 'standalone_worker' | 'coordinator_item';
@@ -306,6 +366,7 @@ export interface SupervisoryWorkItem {
   waitingReason: string | null;
   unsatisfiedDependencyCount: number;
   activeDependencyTitles: string[];
+  watches: DashboardWatchSummary[];
   openDecisionCount: number;
   updatedAt: number;
   inlineAction: SupervisoryInlineAction | null;
@@ -504,6 +565,7 @@ export interface BusinessTaskCard {
   summary: string;
   deliverables: Deliverable[];
   issueIds: string[];
+  watches: ExternalWatchView[];
   dependencies: BusinessTaskDependencyView[];
   dependents: BusinessTaskDependencyView[];
   idleActiveWorkerCount: number;
@@ -825,11 +887,51 @@ const BOARD_VIEW_LABELS: Readonly<Record<string, string>> = {
   my_task: '我的任务',
 };
 
+const SOURCE_EVENT_CATEGORY_LABELS: Readonly<Record<string, string>> = {
+  github_watch_update: '外部监听状态变更',
+  github_watch_comment: '外部监听新评论',
+};
+
 function singleLineClip(value: unknown, maxLength: number): string {
   if (typeof value !== 'string') return '';
   const clean = value.replace(/\s+/g, ' ').trim();
   if (!clean) return '';
   return clean.length > maxLength ? `${clean.slice(0, maxLength - 1)}…` : clean;
+}
+
+function formatWatchRefArg(raw: unknown): string | null {
+  const parsed = externalWatchRefInputSchema.safeParse(raw);
+  if (parsed.success) {
+    const repoShort = parsed.data.repository.split('/').pop() || parsed.data.repository;
+    return `${repoShort}#${parsed.data.number}`;
+  }
+  const clipped = singleLineClip(raw, 40);
+  return clipped || null;
+}
+
+function summarizeWatchRefList(raw: unknown): string | null {
+  if (!Array.isArray(raw)) return null;
+  const labels = raw.map(formatWatchRefArg).filter((item): item is string => item !== null);
+  if (labels.length === 0) return '';
+  return labels.length > 3
+    ? `${labels.slice(0, 3).join(', ')} +${labels.length - 3}`
+    : labels.join(', ');
+}
+
+function appendWatchArgSummaries(parts: string[], source: Record<string, unknown> | null): void {
+  if (!source) return;
+  const replaceList = summarizeWatchRefList(source.watchRefs);
+  if (replaceList !== null) {
+    parts.push(replaceList ? `监听：${replaceList}` : '清空监听');
+  }
+  const addList = summarizeWatchRefList(source.addWatchRefs);
+  if (addList) {
+    parts.push(`+监听：${addList}`);
+  }
+  const removeList = summarizeWatchRefList(source.removeWatchRefs);
+  if (removeList) {
+    parts.push(`-监听：${removeList}`);
+  }
 }
 
 function formatHostToolTraceEvent(event: VisibleExecution): { label: string; text: string } | null {
@@ -888,6 +990,7 @@ function formatHostToolTraceEvent(event: VisibleExecution): { label: string; tex
     }
     const note = singleLineClip(args?.waitingSummary ?? args?.statusNote ?? args?.summary, 120);
     if (note) parts.push(note);
+    appendWatchArgSummaries(parts, args);
   } else if (tool === 'manage_worker') {
     const title = singleLineClip(args?.title, 80);
     if (title) parts.push(`「${title}」`);
@@ -896,6 +999,13 @@ function formatHostToolTraceEvent(event: VisibleExecution): { label: string; tex
     }
     const summary = singleLineClip(args?.summary ?? args?.reason, 120);
     if (summary) parts.push(summary);
+    const taskUpdate = args?.taskUpdate && typeof args.taskUpdate === 'object' && !Array.isArray(args.taskUpdate)
+      ? (args.taskUpdate as Record<string, unknown>)
+      : null;
+    const newTask = args?.newTask && typeof args.newTask === 'object' && !Array.isArray(args.newTask)
+      ? (args.newTask as Record<string, unknown>)
+      : null;
+    appendWatchArgSummaries(parts, taskUpdate ?? newTask);
   } else if (tool === 'manage_decision') {
     const title = singleLineClip(args?.title, 80);
     if (title) parts.push(`「${title}」`);
@@ -1737,6 +1847,7 @@ export class ProjectDashboardReader {
       summary: business.summary,
       deliverables: [...business.deliverables],
       issueIds: [...business.issueIds],
+      watches: [...business.watches],
       dependencies,
       dependents,
       idleActiveWorkerCount,
@@ -2325,6 +2436,7 @@ export class ProjectDashboardReader {
         waitingReason: structuredWaitingSummary ?? (biz.statusNote.trim() ? compactText(biz.statusNote.trim()) : null),
         unsatisfiedDependencyCount,
         activeDependencyTitles,
+        watches: biz.watches.map(summarizeExternalWatch),
         openDecisionCount: biz.openDecisions.length,
         updatedAt: biz.updatedAt,
         inlineAction,
@@ -2375,6 +2487,7 @@ export class ProjectDashboardReader {
         waitingReason: worker.waitingReason,
         unsatisfiedDependencyCount: 0,
         activeDependencyTitles: [],
+        watches: [],
         openDecisionCount: 0,
         updatedAt: worker.updatedAt,
         inlineAction,
@@ -2453,6 +2566,7 @@ export class ProjectDashboardReader {
           waitingReason: null,
           unsatisfiedDependencyCount: 0,
           activeDependencyTitles: [],
+          watches: [],
           openDecisionCount: 1,
           updatedAt: decision.updatedAt,
           inlineAction: {
@@ -2529,6 +2643,7 @@ export class ProjectDashboardReader {
           waitingReason: null,
           unsatisfiedDependencyCount: 0,
           activeDependencyTitles: [],
+          watches: [],
           openDecisionCount: 0,
           updatedAt: coord.updatedAt,
           inlineAction: this.buildNativeRequestAction(coord, req, context.pendingRequestObservedAt.get(coord.id)),
@@ -2564,6 +2679,7 @@ export class ProjectDashboardReader {
           waitingReason: null,
           unsatisfiedDependencyCount: 0,
           activeDependencyTitles: [],
+          watches: [],
           openDecisionCount: 0,
           updatedAt: coord.updatedAt,
           inlineAction: this.buildIncidentAction(coord, coord.id, null),
@@ -2708,10 +2824,15 @@ export class ProjectDashboardReader {
       return event ? [{ ...event, id: 'event:' + event.key, phase: null }] : [];
     });
     const rawInputs = prefetchedInputs ?? this.store.mailbox.inputs(taskId);
-    const inputs = rawInputs.map((input, index): DashboardTimelineEntry => ({
-      id: 'input:' + input.id, seq: -(index + 1), taskId, threadId: null, turnId: null, itemId: null,
-      type: 'INPUT', label: input.origin === 'user' ? '用户输入' : '任务输入', text: boundedDashboardText(input.message.text), createdAt: input.message.createdAt, phase: null,
-    }));
+    const inputs = rawInputs.map((input, index): DashboardTimelineEntry => {
+      const categoryLabel = input.provenance.kind === 'agent'
+        ? SOURCE_EVENT_CATEGORY_LABELS[input.provenance.category]
+        : undefined;
+      return {
+        id: 'input:' + input.id, seq: -(index + 1), taskId, threadId: null, turnId: null, itemId: null,
+        type: 'INPUT', label: input.origin === 'user' ? '用户输入' : (categoryLabel ?? '任务输入'), text: boundedDashboardText(input.message.text), createdAt: input.message.createdAt, phase: null,
+      };
+    });
     const waiting = task.requests.map((request, index): DashboardTimelineEntry => ({
       id: 'waiting:' + taskId + ':' + index, seq: -(inputs.length + index + 1), taskId, threadId: null, turnId: task.turnId, itemId: null,
       type: request.kind === 'question' ? 'WAITING' : 'BLOCKER', label: request.kind === 'question' ? '等待回答' : '等待审批', text: boundedDashboardText(request.prompt), createdAt: task.updatedAt, phase: null,

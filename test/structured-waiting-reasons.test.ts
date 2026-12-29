@@ -150,6 +150,7 @@ test('v10 -> v11 migration adds structured waiting columns, keeps legacy waiting
   const legacyLongNote = '已完成阶段一纯离线修复、先红后绿单测与全量门禁，推送分支 origin/fix/demo@1234567。排入 test-perf 队列待释机开展阶段二两轮验收。';
   const raw = new DatabaseSync(join(dir, 'tasks.sqlite'));
   raw.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;');
+  raw.exec('DROP TABLE IF EXISTS project_watch_comments; DROP TABLE IF EXISTS business_task_watches; DROP TABLE IF EXISTS project_watch_targets;');
   raw.exec(V10_BUSINESS_TASKS_DDL);
   raw.exec('DROP TABLE business_tasks; ALTER TABLE business_tasks__v10 RENAME TO business_tasks;');
   raw.exec('CREATE INDEX idx_business_tasks_project ON business_tasks (project_id, declared_status, updated_at DESC);');
@@ -170,8 +171,8 @@ test('v10 -> v11 migration adds structured waiting columns, keeps legacy waiting
 
   const versionRow = upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number };
   assert.equal(versionRow.user_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 12);
-  assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 5);
+  assert.equal(SCHEMA_VERSION, 13);
+  assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 6);
 
   assert.equal(upgraded.actors.toolContractVersion(coord.id), CURRENT_TOOL_CONTRACT_VERSION);
   assert.equal(upgraded.actors.task(coord.id).threadId, null);

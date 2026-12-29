@@ -16,7 +16,7 @@ import {
 
 export type { RuntimeHeartbeat };
 
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 const V5_REQUIRED_TABLES = [
   'runtime_state',
@@ -51,14 +51,22 @@ const V8_REQUIRED_TABLES = [
   'project_decisions',
 ] as const;
 
-export const REQUIRED_TABLES = [
+const V9_REQUIRED_TABLES = [
   ...V8_REQUIRED_TABLES,
   'business_task_issues',
   'business_task_dependencies',
 ] as const;
 
+export const REQUIRED_TABLES = [
+  ...V9_REQUIRED_TABLES,
+  'project_watch_targets',
+  'business_task_watches',
+  'project_watch_comments',
+] as const;
+
 const V5_REQUIRED_TABLE_SET = new Set<string>(V5_REQUIRED_TABLES);
 const V8_REQUIRED_TABLE_SET = new Set<string>(V8_REQUIRED_TABLES);
+const V9_REQUIRED_TABLE_SET = new Set<string>(V9_REQUIRED_TABLES);
 const REQUIRED_TABLE_SET = new Set<string>(REQUIRED_TABLES);
 
 const V5_REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
@@ -128,8 +136,58 @@ const V11_REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
 
 const V12_REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
   ...V11_REQUIRED_COLUMNS,
+  project_watch_targets: [
+    'project_id',
+    'repository',
+    'repository_norm',
+    'number',
+    'github_node_id',
+    'kind',
+    'sync_status',
+    'remote_state',
+    'url',
+    'title',
+    'assignees_json',
+    'labels_json',
+    'updated_at',
+    'merged_at',
+    'content_hash',
+    'revision_seq',
+    'comments_hydrated',
+    'comments_since',
+    'last_synced_at',
+    'last_error',
+    'created_at',
+    'updated_local_at',
+  ],
+  business_task_watches: [
+    'project_id',
+    'business_task_id',
+    'repository',
+    'repository_norm',
+    'number',
+    'created_at',
+  ],
+  project_watch_comments: [
+    'project_id',
+    'repository_norm',
+    'number',
+    'comment_id',
+    'url',
+    'author',
+    'body',
+    'created_at',
+    'updated_at',
+    'content_hash',
+    'revision_seq',
+    'observed_at',
+  ],
+};
+
+const V13_REQUIRED_COLUMNS: Readonly<Record<string, readonly string[]>> = {
+  ...V12_REQUIRED_COLUMNS,
   actors: [
-    ...V11_REQUIRED_COLUMNS.actors!,
+    ...V12_REQUIRED_COLUMNS.actors!,
     'candidate_nodes_json',
     'queue_priority',
     'queued_at',
@@ -329,7 +387,7 @@ function actorsTableDdlV9(tableName: string): string {
 ) STRICT;`;
 }
 
-function actorsTableDdlV12(tableName: string): string {
+function actorsTableDdlV13(tableName: string): string {
   return `CREATE TABLE ${tableName} (
   id                              TEXT    PRIMARY KEY,
   project_id                      TEXT    NOT NULL REFERENCES projects(id),
@@ -802,6 +860,73 @@ CREATE INDEX idx_project_decisions_business
   WHERE business_task_id IS NOT NULL;
 `;
 
+const WATCH_TABLES_DDL = `
+CREATE TABLE project_watch_targets (
+  project_id       TEXT    NOT NULL REFERENCES projects(id),
+  repository       TEXT    NOT NULL,
+  repository_norm  TEXT    NOT NULL,
+  number           INTEGER NOT NULL CHECK (number > 0),
+  github_node_id   TEXT,
+  kind             TEXT    NOT NULL DEFAULT 'unknown' CHECK (kind IN ('unknown', 'issue', 'pull_request')),
+  sync_status      TEXT    NOT NULL DEFAULT 'pending' CHECK (sync_status IN ('pending', 'active', 'terminal', 'error')),
+  remote_state     TEXT    CHECK (remote_state IS NULL OR remote_state IN ('open', 'draft', 'merged', 'closed')),
+  url              TEXT    NOT NULL,
+  title            TEXT    NOT NULL DEFAULT '',
+  assignees_json   TEXT    NOT NULL DEFAULT '[]',
+  labels_json      TEXT    NOT NULL DEFAULT '[]',
+  updated_at       TEXT,
+  merged_at        TEXT,
+  content_hash     TEXT,
+  revision_seq     INTEGER NOT NULL DEFAULT 0 CHECK (revision_seq >= 0),
+  comments_hydrated INTEGER NOT NULL DEFAULT 0 CHECK (comments_hydrated IN (0, 1)),
+  comments_since   TEXT,
+  last_synced_at   INTEGER,
+  last_error       TEXT,
+  created_at       INTEGER NOT NULL,
+  updated_local_at INTEGER NOT NULL,
+  PRIMARY KEY (project_id, repository_norm, number)
+) STRICT;
+
+CREATE INDEX idx_project_watch_targets_sync
+  ON project_watch_targets (project_id, sync_status, last_synced_at);
+
+CREATE TABLE business_task_watches (
+  project_id       TEXT    NOT NULL REFERENCES projects(id),
+  business_task_id TEXT    NOT NULL REFERENCES business_tasks(id) ON DELETE CASCADE,
+  repository       TEXT    NOT NULL,
+  repository_norm  TEXT    NOT NULL,
+  number           INTEGER NOT NULL CHECK (number > 0),
+  created_at       INTEGER NOT NULL,
+  PRIMARY KEY (business_task_id, repository_norm, number),
+  FOREIGN KEY (project_id, repository_norm, number)
+    REFERENCES project_watch_targets(project_id, repository_norm, number)
+) STRICT;
+
+CREATE INDEX idx_business_task_watches_target
+  ON business_task_watches (project_id, repository_norm, number);
+
+CREATE TABLE project_watch_comments (
+  project_id      TEXT    NOT NULL REFERENCES projects(id),
+  repository_norm TEXT    NOT NULL,
+  number          INTEGER NOT NULL CHECK (number > 0),
+  comment_id      TEXT    NOT NULL,
+  url             TEXT    NOT NULL,
+  author          TEXT    NOT NULL,
+  body            TEXT    NOT NULL,
+  created_at      TEXT    NOT NULL,
+  updated_at      TEXT    NOT NULL,
+  content_hash    TEXT    NOT NULL,
+  revision_seq    INTEGER NOT NULL DEFAULT 1 CHECK (revision_seq >= 1),
+  observed_at     INTEGER NOT NULL,
+  PRIMARY KEY (project_id, comment_id),
+  FOREIGN KEY (project_id, repository_norm, number)
+    REFERENCES project_watch_targets(project_id, repository_norm, number) ON DELETE CASCADE
+) STRICT;
+
+CREATE INDEX idx_project_watch_comments_target
+  ON project_watch_comments (project_id, repository_norm, number, created_at);
+`;
+
 const V9_SCHEMA_DDL = `
 CREATE TABLE runtime_state (
   singleton          INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -904,7 +1029,7 @@ ${BUSINESS_TASK_ISSUES_INDEXES_DDL}
 ${businessTaskDependenciesTableDdl('business_task_dependencies')}
 ${BUSINESS_TASK_DEPENDENCIES_INDEXES_DDL}
 
-${actorsTableDdlV12('actors')}
+${actorsTableDdlV13('actors')}
 ${ACTORS_INDEXES_DDL}
 
 ${businessTaskEventsTableDdlV9('business_task_events')}
@@ -1137,7 +1262,8 @@ CREATE INDEX idx_approval_actions_actor_status
 
 ${executionEventsTableDdl('execution_events')}
 ${EXECUTION_EVENTS_INDEXES_DDL}
-${PROJECT_DECISIONS_DDL}`;
+${PROJECT_DECISIONS_DDL}
+${WATCH_TABLES_DDL}`;
 
 function migrateV4ToV5(db: DatabaseSync): void {
   db.exec('PRAGMA foreign_keys = OFF;');
@@ -1944,15 +2070,42 @@ function migrateV10ToV11(db: DatabaseSync): void {
 }
 
 function migrateV11ToV12(db: DatabaseSync): void {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const now = Date.now();
+    db.exec(WATCH_TABLES_DDL);
+
+    rotateIdleCoordinatorsForV9Contract(db, now);
+    db.prepare(`
+      UPDATE actors
+      SET tool_contract_version = ${CURRENT_TOOL_CONTRACT_VERSION}, updated_at = ?
+      WHERE role = 'coordinator'
+        AND thread_id IS NULL
+        AND tool_contract_version < ${CURRENT_TOOL_CONTRACT_VERSION}
+    `).run(now);
+
+    const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
+    if (fkViolations.length > 0) {
+      throw new Error(`v11 to v12 migration violated foreign key integrity (${fkViolations.length} issues)`);
+    }
+    db.exec('PRAGMA user_version = 12');
+    db.exec('COMMIT');
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw error;
+  }
+}
+
+function migrateV12ToV13(db: DatabaseSync): void {
   db.exec('PRAGMA foreign_keys = OFF;');
   try {
     db.exec('BEGIN IMMEDIATE');
     try {
       const now = Date.now();
-      db.exec('DROP TABLE IF EXISTS actors__v12;');
-      db.exec(actorsTableDdlV12('actors__v12'));
+      db.exec('DROP TABLE IF EXISTS actors__v13;');
+      db.exec(actorsTableDdlV13('actors__v13'));
       db.exec(`
-        INSERT INTO actors__v12 (
+        INSERT INTO actors__v13 (
           id, project_id, source_id, role, context_directory, skill_path, lifecycle_status, execution_status, reason,
           coordinator_prompt, display_title, delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
           issue_id, business_task_id, predecessor_actor_id, superseded_by_actor_id, authorization_json,
@@ -1980,7 +2133,7 @@ function migrateV11ToV12(db: DatabaseSync): void {
           recovery_last_continuation_seq, created_at, updated_at
         FROM actors;
         DROP TABLE actors;
-        ALTER TABLE actors__v12 RENAME TO actors;
+        ALTER TABLE actors__v13 RENAME TO actors;
       `);
       db.exec(ACTORS_INDEXES_DDL);
 
@@ -1995,9 +2148,9 @@ function migrateV11ToV12(db: DatabaseSync): void {
 
       const fkViolations = db.prepare('PRAGMA foreign_key_check').all();
       if (fkViolations.length > 0) {
-        throw new Error(`v11 to v12 migration violated foreign key integrity (${fkViolations.length} issues)`);
+        throw new Error(`v12 to v13 migration violated foreign key integrity (${fkViolations.length} issues)`);
       }
-      db.exec('PRAGMA user_version = 12');
+      db.exec('PRAGMA user_version = 13');
       db.exec('COMMIT');
     } catch (error) {
       try { db.exec('ROLLBACK'); } catch {}
@@ -2137,7 +2290,7 @@ export class ControlPlaneDatabase {
 
     if (version === SCHEMA_VERSION) {
       this.assertRequiredTables(tables, version, REQUIRED_TABLES, REQUIRED_TABLE_SET);
-      this.assertRequiredColumns(db, version, V12_REQUIRED_COLUMNS);
+      this.assertRequiredColumns(db, version, V13_REQUIRED_COLUMNS);
       this.assertV8TableConstraints(db, version);
       this.assertV11TableConstraints(db, version);
       const actorsTable = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='actors'").get() as { sql?: unknown } | undefined;
@@ -2147,11 +2300,27 @@ export class ControlPlaneDatabase {
         || !actorsTable.sql.includes('queue_priority')
       ) {
         throw new SchemaVersionMismatchError(
-          `Corrupted or incompatible v${version} database schema in ${this.dataDir} (actors CHECK constraint missing v12 placement/queue invariants). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+          `Corrupted or incompatible v${version} database schema in ${this.dataDir} (actors CHECK constraint missing v13 placement/queue invariants). Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
           version,
           SCHEMA_VERSION,
         );
       }
+      return;
+    }
+
+    if (version === 12) {
+      this.assertRequiredTables(tables, version, REQUIRED_TABLES, REQUIRED_TABLE_SET);
+      this.assertRequiredColumns(db, version, V12_REQUIRED_COLUMNS);
+      this.assertV8TableConstraints(db, version);
+      this.assertV11TableConstraints(db, version);
+      if (this.readOnly) {
+        throw new SchemaVersionMismatchError(
+          `Database at ${this.dataDir} uses schema v12; start Agent Loop read-write once to upgrade it to v${SCHEMA_VERSION}.`,
+          version,
+          SCHEMA_VERSION,
+        );
+      }
+      migrateV12ToV13(db);
       return;
     }
 
@@ -2163,11 +2332,12 @@ export class ControlPlaneDatabase {
           SCHEMA_VERSION,
         );
       }
-      this.assertRequiredTables(tables, version, REQUIRED_TABLES, REQUIRED_TABLE_SET);
+      this.assertRequiredTables(tables, version, V9_REQUIRED_TABLES, V9_REQUIRED_TABLE_SET);
       this.assertRequiredColumns(db, version, V11_REQUIRED_COLUMNS);
       this.assertV8TableConstraints(db, version);
       this.assertV11TableConstraints(db, version);
       migrateV11ToV12(db);
+      migrateV12ToV13(db);
       return;
     }
 
@@ -2179,11 +2349,12 @@ export class ControlPlaneDatabase {
           SCHEMA_VERSION,
         );
       }
-      this.assertRequiredTables(tables, version, REQUIRED_TABLES, REQUIRED_TABLE_SET);
+      this.assertRequiredTables(tables, version, V9_REQUIRED_TABLES, V9_REQUIRED_TABLE_SET);
       this.assertRequiredColumns(db, version, V9_REQUIRED_COLUMNS);
       this.assertV8TableConstraints(db, version);
       migrateV10ToV11(db);
       migrateV11ToV12(db);
+      migrateV12ToV13(db);
       return;
     }
 
@@ -2195,12 +2366,13 @@ export class ControlPlaneDatabase {
           SCHEMA_VERSION,
         );
       }
-      this.assertRequiredTables(tables, version, REQUIRED_TABLES, REQUIRED_TABLE_SET);
+      this.assertRequiredTables(tables, version, V9_REQUIRED_TABLES, V9_REQUIRED_TABLE_SET);
       this.assertRequiredColumns(db, version, V9_REQUIRED_COLUMNS);
       this.assertV8TableConstraints(db, version);
       migrateV9ToV10(db);
       migrateV10ToV11(db);
       migrateV11ToV12(db);
+      migrateV12ToV13(db);
       return;
     }
 
@@ -2219,6 +2391,7 @@ export class ControlPlaneDatabase {
       migrateV9ToV10(db);
       migrateV10ToV11(db);
       migrateV11ToV12(db);
+      migrateV12ToV13(db);
       return;
     }
 
@@ -2245,6 +2418,7 @@ export class ControlPlaneDatabase {
       migrateV9ToV10(db);
       migrateV10ToV11(db);
       migrateV11ToV12(db);
+      migrateV12ToV13(db);
       return;
     }
 
@@ -2264,6 +2438,7 @@ export class ControlPlaneDatabase {
       migrateV9ToV10(db);
       migrateV10ToV11(db);
       migrateV11ToV12(db);
+      migrateV12ToV13(db);
       return;
     }
 
@@ -2284,6 +2459,7 @@ export class ControlPlaneDatabase {
       migrateV9ToV10(db);
       migrateV10ToV11(db);
       migrateV11ToV12(db);
+      migrateV12ToV13(db);
       return;
     }
 
@@ -2304,11 +2480,12 @@ export class ControlPlaneDatabase {
       migrateV9ToV10(db);
       migrateV10ToV11(db);
       migrateV11ToV12(db);
+      migrateV12ToV13(db);
       return;
     }
 
     throw new SchemaVersionMismatchError(
-      `Unsupported database schema in ${this.dataDir} (found user_version=${version}, expected ${SCHEMA_VERSION}). Only v4, v5, v6, v7, v8, v9, v10, and v11 databases upgrade automatically. Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
+      `Unsupported database schema in ${this.dataDir} (found user_version=${version}, expected ${SCHEMA_VERSION}). Only v4, v5, v6, v7, v8, v9, v10, v11, and v12 databases upgrade automatically. Back up ${this.dataDir} and recreate an empty data directory before restarting.`,
       version,
       SCHEMA_VERSION,
     );

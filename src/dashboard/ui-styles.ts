@@ -2651,6 +2651,42 @@ body.is-col-resizing {
   background: var(--sig-info-bg);
   color: var(--sig-info-fg);
 }
+a.micro-tag,
+a.micro-tag:hover {
+  text-decoration: none;
+}
+.micro-tag.watch {
+  white-space: nowrap;
+  transition: border-color 0.12s ease, background 0.12s ease, filter 0.12s ease;
+}
+a.micro-tag.watch:hover {
+  filter: brightness(1.06);
+}
+.micro-tag.watch.tone-info {
+  border-color: var(--sig-info-border);
+  background: var(--sig-info-bg);
+  color: var(--sig-info-fg);
+}
+.micro-tag.watch.tone-ok {
+  border-color: var(--sig-ok-border);
+  background: var(--sig-ok-bg);
+  color: var(--sig-ok-fg);
+}
+.micro-tag.watch.tone-warn {
+  border-color: var(--sig-warn-border);
+  background: var(--sig-warn-bg);
+  color: var(--sig-warn-fg);
+}
+.micro-tag.watch.tone-err {
+  border-color: var(--sig-err-border);
+  background: var(--sig-err-bg);
+  color: var(--sig-err-fg);
+}
+.micro-tag.watch.tone-calm {
+  border-color: var(--border-subtle);
+  background: var(--bg-panel);
+  color: var(--fg-secondary);
+}
 
 .wait-subbar {
   display: flex;
@@ -2702,6 +2738,29 @@ body.is-col-resizing {
 }
 .dep-chip:hover { border-color: var(--sig-info-border); background: var(--bg-hover); }
 .dep-chip.satisfied { opacity: 0.78; border-style: dashed; }
+a.dep-chip,
+a.dep-chip:hover {
+  text-decoration: none;
+}
+.watch-chip.tone-info { border-color: var(--sig-info-border); }
+.watch-chip.tone-ok { border-color: var(--sig-ok-border); }
+.watch-chip.tone-warn { border-color: var(--sig-warn-border); }
+.watch-chip.tone-err {
+  border-color: var(--sig-err-border);
+  background: var(--sig-err-bg);
+}
+.watch-chip.tone-calm { border-color: var(--border-subtle); }
+.watch-chip-ref {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-secondary);
+  flex-shrink: 0;
+}
+.watch-chip.tone-info .dep-chip-tag { color: var(--sig-info-fg); }
+.watch-chip.tone-ok .dep-chip-tag { color: var(--sig-ok-fg); }
+.watch-chip.tone-warn .dep-chip-tag { color: var(--sig-warn-fg); }
+.watch-chip.tone-err .dep-chip-tag { color: var(--sig-err-fg); }
 .dep-chip-title {
   overflow: hidden;
   text-overflow: ellipsis;

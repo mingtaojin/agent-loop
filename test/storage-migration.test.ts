@@ -825,8 +825,8 @@ for (const version of [4, 5, 6, 7, 8] as const) {
   });
 }
 
-test('fresh v12 constraints pair thread routes, enforce thread_node matching execution_node, and allow unbound workers without threads', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v12-node-constraints-'));
+test('fresh v13 constraints pair thread routes, enforce thread_node matching execution_node, and allow unbound workers without threads', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v13-node-constraints-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = new ControlPlaneStore(dir);
   t.after(() => store.close());

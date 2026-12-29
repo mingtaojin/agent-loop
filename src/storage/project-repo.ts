@@ -15,11 +15,16 @@ import {
   decisionIdSchema,
   decisionResolutionSchema,
   decisionStatusSchema,
+  defaultWatchUrl,
   deliverableInputSchema,
   deliverableSchema,
+  deriveWatchRemoteState,
+  externalWatchRefKey,
+  externalWatchViewSchema,
   idSchema,
   ledgerCommentSchema,
   ledgerSourceSchema,
+  parseExternalWatchRefInput,
   projectConfigSchema,
   projectDecisionSchema,
   projectNoteKindSchema,
@@ -30,6 +35,10 @@ import {
   sourceSchema,
   textSchema,
   uniqueDeliverables,
+  uniqueExternalWatchRefs,
+  watchRemoteStateSchema,
+  watchSyncStatusSchema,
+  watchTargetKindSchema,
   type BusinessSource,
   type BusinessTask,
   type BusinessTaskChange,
@@ -43,6 +52,9 @@ import {
   type DecisionStatus,
   type Deliverable,
   type DeliverableInput,
+  type ExternalWatchRefInput,
+  type ExternalWatchView,
+  type ParsedExternalWatchRef,
   type ProjectConfig,
   type ProjectDecision,
   type ProjectNoteKind,
@@ -53,6 +65,9 @@ import {
   type RecordScope,
   type Source,
   type SourceComment,
+  type WatchRemoteState,
+  type WatchSyncStatus,
+  type WatchTargetKind,
 } from '../domain.js';
 import { hostToolNames, type HostToolName } from '../tools.js';
 import type { ActorRepository } from './actor-repo.js';
@@ -61,13 +76,43 @@ import type { ControlPlaneDatabase } from './database.js';
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 const issueFingerprint = (source: Source) => digest({
-  ...source,
+  id: source.id,
+  repository: source.repository,
+  number: source.number,
+  url: source.url,
+  title: source.title,
+  body: source.body,
+  state: source.state,
   assignees: [...new Set(source.assignees)].sort(),
   labels: [...new Set(source.labels)].sort(),
-  updatedAt: undefined,
+  nativeType: source.nativeType,
+  isPullRequest: source.isPullRequest,
 });
 
-const commentFingerprint = (comment: SourceComment) => digest({ ...comment, updatedAt: undefined });
+const legacyPr123IssueFingerprint = (source: Source) => digest({
+  id: source.id,
+  repository: source.repository,
+  number: source.number,
+  url: source.url,
+  title: source.title,
+  body: source.body,
+  state: source.state,
+  assignees: [...new Set(source.assignees)].sort(),
+  labels: [...new Set(source.labels)].sort(),
+  nativeType: source.nativeType,
+  isPullRequest: source.isPullRequest,
+  draft: source.draft ?? false,
+  mergedAt: source.mergedAt ?? null,
+});
+
+const commentFingerprint = (comment: SourceComment) => digest({
+  id: comment.id,
+  sourceId: comment.sourceId,
+  url: comment.url,
+  author: comment.author,
+  body: comment.body,
+  createdAt: comment.createdAt,
+});
 const older = (incoming: string, current: string) => Date.parse(incoming) < Date.parse(current);
 
 function escapeLikePattern(value: string): string {
@@ -214,6 +259,65 @@ const businessTaskDependencyRowSchema = z.object({
   satisfied_at: z.number().nullable(),
 });
 
+const watchTargetRowSchema = z.object({
+  project_id: z.string(),
+  repository: z.string(),
+  repository_norm: z.string(),
+  number: z.number(),
+  github_node_id: z.string().nullable(),
+  kind: watchTargetKindSchema,
+  sync_status: watchSyncStatusSchema,
+  remote_state: watchRemoteStateSchema.nullable(),
+  url: z.string(),
+  title: z.string(),
+  assignees_json: z.string(),
+  labels_json: z.string(),
+  updated_at: z.string().nullable(),
+  merged_at: z.string().nullable(),
+  content_hash: z.string().nullable(),
+  revision_seq: z.number(),
+  comments_hydrated: z.number(),
+  comments_since: z.string().nullable(),
+  last_synced_at: z.number().nullable(),
+  last_error: z.string().nullable(),
+  created_at: z.number(),
+  updated_local_at: z.number(),
+});
+
+const businessTaskWatchJoinRowSchema = z.object({
+  business_task_id: z.string(),
+  repository: z.string(),
+  target_repository: z.string().nullable(),
+  number: z.number(),
+  kind: watchTargetKindSchema.nullable(),
+  sync_status: watchSyncStatusSchema.nullable(),
+  remote_state: watchRemoteStateSchema.nullable(),
+  url: z.string().nullable(),
+  title: z.string().nullable(),
+  assignees_json: z.string().nullable(),
+  labels_json: z.string().nullable(),
+  updated_at: z.string().nullable(),
+  merged_at: z.string().nullable(),
+  last_synced_at: z.number().nullable(),
+  last_error: z.string().nullable(),
+  created_at: z.number(),
+});
+
+const watchCommentRowSchema = z.object({
+  project_id: z.string(),
+  repository_norm: z.string(),
+  number: z.number(),
+  comment_id: z.string(),
+  url: z.string(),
+  author: z.string(),
+  body: z.string(),
+  created_at: z.string(),
+  updated_at: z.string(),
+  content_hash: z.string(),
+  revision_seq: z.number(),
+  observed_at: z.number(),
+});
+
 const decisionRowSchema = z.object({
   id: z.string(),
   project_id: z.string(),
@@ -242,6 +346,7 @@ export interface CreateBusinessTaskInput {
   summary?: string;
   deliverables?: readonly (Deliverable | DeliverableInput)[];
   issueIds?: readonly string[];
+  watchRefs?: readonly (ExternalWatchRefInput | ParsedExternalWatchRef)[];
   waitForTaskIds?: readonly BusinessTask['id'][];
   source: BusinessSource;
   requestId?: string | null;
@@ -279,6 +384,9 @@ export interface UpdateBusinessTaskInput {
   addDeliverables?: readonly (Deliverable | DeliverableInput)[];
   issueIds?: readonly string[];
   addIssueIds?: readonly string[];
+  watchRefs?: readonly (ExternalWatchRefInput | ParsedExternalWatchRef)[];
+  addWatchRefs?: readonly (ExternalWatchRefInput | ParsedExternalWatchRef)[];
+  removeWatchRefs?: readonly (ExternalWatchRefInput | ParsedExternalWatchRef)[];
   waitForTaskIds?: readonly BusinessTask['id'][];
   now?: number;
 }
@@ -315,6 +423,7 @@ export interface ReopenBusinessTaskInput {
   waitingCategory?: BusinessTaskWaitingCategory;
   waitingSummary?: string;
   statusNote?: string;
+  watchRefs?: readonly (ExternalWatchRefInput | ParsedExternalWatchRef)[];
   waitForTaskIds?: readonly BusinessTask['id'][];
   requestId?: string | null;
   expectedVersion?: number;
@@ -421,6 +530,115 @@ export interface DashboardProjectMeta {
 export interface ProjectIssueRef {
   url: string;
   repository: string;
+}
+
+export interface ActiveWatchTarget {
+  projectId: string;
+  repository: string;
+  repositoryNorm: string;
+  number: number;
+  githubNodeId: string | null;
+  kind: WatchTargetKind;
+  syncStatus: WatchSyncStatus;
+  remoteState: WatchRemoteState | null;
+  url: string;
+  title: string;
+  revisionSeq: number;
+  commentsHydrated: boolean;
+  commentsSince: string | null;
+  lastSyncedAt: number | null;
+  lastError: string | null;
+}
+
+export interface WatchingBusinessTaskSummary {
+  id: BusinessTask['id'];
+  title: string;
+  declaredStatus: BusinessTaskOpenStatus;
+  waitingCategory: BusinessTaskWaitingCategory | null;
+  waitingSummary: string;
+}
+
+export interface WatchTargetSyncResult {
+  changed: boolean;
+  wasPending: boolean;
+  previousRemoteState: WatchRemoteState | null;
+  remoteState: WatchRemoteState;
+  kind: 'issue' | 'pull_request';
+  revisionSeq: number;
+  eventId: string;
+  isTerminal: boolean;
+}
+
+export interface WatchCommentRecordResult {
+  changed: boolean;
+  eventId: string;
+  revisionSeq: number;
+}
+
+export interface WatchCommentView {
+  commentId: string;
+  url: string;
+  author: string;
+  body: string;
+  createdAt: string;
+  updatedAt: string;
+  observedAt: number;
+}
+
+const MAX_BUSINESS_TASK_WATCHES = 50;
+
+function normalizeWatchRefList(
+  raw: readonly (ExternalWatchRefInput | ParsedExternalWatchRef)[],
+  max = MAX_BUSINESS_TASK_WATCHES,
+): ParsedExternalWatchRef[] {
+  const parsed = raw.map(item => parseExternalWatchRefInput(item));
+  const deduped = uniqueExternalWatchRefs(parsed);
+  if (deduped.length > max) {
+    throw new Error(`Watch references limit (${max}) exceeded`);
+  }
+  return deduped;
+}
+
+function hydrateWatchTarget(row: z.infer<typeof watchTargetRowSchema>): ActiveWatchTarget {
+  return {
+    projectId: row.project_id,
+    repository: row.repository,
+    repositoryNorm: row.repository_norm,
+    number: row.number,
+    githubNodeId: row.github_node_id,
+    kind: row.kind,
+    syncStatus: row.sync_status,
+    remoteState: row.remote_state,
+    url: row.url,
+    title: row.title,
+    revisionSeq: row.revision_seq,
+    commentsHydrated: row.comments_hydrated === 1,
+    commentsSince: row.comments_since,
+    lastSyncedAt: row.last_synced_at,
+    lastError: row.last_error,
+  };
+}
+
+function hydrateBusinessTaskWatchView(row: z.infer<typeof businessTaskWatchJoinRowSchema>): ExternalWatchView {
+  const repository = row.target_repository ?? row.repository;
+  const kind: WatchTargetKind = row.kind ?? 'unknown';
+  return externalWatchViewSchema.parse({
+    repository,
+    number: row.number,
+    ref: `${repository}#${row.number}`,
+    kind,
+    syncStatus: row.sync_status ?? 'pending',
+    remoteState: row.remote_state,
+    url: row.url ?? defaultWatchUrl(repository, row.number, kind),
+    title: row.title ?? '',
+    assignees: row.assignees_json ? z.array(z.string()).parse(JSON.parse(row.assignees_json)) : [],
+    labels: row.labels_json ? z.array(z.string()).parse(JSON.parse(row.labels_json)) : [],
+    updatedAt: row.updated_at,
+    mergedAt: row.merged_at,
+    lastSyncedAt: row.last_synced_at,
+    lastError: row.last_error,
+    createdAt: row.created_at,
+  });
 }
 
 function hydrateIssue(row: z.infer<typeof issueRowSchema>): Source {
@@ -777,12 +995,14 @@ export class ProjectRepository {
       throw new Error('Project issue identity cannot change');
     }
     const incomingHash = issueFingerprint(incoming);
+    const legacyPr123Hash = legacyPr123IssueFingerprint(incoming);
     const revisions = this.db.prepare(
       "SELECT * FROM github_revisions WHERE project_id = ? AND object_kind = 'issue' AND object_id = ? ORDER BY revision_seq ASC",
     ).all(projectId, incoming.id).map(raw => revisionRowSchema.parse(raw));
     const observed = revisions.find(rev => {
       const snap = ledgerSourceSchema.parse(JSON.parse(rev.snapshot_json));
-      return snap.updatedAt === incoming.updatedAt && rev.content_hash === incomingHash;
+      return snap.updatedAt === incoming.updatedAt
+        && (rev.content_hash === incomingHash || rev.content_hash === legacyPr123Hash);
     });
     if (current && current.match_status === 'tracked' && older(incoming.updatedAt, current.updated_at)) {
       const latest = revisions.at(-1);
@@ -790,7 +1010,9 @@ export class ProjectRepository {
       return { changed: false, eventId: observed?.event_id ?? latest!.event_id };
     }
     const wasTracked = current?.match_status === 'tracked';
-    const changed = !wasTracked || current.content_hash !== incomingHash;
+    const matchesExistingHash = wasTracked
+      && (current.content_hash === incomingHash || current.content_hash === legacyPr123Hash);
+    const changed = !matchesExistingHash;
     const now = Date.now();
     const nextSeq = changed ? (current?.revision_seq ?? 0) + 1 : current!.revision_seq;
     const eventId = changed
@@ -1212,6 +1434,7 @@ export class ProjectRepository {
     prefetched?: {
       events?: BusinessTaskChange[];
       issueIds?: string[];
+      watches?: ExternalWatchView[];
       dependencies?: BusinessTaskDependency[];
     },
   ): BusinessTask {
@@ -1222,6 +1445,33 @@ export class ProjectRepository {
     const issueIds = prefetched?.issueIds ?? (this.db.prepare(
       'SELECT issue_id FROM business_task_issues WHERE business_task_id = ? ORDER BY created_at ASC, issue_id ASC',
     ).all(row.id) as Array<{ issue_id: string }>).map(item => item.issue_id);
+
+    const watches = prefetched?.watches ?? this.db.prepare(`
+      SELECT
+        btw.business_task_id,
+        btw.repository,
+        pwt.repository AS target_repository,
+        btw.number,
+        pwt.kind,
+        pwt.sync_status,
+        pwt.remote_state,
+        pwt.url,
+        pwt.title,
+        pwt.assignees_json,
+        pwt.labels_json,
+        pwt.updated_at,
+        pwt.merged_at,
+        pwt.last_synced_at,
+        pwt.last_error,
+        btw.created_at
+      FROM business_task_watches btw
+      LEFT JOIN project_watch_targets pwt
+        ON pwt.project_id = btw.project_id
+       AND pwt.repository_norm = btw.repository_norm
+       AND pwt.number = btw.number
+      WHERE btw.business_task_id = ?
+      ORDER BY btw.created_at ASC, btw.repository_norm ASC, btw.number ASC
+    `).all(row.id).map(raw => hydrateBusinessTaskWatchView(businessTaskWatchJoinRowSchema.parse(raw)));
 
     const dependencies = prefetched?.dependencies ?? this.db.prepare(
       'SELECT * FROM business_task_dependencies WHERE business_task_id = ? ORDER BY created_at ASC, depends_on_task_id ASC',
@@ -1247,6 +1497,7 @@ export class ProjectRepository {
       summary: row.summary,
       deliverables,
       issueIds,
+      watches,
       dependencies,
       workerTaskIds,
       statusUpdatedAt: row.status_updated_at,
@@ -1284,6 +1535,40 @@ export class ProjectRepository {
       else issuesByTask.set(row.business_task_id, [row.issue_id]);
     }
 
+    const watchRows = this.db.prepare(`
+      SELECT
+        btw.business_task_id,
+        btw.repository,
+        pwt.repository AS target_repository,
+        btw.number,
+        pwt.kind,
+        pwt.sync_status,
+        pwt.remote_state,
+        pwt.url,
+        pwt.title,
+        pwt.assignees_json,
+        pwt.labels_json,
+        pwt.updated_at,
+        pwt.merged_at,
+        pwt.last_synced_at,
+        pwt.last_error,
+        btw.created_at
+      FROM business_task_watches btw
+      LEFT JOIN project_watch_targets pwt
+        ON pwt.project_id = btw.project_id
+       AND pwt.repository_norm = btw.repository_norm
+       AND pwt.number = btw.number
+      WHERE btw.business_task_id IN (${placeholders})
+      ORDER BY btw.business_task_id ASC, btw.created_at ASC, btw.repository_norm ASC, btw.number ASC
+    `).all(...ids) as Array<{ business_task_id: string }>;
+    const watchesByTask = new Map<string, ExternalWatchView[]>();
+    for (const raw of watchRows) {
+      const parsed = hydrateBusinessTaskWatchView(businessTaskWatchJoinRowSchema.parse(raw));
+      const list = watchesByTask.get(raw.business_task_id);
+      if (list) list.push(parsed);
+      else watchesByTask.set(raw.business_task_id, [parsed]);
+    }
+
     const depRows = this.db.prepare(
       `SELECT * FROM business_task_dependencies WHERE business_task_id IN (${placeholders}) ORDER BY business_task_id ASC, created_at ASC, depends_on_task_id ASC`,
     ).all(...ids) as Array<{ business_task_id: string }>;
@@ -1298,8 +1583,53 @@ export class ProjectRepository {
     return taskRows.map(row => this.hydrateBusinessTask(row, {
       events: eventsByTask.get(row.id) ?? [],
       issueIds: issuesByTask.get(row.id) ?? [],
+      watches: watchesByTask.get(row.id) ?? [],
       dependencies: depsByTask.get(row.id) ?? [],
     }));
+  }
+
+  private ensureWatchTargetRow(projectId: string, ref: ParsedExternalWatchRef, now: number): void {
+    const repositoryNorm = ref.repository.toLowerCase();
+    const existingRaw = this.db.prepare(`
+      SELECT sync_status, remote_state, revision_seq
+      FROM project_watch_targets
+      WHERE project_id = ? AND repository_norm = ? AND number = ?
+    `).get(projectId, repositoryNorm, ref.number) as
+      | { sync_status: WatchSyncStatus; remote_state: WatchRemoteState | null; revision_seq: number }
+      | undefined;
+
+    if (!existingRaw) {
+      const kind: WatchTargetKind = ref.kindHint ?? 'unknown';
+      const url = defaultWatchUrl(ref.repository, ref.number, kind);
+      this.db.prepare(`
+        INSERT INTO project_watch_targets (
+          project_id, repository, repository_norm, number, github_node_id,
+          kind, sync_status, remote_state, url, title,
+          assignees_json, labels_json, updated_at, merged_at, content_hash,
+          revision_seq, comments_hydrated, comments_since, last_synced_at, last_error,
+          created_at, updated_local_at
+        ) VALUES (?, ?, ?, ?, NULL, ?, 'pending', NULL, ?, '', '[]', '[]', NULL, NULL, NULL, 0, 0, NULL, NULL, NULL, ?, ?)
+      `).run(projectId, ref.repository, repositoryNorm, ref.number, kind, url, now, now);
+      return;
+    }
+
+    if (existingRaw.sync_status === 'error') {
+      const nextStatus: WatchSyncStatus = existingRaw.revision_seq === 0 ? 'pending' : 'active';
+      this.db.prepare(`
+        UPDATE project_watch_targets
+        SET sync_status = ?, last_synced_at = NULL, last_error = NULL, updated_local_at = ?
+        WHERE project_id = ? AND repository_norm = ? AND number = ?
+      `).run(nextStatus, now, projectId, repositoryNorm, ref.number);
+      return;
+    }
+
+    if (existingRaw.sync_status === 'terminal' && existingRaw.remote_state === 'closed') {
+      this.db.prepare(`
+        UPDATE project_watch_targets
+        SET sync_status = 'active', updated_local_at = ?
+        WHERE project_id = ? AND repository_norm = ? AND number = ?
+      `).run(now, projectId, repositoryNorm, ref.number);
+    }
   }
 
   private assertIssuesExist(projectId: string, issueIds: readonly string[]): void {
@@ -1488,6 +1818,7 @@ export class ProjectRepository {
     const rawIssueIds = [...(input.issueIds ?? [])];
     if (source.kind === 'issue') rawIssueIds.push(source.issueId);
     const issueIds = uniqueStrings(z.array(idSchema).max(100).parse(rawIssueIds));
+    const watchRefs = normalizeWatchRefList(input.watchRefs ?? []);
     const waitForTaskIds = uniqueStrings(
       z.array(businessTaskIdSchema).max(50).parse(input.waitForTaskIds ?? []),
     ) as BusinessTask['id'][];
@@ -1585,6 +1916,18 @@ export class ProjectRepository {
         }
       }
 
+      if (watchRefs.length > 0) {
+        const insertWatch = this.db.prepare(`
+          INSERT OR IGNORE INTO business_task_watches (
+            project_id, business_task_id, repository, repository_norm, number, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?)
+        `);
+        for (const ref of watchRefs) {
+          this.ensureWatchTargetRow(projectId, ref, now);
+          insertWatch.run(projectId, id, ref.repository, ref.repository.toLowerCase(), ref.number, now);
+        }
+      }
+
       if (waitForTaskIds.length > 0) {
         const insertDep = this.db.prepare(
           'INSERT INTO business_task_dependencies (business_task_id, depends_on_task_id, created_at, satisfied_at) VALUES (?, ?, ?, NULL)',
@@ -1612,6 +1955,7 @@ export class ProjectRepository {
           ...(effectiveWaitingSummary ? { waitingSummary: effectiveWaitingSummary } : {}),
           ...(effectiveStatusNote ? { statusNote: effectiveStatusNote } : {}),
           ...(issueIds.length ? { issueIds } : {}),
+          ...(watchRefs.length ? { watchRefs: watchRefs.map(r => `${r.repository}#${r.number}`) } : {}),
           ...(waitForTaskIds.length ? { waitForTaskIds } : {}),
         }),
         coordinatorTaskId,
@@ -1633,6 +1977,9 @@ export class ProjectRepository {
     }
     if (input.issueIds !== undefined && input.addIssueIds !== undefined) {
       throw new Error('Specify either issueIds or addIssueIds, not both');
+    }
+    if (input.watchRefs !== undefined && (input.addWatchRefs !== undefined || input.removeWatchRefs !== undefined)) {
+      throw new Error('Specify either watchRefs or addWatchRefs/removeWatchRefs, not both');
     }
 
     return this.db.transaction(() => {
@@ -1720,6 +2067,23 @@ export class ProjectRepository {
         this.assertIssuesExist(projectId, nextIssueIds);
       }
 
+      let nextWatchRefs: ParsedExternalWatchRef[] | null = null;
+      if (input.watchRefs !== undefined) {
+        nextWatchRefs = normalizeWatchRefList(input.watchRefs);
+      } else if (input.addWatchRefs !== undefined || input.removeWatchRefs !== undefined) {
+        const removeSet = new Set(
+          (input.removeWatchRefs ?? []).map(item => externalWatchRefKey(parseExternalWatchRefInput(item))),
+        );
+        const kept: ParsedExternalWatchRef[] = task.watches
+          .filter(watch => !removeSet.has(externalWatchRefKey(watch)))
+          .map(watch => ({ repository: watch.repository, number: watch.number }));
+        const added = (input.addWatchRefs ?? []).map(item => parseExternalWatchRefInput(item));
+        nextWatchRefs = uniqueExternalWatchRefs([...kept, ...added]);
+        if (nextWatchRefs.length > MAX_BUSINESS_TASK_WATCHES) {
+          throw new Error(`Watch references limit (${MAX_BUSINESS_TASK_WATCHES}) exceeded`);
+        }
+      }
+
       const nextWaitForTaskIds = input.waitForTaskIds !== undefined
         ? uniqueStrings(z.array(businessTaskIdSchema).max(50).parse(input.waitForTaskIds)) as BusinessTask['id'][]
         : null;
@@ -1781,6 +2145,34 @@ export class ProjectRepository {
         }
       }
 
+      let watchesChanged = false;
+      if (nextWatchRefs !== null) {
+        const currentKeySet = new Set(task.watches.map(w => externalWatchRefKey(w)));
+        const nextKeySet = new Set(nextWatchRefs.map(r => externalWatchRefKey(r)));
+        const deleteWatch = this.db.prepare(
+          'DELETE FROM business_task_watches WHERE business_task_id = ? AND repository_norm = ? AND number = ?',
+        );
+        for (const oldWatch of task.watches) {
+          if (!nextKeySet.has(externalWatchRefKey(oldWatch))) {
+            deleteWatch.run(task.id, oldWatch.repository.toLowerCase(), oldWatch.number);
+            watchesChanged = true;
+          }
+        }
+        const insertWatch = this.db.prepare(`
+          INSERT OR IGNORE INTO business_task_watches (
+            project_id, business_task_id, repository, repository_norm, number, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?)
+        `);
+        for (const ref of nextWatchRefs) {
+          const key = externalWatchRefKey(ref);
+          this.ensureWatchTargetRow(projectId, ref, now);
+          if (!currentKeySet.has(key)) {
+            insertWatch.run(projectId, task.id, ref.repository, ref.repository.toLowerCase(), ref.number, now);
+            watchesChanged = true;
+          }
+        }
+      }
+
       if (nextWaitForTaskIds !== null) {
         this.db.prepare('DELETE FROM business_task_dependencies WHERE business_task_id = ? AND satisfied_at IS NULL').run(task.id);
         const upsertDep = this.db.prepare(`
@@ -1807,6 +2199,9 @@ export class ProjectRepository {
       if (nextSummary !== task.summary) payload.summary = nextSummary;
       if (!isDeepStrictEqual(nextDeliverables, task.deliverables)) payload.deliverables = nextDeliverables;
       if (nextIssueIds !== null && !isDeepStrictEqual(nextIssueIds, task.issueIds)) payload.issueIds = nextIssueIds;
+      if (nextWatchRefs !== null && watchesChanged) {
+        payload.watchRefs = nextWatchRefs.map(r => `${r.repository}#${r.number}`);
+      }
       if (nextWaitForTaskIds !== null) payload.waitForTaskIds = nextWaitForTaskIds;
 
       this.db.prepare(`
@@ -1997,6 +2392,7 @@ export class ProjectRepository {
       ? businessTaskWaitingSummaryInputSchema.parse(input.waitingSummary)
       : '';
     const statusNote = z.string().max(16_384).parse(input.statusNote ?? '');
+    const nextWatchRefs = input.watchRefs !== undefined ? normalizeWatchRefList(input.watchRefs) : null;
     const waitForTaskIds = uniqueStrings(
       z.array(businessTaskIdSchema).max(50).parse(input.waitForTaskIds ?? []),
     ) as BusinessTask['id'][];
@@ -2076,6 +2472,23 @@ export class ProjectRepository {
         }
       }
 
+      if (nextWatchRefs !== null) {
+        this.db.prepare('DELETE FROM business_task_watches WHERE business_task_id = ?').run(task.id);
+        const insertWatch = this.db.prepare(`
+          INSERT OR IGNORE INTO business_task_watches (
+            project_id, business_task_id, repository, repository_norm, number, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?)
+        `);
+        for (const ref of nextWatchRefs) {
+          this.ensureWatchTargetRow(projectId, ref, now);
+          insertWatch.run(projectId, task.id, ref.repository, ref.repository.toLowerCase(), ref.number, now);
+        }
+      } else {
+        for (const existingWatch of task.watches) {
+          this.ensureWatchTargetRow(projectId, { repository: existingWatch.repository, number: existingWatch.number }, now);
+        }
+      }
+
       this.db.prepare(`
         INSERT INTO business_task_events (
           business_task_id, version, event_kind, worker_actor_id,
@@ -2093,6 +2506,7 @@ export class ProjectRepository {
           ...(effectiveWaitingCategory ? { waitingCategory: effectiveWaitingCategory } : {}),
           ...(effectiveWaitingSummary ? { waitingSummary: effectiveWaitingSummary } : {}),
           ...(effectiveStatusNote ? { statusNote: effectiveStatusNote } : {}),
+          ...(nextWatchRefs !== null ? { watchRefs: nextWatchRefs.map(r => `${r.repository}#${r.number}`) } : {}),
           ...(waitForTaskIds.length ? { waitForTaskIds } : {}),
         }),
         authorTaskId,
@@ -2395,6 +2809,303 @@ export class ProjectRepository {
       actorId: row.scope_actor_id,
       authorActorId: row.author_actor_id,
       createdAt: row.created_at,
+    }));
+  }
+
+  activeWatchTargets(projectId: string, now: number, errorRetryMs: number): ActiveWatchTarget[] {
+    if (!this.db.isAvailable()) return [];
+    const id = idSchema.parse(projectId);
+    const rows = this.db.prepare(`
+      SELECT pwt.*
+      FROM project_watch_targets pwt
+      WHERE pwt.project_id = ?
+        AND EXISTS (
+          SELECT 1
+          FROM business_task_watches btw
+          JOIN business_tasks bt ON bt.id = btw.business_task_id
+          WHERE btw.project_id = pwt.project_id
+            AND btw.repository_norm = pwt.repository_norm
+            AND btw.number = pwt.number
+            AND bt.declared_status != 'closed'
+        )
+        AND (
+          pwt.sync_status IN ('pending', 'active')
+          OR (
+            pwt.sync_status = 'error'
+            AND (pwt.last_synced_at IS NULL OR ? - pwt.last_synced_at >= ?)
+          )
+        )
+      ORDER BY pwt.created_at ASC, pwt.repository_norm ASC, pwt.number ASC
+    `).all(id, now, errorRetryMs);
+    return rows.map(raw => hydrateWatchTarget(watchTargetRowSchema.parse(raw)));
+  }
+
+  reopenableTerminalWatchTargets(projectId: string): ActiveWatchTarget[] {
+    if (!this.db.isAvailable()) return [];
+    const id = idSchema.parse(projectId);
+    const rows = this.db.prepare(`
+      SELECT pwt.*
+      FROM project_watch_targets pwt
+      WHERE pwt.project_id = ?
+        AND pwt.sync_status = 'terminal'
+        AND pwt.remote_state = 'closed'
+        AND EXISTS (
+          SELECT 1
+          FROM business_task_watches btw
+          JOIN business_tasks bt ON bt.id = btw.business_task_id
+          WHERE btw.project_id = pwt.project_id
+            AND btw.repository_norm = pwt.repository_norm
+            AND btw.number = pwt.number
+            AND bt.declared_status != 'closed'
+        )
+      ORDER BY pwt.created_at ASC, pwt.repository_norm ASC, pwt.number ASC
+    `).all(id);
+    return rows.map(raw => hydrateWatchTarget(watchTargetRowSchema.parse(raw)));
+  }
+
+  watchingActiveBusinessTasks(projectId: string, repository: string, number: number): WatchingBusinessTaskSummary[] {
+    if (!this.db.isAvailable()) return [];
+    const id = idSchema.parse(projectId);
+    const rows = this.db.prepare(`
+      SELECT bt.id, bt.title, bt.declared_status, bt.waiting_category, bt.waiting_summary
+      FROM business_task_watches btw
+      JOIN business_tasks bt ON bt.id = btw.business_task_id
+      WHERE btw.project_id = ?
+        AND btw.repository_norm = ?
+        AND btw.number = ?
+        AND bt.declared_status != 'closed'
+      ORDER BY bt.updated_at DESC, bt.id ASC
+    `).all(id, repository.toLowerCase(), number) as Array<{
+      id: string;
+      title: string;
+      declared_status: BusinessTaskOpenStatus;
+      waiting_category: BusinessTaskWaitingCategory | null;
+      waiting_summary: string;
+    }>;
+    return rows.map(row => ({
+      id: businessTaskIdSchema.parse(row.id),
+      title: row.title,
+      declaredStatus: row.declared_status,
+      waitingCategory: row.waiting_category,
+      waitingSummary: row.waiting_summary,
+    }));
+  }
+
+  recordWatchTargetSync(
+    projectId: string,
+    source: Source,
+    options: { now: number; finalizeTerminal?: boolean },
+  ): WatchTargetSyncResult {
+    const id = idSchema.parse(projectId);
+    const parsed = sourceSchema.parse(source);
+    const repositoryNorm = parsed.repository.toLowerCase();
+
+    return this.db.transaction(() => {
+      const existingRaw = this.db.prepare(
+        'SELECT * FROM project_watch_targets WHERE project_id = ? AND repository_norm = ? AND number = ?',
+      ).get(id, repositoryNorm, parsed.number);
+      if (!existingRaw) {
+        throw new Error(`Watch target ${parsed.repository}#${parsed.number} does not exist in project ${id}`);
+      }
+      const current = watchTargetRowSchema.parse(existingRaw);
+      const derived = deriveWatchRemoteState(parsed);
+      const isTerminal = derived.remoteState === 'merged' || derived.remoteState === 'closed';
+      const contentHash = digest({
+        state: parsed.state,
+        remoteState: derived.remoteState,
+        draft: Boolean(parsed.draft),
+        mergedAt: parsed.mergedAt ?? null,
+        title: parsed.title,
+        body: parsed.body,
+        assignees: [...new Set(parsed.assignees)].sort(),
+        labels: [...new Set(parsed.labels)].sort(),
+        nativeType: parsed.nativeType,
+        isPullRequest: parsed.isPullRequest,
+      });
+
+      const wasPending = current.revision_seq === 0;
+      const changed = wasPending || current.content_hash !== contentHash;
+      const nextSeq = changed ? current.revision_seq + 1 : current.revision_seq;
+      const nextSyncStatus: WatchSyncStatus = isTerminal && options.finalizeTerminal !== false ? 'terminal' : 'active';
+      const eventId = `watch-target:${digest([id, repositoryNorm, parsed.number, nextSeq, contentHash])}`;
+
+      this.db.prepare(`
+        UPDATE project_watch_targets
+        SET repository = ?,
+            github_node_id = ?,
+            kind = ?,
+            sync_status = ?,
+            remote_state = ?,
+            url = ?,
+            title = ?,
+            assignees_json = ?,
+            labels_json = ?,
+            updated_at = ?,
+            merged_at = ?,
+            content_hash = ?,
+            revision_seq = ?,
+            last_synced_at = ?,
+            last_error = NULL,
+            updated_local_at = ?
+        WHERE project_id = ? AND repository_norm = ? AND number = ?
+      `).run(
+        parsed.repository,
+        parsed.id,
+        derived.kind,
+        nextSyncStatus,
+        derived.remoteState,
+        parsed.url,
+        parsed.title,
+        JSON.stringify(parsed.assignees),
+        JSON.stringify(parsed.labels),
+        parsed.updatedAt,
+        parsed.mergedAt ?? null,
+        contentHash,
+        nextSeq,
+        options.now,
+        options.now,
+        id,
+        repositoryNorm,
+        parsed.number,
+      );
+
+      return {
+        changed,
+        wasPending,
+        previousRemoteState: current.remote_state,
+        remoteState: derived.remoteState,
+        kind: derived.kind,
+        revisionSeq: nextSeq,
+        eventId,
+        isTerminal,
+      };
+    });
+  }
+
+  markWatchTargetCommentsHydrated(
+    projectId: string,
+    repository: string,
+    number: number,
+    commentsSince: string | null,
+    finalizeTerminal = false,
+    now = Date.now(),
+  ): void {
+    const id = idSchema.parse(projectId);
+    const repositoryNorm = repository.toLowerCase();
+    this.db.prepare(`
+      UPDATE project_watch_targets
+      SET comments_hydrated = 1,
+          comments_since = COALESCE(?, comments_since),
+          sync_status = CASE WHEN ? = 1 THEN 'terminal' ELSE sync_status END,
+          updated_local_at = ?
+      WHERE project_id = ? AND repository_norm = ? AND number = ?
+    `).run(commentsSince, finalizeTerminal ? 1 : 0, now, id, repositoryNorm, number);
+  }
+
+  recordWatchTargetError(
+    projectId: string,
+    repository: string,
+    number: number,
+    errorText: string,
+    now: number,
+  ): void {
+    const id = idSchema.parse(projectId);
+    const repositoryNorm = repository.toLowerCase();
+    const boundedError = errorText.slice(0, 1000);
+    this.db.prepare(`
+      UPDATE project_watch_targets
+      SET sync_status = 'error',
+          last_error = ?,
+          last_synced_at = ?,
+          updated_local_at = ?
+      WHERE project_id = ? AND repository_norm = ? AND number = ?
+    `).run(boundedError, now, now, id, repositoryNorm, number);
+  }
+
+  recordWatchComment(
+    projectId: string,
+    repository: string,
+    number: number,
+    comment: SourceComment,
+    now: number,
+  ): WatchCommentRecordResult {
+    const id = idSchema.parse(projectId);
+    const incoming = ledgerCommentSchema.parse(comment);
+    const repositoryNorm = repository.toLowerCase();
+    const contentHash = digest({
+      id: incoming.id,
+      url: incoming.url,
+      author: incoming.author,
+      body: incoming.body,
+      createdAt: incoming.createdAt,
+    });
+
+    return this.db.transaction(() => {
+      const existingRaw = this.db.prepare(
+        'SELECT * FROM project_watch_comments WHERE project_id = ? AND comment_id = ?',
+      ).get(id, incoming.id);
+      const existing = existingRaw ? watchCommentRowSchema.parse(existingRaw) : null;
+      if (existing && older(incoming.updatedAt, existing.updated_at)) {
+        return {
+          changed: false,
+          eventId: `watch-comment:${digest([id, incoming.id, existing.revision_seq, existing.content_hash])}`,
+          revisionSeq: existing.revision_seq,
+        };
+      }
+      const changed = !existing || existing.content_hash !== contentHash;
+      const nextSeq = changed ? (existing ? existing.revision_seq + 1 : 1) : existing.revision_seq;
+      const eventId = `watch-comment:${digest([id, incoming.id, nextSeq, contentHash])}`;
+
+      this.db.prepare(`
+        INSERT INTO project_watch_comments (
+          project_id, repository_norm, number, comment_id, url, author, body,
+          created_at, updated_at, content_hash, revision_seq, observed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(project_id, comment_id) DO UPDATE SET
+          url = excluded.url,
+          body = excluded.body,
+          updated_at = excluded.updated_at,
+          content_hash = excluded.content_hash,
+          revision_seq = excluded.revision_seq,
+          observed_at = excluded.observed_at
+      `).run(
+        id,
+        repositoryNorm,
+        number,
+        incoming.id,
+        incoming.url,
+        incoming.author,
+        incoming.body,
+        incoming.createdAt,
+        incoming.updatedAt,
+        contentHash,
+        nextSeq,
+        now,
+      );
+
+      return { changed, eventId, revisionSeq: nextSeq };
+    });
+  }
+
+  listWatchComments(projectId: string, repository: string, number: number, limit = 10): WatchCommentView[] {
+    if (!this.db.isAvailable() || limit <= 0) return [];
+    const id = idSchema.parse(projectId);
+    const repositoryNorm = repository.toLowerCase();
+    const rows = this.db.prepare(`
+      SELECT *
+      FROM project_watch_comments
+      WHERE project_id = ? AND repository_norm = ? AND number = ?
+      ORDER BY created_at DESC, rowid DESC
+      LIMIT ?
+    `).all(id, repositoryNorm, number, limit).map(raw => watchCommentRowSchema.parse(raw));
+    return rows.reverse().map(row => ({
+      commentId: row.comment_id,
+      url: row.url,
+      author: row.author,
+      body: row.body,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      observedAt: row.observed_at,
     }));
   }
 }
