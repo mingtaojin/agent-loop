@@ -53,6 +53,7 @@ export class ActorReconciler {
   private readonly sweepConcurrency = 4;
   private readonly settledCompletedAt = new Map<string, number>();
   private readonly pendingThreadReleases = new Set<string>();
+  private readonly pendingArchivedThreadReleases = new Map<string, { actorId: string; route: ExecutionRoute }>();
   private readonly slots: WorkerSlotScheduler;
   private urgentCursor = 0;
   private sweepCursor = 0;
@@ -397,6 +398,23 @@ export class ActorReconciler {
     }
   }
 
+  private async releaseArchivedThread(actorId: string, threadId: string, route: ExecutionRoute): Promise<boolean> {
+    if (!this.executionRouter.hasBackend(route.backend, route.node)) {
+      this.pendingArchivedThreadReleases.delete(threadId);
+      return true;
+    }
+    this.executionRouter.registerThreadBackend(threadId, route.backend, route.node);
+    try {
+      await this.executionRouter.releaseThread(threadId);
+      this.pendingArchivedThreadReleases.delete(threadId);
+      return true;
+    } catch (error) {
+      this.pendingArchivedThreadReleases.set(threadId, { actorId, route });
+      this.reportProblem(actorId, error);
+      return false;
+    }
+  }
+
   needsTurnEndAdvance(taskId: string): boolean {
     const role = this.store.actors.membership(taskId)?.role;
     if (role === 'coordinator') {
@@ -532,7 +550,9 @@ export class ActorReconciler {
             await this.outbox.flush(this.store.actors.task(id));
             return;
           }
-          if (this.projects.rotateIfThresholdReached(task)) {
+          const rotated = this.projects.rotateIfThresholdReached(task);
+          if (rotated) {
+            await this.releaseArchivedThread(task.id, rotated.threadId, rotated.route);
             await this.outbox.flush(this.store.actors.task(id));
             return;
           }
@@ -753,6 +773,12 @@ export class ActorReconciler {
       }
     };
     await Promise.all(Array.from({ length: Math.min(this.sweepConcurrency, tasks.length) }, () => worker()));
+    if (!this.lifecycle.isStopping() && this.pendingArchivedThreadReleases.size > 0) {
+      for (const [threadId, pending] of [...this.pendingArchivedThreadReleases.entries()]) {
+        if (this.lifecycle.isStopping()) break;
+        await this.releaseArchivedThread(pending.actorId, threadId, pending.route);
+      }
+    }
     if (!this.lifecycle.isStopping() && this.onTickEnd) {
       try {
         await this.onTickEnd();
