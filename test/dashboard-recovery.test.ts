@@ -281,7 +281,6 @@ test('304 snapshot polls refresh runtime.lastSeenAt from x-dashboard-runtime-las
   await settle();
   assert.match(element('runtime-status').textContent, /控制面正常 \(PID 77\)/);
 
-  // Advance 60 seconds across 304 polls: topbar must remain healthy because x-dashboard-runtime-last-seen updates runtime.lastSeenAt.
   for (let i = 0; i < 30; i++) {
     now += 2_000;
     await runInContext('refreshSnapshot(false)', context);
@@ -289,7 +288,6 @@ test('304 snapshot polls refresh runtime.lastSeenAt from x-dashboard-runtime-las
   assert.match(element('runtime-status').textContent, /控制面正常 \(PID 77\)/);
   assert.equal(element('connection-dot').classList.contains('ok'), true);
 
-  // If the server stops advancing x-dashboard-runtime-last-seen for >45s, topbar correctly flags stale heartbeat.
   freezeHeartbeat = true;
   now += 50_000;
   await runInContext('refreshSnapshot(false)', context);
@@ -487,7 +485,6 @@ test('opening an archived business task or archived worker from slimmed workbenc
   const settle = async () => { for (let i = 0; i < 4; i++) await new Promise<void>(resolve => setImmediate(resolve)); };
   await settle();
 
-  // Open archived business task drawer: while loading, header title must immediately use supervisory item title (not raw ID).
   runInContext('openItemDrawer(snapshotIndex.itemById.get("biz:biz-arch-1"), "overview")', context);
   await settle();
   assert.match(element('dr-head').textContent, /历史结单业务任务/);
@@ -497,7 +494,6 @@ test('opening an archived business task or archived worker from slimmed workbenc
   await settle();
   assert.match(element('dr-body').textContent, /完整归档交付结论/);
 
-  // Open archived standalone worker drawer: while loading, header title must immediately use supervisory item title (not raw ID).
   runInContext('openItemDrawer(snapshotIndex.itemById.get("worker:w-arch-solo"), "overview")', context);
   await settle();
   assert.match(element('dr-head').textContent, /历史独立归档执行者/);

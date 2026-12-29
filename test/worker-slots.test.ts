@@ -628,7 +628,6 @@ test('tick excludes settled completed historical workers while advancing every a
     recovery: { maxAttempts: 2, retryDelayMs: 1, maxRetryDelayMs: 50 },
   });
 
-  // Seed 200 settled completed historical workers
   const settledIds: string[] = [];
   const baseTime = Date.now() - 100_000;
   for (let i = 0; i < 200; i++) {
@@ -681,14 +680,12 @@ test('tick excludes settled completed historical workers while advancing every a
     await fx.loop.lanes.drain();
   };
 
-  // (b) Completed worker that will receive a continuation user input
   const wCompletedResume = await fx.dispatch('cand-b', 'Completed continuation worker', fx.codexProfile);
   await fx.loop.tick();
   fx.codex.complete(fx.loop.store.actors.task(wCompletedResume).threadId!, 'B done');
   await fx.loop.tick();
   await finishWorker(wCompletedResume, 'finish-cand-b');
 
-  // (c) Failed worker that will receive a continuation user input
   const wFailedResume = await fx.dispatch('cand-c', 'Failed continuation worker', fx.codexProfile);
   await fx.loop.tick();
   fx.codex.complete(fx.loop.store.actors.task(wFailedResume).threadId!, 'C done');
@@ -701,24 +698,20 @@ test('tick excludes settled completed historical workers while advancing every a
     fx.loop.store.actors.saveTask(failed);
   }
 
-  // (d) Paused worker that will receive a new pending input (must become held)
   const wPaused = await fx.dispatch('cand-d', 'Paused worker', fx.codexProfile);
   await fx.loop.tick();
   await fx.loop.control(wPaused, 'pause');
 
-  // (e) Completed worker that will have a pending outbox output (must flush)
   const wCompletedOutbox = await fx.dispatch('cand-e', 'Completed outbox worker', fx.codexProfile);
   await fx.loop.tick();
   fx.codex.complete(fx.loop.store.actors.task(wCompletedOutbox).threadId!, 'E done');
   await fx.loop.tick();
   await finishWorker(wCompletedOutbox, 'finish-cand-e');
 
-  // (f) Worker that will fault on transport inspect and schedule recovery_next_attempt_at
   const wRecovery = await fx.dispatch('cand-f', 'Recovery due worker', fx.codexProfile);
   await fx.loop.tick();
   const wRecoveryThread = fx.loop.store.actors.task(wRecovery).threadId!;
 
-  // (g) Worker with a live native approval request waiting for a pending approval action
   const wApproval = await fx.dispatch('cand-g', 'Pending approval worker', fx.codexProfile);
   await fx.loop.tick();
   const wApprovalTask = fx.loop.store.actors.task(wApproval);
@@ -738,7 +731,6 @@ test('tick excludes settled completed historical workers while advancing every a
   fx.codex.snapshot(wApprovalThread).requests = [approvalReq];
   await fx.loop.tick();
 
-  // (h) Completed worker whose initial thread release failed (tracked in pendingThreadReleases)
   const wRelease = await fx.dispatch('cand-h', 'Pending release worker', fx.codexProfile);
   await fx.loop.tick();
   const wReleaseThread = fx.loop.store.actors.task(wRelease).threadId!;
@@ -748,7 +740,6 @@ test('tick excludes settled completed historical workers while advancing every a
   await finishWorker(wRelease, 'finish-cand-h');
   assert.equal(fx.codex.releasedThreads.includes(wReleaseThread), false);
 
-  // (i) Worker queued in worker slots behind an active agy@local holder
   const wAgyHolder = await fx.dispatch('cand-i-holder', 'AGY holder worker', fx.agyLocalProfile);
   const wAgyQueued = await fx.dispatch('cand-i-queued', 'AGY queued worker', fx.agyLocalProfile);
   await fx.loop.tick();
@@ -756,7 +747,6 @@ test('tick excludes settled completed historical workers while advancing every a
   assert.equal(fx.loop.store.actors.task(wAgyQueued).status, 'pending');
   assert.ok(isWorkerSlotQueuedReason(fx.loop.store.actors.task(wAgyQueued).reason));
 
-  // Trigger (f) recovery fault right before staging the final tick so earlier setup ticks do not consume it
   fx.codex.inspectErrors.set(wRecoveryThread, new Error('Transient transport drop'));
   await fx.loop.tick();
   fx.codex.inspectErrors.delete(wRecoveryThread);
@@ -765,7 +755,6 @@ test('tick excludes settled completed historical workers while advancing every a
   assert.ok(recoveryTaskBefore.recovery.nextAttemptAt !== null && recoveryTaskBefore.recovery.nextAttemptAt <= Date.now());
   const recoveriesBefore = fx.codex.recoveries;
 
-  // Now stage actionable work for every category (a)-(i) before a single tick()
   const now = Date.now();
   const makeMsg = (id: string, chatId: string, text: string) => ({
     id,
@@ -777,28 +766,22 @@ test('tick excludes settled completed historical workers while advancing every a
     createdAt: now + 10,
   });
 
-  // (a) Active coordinator receives a new user input
   const coordChatId = fx.loop.store.actors.task(fx.coordinatorId).chatId ?? '';
   const coordMsg = makeMsg('cand-a-input', coordChatId, 'Coordinator follow-up');
   assert.equal(fx.loop.store.mailbox.receive(fx.coordinatorId, coordMsg, 'user', { kind: 'user', message: coordMsg }), true);
 
-  // (b) Completed worker receives a continuation user input
   const bMsg = makeMsg('cand-b-input', '', 'Continue completed worker');
   assert.equal(fx.loop.store.mailbox.receive(wCompletedResume, bMsg, 'user', { kind: 'user', message: bMsg }), true);
 
-  // (c) Failed worker receives a continuation user input
   const cMsg = makeMsg('cand-c-input', '', 'Resume failed worker');
   assert.equal(fx.loop.store.mailbox.receive(wFailedResume, cMsg, 'user', { kind: 'user', message: cMsg }), true);
 
-  // (d) Paused worker receives a pending input
   const dMsg = makeMsg('cand-d-input', '', 'Hold while paused');
   assert.equal(fx.loop.store.mailbox.receive(wPaused, dMsg, 'user', { kind: 'user', message: dMsg }), true);
 
-  // (e) Completed worker has a pending outbox item
   const outboxId = fx.loop.store.outbox.enqueue(wCompletedOutbox, 'Pending completed outbox', 'cand-e-outbox');
   assert.equal(fx.loop.store.outbox.outputs(wCompletedOutbox).find(o => o.id === outboxId)?.status, 'pending');
 
-  // (g) Worker has a pending approval action
   assert.equal(fx.loop.store.outbox.queueApproval({
     id: 'cand-g-approval-action',
     taskId: wApproval,
@@ -811,13 +794,10 @@ test('tick excludes settled completed historical workers while advancing every a
     epoch: approvalReq.connectionEpoch,
   }), true);
 
-  // (h) Clear transient thread release error so tick() retries release via pendingThreadReleases
   fx.codex.releaseErrors.delete(wReleaseThread);
 
-  // (i) Complete holder on backend (without turn_end event) so tick() observes completion and wakes queued worker
   fx.agyLocal.complete(fx.loop.store.actors.task(wAgyHolder).threadId!, 'Holder finished.');
 
-  // Verify tickCandidateActorIds excludes all 200 settled completed historical workers (and wRelease, which is retried via pendingThreadReleases)
   const candidateIds = new Set(fx.loop.store.actors.tickCandidateActorIds(now));
   for (const id of settledIds) {
     assert.equal(candidateIds.has(id), false, `Settled historical worker ${id} must be excluded from tickCandidateActorIds`);
@@ -837,41 +817,31 @@ test('tick excludes settled completed historical workers while advancing every a
     assert.equal(candidateIds.has(expectedId), true, `Expected actionable actor ${expectedId} in tickCandidateActorIds`);
   }
 
-  // Run tick() and verify every single actionable category (a)-(i) advances properly
   await fx.loop.tick();
   await fx.loop.lanes.drain();
 
-  // (a) Active coordinator advanced
   assert.equal(fx.loop.store.mailbox.input(fx.coordinatorId, 'cand-a-input')?.status, 'delivered');
   assert.equal(fx.loop.store.actors.task(fx.coordinatorId).status, 'running');
 
-  // (b) Completed worker resumed via continuation input
   assert.equal(fx.loop.store.mailbox.input(wCompletedResume, 'cand-b-input')?.status, 'delivered');
   assert.equal(fx.loop.store.actors.task(wCompletedResume).status, 'running');
 
-  // (c) Failed worker resumed via continuation input
   assert.equal(fx.loop.store.mailbox.input(wFailedResume, 'cand-c-input')?.status, 'delivered');
   assert.equal(fx.loop.store.actors.task(wFailedResume).status, 'running');
 
-  // (d) Paused worker transitioned new pending input to held
   assert.equal(fx.loop.store.actors.task(wPaused).status, 'paused');
   assert.equal(fx.loop.store.mailbox.input(wPaused, 'cand-d-input')?.status, 'held');
 
-  // (e) Completed worker flushed its pending outbox output
   assert.equal(fx.loop.store.outbox.outputs(wCompletedOutbox).find(o => o.id === outboxId)?.status, 'dropped');
 
-  // (f) Due recovery worker executed recovery and cleared nextAttemptAt
   assert.equal(fx.codex.recoveries, recoveriesBefore + 1);
   assert.equal(fx.loop.store.actors.task(wRecovery).recovery.nextAttemptAt, null);
 
-  // (g) Pending approval action was processed and confirmed
   assert.equal(fx.codex.approvals.some(item => item.request.id === approvalReq.id && item.decision === 'approve'), true);
   assert.equal(fx.loop.store.outbox.approvals(wApproval)[0]?.status, 'confirmed');
 
-  // (h) Pending thread release retried and succeeded
   assert.equal(fx.codex.releasedThreads.includes(wReleaseThread), true);
 
-  // (i) Queued worker woke up once holder settled
   await fx.waitUntil(
     () => fx.loop.store.actors.task(wAgyHolder).status === 'idle' && fx.loop.store.actors.task(wAgyQueued).status === 'running',
     'queued worker advances after holder completes during tick',
@@ -886,7 +856,6 @@ test('workerSlotStatus matches routes, limits, running, reserved, and queued wor
     neoMaxConcurrentWorkers: 2,
   });
 
-  // Seed settled completed workers across codex, agy, and agy@neo routes
   const profiles = [fx.codexProfile, fx.agyLocalProfile, fx.agyNeoProfile] as const;
   const baseTime = Date.now() - 100_000;
   for (let i = 0; i < 60; i++) {
@@ -924,10 +893,8 @@ test('workerSlotStatus matches routes, limits, running, reserved, and queued wor
     });
   }
 
-  // agy@local: 1 running + 1 queued
   const agyRunning = await fx.dispatch('slot-agy-1', 'AGY running', fx.agyLocalProfile);
   const agyQueued = await fx.dispatch('slot-agy-2', 'AGY queued', fx.agyLocalProfile);
-  // agy@neo: 1 running + 1 in-flight createThread (reserved)
   const neoRunning = await fx.dispatch('slot-neo-1', 'Neo running', fx.agyNeoProfile);
   await fx.loop.tick();
 

@@ -213,7 +213,6 @@ test('runtime heartbeats keep workbench snapshot ETag 304 with fresh headers whi
   assert.equal(firstBody.runtime.status, 'running');
   assert.equal(firstBody.runtime.lastSeenAt, seen1);
 
-  // In-memory heartbeat tick must NOT invalidate ETag and must refresh response headers on 304.
   await new Promise(resolve => setTimeout(resolve, 15));
   await loop.tick();
   const res304Tick = await fetch(`${dashboard.url}/api/snapshot?view=workbench`, {
@@ -226,7 +225,6 @@ test('runtime heartbeats keep workbench snapshot ETag 304 with fresh headers whi
   assert.ok(seen2 > seen1, `expected heartbeat header to advance (${seen2} > ${seen1})`);
   assert.ok(now2 >= now1);
 
-  // Even when a heartbeat is persisted to SQLite, businessMutationVersion stays unchanged -> still 304.
   await new Promise(resolve => setTimeout(resolve, 15));
   loop.store.saveHeartbeat('running', config.executionPollMs);
   await loop.tick();
@@ -237,14 +235,12 @@ test('runtime heartbeats keep workbench snapshot ETag 304 with fresh headers whi
   const seen3 = Number(res304Persisted.headers.get('x-dashboard-runtime-last-seen'));
   assert.ok(seen3 > seen2);
 
-  // A 200 request without If-None-Match immediately reflects the fresh in-memory lastSeenAt.
   const fresh200 = await fetch(`${dashboard.url}/api/snapshot?view=workbench`);
   assert.equal(fresh200.status, 200);
   assert.equal(fresh200.headers.get('etag'), etag1);
   const freshBody = await fresh200.json() as { runtime: { lastSeenAt: number } };
   assert.equal(freshBody.runtime.lastSeenAt, seen3);
 
-  // A real business write immediately invalidates ETag.
   const coordId = loop.store.actors.coordinatorIdForProject('app');
   assert.ok(coordId);
   const { businessTask } = loop.store.projects.createBusinessTask({
@@ -262,7 +258,6 @@ test('runtime heartbeats keep workbench snapshot ETag 304 with fresh headers whi
   const afterWriteBody = await afterWrite.json() as { businessTasks: Array<{ id: string }> };
   assert.ok(afterWriteBody.businessTasks.some(item => item.id === businessTask.id));
 
-  // Stopping runtime (running -> stopped) immediately invalidates ETag even after writer store closes.
   await loop.close();
   loopClosed = true;
   const afterStop = await fetch(`${dashboard.url}/api/snapshot?view=workbench`, {
@@ -295,7 +290,6 @@ test('workbench snapshot slims closed business tasks and archived workers while 
     createdAt: 10,
   });
 
-  // Active business task with one running worker + one completed historical worker (both must remain in workbench tasks).
   const { businessTask: bizActive } = store.projects.createBusinessTask({
     projectId: 'app',
     coordinatorTaskId: coord.id,
@@ -351,7 +345,6 @@ test('workbench snapshot slims closed business tasks and archived workers while 
     at: 130,
   });
 
-  // Closed business task with long summary (>240 chars) and archived completed worker.
   const longArchiveSummary = 'Archived conclusion '.repeat(20).trim();
   assert.ok(longArchiveSummary.length > 300);
   const { businessTask: bizClosed } = store.projects.createBusinessTask({
@@ -399,7 +392,6 @@ test('workbench snapshot slims closed business tasks and archived workers while 
     now: 230,
   });
 
-  // Standalone workers: one active, one archived.
   const wSoloActive = store.actors.createWorker({
     id: 'w-solo-active',
     projectId: 'app',
@@ -448,7 +440,6 @@ test('workbench snapshot slims closed business tasks and archived workers while 
   const workbench = reader.workbenchOverview();
   const full = reader.overview();
 
-  // Workbench drops closed businessTasks and archived completed workers outside active business tasks.
   assert.deepEqual(workbench.businessTasks.map(b => b.id), [bizActive.id]);
   const wbTaskIds = new Set(workbench.tasks.map(item => item.id));
   assert.equal(wbTaskIds.has(coord.id), true);
@@ -461,7 +452,6 @@ test('workbench snapshot slims closed business tasks and archived workers while 
   assert.deepEqual(workbench.projects[0]?.members, []);
   assert.deepEqual(workbench.projects[0]?.tasks, []);
 
-  // Supervisory items & counts stay complete (active + archived), with compacted archived detail.
   assert.equal(workbench.supervisory.counts.archived, 2);
   const wbSupIds = new Set(workbench.supervisory.items.map(item => item.id));
   assert.equal(wbSupIds.has(`biz:${bizActive.id}`), true);
@@ -473,7 +463,6 @@ test('workbench snapshot slims closed business tasks and archived workers while 
   assert.ok(wbClosedSup.supervisory.detail.length <= 241);
   assert.ok(wbClosedSup.supervisory.detail.endsWith('…'));
 
-  // Full overview stays 100% unchanged.
   assert.equal(full.businessTasks.some(b => b.id === bizClosed.id), true);
   assert.equal(full.tasks.some(item => item.id === wClosedDone.id), true);
   assert.equal(full.tasks.some(item => item.id === wSoloArchived.id), true);
@@ -483,7 +472,6 @@ test('workbench snapshot slims closed business tasks and archived workers while 
   const fullClosedSup = full.supervisory.items.find(item => item.id === `biz:${bizClosed.id}`);
   assert.equal(fullClosedSup?.supervisory.detail, longArchiveSummary);
 
-  // Verify HTTP endpoints match reader projections (both ?view=workbench and full /api/snapshot).
   const dashboard = await startDashboard({ dataDir: root, port: 0, host: '127.0.0.1' });
   t.after(() => dashboard.close());
   const wbHttp = await (await fetch(`${dashboard.url}/api/snapshot?view=workbench`)).json() as typeof workbench;

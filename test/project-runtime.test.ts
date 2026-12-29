@@ -1788,16 +1788,13 @@ test('transient releaseThread failure during coordinator rotation keeps rotation
       entry.scope === coordinator.id && entry.message.includes('transient session/close rpc timeout')),
   );
 
-  // Retry succeeds on subsequent tick while task.threadId is still null
   f.codex.releaseErrors.delete(firstThread);
   await f.loop.tick();
   assert.deepEqual(f.codex.releasedThreads, [firstThread]);
 
-  // Subsequent tick is idempotent and does not re-release
   await f.loop.tick();
   assert.deepEqual(f.codex.releasedThreads, [firstThread]);
 
-  // Trigger a second rotation with a transient failure, then rebind coordinator to a newer generation before retry
   await f.loop.receive(f.message('gen-2-turn', 'Trigger second generation.', coordinator.chatId!));
   const secondThread = f.loop.store.actors.task(coordinator.id).threadId!;
   assert.ok(secondThread && secondThread !== firstThread);
@@ -1812,7 +1809,6 @@ test('transient releaseThread failure during coordinator rotation keeps rotation
       entry.scope === coordinator.id && entry.message.includes('transient close error gen-2')),
   );
 
-  // New turn arrives and binds coordinator to generation 2's fresh thread BEFORE secondThread release succeeds
   await f.loop.receive(f.message('gen-3-turn', 'Bind newer generation thread.', coordinator.chatId!));
   const thirdThread = f.loop.store.actors.task(coordinator.id).threadId!;
   assert.ok(thirdThread && thirdThread !== secondThread && thirdThread !== firstThread);
