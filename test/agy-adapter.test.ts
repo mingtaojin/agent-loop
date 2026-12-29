@@ -1456,7 +1456,7 @@ test('transport crash during session/prompt dispatch rejects startTurn with Unce
   );
 });
 
-test('session/load replay detects interrupted turns for unfinished or failed tools while preserving completed tool-only turns', async t => {
+test('session/load replay detects interrupted turns for unfinished, failed, or tool-ended turns without a final agent response', async t => {
   const harness = new FakeAcpHarness();
   const { server, anchorCwd } = await createServer(t, harness);
 
@@ -1500,8 +1500,8 @@ test('session/load replay detects interrupted turns for unfinished or failed too
   assert.equal(failed.outputs[0]?.phase, 'progress');
   assert.equal(failed.outputs[0]?.text, 'Running command now...');
 
-  harness.sessions.set('completed-tool-only-session', {
-    sessionId: 'completed-tool-only-session',
+  harness.sessions.set('tool-ended-no-final-session', {
+    sessionId: 'tool-ended-no-final-session',
     cwd: anchorCwd,
     systemPromptAppend: '',
     mcpServers: [],
@@ -1510,12 +1510,59 @@ test('session/load replay detects interrupted turns for unfinished or failed too
     currentMode: 'default',
     closed: false,
     historyUpdates: [
-      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '[agent-loop-delivery:d-tool-only]\nDispatch worker' } },
-      { sessionUpdate: 'tool_call', toolCallId: 'tc-2b', kind: 'mcp', name: 'manage_worker', status: 'completed', title: 'dispatch' },
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '[agent-loop-delivery:d-tool-only]\nInvestigate #2199' } },
+      { sessionUpdate: 'tool_call', toolCallId: 'tc-2b', kind: 'execute', name: 'run_command', status: 'completed', title: 'git grep' },
     ],
   });
-  const toolOnly = await server.inspect('completed-tool-only-session', 'Inst', 'gemini-4-carbon', 'low', 'task-2b', 'coordinator', anchorCwd);
-  assert.equal(toolOnly.status, 'completed');
+  const toolOnly = await server.inspect('tool-ended-no-final-session', 'Inst', 'gemini-4-carbon', 'low', 'task-2b', 'worker', anchorCwd);
+  assert.equal(toolOnly.status, 'interrupted');
+  assert.equal(toolOnly.outputs.length, 0);
+  assert.match(toolOnly.error ?? '', /without a subsequent final agent response/i);
+
+  harness.sessions.set('tool-ended-with-progress-and-thought-session', {
+    sessionId: 'tool-ended-with-progress-and-thought-session',
+    cwd: anchorCwd,
+    systemPromptAppend: '',
+    mcpServers: [],
+    currentModel: 'gemini-4-carbon',
+    currentThoughtLevel: 'low',
+    currentMode: 'default',
+    closed: false,
+    historyUpdates: [
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '[agent-loop-delivery:d-tool-thought]\nInvestigate #2199' } },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Step 3/6 inspecting monitor hooks.' } },
+      { sessionUpdate: 'tool_call', toolCallId: 'tc-2c', kind: 'execute', name: 'run_command', status: 'completed', title: 'gh pr list' },
+      { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Thinking about next verification command...' } },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '   \n  ' } },
+    ],
+  });
+  const toolThenThought = await server.inspect('tool-ended-with-progress-and-thought-session', 'Inst', 'gemini-4-carbon', 'low', 'task-2c', 'worker', anchorCwd);
+  assert.equal(toolThenThought.status, 'interrupted');
+  assert.equal(toolThenThought.outputs.length, 1);
+  assert.equal(toolThenThought.outputs[0]?.phase, 'progress');
+  assert.equal(toolThenThought.outputs[0]?.text, 'Step 3/6 inspecting monitor hooks.   \n  ');
+  assert.match(toolThenThought.error ?? '', /without a subsequent final agent response/i);
+
+  harness.sessions.set('failed-tool-then-final-session', {
+    sessionId: 'failed-tool-then-final-session',
+    cwd: anchorCwd,
+    systemPromptAppend: '',
+    mcpServers: [],
+    currentModel: 'gemini-4-carbon',
+    currentThoughtLevel: 'low',
+    currentMode: 'default',
+    closed: false,
+    historyUpdates: [
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '[agent-loop-delivery:d-recover-final]\nRun check' } },
+      { sessionUpdate: 'tool_call', toolCallId: 'tc-2d', kind: 'execute', name: 'run_command', status: 'failed', title: 'npm test' },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Handled the error and finished.' } },
+    ],
+  });
+  const failedThenFinal = await server.inspect('failed-tool-then-final-session', 'Inst', 'gemini-4-carbon', 'low', 'task-2d', 'worker', anchorCwd);
+  assert.equal(failedThenFinal.status, 'completed');
+  assert.equal(failedThenFinal.outputs.length, 1);
+  assert.equal(failedThenFinal.outputs[0]?.phase, 'final');
+  assert.equal(failedThenFinal.outputs[0]?.text, 'Handled the error and finished.');
 
   harness.sessions.set('completed-turn-session', {
     sessionId: 'completed-turn-session',
@@ -2208,4 +2255,144 @@ test('applyAndVerifyConfig does not wrap -32002 session-not-found on session/set
     }),
     InvalidExecutionProfileError,
   );
+});
+
+test('ControlPlaneRuntime auto-recovers a worker interrupted right after a completed tool call across restart instead of stranding it idle', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'agent-agy-tool-gap-recover-')));
+  const recoveredPrompts: string[] = [];
+  const harness = new FakeAcpHarness({
+    resetOnAttach: true,
+    onPrompt: (control, session) => {
+      const blocks = (control.prompt as { type: string; text?: string }[] | undefined) ?? [];
+      const userText = blocks.filter(b => b.type === 'text').map(b => b.text ?? '').join('\n');
+      if (session.sessionId === 'worker-session-2199') {
+        recoveredPrompts.push(userText);
+      }
+      const replyText = session.sessionId === 'worker-session-2199'
+        ? 'Resumed after interruption and completed the report.'
+        : 'Coordinator noted status.';
+      session.historyUpdates.push(
+        { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: userText } },
+        { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: replyText } },
+      );
+      control.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: replyText } });
+      control.complete('end_turn');
+    },
+  });
+
+  const store = new ControlPlaneStore(root);
+  store.projects.ensureProjectRow({ id: 'app', name: 'App', directory: root, repositories: [], instructions: '' });
+  const coord = store.actors.createCoordinator({
+    id: 'coord-1',
+    projectId: 'app',
+    sourceId: 'project:app',
+    prompt: 'Coordinate App',
+    contextDirectory: root,
+    skillPath: null,
+    createdAt: 1_000,
+  });
+  store.actors.saveTask({
+    ...coord,
+    status: 'idle',
+    executionStatus: 'idle',
+    chatId: 'oc_app_coord',
+    threadId: 'coord-session-1',
+    threadBackend: 'agy',
+    threadNode: 'local',
+    updatedAt: 1_010,
+  });
+  const worker = store.actors.createWorker({
+    id: 'worker-2199',
+    projectId: 'app',
+    sourceId: 'project:app:dispatch:coord-1:ro-2199',
+    contextDirectory: root,
+    skillPath: null,
+    displayTitle: 'OpenTest#2199 只读调研',
+    prompt: 'Investigate #2199 and report findings.',
+    dispatchedAt: 1_020,
+    dispatchRequestId: 'ro-2199',
+    dispatchedByActorId: coord.id,
+    capability: { backend: 'agy', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    placement: { kind: 'bound', node: 'local' },
+    createdAt: 1_020,
+  });
+  store.actors.saveTask({
+    ...worker,
+    status: 'running',
+    executionStatus: 'running',
+    threadId: 'worker-session-2199',
+    threadBackend: 'agy',
+    threadNode: 'local',
+    turnId: 'live-turn-before-restart',
+    updatedAt: 1_030,
+  });
+  store.close();
+
+  harness.sessions.set('coord-session-1', {
+    sessionId: 'coord-session-1',
+    cwd: root,
+    systemPromptAppend: '',
+    mcpServers: [],
+    currentModel: 'gemini-4-neon',
+    currentThoughtLevel: 'xhigh',
+    currentMode: 'default',
+    closed: false,
+    historyUpdates: [
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '[agent-loop-delivery:coord-init]\nStart' } },
+      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Coordinator ready.' } },
+    ],
+  });
+  harness.sessions.set('worker-session-2199', {
+    sessionId: 'worker-session-2199',
+    cwd: root,
+    systemPromptAppend: '',
+    mcpServers: [],
+    currentModel: 'gemini-4-neon',
+    currentThoughtLevel: 'high',
+    currentMode: 'default',
+    closed: false,
+    historyUpdates: [
+      { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '[agent-loop-delivery:ro-2199-init]\nInvestigate #2199' } },
+      { sessionUpdate: 'tool_call', toolCallId: 'tc-gh-pr', kind: 'execute', name: 'run_command', status: 'completed', title: 'gh pr list' },
+    ],
+  });
+
+  const agy = new AgyAppServer(
+    { anchorCwd: root, requestTimeoutMs: 400, promptAckDelayMs: 5, permissionMode: 'bypass' },
+    { transportFactory: harness.transportFactory, titleRunner: async ({ text }) => text.slice(0, 24) || 'Task' },
+  );
+  const config = configSchema.parse({
+    dataDir: root,
+    execution: {
+      coordinator: { backend: 'agy', model: 'gemini-4-neon', reasoningEffort: 'xhigh' },
+      worker: [{ backend: 'agy', model: 'gemini-4-neon', reasoningEffort: 'high' }],
+    },
+    recovery: { maxAttempts: 2, retryDelayMs: 10 },
+    feishu: { userOpenId: 'owner' },
+    projects: [{ id: 'app', name: 'App', directory: root, repositories: [] }],
+  });
+  const loop = new ControlPlaneRuntime(
+    config,
+    { github: new GitHubFake(), feishu: new FeishuFake(), codex: new CodexFake(), agy },
+    new ControlPlaneStore(root),
+  );
+  t.after(async () => {
+    await loop.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await loop.recover();
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    await loop.tick();
+    if (recoveredPrompts.length > 0 && loop.store.actors.task(worker.id).status === 'idle') break;
+    await delay(15);
+  }
+
+  assert.equal(recoveredPrompts.length, 1, 'interrupted worker after tool_end must receive automatic recovery continuation');
+  assert.match(recoveredPrompts[0]!, /confirmed interrupted/i);
+  const finalWorker = loop.store.actors.task(worker.id);
+  assert.equal(finalWorker.status, 'idle');
+  assert.equal(finalWorker.executionStatus, 'completed');
+  assert.equal(loop.store.actors.lastFinalSummary(worker.id), 'Resumed after interruption and completed the report.');
 });

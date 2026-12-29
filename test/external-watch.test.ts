@@ -834,3 +834,190 @@ test('GitHubAdapter parses draft and pull_request.merged_at in list() and get(),
   assert.equal(commentsWithoutSourceId[0]?.sourceId, 'PR_draft_1');
   assert.equal(commentsWithoutSourceId[0]?.body, 'LGTM once tests pass');
 });
+
+test('self-linked tracked issues are omitted from watchRefs on create/update/reopen and hidden for legacy rows while preserving cross-task and external watches', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-loop-watch-self-dedup-'));
+  const repoDir = join(root, 'repo');
+  await mkdir(repoDir, { recursive: true });
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const config = configSchema.parse({
+    execution: testExecution,
+    dataDir: join(root, 'data'),
+    feishu: { userOpenId: 'owner' },
+    projects: [{
+      id: 'proj',
+      name: 'OpenTest',
+      directory: repoDir,
+      repositories: [{
+        name: 'crysound/OpenTest',
+        criteria: { states: ['open'], assigneesAny: ['owner'], taskTypes: ['bug'] },
+      }],
+    }],
+  });
+
+  const github = new GitHubFake();
+  const loop = new ControlPlaneRuntime(config, { github, feishu: new FeishuFake(), codex: new CodexFake() });
+  t.after(() => loop.close());
+  await loop.projects.ensure();
+  const coordId = loop.store.projects.routing('proj')!.coordinatorTaskId;
+
+  const primary2199 = issue(2199, {
+    id: 'gh-issue-2199',
+    repository: 'crysound/OpenTest',
+    url: 'https://github.com/crysound/OpenTest/issues/2199',
+    title: 'Primary tracked bug #2199',
+    assignees: ['owner'],
+    labels: ['bug'],
+    updatedAt: '2026-12-28T01:00:00Z',
+  });
+  const tracked2051 = issue(2051, {
+    id: 'gh-issue-2051',
+    repository: 'crysound/OpenTest',
+    url: 'https://github.com/crysound/OpenTest/issues/2051',
+    title: 'Other tracked bug #2051',
+    assignees: ['owner'],
+    labels: ['bug'],
+    updatedAt: '2026-12-28T01:00:00Z',
+  });
+  const externalPr2180 = issue(2180, {
+    id: 'gh-pr-2180',
+    repository: 'crysound/OpenTest',
+    url: 'https://github.com/crysound/OpenTest/pull/2180',
+    title: 'External PR #2180',
+    isPullRequest: true,
+    draft: false,
+    mergedAt: null,
+    assignees: [],
+    labels: [],
+    updatedAt: '2026-12-28T01:00:00Z',
+  });
+  github.sources = [primary2199, tracked2051, externalPr2180];
+  await loop.collect();
+
+  const created = z.object({ businessTask: businessTaskSchema }).parse(await callCoordinatorTool(loop, coordId, {
+    tool: 'manage_business_task',
+    arguments: {
+      action: 'create',
+      requestId: 'create-2199-self-watch',
+      title: 'Fix #2199',
+      status: 'open',
+      source: { kind: 'issue', issueId: primary2199.id },
+      watchRefs: ['crysound/OpenTest#2199', 'https://github.com/crysound/OpenTest/pull/2180', 'crysound/OpenTest#2051'],
+    },
+  }));
+  assert.deepEqual(
+    created.businessTask.watches.map(w => w.ref),
+    ['crysound/OpenTest#2051', 'crysound/OpenTest#2180'],
+    'self-linked tracked issue #2199 must be omitted while external PR #2180 and cross-task #2051 remain',
+  );
+
+  const afterAddSelf = z.object({ businessTask: businessTaskSchema }).parse(await callCoordinatorTool(loop, coordId, {
+    tool: 'manage_business_task',
+    arguments: {
+      action: 'update',
+      requestId: 'update-add-self-2199',
+      businessTaskId: created.businessTask.id,
+      addWatchRefs: ['crysound/OpenTest#2199'],
+    },
+  }));
+  assert.deepEqual(afterAddSelf.businessTask.watches.map(w => w.ref), ['crysound/OpenTest#2051', 'crysound/OpenTest#2180']);
+
+  const afterLink2051 = z.object({ businessTask: businessTaskSchema }).parse(await callCoordinatorTool(loop, coordId, {
+    tool: 'manage_business_task',
+    arguments: {
+      action: 'update',
+      requestId: 'update-link-2051',
+      businessTaskId: created.businessTask.id,
+      addIssueIds: [tracked2051.id],
+    },
+  }));
+  assert.deepEqual(
+    afterLink2051.businessTask.watches.map(w => w.ref),
+    ['crysound/OpenTest#2180'],
+    'linking tracked #2051 onto the task must prune its redundant watch row',
+  );
+
+  const otherTask = z.object({ businessTask: businessTaskSchema }).parse(await callCoordinatorTool(loop, coordId, {
+    tool: 'manage_business_task',
+    arguments: {
+      action: 'create',
+      requestId: 'create-other-watching-2051',
+      title: 'AutoTest waiting on #2051',
+      status: 'waiting',
+      waitingCategory: 'external',
+      waitingSummary: '等 OpenTest#2051 修复',
+      watchRefs: ['crysound/OpenTest#2051'],
+      source: { kind: 'manual' },
+    },
+  }));
+  assert.deepEqual(otherTask.businessTask.watches.map(w => w.ref), ['crysound/OpenTest#2051']);
+
+  loop.store.db.prepare(`
+    INSERT OR IGNORE INTO project_watch_targets (
+      project_id, repository, repository_norm, number, github_node_id, kind, sync_status, remote_state,
+      url, title, assignees_json, labels_json, updated_at, merged_at, content_hash, revision_seq,
+      comments_hydrated, comments_since, last_synced_at, last_error, created_at, updated_local_at
+    ) VALUES ('proj', 'crysound/OpenTest', 'crysound/opentest', 2199, 'gh-issue-2199', 'issue', 'active', 'open',
+      'https://github.com/crysound/OpenTest/issues/2199', 'Primary tracked bug #2199', '["owner"]', '["bug"]',
+      '2026-12-28T01:00:00Z', NULL, 'legacy-hash', 1, 1, NULL, 1000, NULL, 1000, 1000)
+  `).run();
+  loop.store.db.prepare(`
+    INSERT OR IGNORE INTO business_task_watches (project_id, business_task_id, repository, repository_norm, number, created_at)
+    VALUES ('proj', ?, 'crysound/OpenTest', 'crysound/opentest', 2199, 1000)
+  `).run(created.businessTask.id);
+
+  assert.deepEqual(
+    loop.store.projects.getBusinessTask('proj', created.businessTask.id).watches.map(w => w.ref),
+    ['crysound/OpenTest#2180'],
+  );
+  assert.deepEqual(
+    loop.store.projects.listBusinessTasks('proj').find(bt => bt.id === created.businessTask.id)?.watches.map(w => w.ref),
+    ['crysound/OpenTest#2180'],
+  );
+  assert.equal(
+    loop.store.projects.activeWatchTargets('proj', Date.now(), 60_000).some(w => w.number === 2199),
+    false,
+    'legacy self-tracked watch #2199 must not be polled as an external watch target',
+  );
+  assert.deepEqual(
+    loop.store.projects.watchingActiveBusinessTasks('proj', 'crysound/OpenTest', 2199),
+    [],
+  );
+
+  const intakeBefore = intakeEvents(loop.store, coordId).length;
+  github.sources[0] = issue(2199, {
+    ...primary2199,
+    assignees: ['colleague'],
+    updatedAt: '2026-12-28T02:00:00Z',
+  });
+  await loop.collect();
+  assert.equal(intakeEvents(loop.store, coordId).length, intakeBefore + 1);
+  assert.equal(watchEvents(loop.store, coordId).some(ev => ev.message.text.includes('crysound/OpenTest#2199')), false);
+
+  await callCoordinatorTool(loop, coordId, {
+    tool: 'manage_business_task',
+    arguments: {
+      action: 'close',
+      requestId: 'close-2199',
+      businessTaskId: created.businessTask.id,
+      outcome: 'delivered',
+      summary: 'Closed',
+      autoFinishWorkers: false,
+    },
+  });
+  await callCoordinatorTool(loop, coordId, {
+    tool: 'manage_business_task',
+    arguments: {
+      action: 'reopen',
+      requestId: 'reopen-2199',
+      businessTaskId: created.businessTask.id,
+      status: 'open',
+      summary: 'Reopen for followup',
+    },
+  });
+  const rawSelfRows = loop.store.db.prepare(
+    'SELECT COUNT(*) AS cnt FROM business_task_watches WHERE business_task_id = ? AND number = 2199',
+  ).get(created.businessTask.id) as { cnt: number };
+  assert.equal(rawSelfRows.cnt, 0);
+});

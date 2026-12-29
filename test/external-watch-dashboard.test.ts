@@ -727,3 +727,194 @@ test('dashboard HTTP endpoints and VM UI render watch micro-tags, overflow pill,
   assert.equal(updatedPrTag.textContent, '监听 OpenTest#2178 · 已合并');
   assert.ok(updatedPrTag.className.includes('tone-ok'));
 });
+
+test('dashboard VM UI shows 闲置 aging for idle active worker vs 已完工 aging for formally completed workers and hides legacy self-tracked watch tags', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-idle-vs-done-ui-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const store = new ControlPlaneStore(dir);
+  t.after(() => store.close());
+
+  store.projects.ensureProjectRow(projectConfigSchema.parse({
+    id: 'opentest',
+    name: 'OpenTest',
+    directory: join(dir, 'repo'),
+    repositories: [{ name: 'crysound/OpenTest' }],
+  }));
+  const coord = store.actors.createCoordinator({
+    id: 'coord-ot',
+    projectId: 'opentest',
+    sourceId: 'project:opentest',
+    prompt: 'Coordinate OpenTest',
+    contextDirectory: join(dir, 'coord'),
+    skillPath: null,
+    createdAt: 1_000,
+  });
+
+  const tracked2199 = issue(2199, {
+    id: 'gh-issue-2199',
+    repository: 'crysound/OpenTest',
+    url: 'https://github.com/crysound/OpenTest/issues/2199',
+    title: '历史记录快速连续勾选与取消',
+    assignees: ['mingtaojin'],
+    labels: ['bug'],
+    updatedAt: '2026-12-28T01:00:00Z',
+  });
+  store.projects.issue('opentest', tracked2199, 'project:opentest');
+
+  const now = Date.now();
+  const tenMinAgo = now - 10 * 60_000;
+
+  const { businessTask: idleBiz } = store.projects.createBusinessTask({
+    projectId: 'opentest',
+    coordinatorTaskId: coord.id,
+    title: 'OpenTest#2199 闲置待续任务',
+    status: 'open',
+    source: {
+      kind: 'issue',
+      issueId: tracked2199.id,
+      repository: tracked2199.repository,
+      number: tracked2199.number,
+      url: tracked2199.url,
+      title: tracked2199.title,
+    },
+    watchRefs: ['crysound/OpenTest#2199'],
+    now: tenMinAgo,
+  });
+  const idleWorker = store.actors.createWorker({
+    id: 'worker-idle-2199',
+    projectId: 'opentest',
+    sourceId: 'dispatch:worker-idle-2199',
+    contextDirectory: join(dir, 'repo'),
+    skillPath: null,
+    displayTitle: 'OpenTest#2199 只读调研',
+    prompt: 'Investigate #2199',
+    dispatchedAt: tenMinAgo,
+    dispatchRequestId: 'req-idle-2199',
+    dispatchedByActorId: coord.id,
+    businessTaskId: idleBiz.id,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
+    createdAt: tenMinAgo,
+  });
+  store.projects.assignBusinessTask('opentest', idleBiz.id, idleWorker.id, coord.id, { requestId: 'req-idle-2199', now: tenMinAgo });
+  store.actors.saveTask({
+    ...idleWorker,
+    status: 'idle',
+    executionStatus: 'completed',
+    updatedAt: tenMinAgo,
+  });
+
+  const { businessTask: doneBiz } = store.projects.createBusinessTask({
+    projectId: 'opentest',
+    coordinatorTaskId: coord.id,
+    title: '已正式完工待协调者收口任务',
+    status: 'open',
+    source: { kind: 'manual', createdAt: tenMinAgo },
+    now: tenMinAgo,
+  });
+  const doneWorker = store.actors.createWorker({
+    id: 'worker-done-1',
+    projectId: 'opentest',
+    sourceId: 'dispatch:worker-done-1',
+    contextDirectory: join(dir, 'repo'),
+    skillPath: null,
+    displayTitle: '已完成修复任务',
+    prompt: 'Fix issue',
+    dispatchedAt: tenMinAgo,
+    dispatchRequestId: 'req-done-1',
+    dispatchedByActorId: coord.id,
+    businessTaskId: doneBiz.id,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
+    createdAt: tenMinAgo,
+  });
+  store.projects.assignBusinessTask('opentest', doneBiz.id, doneWorker.id, coord.id, { requestId: 'req-done-1', now: tenMinAgo });
+  store.actors.saveTask({
+    ...doneWorker,
+    status: 'idle',
+    executionStatus: 'completed',
+    updatedAt: tenMinAgo,
+  });
+  store.actors.recordCompletion({
+    operationId: 'op-done-1',
+    taskId: doneWorker.id,
+    projectId: 'opentest',
+    callerId: coord.id,
+    requestId: 'finish-done-1',
+    outcome: 'delivered',
+    summary: '已完成修复与单测',
+    deliveryReferences: [],
+    inboxSequence: 0,
+    pendingInputIds: [],
+    at: tenMinAgo,
+  });
+
+  const server = await startDashboard({ dataDir: dir, port: 0, host: '127.0.0.1' });
+  t.after(() => server.close());
+
+  const elements = new Map<string, DomEl>();
+  const getEl = (id: string) => {
+    let el = elements.get(id);
+    if (!el) {
+      el = new DomEl(id.includes('input') ? 'input' : 'div');
+      el.id = id;
+      elements.set(id, el);
+    }
+    return el;
+  };
+  const docRoot = new DomEl('html');
+  const storage = new Map<string, string>();
+
+  const ctx = createContext({
+    console, Date, Math, JSON, Map, Set, Array, Object, String, Number, Boolean, RegExp, Promise, Error,
+    URLSearchParams, encodeURIComponent, decodeURIComponent,
+    setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+    requestAnimationFrame: (fn: () => void) => { fn(); return 1; },
+    navigator: { clipboard: { writeText: async () => {} } },
+    localStorage: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => { storage.set(k, v); } },
+    location: { search: '', pathname: '/', hash: '' },
+    history: { replaceState: () => {} },
+    EventSource: class { close() {} },
+    document: {
+      documentElement: docRoot,
+      activeElement: null,
+      hidden: false,
+      getElementById: (id: string) => getEl(id),
+      createElement: (tag: string) => new DomEl(tag),
+      createDocumentFragment: () => new DomEl('fragment'),
+      addEventListener: () => {},
+    },
+    window: { innerWidth: 1440, addEventListener: () => {}, setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {} },
+    fetch: (url: string, init?: RequestInit) => fetch(new URL(url, server.url), init),
+  });
+  runInContext(dashboardScript, ctx);
+  await flush(12);
+
+  const boardHost = getEl('board-host');
+  const idleRow = boardHost.descendants().find(el => el.dataset.itemId === `biz:${idleBiz.id}`);
+  assert.ok(idleRow, 'expected idle business task row');
+  const idleAge = idleRow.descendants().find(el => el.className.includes('st-age'));
+  assert.ok(idleAge);
+  assert.match(idleAge.textContent, /^闲置 \d+m$/, 'idle active worker must show 闲置 Xm, not 已完工');
+  assert.match(idleRow.textContent, /闲置待续 1/);
+  assert.match(idleRow.textContent, /闲置待推进/);
+  assert.equal(
+    idleRow.descendants().filter(el => el.className.includes('micro-tag watch')).length,
+    0,
+    'self-linked tracked issue #2199 must not render redundant watch micro-tag',
+  );
+
+  const doneRow = boardHost.descendants().find(el => el.dataset.itemId === `biz:${doneBiz.id}`);
+  assert.ok(doneRow, 'expected formally completed business task row');
+  const doneAge = doneRow.descendants().find(el => el.className.includes('st-age'));
+  assert.ok(doneAge);
+  assert.match(doneAge.textContent, /^已完工 \d+m$/, 'formally completed worker must still show 已完工 Xm');
+  assert.match(doneRow.textContent, /已完工待收口/);
+
+  const idleDetailBtn = idleRow.descendants().find(el => el.tagName === 'button' && el.textContent === '详情');
+  assert.ok(idleDetailBtn);
+  idleDetailBtn.click();
+  await flush(12);
+  assert.match(getEl('dr-body').textContent, /在用执行者已停下进入闲置/);
+});

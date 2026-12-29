@@ -659,13 +659,15 @@ function formatRelativeTime(ms) {
   return formatDurationShort(diff) + '前';
 }
 
-function formatAgingLabel(sup) {
+function formatAgingLabel(sup, item) {
   if (!sup || sup.agingSinceAt === null || sup.agingSinceAt === undefined) return '';
   if (sup.status === 'archived') return formatClockHM(sup.agingSinceAt);
   const dur = formatDurationShort(currentNow() - sup.agingSinceAt);
   if (sup.subStatus === 'watchdog_hard_stall' || sup.subStatus === 'watchdog_warn_stall') return '卡顿 ' + dur;
   if (sup.subStatus === 'slot_queued') return '排队 ' + dur;
-  if (sup.subStatus === 'awaiting_coordinator') return '已完工 ' + dur;
+  if (sup.subStatus === 'awaiting_coordinator') {
+    return (item?.idleActiveWorkerCount || 0) > 0 ? '闲置 ' + dur : '已完工 ' + dur;
+  }
   return '已等 ' + dur;
 }
 
@@ -923,10 +925,13 @@ function buildFallbackSupervisory(snap) {
       } else {
         const views = workerCards.map(fallbackActorSupervisory);
         const top = views.slice().sort((a, b) => b.rank - a.rank)[0] || null;
+        const idleActiveCnt = workerCards.filter(w => w.lifecycle?.kind !== 'completed' && w.status !== 'running' && w.executionStatus !== 'running').length;
         if (!top) {
           sup = { status: 'queued_waiting', subStatus: 'pending_dispatch', subLabel: '待派发', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: biz.updatedAt, detail: '尚未委派执行者' };
         } else if (views.every(v => v.status === 'archived')) {
           sup = { status: 'queued_waiting', subStatus: 'awaiting_coordinator', subLabel: '待协调者推进', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: biz.updatedAt, detail: '全部执行者已收口，等待协调者汇总、派发下一步或关闭任务' };
+        } else if (idleActiveCnt > 0 && top.status === 'queued_waiting' && top.subStatus === 'waiting_input') {
+          sup = { status: 'queued_waiting', subStatus: 'awaiting_coordinator', subLabel: '待协调者推进', rank: 2, tone: 'calm', requiresTriage: false, agingSinceAt: biz.updatedAt, detail: '在用执行者已停下，等待协调者推进或收口' };
         } else {
           sup = top;
         }
@@ -979,6 +984,9 @@ function buildFallbackSupervisory(snap) {
       planProgress: primary?.currentPlan ? { completed: primary.currentPlan.completedCount, total: primary.currentPlan.totalCount, currentStepTitle: primary.currentPlan.currentStepTitle, stalled: Boolean(primary.currentPlan.stalled) } : null,
       workersCount: workerCards.length,
       activeWorkerCount: workerCards.filter(w => w.status === 'running' || w.executionStatus === 'running').length,
+      idleActiveWorkerCount: typeof biz.idleActiveWorkerCount === 'number'
+        ? biz.idleActiveWorkerCount
+        : workerCards.filter(w => w.lifecycle?.kind !== 'completed' && w.status !== 'running' && w.executionStatus !== 'running').length,
       waitingCategory: biz.waitingCategory || null,
       waitingSummary: String(biz.waitingSummary || '').trim() || null,
       unsatisfiedDependencyCount: activeDepTitles.length,
@@ -2490,7 +2498,7 @@ function buildListRow(item) {
   stLine.append(node('span', 'dot ' + (tone === 'calm' ? '' : tone)));
   stLine.append(node('span', '', item.supervisory.subLabel));
   colStatus.append(stLine);
-  const ageText = formatAgingLabel(item.supervisory);
+  const ageText = formatAgingLabel(item.supervisory, item);
   if (ageText) colStatus.append(node('span', 'st-age tnum', ageText));
 
   // Col 2: Task title + unit tag + project/source
@@ -2743,7 +2751,7 @@ function renderBoardView(host, items) {
           topLeft.append(node('span', 'b-card-sub ' + subTone, item.supervisory.subLabel));
         }
         top.append(topLeft);
-        const age = formatAgingLabel(item.supervisory);
+        const age = formatAgingLabel(item.supervisory, item);
         top.append(node('span', 'muted-note tnum', age || formatRelativeTime(item.updatedAt)));
         card.append(top);
         card.append(node('div', 'b-card-title', item.title));
@@ -3657,9 +3665,13 @@ function deriveHeroNextStep(item, sup, primaryWorker, primaryPlan, workers) {
     };
   }
   if (sup.subStatus === 'awaiting_coordinator') {
+    const hasIdleActive = (item?.idleActiveWorkerCount || 0) > 0
+      || (Array.isArray(workers) && workers.some(w => w.completion?.kind !== 'completed' && w.lifecycle?.kind !== 'completed' && w.status !== 'running' && w.executionStatus !== 'running'));
     return {
       label: '等待推进',
-      text: '执行者均已停下或完工，等待协调者汇总、继续派发或关闭任务；如需手动结单可展开下方结单入口。',
+      text: hasIdleActive
+        ? '在用执行者已停下进入闲置，等待协调者核查续跑、继续派发或收口；如需手动结单可展开下方结单入口。'
+        : '全部执行者已正式完工，等待协调者汇总、继续派发或关闭任务；如需手动结单可展开下方结单入口。',
     };
   }
   if (biz) {

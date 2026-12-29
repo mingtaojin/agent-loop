@@ -1225,7 +1225,8 @@ export function deriveBusinessTaskState(input: DeriveBusinessTaskStateInput): De
   }
 
   if (derivedSubStatus === 'awaiting_coordinator') {
-    const latestWorkerAt = input.workers.reduce<number | null>((best, worker) => {
+    const relevantWorkers = activeWorkers.length > 0 ? activeWorkers : input.workers;
+    const latestWorkerAt = relevantWorkers.reduce<number | null>((best, worker) => {
       const candidate = worker.completedAt ?? worker.updatedAt;
       return best === null || candidate > best ? candidate : best;
     }, null);

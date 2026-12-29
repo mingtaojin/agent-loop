@@ -115,6 +115,19 @@ const commentFingerprint = (comment: SourceComment) => digest({
 });
 const older = (incoming: string, current: string) => Date.parse(incoming) < Date.parse(current);
 
+const NON_SELF_TRACKED_WATCH_SQL = `NOT EXISTS (
+  SELECT 1
+  FROM business_task_issues bti
+  JOIN project_issues pi
+    ON pi.project_id = bti.project_id
+   AND pi.issue_id = bti.issue_id
+  WHERE bti.project_id = btw.project_id
+    AND bti.business_task_id = btw.business_task_id
+    AND pi.match_status = 'tracked'
+    AND pi.repository_norm = btw.repository_norm
+    AND pi.number = btw.number
+)`;
+
 function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, '\\$&');
 }
@@ -1470,6 +1483,7 @@ export class ProjectRepository {
        AND pwt.repository_norm = btw.repository_norm
        AND pwt.number = btw.number
       WHERE btw.business_task_id = ?
+        AND ${NON_SELF_TRACKED_WATCH_SQL}
       ORDER BY btw.created_at ASC, btw.repository_norm ASC, btw.number ASC
     `).all(row.id).map(raw => hydrateBusinessTaskWatchView(businessTaskWatchJoinRowSchema.parse(raw)));
 
@@ -1559,6 +1573,7 @@ export class ProjectRepository {
        AND pwt.repository_norm = btw.repository_norm
        AND pwt.number = btw.number
       WHERE btw.business_task_id IN (${placeholders})
+        AND ${NON_SELF_TRACKED_WATCH_SQL}
       ORDER BY btw.business_task_id ASC, btw.created_at ASC, btw.repository_norm ASC, btw.number ASC
     `).all(...ids) as Array<{ business_task_id: string }>;
     const watchesByTask = new Map<string, ExternalWatchView[]>();
@@ -1630,6 +1645,39 @@ export class ProjectRepository {
         WHERE project_id = ? AND repository_norm = ? AND number = ?
       `).run(now, projectId, repositoryNorm, ref.number);
     }
+  }
+
+  private trackedIssueWatchKeys(projectId: string, issueIds: readonly string[]): Set<string> {
+    if (!issueIds.length) return new Set();
+    const placeholders = issueIds.map(() => '?').join(', ');
+    const rows = this.db.prepare(`
+      SELECT repository_norm, number
+      FROM project_issues
+      WHERE project_id = ?
+        AND match_status = 'tracked'
+        AND issue_id IN (${placeholders})
+    `).all(projectId, ...issueIds) as Array<{ repository_norm: string; number: number }>;
+    return new Set(rows.map(row => `${row.repository_norm}#${row.number}`));
+  }
+
+  private pruneSelfLinkedTrackedWatches(businessTaskId: string): boolean {
+    const result = this.db.prepare(`
+      DELETE FROM business_task_watches
+      WHERE business_task_id = ?
+        AND EXISTS (
+          SELECT 1
+          FROM business_task_issues bti
+          JOIN project_issues pi
+            ON pi.project_id = bti.project_id
+           AND pi.issue_id = bti.issue_id
+          WHERE bti.project_id = business_task_watches.project_id
+            AND bti.business_task_id = business_task_watches.business_task_id
+            AND pi.match_status = 'tracked'
+            AND pi.repository_norm = business_task_watches.repository_norm
+            AND pi.number = business_task_watches.number
+        )
+    `).run(businessTaskId);
+    return Number(result.changes ?? 0) > 0;
   }
 
   private assertIssuesExist(projectId: string, issueIds: readonly string[]): void {
@@ -1916,13 +1964,16 @@ export class ProjectRepository {
         }
       }
 
-      if (watchRefs.length > 0) {
+      const selfTrackedWatchKeys = this.trackedIssueWatchKeys(projectId, issueIds);
+      const effectiveWatchRefs = watchRefs.filter(ref => !selfTrackedWatchKeys.has(externalWatchRefKey(ref)));
+
+      if (effectiveWatchRefs.length > 0) {
         const insertWatch = this.db.prepare(`
           INSERT OR IGNORE INTO business_task_watches (
             project_id, business_task_id, repository, repository_norm, number, created_at
           ) VALUES (?, ?, ?, ?, ?, ?)
         `);
-        for (const ref of watchRefs) {
+        for (const ref of effectiveWatchRefs) {
           this.ensureWatchTargetRow(projectId, ref, now);
           insertWatch.run(projectId, id, ref.repository, ref.repository.toLowerCase(), ref.number, now);
         }
@@ -1955,7 +2006,7 @@ export class ProjectRepository {
           ...(effectiveWaitingSummary ? { waitingSummary: effectiveWaitingSummary } : {}),
           ...(effectiveStatusNote ? { statusNote: effectiveStatusNote } : {}),
           ...(issueIds.length ? { issueIds } : {}),
-          ...(watchRefs.length ? { watchRefs: watchRefs.map(r => `${r.repository}#${r.number}`) } : {}),
+          ...(effectiveWatchRefs.length ? { watchRefs: effectiveWatchRefs.map(r => `${r.repository}#${r.number}`) } : {}),
           ...(waitForTaskIds.length ? { waitForTaskIds } : {}),
         }),
         coordinatorTaskId,
@@ -2145,6 +2196,12 @@ export class ProjectRepository {
         }
       }
 
+      const effectiveIssueIds = nextIssueIds ?? task.issueIds;
+      const selfTrackedWatchKeys = this.trackedIssueWatchKeys(projectId, effectiveIssueIds);
+      if (nextWatchRefs !== null && selfTrackedWatchKeys.size > 0) {
+        nextWatchRefs = nextWatchRefs.filter(ref => !selfTrackedWatchKeys.has(externalWatchRefKey(ref)));
+      }
+
       let watchesChanged = false;
       if (nextWatchRefs !== null) {
         const currentKeySet = new Set(task.watches.map(w => externalWatchRefKey(w)));
@@ -2170,6 +2227,11 @@ export class ProjectRepository {
             insertWatch.run(projectId, task.id, ref.repository, ref.repository.toLowerCase(), ref.number, now);
             watchesChanged = true;
           }
+        }
+      }
+      if (nextIssueIds !== null || nextWatchRefs !== null) {
+        if (this.pruneSelfLinkedTrackedWatches(task.id)) {
+          watchesChanged = true;
         }
       }
 
@@ -2472,18 +2534,24 @@ export class ProjectRepository {
         }
       }
 
-      if (nextWatchRefs !== null) {
+      const selfTrackedWatchKeys = this.trackedIssueWatchKeys(projectId, task.issueIds);
+      const effectiveNextWatchRefs = nextWatchRefs !== null
+        ? nextWatchRefs.filter(ref => !selfTrackedWatchKeys.has(externalWatchRefKey(ref)))
+        : null;
+
+      if (effectiveNextWatchRefs !== null) {
         this.db.prepare('DELETE FROM business_task_watches WHERE business_task_id = ?').run(task.id);
         const insertWatch = this.db.prepare(`
           INSERT OR IGNORE INTO business_task_watches (
             project_id, business_task_id, repository, repository_norm, number, created_at
           ) VALUES (?, ?, ?, ?, ?, ?)
         `);
-        for (const ref of nextWatchRefs) {
+        for (const ref of effectiveNextWatchRefs) {
           this.ensureWatchTargetRow(projectId, ref, now);
           insertWatch.run(projectId, task.id, ref.repository, ref.repository.toLowerCase(), ref.number, now);
         }
       } else {
+        this.pruneSelfLinkedTrackedWatches(task.id);
         for (const existingWatch of task.watches) {
           this.ensureWatchTargetRow(projectId, { repository: existingWatch.repository, number: existingWatch.number }, now);
         }
@@ -2506,7 +2574,7 @@ export class ProjectRepository {
           ...(effectiveWaitingCategory ? { waitingCategory: effectiveWaitingCategory } : {}),
           ...(effectiveWaitingSummary ? { waitingSummary: effectiveWaitingSummary } : {}),
           ...(effectiveStatusNote ? { statusNote: effectiveStatusNote } : {}),
-          ...(nextWatchRefs !== null ? { watchRefs: nextWatchRefs.map(r => `${r.repository}#${r.number}`) } : {}),
+          ...(effectiveNextWatchRefs !== null ? { watchRefs: effectiveNextWatchRefs.map(r => `${r.repository}#${r.number}`) } : {}),
           ...(waitForTaskIds.length ? { waitForTaskIds } : {}),
         }),
         authorTaskId,
@@ -2827,6 +2895,7 @@ export class ProjectRepository {
             AND btw.repository_norm = pwt.repository_norm
             AND btw.number = pwt.number
             AND bt.declared_status != 'closed'
+            AND ${NON_SELF_TRACKED_WATCH_SQL}
         )
         AND (
           pwt.sync_status IN ('pending', 'active')
@@ -2857,6 +2926,7 @@ export class ProjectRepository {
             AND btw.repository_norm = pwt.repository_norm
             AND btw.number = pwt.number
             AND bt.declared_status != 'closed'
+            AND ${NON_SELF_TRACKED_WATCH_SQL}
         )
       ORDER BY pwt.created_at ASC, pwt.repository_norm ASC, pwt.number ASC
     `).all(id);
@@ -2874,6 +2944,7 @@ export class ProjectRepository {
         AND btw.repository_norm = ?
         AND btw.number = ?
         AND bt.declared_status != 'closed'
+        AND ${NON_SELF_TRACKED_WATCH_SQL}
       ORDER BY bt.updated_at DESC, bt.id ASC
     `).all(id, repository.toLowerCase(), number) as Array<{
       id: string;

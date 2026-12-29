@@ -546,6 +546,82 @@ test('deriveBusinessSupervisoryState and deriveDecisionSummary surface waiting/b
   });
   assert.equal(blockedSummary.sourceKind, 'declared_blocked');
   assert.equal(blockedSummary.text, '缺少预发环境数据库只读账号');
+
+  const idleWorkerState = deriveBusinessSupervisoryState({
+    declaredStatus: 'open',
+    statusNote: '',
+    closureOutcome: null,
+    summary: '',
+    statusUpdatedAt: 200,
+    createdAt: 100,
+    updatedAt: 200,
+    activeDependencies: [],
+    openDecisions: [],
+    workers: [
+      {
+        taskId: 'w-old-done',
+        assignmentStatus: 'delivered',
+        runtimeStatus: 'idle',
+        executionStatus: 'completed',
+        pendingRequest: null,
+        uncertainBarrierCount: 0,
+        oldestUncertainBarrierAt: null,
+        watchdog: null,
+        slotQueued: null,
+        nextReminder: null,
+        reason: null,
+        recoveryAttempts: 0,
+        recoveryLastError: null,
+        updatedAt: 300,
+        completedAt: 300,
+      },
+      {
+        taskId: 'w-idle-active',
+        assignmentStatus: 'active',
+        runtimeStatus: 'idle',
+        executionStatus: 'completed',
+        pendingRequest: null,
+        uncertainBarrierCount: 0,
+        oldestUncertainBarrierAt: null,
+        watchdog: null,
+        slotQueued: null,
+        nextReminder: null,
+        reason: null,
+        recoveryAttempts: 0,
+        recoveryLastError: null,
+        updatedAt: 250,
+        completedAt: null,
+      },
+    ],
+  });
+  assert.equal(idleWorkerState.derived.derivedSubStatus, 'awaiting_coordinator');
+  assert.equal(idleWorkerState.supervisory.agingSinceAt, 250, 'agingSinceAt must reflect the idle active worker rather than an older completed worker');
+  assert.match(idleWorkerState.supervisory.detail ?? '', /在用执行者已停下/);
+
+  const idleSummary = deriveDecisionSummary({
+    supervisory: idleWorkerState.supervisory,
+    declaredStatus: 'open',
+    idleActiveWorkerCount: 1,
+    latestCompletionSummary: '旧执行者已交付',
+    latestCompletionAt: 300,
+  });
+  assert.equal(idleSummary.sourceKind, 'waiting_condition');
+  assert.equal(idleSummary.sourceLabel, '闲置待推进');
+  assert.match(idleSummary.text, /在用执行者已停下/);
+
+  const completedOnlySummary = deriveDecisionSummary({
+    supervisory: {
+      ...idleWorkerState.supervisory,
+      detail: '全部执行者已收口，等待协调者汇总、派发下一步或关闭任务',
+    },
+    declaredStatus: 'open',
+    idleActiveWorkerCount: 0,
+    latestCompletionSummary: '首轮调研已收口',
+    latestCompletionAt: 300,
+  });
+  assert.equal(completedOnlySummary.sourceKind, 'completion');
+  assert.equal(completedOnlySummary.sourceLabel, '已完工待收口');
+  assert.equal(completedOnlySummary.text, '首轮调研已收口');
 });
 
 test('ProjectDashboardReader projects execution profile, interruptCards, nextReminder, operational view, and business rollup without reading execution history', async t => {
