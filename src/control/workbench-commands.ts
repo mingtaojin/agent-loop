@@ -6,6 +6,7 @@ import {
   deliverableInputSchema,
   errorMessage,
   recordSchema,
+  resolveProjectNodePool,
   TurnChangedError,
   type ApprovalAction,
   type BusinessTask,
@@ -15,13 +16,15 @@ import {
 } from '../domain.js';
 import {
   allowedReasoningEfforts,
+  boundWorkerNode,
   InvalidExecutionProfileError,
   normalizeExecutionNode,
-  validateExecutionProfileForBackend,
+  validateWorkerCapabilityProfile,
+  workerCapabilityFromProfile,
 } from '../execution.js';
 import type { ExecutionRouter } from '../adapters/execution-router.js';
 import type { ApprovalActionRow, ControlPlaneStore } from '../storage/index.js';
-import type { ProjectToolCall } from '../tools.js';
+import type { ProjectToolCallInput } from '../tools.js';
 import {
   WorkbenchCommandError,
   type WorkbenchApprovalInput,
@@ -142,7 +145,7 @@ export class WorkbenchCommandService implements WorkbenchCommands {
     private readonly lanes: KeyedLaneQueue,
     private readonly lifecycle: RuntimeLifecycle,
     private readonly wakeup: ActorWakeup,
-    private readonly projectCall: (taskId: string, call: ProjectToolCall, options?: ProjectCallOptions) => Promise<unknown>,
+    private readonly projectCall: (taskId: string, call: ProjectToolCallInput, options?: ProjectCallOptions) => Promise<unknown>,
     private readonly reportProblem: (scope: string, error: unknown) => void,
   ) {}
 
@@ -258,7 +261,7 @@ export class WorkbenchCommandService implements WorkbenchCommands {
 
     let rawResult: unknown;
     try {
-      const toolCall: ProjectToolCall = input.lifecycle.kind === 'close'
+      const toolCall: ProjectToolCallInput = input.lifecycle.kind === 'close'
         ? {
             tool: 'manage_business_task',
             arguments: {
@@ -748,44 +751,76 @@ export class WorkbenchCommandService implements WorkbenchCommands {
         throw new WorkbenchCommandError(404, '任务不存在或未关联到任何项目');
       }
 
-      const baseProfile = membership.role === 'worker'
-        ? task.workerExecution?.profile ?? null
-        : this.config.execution.coordinator;
-      if (!baseProfile) {
+      const workerExec = membership.role === 'worker' ? (task.workerExecution ?? null) : null;
+      const baseCapability = membership.role === 'worker'
+        ? workerExec?.capability ?? null
+        : workerCapabilityFromProfile(this.config.execution.coordinator);
+      if (!baseCapability) {
         throw new WorkbenchCommandError(404, '任务缺少有效的执行配置');
       }
 
-      const allowed = allowedReasoningEfforts(baseProfile.backend, baseProfile.model);
+      const allowed = allowedReasoningEfforts(baseCapability.backend, baseCapability.model);
       if (!allowed.includes(input.reasoningEffort)) {
         const supported = allowed.length > 0 ? allowed.join(', ') : '无可用选项';
         throw new WorkbenchCommandError(
           400,
-          `模型 ${baseProfile.model}（${baseProfile.backend}）不支持思考强度「${input.reasoningEffort}」，可选值：${supported}`,
+          `模型 ${baseCapability.model}（${baseCapability.backend}）不支持思考强度「${input.reasoningEffort}」，可选值：${supported}`,
         );
       }
 
-      const nextProfile = { ...baseProfile, reasoningEffort: input.reasoningEffort };
+      const nextCapability = { ...baseCapability, reasoningEffort: input.reasoningEffort };
       try {
-        validateExecutionProfileForBackend(membership.role, nextProfile);
+        validateWorkerCapabilityProfile(membership.role, nextCapability);
       } catch (error) {
         if (error instanceof InvalidExecutionProfileError) {
           throw new WorkbenchCommandError(
             400,
-            `模型 ${baseProfile.model}（${baseProfile.backend}）不支持思考强度「${input.reasoningEffort}」：${error.message}`,
+            `模型 ${baseCapability.model}（${baseCapability.backend}）不支持思考强度「${input.reasoningEffort}」：${error.message}`,
           );
         }
         throw new WorkbenchCommandError(400, errorMessage(error));
       }
 
       this.store.actors.updateReasoningEffort(task.id, input.reasoningEffort, Date.now());
+      if (membership.role === 'worker') {
+        const resolvedBoundNode = (workerExec ? boundWorkerNode(workerExec) : null) ?? task.threadNode;
+        const node = resolvedBoundNode !== null ? normalizeExecutionNode(resolvedBoundNode) : null;
+        const placementStatus = node !== null ? 'bound' as const : 'unbound' as const;
+        const projectConfig = this.config.projects.find(project => project.id === membership.projectId);
+        const candidateNodes = placementStatus === 'unbound'
+          ? [
+              ...(workerExec?.placement.kind === 'unbound' && workerExec.placement.candidateNodes !== null
+                ? workerExec.placement.candidateNodes
+                : resolveProjectNodePool(projectConfig ?? {})),
+            ]
+          : undefined;
+        return {
+          ok: true,
+          taskId: task.id,
+          role: membership.role,
+          execution: {
+            backend: baseCapability.backend,
+            node,
+            model: baseCapability.model,
+            reasoningEffort: input.reasoningEffort,
+            allowedEfforts: [...allowed],
+            placementStatus,
+            ...(candidateNodes !== undefined ? { candidateNodes } : {}),
+            ...(workerExec ? { queuePriority: workerExec.queuePriority } : {}),
+          },
+          appliesOn: task.executionStatus === 'running' ? 'next_turn' : 'next_interaction',
+        };
+      }
+
+      const node = normalizeExecutionNode(this.config.execution.coordinator.node);
       return {
         ok: true,
         taskId: task.id,
         role: membership.role,
         execution: {
-          backend: baseProfile.backend,
-          node: normalizeExecutionNode(baseProfile.node),
-          model: baseProfile.model,
+          backend: baseCapability.backend,
+          node,
+          model: baseCapability.model,
           reasoningEffort: input.reasoningEffort,
           allowedEfforts: [...allowed],
         },

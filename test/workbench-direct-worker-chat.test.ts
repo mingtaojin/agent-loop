@@ -258,7 +258,8 @@ test('group-less worker direct follow-up (idle, completed Q&A without flipping f
     dispatchRequestId: 'dw-pending-dispatch',
     dispatchedByActorId: fx.coordinatorTaskId,
     businessTaskId: biz.id,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
   });
   assert.equal(pendingWorker.status, 'pending');
   assert.equal(pendingWorker.chatId, null);
@@ -625,7 +626,8 @@ test('status, role, project enablement, input validation, read-only dashboard, a
     dispatchedAt: Date.now(),
     dispatchRequestId: 'dw-disabled-1',
     dispatchedByActorId: 'coord-disabled-proj',
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
   });
   const disabledRes = await postJson(
     `${fx.dashboard.url}/api/tasks/${disabledWorker.id}/messages`,

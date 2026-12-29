@@ -7,6 +7,7 @@ import {
   deliverableSchema,
   requestSchema,
   taskCompletionSchema,
+  textSchema,
   uniqueDeliverables,
   workerAssignmentStatusSchema,
   workerAuthorizationSchema,
@@ -21,17 +22,25 @@ import {
   type WorkerCompletionOutcome,
 } from '../domain.js';
 import {
+  executionNodeNameSchema,
   executionProfileSchema,
   isSupportedExecutionBackend,
   normalizeExecutionNode,
   reasoningEffortSchema,
+  workerCapabilityProfileSchema,
   workerExecutionIdentitySchema,
+  workerNodePoolSchema,
+  workerPlacementSchema,
+  workerQueuePrioritySchema,
   type ExecutionBackend,
   type ExecutionProfile,
   type ExecutionRoute,
   type ReasoningEffort,
+  type WorkerCapabilityProfile,
   type WorkerExecutionIdentity,
   type WorkerExecutionMigration,
+  type WorkerPlacement,
+  type WorkerQueuePriority,
 } from '../execution.js';
 import {
   boundedExecutionText,
@@ -75,6 +84,9 @@ const actorRowSchema = z.object({
   execution_model: z.string().nullable(),
   execution_effort: z.enum(['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh']).nullable(),
   execution_node: z.string().nullable(),
+  candidate_nodes_json: z.string().nullable(),
+  queue_priority: workerQueuePrioritySchema,
+  queued_at: z.number().nullable(),
   chat_id: z.string().nullable(),
   group_generation: z.number(),
   thread_id: z.string().nullable(),
@@ -297,13 +309,36 @@ export interface CreateWorkerInput {
   dispatchedByActorId: string;
   contextDirectory: string;
   skillPath: string | null;
-  execution: ExecutionProfile;
+  capability: WorkerCapabilityProfile;
+  placement: WorkerPlacement;
+  queuePriority?: WorkerQueuePriority;
+  queuedAt?: number;
   issueId?: string | null;
   businessTaskId?: string | null;
   predecessorActorId?: string | null;
   authorization?: WorkerAuthorization | null;
   createdAt?: number;
 }
+
+export interface UpdateQueuedWorkerPatch {
+  readonly priority?: WorkerQueuePriority;
+  readonly candidateNodes?: readonly string[] | null;
+  readonly prompt?: string;
+  readonly hold?: boolean;
+}
+
+export interface WorkerPhysicalNodeEntry {
+  readonly id: string;
+  readonly projectId: string;
+  readonly node: string;
+}
+
+export interface WorkerSlotPhysicalNodeOccupancy {
+  readonly runningWorkers: WorkerPhysicalNodeEntry[];
+  readonly suspendedWorkers: WorkerPhysicalNodeEntry[];
+}
+
+const nonNegativeIntSchema = z.number().int().nonnegative();
 
 function visibleExecutionFromRow(raw: unknown): VisibleExecution {
   const row = raw as {
@@ -454,8 +489,23 @@ export class ActorRepository {
     let workerExecution: WorkerExecutionIdentity | undefined;
     if (row.role === 'worker') {
       const migrations = migrationsByActor ? (migrationsByActor.get(row.id) ?? []) : this.loadWorkerMigrations(row.id);
+      const placement: WorkerPlacement = row.execution_node !== null
+        ? { kind: 'bound', node: row.execution_node }
+        : {
+          kind: 'unbound',
+          candidateNodes: row.candidate_nodes_json !== null
+            ? workerNodePoolSchema.parse(JSON.parse(row.candidate_nodes_json))
+            : null,
+        };
       workerExecution = workerExecutionIdentitySchema.parse({
-        profile: storedProfile(row.execution_backend!, row.execution_node, row.execution_model!, row.execution_effort!),
+        capability: {
+          backend: row.execution_backend!,
+          model: row.execution_model!,
+          reasoningEffort: row.execution_effort!,
+        },
+        placement,
+        queuePriority: row.queue_priority,
+        queuedAt: row.queued_at!,
         source: {
           kind: 'dispatch',
           coordinatorTaskId: row.dispatched_by_actor_id!,
@@ -519,6 +569,14 @@ export class ActorRepository {
   createWorker(input: CreateWorkerInput): Task {
     const now = input.createdAt ?? Date.now();
     const trimmedTitle = input.displayTitle?.trim() || null;
+    const capability = workerCapabilityProfileSchema.parse(input.capability);
+    const placement = workerPlacementSchema.parse(input.placement);
+    const queuePriority = workerQueuePrioritySchema.parse(input.queuePriority ?? 'normal');
+    const queuedAt = nonNegativeIntSchema.parse(input.queuedAt ?? input.dispatchedAt);
+    const executionNode = placement.kind === 'bound' ? normalizeExecutionNode(placement.node) : null;
+    const candidateNodesJson = placement.kind === 'unbound' && placement.candidateNodes !== null
+      ? JSON.stringify(placement.candidateNodes)
+      : null;
     const authorizationJson = input.authorization !== undefined && input.authorization !== null
       ? JSON.stringify(workerAuthorizationSchema.parse(input.authorization))
       : null;
@@ -529,17 +587,163 @@ export class ActorRepository {
         display_title, delegation_prompt, dispatched_at, dispatch_request_id, dispatched_by_actor_id,
         issue_id, business_task_id, predecessor_actor_id, authorization_json,
         execution_backend, execution_model, execution_effort, execution_node,
+        candidate_nodes_json, queue_priority, queued_at,
         tool_contract_version, completion_state, created_at, updated_at
-      ) VALUES (?, ?, ?, 'worker', ?, ?, 'pending', 'unbound', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+      ) VALUES (?, ?, ?, 'worker', ?, ?, 'pending', 'unbound', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
     `).run(
       input.id, input.projectId, input.sourceId, input.contextDirectory, input.skillPath,
       trimmedTitle, input.prompt, input.dispatchedAt, input.dispatchRequestId, input.dispatchedByActorId,
       input.issueId ?? null, input.businessTaskId ?? null, input.predecessorActorId ?? null, authorizationJson,
-      input.execution.backend, input.execution.model, input.execution.reasoningEffort, normalizeExecutionNode(input.execution.node),
+      capability.backend, capability.model, capability.reasoningEffort, executionNode,
+      candidateNodesJson, queuePriority, queuedAt,
       CURRENT_TOOL_CONTRACT_VERSION, now, now,
     );
     this.updateThreadIndex(input.id, null);
     return this.task(input.id);
+  }
+
+  bindWorkerNode(actorId: string, node: string, now: number): Task {
+    const normalizedNode = executionNodeNameSchema.parse(normalizeExecutionNode(node));
+    const timestamp = nonNegativeIntSchema.parse(now);
+    return this.db.transaction(() => {
+      const row = this.db.prepare(
+        'SELECT role, execution_node, thread_id FROM actors WHERE id = ?',
+      ).get(actorId) as { role?: unknown; execution_node?: unknown; thread_id?: unknown } | undefined;
+      if (!row) throw new Error(`Unknown task ${actorId}`);
+      if (row.role !== 'worker') throw new Error(`Cannot bind execution node on non-worker task ${actorId}`);
+      if (row.execution_node !== null) {
+        throw new Error(`Worker ${actorId} is already bound to node "${String(row.execution_node)}"`);
+      }
+      if (row.thread_id !== null) {
+        throw new Error(`Worker ${actorId} already has thread "${String(row.thread_id)}"`);
+      }
+      const result = this.db.prepare(`
+        UPDATE actors
+        SET execution_node = ?, updated_at = ?
+        WHERE id = ? AND role = 'worker' AND execution_node IS NULL AND thread_id IS NULL
+      `).run(normalizedNode, timestamp, actorId);
+      if (result.changes !== 1) {
+        throw new Error(`Failed to bind worker ${actorId} to node "${normalizedNode}"`);
+      }
+      return this.task(actorId);
+    });
+  }
+
+  unbindWorkerNode(actorId: string, now: number): Task {
+    const timestamp = nonNegativeIntSchema.parse(now);
+    return this.db.transaction(() => {
+      const row = this.db.prepare(
+        'SELECT role, thread_id FROM actors WHERE id = ?',
+      ).get(actorId) as { role?: unknown; thread_id?: unknown } | undefined;
+      if (!row) throw new Error(`Unknown task ${actorId}`);
+      if (row.role !== 'worker') throw new Error(`Cannot unbind execution node on non-worker task ${actorId}`);
+      if (row.thread_id !== null) {
+        throw new Error(`Cannot unbind worker ${actorId}: thread "${String(row.thread_id)}" already exists`);
+      }
+      const result = this.db.prepare(`
+        UPDATE actors
+        SET execution_node = NULL, updated_at = ?
+        WHERE id = ? AND role = 'worker' AND thread_id IS NULL
+      `).run(timestamp, actorId);
+      if (result.changes !== 1) {
+        throw new Error(`Failed to unbind worker ${actorId}`);
+      }
+      return this.task(actorId);
+    });
+  }
+
+  updateQueuedWorker(actorId: string, patch: UpdateQueuedWorkerPatch, now: number): Task {
+    const timestamp = nonNegativeIntSchema.parse(now);
+    const nextPriority = patch.priority !== undefined ? workerQueuePrioritySchema.parse(patch.priority) : undefined;
+    const nextCandidateNodesJson = patch.candidateNodes === undefined
+      ? undefined
+      : (patch.candidateNodes === null ? null : JSON.stringify(workerNodePoolSchema.parse(patch.candidateNodes)));
+    const nextPrompt = patch.prompt !== undefined ? textSchema.parse(patch.prompt) : undefined;
+
+    return this.db.transaction(() => {
+      const row = this.db.prepare(
+        'SELECT role, execution_node, thread_id, completion_state, lifecycle_status FROM actors WHERE id = ?',
+      ).get(actorId) as {
+        role?: unknown;
+        execution_node?: unknown;
+        thread_id?: unknown;
+        completion_state?: unknown;
+        lifecycle_status?: unknown;
+      } | undefined;
+      if (!row) throw new Error(`Unknown task ${actorId}`);
+      if (row.role !== 'worker') throw new Error(`Only queued workers can be updated (task ${actorId})`);
+      if (row.completion_state !== 'active') {
+        throw new Error(`Cannot update finished worker ${actorId} (completion_state=${String(row.completion_state)})`);
+      }
+      if (row.execution_node !== null || row.thread_id !== null) {
+        throw new Error(`Cannot update worker ${actorId}: already bound to node "${String(row.execution_node ?? row.thread_id)}"`);
+      }
+
+      const sets: string[] = [];
+      const params: Array<string | number | null> = [];
+      if (nextPriority !== undefined) {
+        sets.push('queue_priority = ?');
+        params.push(nextPriority);
+      }
+      if (nextCandidateNodesJson !== undefined) {
+        sets.push('candidate_nodes_json = ?');
+        params.push(nextCandidateNodesJson);
+      }
+      if (nextPrompt !== undefined) {
+        sets.push('delegation_prompt = ?');
+        params.push(nextPrompt);
+      }
+      const unholdingPaused = patch.hold === false && row.lifecycle_status === 'paused';
+      if (patch.hold === true) {
+        sets.push("lifecycle_status = 'paused'", 'reason = ?');
+        params.push('协调者已暂挂排队中的执行者');
+      } else if (unholdingPaused) {
+        sets.push("lifecycle_status = 'pending'", 'reason = NULL', 'queued_at = ?');
+        params.push(timestamp);
+      }
+
+      if (sets.length > 0) {
+        sets.push('updated_at = ?');
+        params.push(timestamp, actorId);
+        const result = this.db.prepare(`
+          UPDATE actors
+          SET ${sets.join(', ')}
+          WHERE id = ? AND role = 'worker' AND execution_node IS NULL AND thread_id IS NULL AND completion_state = 'active'
+        `).run(...params);
+        if (result.changes !== 1) {
+          throw new Error(`Failed to update queued worker ${actorId}`);
+        }
+      }
+
+      if (nextPrompt !== undefined) {
+        this.db.prepare(`
+          UPDATE actor_mailbox
+          SET text = ?, updated_at = ?
+          WHERE id = ? AND actor_id = ? AND status IN ('pending', 'held')
+        `).run(nextPrompt, timestamp, `project:${actorId}:initial`, actorId);
+      }
+      if (patch.hold === true) {
+        this.db.prepare(`
+          UPDATE actor_mailbox
+          SET status = 'held', updated_at = ?
+          WHERE actor_id = ? AND status = 'pending'
+        `).run(timestamp, actorId);
+      } else if (unholdingPaused) {
+        this.db.prepare(`
+          UPDATE actor_mailbox
+          SET status = 'pending', error = NULL, updated_at = ?
+          WHERE actor_id = ? AND status = 'held'
+        `).run(timestamp, actorId);
+      }
+
+      return this.task(actorId);
+    });
+  }
+
+  resetWorkerQueuedAt(actorId: string, queuedAt: number): void {
+    const normalized = nonNegativeIntSchema.parse(queuedAt);
+    this.db.prepare("UPDATE actors SET queued_at = ? WHERE id = ? AND role = 'worker'")
+      .run(normalized, actorId);
   }
 
   toolContractVersion(actorId: string): number {
@@ -626,14 +830,18 @@ export class ActorRepository {
     if (!existingRaw) throw new Error(`Unknown task ${task.id}`);
     const existing = actorRowSchema.parse(existingRaw);
     if (existing.role === 'worker') {
-      const currentProfile = storedProfile(existing.execution_backend!, existing.execution_node, existing.execution_model!, existing.execution_effort!);
+      const currentCapability: WorkerCapabilityProfile = {
+        backend: existing.execution_backend!,
+        model: existing.execution_model!,
+        reasoningEffort: existing.execution_effort!,
+      };
       const currentSource = {
         kind: 'dispatch' as const,
         coordinatorTaskId: existing.dispatched_by_actor_id!,
         requestId: existing.dispatch_request_id!,
       };
       if (!task.workerExecution
-        || !isDeepStrictEqual(currentProfile, task.workerExecution.profile)
+        || !isDeepStrictEqual(currentCapability, task.workerExecution.capability)
         || !isDeepStrictEqual(currentSource, task.workerExecution.source)) {
         throw new Error('Worker execution identity is immutable');
       }
@@ -876,46 +1084,42 @@ export class ActorRepository {
     return map;
   }
 
-  workerSlotRoutesAndRunning(): { routes: ExecutionRoute[]; runningWorkers: Array<{ id: string; route: ExecutionRoute }> } {
-    if (!this.db.isAvailable()) return { routes: [], runningWorkers: [] };
-    const routeRows = this.db.prepare(`
-      SELECT DISTINCT
-        CASE WHEN thread_id IS NOT NULL AND thread_backend IS NOT NULL THEN thread_backend ELSE execution_backend END AS backend,
-        CASE WHEN thread_id IS NOT NULL AND thread_backend IS NOT NULL THEN COALESCE(thread_node, 'local') ELSE COALESCE(execution_node, 'local') END AS node
-      FROM actors
-      WHERE role = 'worker'
-    `).all() as Array<{ backend: string | null; node: string | null }>;
-
-    const routes: ExecutionRoute[] = [];
-    for (const row of routeRows) {
-      if (isSupportedExecutionBackend(row.backend)) {
-        routes.push({ backend: row.backend, node: normalizeExecutionNode(row.node) });
-      }
-    }
-
-    const runningRows = this.db.prepare(`
+  workerSlotPhysicalNodesAndRunning(): WorkerSlotPhysicalNodeOccupancy {
+    if (!this.db.isAvailable()) return { runningWorkers: [], suspendedWorkers: [] };
+    const rows = this.db.prepare(`
       SELECT
-        id,
-        CASE WHEN thread_id IS NOT NULL AND thread_backend IS NOT NULL THEN thread_backend ELSE execution_backend END AS backend,
-        CASE WHEN thread_id IS NOT NULL AND thread_backend IS NOT NULL THEN COALESCE(thread_node, 'local') ELSE COALESCE(execution_node, 'local') END AS node
-      FROM actors
-      WHERE role = 'worker'
-        AND lifecycle_status = 'running'
-        AND execution_status = 'running'
-      ORDER BY created_at ASC, rowid ASC
-    `).all() as Array<{ id: string; backend: string | null; node: string | null }>;
+        a.id,
+        a.project_id,
+        COALESCE(a.thread_node, a.execution_node) AS node,
+        EXISTS (
+          SELECT 1
+          FROM actor_pending_requests r
+          WHERE r.actor_id = a.id
+            AND r.kind IN ('approval', 'permissions', 'question')
+        ) AS is_suspended
+      FROM actors a
+      WHERE a.role = 'worker'
+        AND a.lifecycle_status = 'running'
+        AND a.execution_status = 'running'
+        AND COALESCE(a.thread_node, a.execution_node) IS NOT NULL
+      ORDER BY a.created_at ASC, a.rowid ASC
+    `).all() as Array<{ id: string; project_id: string; node: string; is_suspended: number }>;
 
-    const runningWorkers: Array<{ id: string; route: ExecutionRoute }> = [];
-    for (const row of runningRows) {
-      if (isSupportedExecutionBackend(row.backend)) {
-        runningWorkers.push({
-          id: row.id,
-          route: { backend: row.backend, node: normalizeExecutionNode(row.node) },
-        });
+    const runningWorkers: WorkerPhysicalNodeEntry[] = [];
+    const suspendedWorkers: WorkerPhysicalNodeEntry[] = [];
+    for (const row of rows) {
+      const entry: WorkerPhysicalNodeEntry = {
+        id: row.id,
+        projectId: row.project_id,
+        node: normalizeExecutionNode(row.node),
+      };
+      if (row.is_suspended === 1) {
+        suspendedWorkers.push(entry);
+      } else {
+        runningWorkers.push(entry);
       }
     }
-
-    return { routes, runningWorkers };
+    return { runningWorkers, suspendedWorkers };
   }
 
   allMemberships(): Map<string, { projectId: string; role: 'coordinator' | 'worker'; issueId?: string }> {
@@ -1309,6 +1513,7 @@ export class ActorRepository {
             execution_model = ?,
             execution_effort = ?,
             execution_node = ?,
+            candidate_nodes_json = NULL,
             execution_status = 'unbound',
             lifecycle_status = 'paused',
             tool_contract_version = ?,

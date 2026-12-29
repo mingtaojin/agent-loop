@@ -10,9 +10,11 @@ import {
   businessTaskIdSchema,
   closureOutcomeLabel,
   deriveBusinessTaskState,
+  errorMessage,
   isContinuationProvenance,
   matchSource,
   matchesProjectIssue,
+  resolveProjectNodePool,
   type BusinessSource,
   type BusinessTask,
   type BusinessTaskClosureOutcome,
@@ -37,14 +39,18 @@ import {
   type WorkerSlotStatusSource,
 } from '../domain.js';
 import {
+  boundWorkerNode,
+  boundWorkerProfile,
   DEFAULT_EXECUTION_NODE,
   isSupportedExecutionBackend,
   normalizeExecutionNode,
   remoteProjectDirectory,
-  sameExecutionProfile,
+  sameWorkerCapabilityProfile,
   validateExecutionProfileForBackend,
+  workerCapabilityAllowlist,
   type ExecutionProfile,
   type ExecutionRoute,
+  type WorkerCapabilityProfile,
 } from '../execution.js';
 import type { TurnIdentity } from '../ports.js';
 import type { ControlPlaneStore, Inbox, WatchingBusinessTaskSummary } from '../storage/index.js';
@@ -320,13 +326,81 @@ export class ProjectCommandService {
       }
       return base;
     }
-    return this.store.actors.task(taskId).workerExecution?.profile ?? null;
+    const workerExec = this.store.actors.task(taskId).workerExecution;
+    return workerExec ? boundWorkerProfile(workerExec) : null;
   }
 
-  private workerExecutionProfile(selection: ExecutionProfile): ExecutionProfile {
-    const selected = this.settings.execution.worker.find(candidate => sameExecutionProfile(candidate, selection));
+  private workerCapabilityForDispatch(selection: {
+    backend: string;
+    model: string;
+    reasoningEffort: WorkerCapabilityProfile['reasoningEffort'];
+  }): WorkerCapabilityProfile {
+    const requested: WorkerCapabilityProfile = {
+      backend: selection.backend,
+      model: selection.model,
+      reasoningEffort: selection.reasoningEffort,
+    };
+    const selected = workerCapabilityAllowlist(this.settings.execution).find(candidate =>
+      sameWorkerCapabilityProfile(candidate, requested),
+    );
     if (!selected) throw new Error('Worker dispatch selected an execution profile outside the configured allowlist');
     return selected;
+  }
+
+  private validateWorkerCandidateNodes(
+    project: ProjectConfig,
+    capability: WorkerCapabilityProfile,
+    requestedNodes: readonly string[] | null,
+  ): readonly string[] {
+    const projectPool = resolveProjectNodePool(project);
+    const projectPoolSet = new Set(projectPool.map(node => normalizeExecutionNode(node)));
+    if (requestedNodes !== null) {
+      const normalized = requestedNodes.map(node => normalizeExecutionNode(node));
+      for (const node of normalized) {
+        if (!projectPoolSet.has(node)) {
+          throw new Error(
+            `Candidate node "${node}" is outside project "${project.id}" nodePool (${projectPool.join(', ')})`,
+          );
+        }
+        if (node !== DEFAULT_EXECUTION_NODE && capability.backend !== 'agy') {
+          throw new Error(
+            `Backend "${capability.backend}" cannot run on remote execution node "${node}"; remote SSH nodes support only agy`,
+          );
+        }
+      }
+      return normalized;
+    }
+    const hasCompatibleNode = projectPool.some(node =>
+      normalizeExecutionNode(node) === DEFAULT_EXECUTION_NODE || capability.backend === 'agy',
+    );
+    if (!hasCompatibleNode) {
+      throw new Error(
+        `Backend "${capability.backend}" has no compatible execution node in project "${project.id}" nodePool (${projectPool.join(', ')})`,
+      );
+    }
+    return projectPool;
+  }
+
+  private workerPlacementSummary(task: Task, projectPool: readonly string[]) {
+    const boundNode = (task.workerExecution ? boundWorkerNode(task.workerExecution) : null)
+      ?? (task.threadNode ? normalizeExecutionNode(task.threadNode) : null);
+    const queuePriority = task.workerExecution?.queuePriority ?? 'normal';
+    if (boundNode !== null) {
+      return {
+        node: boundNode,
+        placementStatus: 'bound' as const,
+        queuePriority,
+      };
+    }
+    const candidateNodes = task.workerExecution?.placement.kind === 'unbound'
+      ? [...(task.workerExecution.placement.candidateNodes ?? projectPool)]
+      : [...projectPool];
+    return {
+      node: null,
+      placementStatus: 'unbound' as const,
+      candidateNodes,
+      queuePriority,
+    };
   }
 
   private enqueue(taskId: string, key: string, text: string, provenance: InputProvenance): void {
@@ -673,16 +747,27 @@ export class ProjectCommandService {
   }
 
   private formatWorkerSlots() {
-    const slots = this.runtimeSignals.workerSlots?.snapshot() ?? [];
-    return slots.map(slot => ({
-      routeKey: slot.routeKey,
-      limit: slot.limit,
-      runningCount: slot.runningTaskIds.length,
-      reservedCount: slot.reservedTaskIds.length,
-      queuedCount: slot.queued.length,
-      runningTaskIds: slot.runningTaskIds,
-      queuedTaskIds: slot.queued.map(item => item.taskId),
-    }));
+    const snapshot = this.runtimeSignals.workerSlots?.snapshot() ?? { nodes: [], sharedQueue: [] };
+    return {
+      nodes: snapshot.nodes.map(slot => ({
+        node: slot.node,
+        limit: slot.limit,
+        runningCount: slot.runningTaskIds.length,
+        runningByProject: slot.runningByProject,
+        reservedCount: slot.reservedTaskIds.length,
+        suspendedCount: slot.suspendedTaskIds.length,
+        queuedCount: slot.queued.length,
+        runningTaskIds: slot.runningTaskIds,
+        suspendedTaskIds: slot.suspendedTaskIds,
+        queuedTaskIds: slot.queued.map(item => item.taskId),
+      })),
+      sharedQueue: snapshot.sharedQueue.map(item => ({
+        taskId: item.taskId,
+        candidateNodes: item.candidateNodes,
+        priority: item.priority,
+        queuedAt: item.queuedAt,
+      })),
+    };
   }
 
   context(taskId: string): string {
@@ -744,6 +829,8 @@ export class ProjectCommandService {
       ? `协调者会话代次：${rotation.sessionGeneration}（已轮换的新会话，以下实时盘面与生效规则直接来自数据库权威状态）。\n`
       : '';
 
+    const projectConfig = this.projectConfig(member.projectId);
+    const projectNodePool = projectConfig ? [...resolveProjectNodePool(projectConfig)] : [DEFAULT_EXECUTION_NODE];
     const activeTasks = this.store.projects.listBusinessTasks(member.projectId, { statuses: ['open', 'waiting', 'blocked'] });
     const openDecisions = this.store.projects.listDecisions(member.projectId, { statuses: ['open'] });
     const titleById = this.buildTitleMap(activeTasks);
@@ -804,7 +891,7 @@ export class ProjectCommandService {
                 assignmentStatus: w.assignmentStatus,
                 runtimeStatus: w.task.status,
                 ...(w.task.executionStatus !== w.task.status ? { executionStatus: w.task.executionStatus } : {}),
-                node: normalizeExecutionNode(w.task.workerExecution?.profile.node ?? w.task.threadNode),
+                ...this.workerPlacementSummary(w.task, projectNodePool),
               })),
             }
           : {}),
@@ -893,7 +980,7 @@ export class ProjectCommandService {
       })))}`,
     );
     sections.push(
-      `Worker 允许执行配置列表（数据）：${JSON.stringify(this.settings.execution.worker)}\n各节点实时 Worker 槽位（数据）：${JSON.stringify(workerSlots)}`,
+      `项目默认候选节点池（数据）：${JSON.stringify(projectNodePool)}\nWorker 允许执行配置列表（数据，不含节点）：${JSON.stringify(workerCapabilityAllowlist(this.settings.execution))}\n各物理机实时 Worker 槽位与共享队列（数据）：${JSON.stringify(workerSlots)}`,
     );
     if (rulesSection) sections.push(rulesSection);
     sections.push(`本任务待触发提醒（数据）：${JSON.stringify(reminders)}`);
@@ -1497,7 +1584,13 @@ export class ProjectCommandService {
 
     switch (args.action) {
       case 'dispatch': {
-        const execution = this.workerExecutionProfile(args.execution);
+        const projectConfig = this.projectConfig(projectId);
+        if (!projectConfig) throw new Error('Project configuration unavailable');
+        const capability = this.workerCapabilityForDispatch(args.execution);
+        const requestedNodes = args.candidateNodes !== undefined
+          ? [...args.candidateNodes]
+          : (args.execution.node !== undefined ? [args.execution.node] : null);
+        const effectiveCandidateNodes = this.validateWorkerCandidateNodes(projectConfig, capability, requestedNodes);
         if (args.authorization !== undefined) {
           this.validateWorkerAuthorization(state, args.authorization);
         }
@@ -1578,7 +1671,10 @@ export class ProjectCommandService {
           dispatchedByActorId: callerId,
           contextDirectory: join(this.settings.dataDir, 'tasks', workerId),
           skillPath: this.settings.engineering?.skillPath ?? null,
-          execution,
+          capability,
+          placement: { kind: 'unbound', candidateNodes: requestedNodes },
+          queuePriority: args.priority,
+          queuedAt: now,
           issueId: linkedIssueId,
           businessTaskId: business.id,
           predecessorActorId: args.predecessorWorkerId ?? args.supersedeWorkerId ?? null,
@@ -1631,8 +1727,67 @@ export class ProjectCommandService {
         return {
           taskId: task.id,
           businessTaskId: business.id,
+          placement: {
+            kind: 'unbound' as const,
+            candidateNodes: [...effectiveCandidateNodes],
+          },
+          priority: args.priority,
           ...(args.supersedeWorkerId ? { supersededWorkerId: args.supersedeWorkerId } : {}),
           ...(existingTasksForIssues.length > 0 ? { existingTasksForIssues } : {}),
+        };
+      }
+      case 'update_queued': {
+        const projectConfig = this.projectConfig(projectId);
+        if (!projectConfig) throw new Error('Project configuration unavailable');
+        const target = this.store.actors.membership(args.workerTaskId);
+        if (!target || target.projectId !== projectId || target.role !== 'worker') {
+          throw new Error('Target is not a worker in this project');
+        }
+        const existing = this.store.actors.task(args.workerTaskId);
+        const capability = existing.workerExecution?.capability;
+        if (!capability) {
+          throw new Error(`Worker ${args.workerTaskId} is missing execution capability`);
+        }
+        if (args.candidateNodes !== undefined && args.candidateNodes !== null) {
+          this.validateWorkerCandidateNodes(projectConfig, capability, args.candidateNodes);
+        } else if (args.candidateNodes === null) {
+          this.validateWorkerCandidateNodes(projectConfig, capability, null);
+        }
+
+        let updated: Task;
+        try {
+          updated = this.store.actors.updateQueuedWorker(
+            args.workerTaskId,
+            {
+              ...(args.priority !== undefined ? { priority: args.priority } : {}),
+              ...(args.prompt !== undefined ? { prompt: args.prompt } : {}),
+              ...(args.candidateNodes !== undefined ? { candidateNodes: args.candidateNodes } : {}),
+              ...(args.hold !== undefined ? { hold: args.hold } : {}),
+            },
+            now,
+          );
+        } catch (error) {
+          const message = errorMessage(error);
+          if (/already bound|finished worker/i.test(message)) {
+            throw new ProjectCommandConflictError(
+              `Worker ${args.workerTaskId} is no longer queued and unbound (${message}); use send_agent_message for bound workers or manage_worker(action: "dispatch", supersedeWorkerId) to supersede.`,
+            );
+          }
+          throw error;
+        }
+        const projectPool = resolveProjectNodePool(projectConfig);
+        const effectiveCandidateNodes = updated.workerExecution?.placement.kind === 'unbound'
+          ? [...(updated.workerExecution.placement.candidateNodes ?? projectPool)]
+          : [];
+        return {
+          taskId: updated.id,
+          status: updated.status,
+          placement: {
+            kind: 'unbound' as const,
+            candidateNodes: effectiveCandidateNodes,
+          },
+          priority: updated.workerExecution?.queuePriority ?? 'normal',
+          queuedAt: updated.workerExecution?.queuedAt ?? null,
         };
       }
       case 'finish': {
@@ -1841,6 +1996,9 @@ export class ProjectCommandService {
       view: args.view,
     };
 
+    const projectConfig = this.projectConfig(projectId);
+    const projectNodePool = projectConfig ? [...resolveProjectNodePool(projectConfig)] : [DEFAULT_EXECUTION_NODE];
+
     switch (args.view) {
       case 'active': {
         const now = Date.now();
@@ -1914,7 +2072,7 @@ export class ProjectCommandService {
                     runtimeStatus: row.task.status,
                     ...(row.task.executionStatus !== row.task.status ? { executionStatus: row.task.executionStatus } : {}),
                     assignmentStatus: row.assignmentStatus,
-                    node: normalizeExecutionNode(row.task.workerExecution?.profile.node ?? row.task.threadNode),
+                    ...this.workerPlacementSummary(row.task, projectNodePool),
                     ...(row.pendingRequest
                       ? {
                           pendingRequest: {
@@ -1974,8 +2132,9 @@ export class ProjectCommandService {
           ...identity,
           ...paginate(items, args.offset, args.limit),
           projectLevelOpenDecisions,
+          projectNodePool,
           workerSlots: this.formatWorkerSlots(),
-          workerExecutionProfiles: this.settings.execution.worker,
+          workerExecutionProfiles: workerCapabilityAllowlist(this.settings.execution),
           activeRuleKeys,
           triageIssueCount,
           recentlyClosedTasks,
@@ -2024,8 +2183,9 @@ export class ProjectCommandService {
           assignmentStatus: row.assignmentStatus,
           completion: row.completion,
           authorization: this.store.actors.workerAuthorization(row.task.id),
-          node: normalizeExecutionNode(row.task.workerExecution?.profile.node ?? row.task.threadNode),
-          model: row.task.workerExecution?.profile.model ?? null,
+          ...this.workerPlacementSummary(row.task, projectNodePool),
+          model: row.task.workerExecution?.capability.model ?? null,
+          capability: row.task.workerExecution?.capability ?? null,
           execution: this.executionProfile(row.task.id),
           ...(row.task.workerExecution ? { executionSource: row.task.workerExecution.source } : {}),
           requests: row.task.requests.map(request => ({ id: request.id, kind: request.kind, prompt: request.prompt })),
@@ -2159,6 +2319,9 @@ export class ProjectCommandService {
 
     const visibleIssueIds = new Set<string>(assignedTask?.issueIds ?? []);
     if (caller.issueId) visibleIssueIds.add(caller.issueId);
+
+    const projectConfig = this.projectConfig(projectId);
+    const projectNodePool = projectConfig ? [...resolveProjectNodePool(projectConfig)] : [DEFAULT_EXECUTION_NODE];
 
     switch (args.view) {
       case 'my_task': {

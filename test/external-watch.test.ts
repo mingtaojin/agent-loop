@@ -48,7 +48,7 @@ function parseEventPayload(text: string): Record<string, unknown> {
   return JSON.parse(text.slice(newline + 1)) as Record<string, unknown>;
 }
 
-test('schema v11 -> v12 migration creates watch tables, preserves existing tasks/issues/comments, and upgrades idle coordinator contract to v5', async t => {
+test('schema v11 -> v13 migration creates watch tables, preserves existing tasks/issues/comments, and upgrades idle coordinator contract to current version', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v11-to-v12-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -118,11 +118,11 @@ test('schema v11 -> v12 migration creates watch tables, preserves existing tasks
   const upgraded = new ControlPlaneStore(dir);
   t.after(() => upgraded.close());
 
-  assert.equal((upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 12);
-  assert.equal(SCHEMA_VERSION, 12);
-  assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 5);
+  assert.equal((upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 13);
+  assert.equal(SCHEMA_VERSION, 13);
+  assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 6);
 
-  assert.equal(upgraded.actors.toolContractVersion(coord.id), 5);
+  assert.equal(upgraded.actors.toolContractVersion(coord.id), CURRENT_TOOL_CONTRACT_VERSION);
   assert.equal(upgraded.actors.task(coord.id).threadId, null);
 
   const migratedTask = upgraded.projects.getBusinessTask('p1', existingTask.id);

@@ -145,15 +145,134 @@ const PROJECT_DECISIONS_DDL = `CREATE TABLE project_decisions (
   CHECK ((status = 'open' AND resolution_json IS NULL) OR (status != 'open' AND resolution_json IS NOT NULL))
 ) STRICT;`;
 
-async function createVersionedDatabase(dir: string, version: 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12): Promise<void> {
+const V12_ACTORS_DDL = `CREATE TABLE actors__v12 (
+  id                              TEXT    PRIMARY KEY,
+  project_id                      TEXT    NOT NULL REFERENCES projects(id),
+  source_id                       TEXT    NOT NULL UNIQUE,
+  role                            TEXT    NOT NULL CHECK (role IN ('coordinator', 'worker')),
+  context_directory               TEXT    NOT NULL,
+  skill_path                      TEXT,
+  lifecycle_status                TEXT    NOT NULL CHECK (lifecycle_status IN ('pending', 'running', 'idle', 'paused', 'failed')),
+  execution_status                TEXT    NOT NULL CHECK (execution_status IN ('unbound', 'idle', 'running', 'completed', 'interrupted', 'failed', 'unknown')),
+  reason                          TEXT,
+  coordinator_prompt              TEXT,
+  display_title                   TEXT    CHECK (display_title IS NULL OR length(trim(display_title)) > 0),
+  delegation_prompt               TEXT,
+  dispatched_at                   INTEGER,
+  dispatch_request_id             TEXT,
+  dispatched_by_actor_id          TEXT    REFERENCES actors(id),
+  issue_id                        TEXT,
+  business_task_id                TEXT    REFERENCES business_tasks(id),
+  predecessor_actor_id            TEXT    REFERENCES actors(id),
+  superseded_by_actor_id          TEXT    REFERENCES actors(id),
+  authorization_json              TEXT,
+  execution_backend               TEXT    CHECK (execution_backend IS NULL OR execution_backend IN ('codex', 'agy')),
+  execution_model                 TEXT,
+  execution_effort                TEXT    CHECK (execution_effort IS NULL OR execution_effort IN ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh')),
+  execution_node                  TEXT    CHECK (execution_node IS NULL OR length(trim(execution_node)) > 0),
+  chat_id                         TEXT    UNIQUE,
+  group_generation                INTEGER NOT NULL DEFAULT 0 CHECK (group_generation >= 0),
+  thread_id                       TEXT    UNIQUE,
+  thread_backend                  TEXT    CHECK (thread_backend IS NULL OR thread_backend IN ('codex', 'agy')),
+  thread_node                     TEXT    CHECK (thread_node IS NULL OR length(trim(thread_node)) > 0),
+  turn_id                         TEXT,
+  last_handled_turn_id            TEXT,
+  session_generation              INTEGER NOT NULL DEFAULT 0 CHECK (session_generation >= 0),
+  last_rotated_generation         INTEGER,
+  session_turn_count              INTEGER NOT NULL DEFAULT 0 CHECK (session_turn_count >= 0),
+  last_counted_turn_id            TEXT,
+  delivered_instructions_hash     TEXT,
+  last_final_summary              TEXT,
+  tool_contract_version           INTEGER NOT NULL DEFAULT 5 CHECK (tool_contract_version >= 1),
+  completion_state                TEXT    NOT NULL DEFAULT 'active' CHECK (completion_state IN ('active', 'delivered', 'superseded', 'terminated')),
+  recovery_attempts               INTEGER NOT NULL DEFAULT 0 CHECK (recovery_attempts >= 0),
+  recovery_next_attempt_at        INTEGER,
+  recovery_last_error             TEXT,
+  recovery_interrupted_turn_id    TEXT,
+  recovery_last_continuation_seq  INTEGER,
+  created_at                      INTEGER NOT NULL,
+  updated_at                      INTEGER NOT NULL,
+  FOREIGN KEY (project_id, issue_id) REFERENCES project_issues(project_id, issue_id),
+  CHECK (
+    (thread_id IS NULL AND thread_backend IS NULL AND thread_node IS NULL)
+    OR (thread_id IS NOT NULL AND thread_backend IS NOT NULL AND thread_node IS NOT NULL)
+  ),
+  CHECK (
+    superseded_by_actor_id IS NULL
+    OR (role = 'worker' AND completion_state = 'superseded')
+  ),
+  CHECK (
+    (
+      role = 'coordinator'
+      AND coordinator_prompt IS NOT NULL AND length(trim(coordinator_prompt)) > 0
+      AND display_title IS NULL
+      AND delegation_prompt IS NULL
+      AND dispatched_at IS NULL
+      AND dispatch_request_id IS NULL
+      AND dispatched_by_actor_id IS NULL
+      AND issue_id IS NULL
+      AND business_task_id IS NULL
+      AND predecessor_actor_id IS NULL
+      AND superseded_by_actor_id IS NULL
+      AND authorization_json IS NULL
+      AND execution_backend IS NULL
+      AND execution_model IS NULL
+      AND (execution_effort IS NULL OR execution_effort IN ('default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh'))
+      AND execution_node IS NULL
+      AND completion_state = 'active'
+    )
+    OR (
+      role = 'worker'
+      AND coordinator_prompt IS NULL
+      AND delegation_prompt IS NOT NULL AND length(trim(delegation_prompt)) > 0
+      AND dispatched_at IS NOT NULL
+      AND dispatch_request_id IS NOT NULL
+      AND dispatched_by_actor_id IS NOT NULL
+      AND execution_backend IS NOT NULL
+      AND execution_model IS NOT NULL
+      AND execution_effort IS NOT NULL
+      AND execution_node IS NOT NULL
+    )
+  )
+) STRICT;`;
+
+function downgradeActorsToV12(db: DatabaseSync): void {
+  db.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;');
+  db.exec(V12_ACTORS_DDL);
+  db.exec(`
+    DROP TABLE actors;
+    ALTER TABLE actors__v12 RENAME TO actors;
+    CREATE UNIQUE INDEX idx_actors_one_coordinator_per_project ON actors (project_id) WHERE role = 'coordinator';
+    CREATE UNIQUE INDEX idx_actors_worker_dispatch_unique ON actors (project_id, dispatched_by_actor_id, dispatch_request_id) WHERE role = 'worker';
+    CREATE INDEX idx_actors_project_role ON actors (project_id, role, updated_at DESC);
+    CREATE INDEX idx_actors_business_task ON actors (business_task_id) WHERE business_task_id IS NOT NULL;
+    CREATE INDEX idx_actors_project_issue ON actors (project_id, issue_id) WHERE issue_id IS NOT NULL;
+    COMMIT;
+    PRAGMA foreign_keys = ON;
+  `);
+}
+
+async function createVersionedDatabase(dir: string, version: 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13): Promise<void> {
+  if (version === 13) {
+    new ControlPlaneStore(dir).close();
+    return;
+  }
   if (version === 12) {
     new ControlPlaneStore(dir).close();
+    const db = new DatabaseSync(join(dir, 'tasks.sqlite'));
+    try {
+      downgradeActorsToV12(db);
+      db.exec('PRAGMA user_version = 12;');
+    } finally {
+      db.close();
+    }
     return;
   }
   if (version === 11 || version === 10 || version === 9) {
     new ControlPlaneStore(dir).close();
     const db = new DatabaseSync(join(dir, 'tasks.sqlite'));
     try {
+      downgradeActorsToV12(db);
       db.exec('PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;');
       db.exec('DROP TABLE IF EXISTS project_watch_comments; DROP TABLE IF EXISTS business_task_watches; DROP TABLE IF EXISTS project_watch_targets;');
       db.exec(`PRAGMA user_version = ${version}; COMMIT;`);
@@ -225,16 +344,17 @@ function downgradeExecutionEventsToV6(db: DatabaseSync): void {
   `);
 }
 
-test('fresh v12 database creates exact 31 STRICT tables with user_version=12, v12 columns, CHECK constraints, and indexes', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v12-schema-'));
+test('fresh v13 database creates exact 31 STRICT tables with user_version=13, v13 columns, CHECK constraints, and indexes', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'agent-loop-v13-schema-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const store = new ControlPlaneStore(dir);
   t.after(() => store.close());
 
   const versionRow = store.db.prepare('PRAGMA user_version').get() as { user_version: number };
-  assert.equal(versionRow.user_version, 12);
-  assert.equal(SCHEMA_VERSION, 12);
+  assert.equal(versionRow.user_version, 13);
+  assert.equal(SCHEMA_VERSION, 13);
+  assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 6);
 
   const tables = store.db.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all() as Array<{ name: string; sql: string }>;
   assert.deepEqual(
@@ -248,7 +368,7 @@ test('fresh v12 database creates exact 31 STRICT tables with user_version=12, v1
   assert.equal(tables.some(row => ['meta', 'tasks', 'diagnostics'].includes(row.name)), false);
 
   const columns = (table: string) => (store.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(row => row.name);
-  for (const col of ['execution_node', 'thread_node', 'display_title', 'superseded_by_actor_id', 'authorization_json', 'tool_contract_version']) {
+  for (const col of ['execution_node', 'thread_node', 'display_title', 'superseded_by_actor_id', 'authorization_json', 'tool_contract_version', 'candidate_nodes_json', 'queue_priority', 'queued_at']) {
     assert.ok(columns('actors').includes(col), `actors missing ${col}`);
   }
   assert.ok(columns('actor_completions').includes('superseded_by_actor_id'));
@@ -279,6 +399,12 @@ test('fresh v12 database creates exact 31 STRICT tables with user_version=12, v1
   for (const col of ['project_id', 'repository_norm', 'number', 'comment_id', 'url', 'author', 'body', 'created_at', 'updated_at', 'content_hash', 'revision_seq', 'observed_at']) {
     assert.ok(columns('project_watch_comments').includes(col), `project_watch_comments missing ${col}`);
   }
+
+  const actorsTable = tables.find(row => row.name === 'actors');
+  assert.ok(
+    actorsTable && actorsTable.sql.includes('execution_node = thread_node') && actorsTable.sql.includes('queue_priority'),
+    'actors CHECK must enforce v13 placement and queue_priority invariants',
+  );
 
   const eventsTable = tables.find(row => row.name === 'execution_events');
   assert.ok(eventsTable && eventsTable.sql.includes("'plan_update'"), 'execution_events CHECK must allow plan_update');
@@ -318,7 +444,7 @@ test('fresh v12 database creates exact 31 STRICT tables with user_version=12, v1
 });
 
 test('incompatible schema versions, stray meta table, missing tables, or corrupted CHECK constraints fail fast and release owner lock', async t => {
-  const cases: Array<{ name: string; seed: 'none' | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12; setup: (db: DatabaseSync) => void; expectedFound: number; readOnly?: boolean }> = [
+  const cases: Array<{ name: string; seed: 'none' | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13; setup: (db: DatabaseSync) => void; expectedFound: number; readOnly?: boolean }> = [
     {
       name: 'old user_version=3 database',
       seed: 'none',
@@ -328,11 +454,20 @@ test('incompatible schema versions, stray meta table, missing tables, or corrupt
       },
       expectedFound: 3,
     },
+    { name: 'v13 database with stray meta table', seed: 13, setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 13 },
+    { name: 'v13 database missing business_task_issues table', seed: 13, setup: db => db.exec('DROP TABLE business_task_issues'), expectedFound: 13 },
+    { name: 'v13 database missing business_task_dependencies table', seed: 13, setup: db => db.exec('DROP TABLE business_task_dependencies'), expectedFound: 13 },
+    { name: 'v13 database missing project_watch_targets table', seed: 13, setup: db => { db.exec('PRAGMA foreign_keys = OFF; DROP TABLE project_watch_targets; PRAGMA foreign_keys = ON;'); }, expectedFound: 13 },
+    { name: 'v13 database missing business_task_watches table', seed: 13, setup: db => db.exec('DROP TABLE business_task_watches'), expectedFound: 13 },
+    { name: 'v13 database missing project_watch_comments table', seed: 13, setup: db => db.exec('DROP TABLE project_watch_comments'), expectedFound: 13 },
+    { name: 'corrupted v13 database missing plan_update in execution_events CHECK', seed: 13, setup: db => downgradeExecutionEventsToV6(db), expectedFound: 13 },
+    { name: 'corrupted v13 database missing v13 actors columns and CHECK invariants', seed: 13, setup: db => downgradeActorsToV12(db), expectedFound: 13 },
     { name: 'v12 database with stray meta table', seed: 12, setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 12 },
     { name: 'v12 database missing project_watch_targets table', seed: 12, setup: db => { db.exec('PRAGMA foreign_keys = OFF; DROP TABLE project_watch_targets; PRAGMA foreign_keys = ON;'); }, expectedFound: 12 },
     { name: 'v12 database missing business_task_watches table', seed: 12, setup: db => db.exec('DROP TABLE business_task_watches'), expectedFound: 12 },
     { name: 'v12 database missing project_watch_comments table', seed: 12, setup: db => db.exec('DROP TABLE project_watch_comments'), expectedFound: 12 },
     { name: 'corrupted v12 database missing plan_update in execution_events CHECK', seed: 12, setup: db => downgradeExecutionEventsToV6(db), expectedFound: 12 },
+    { name: 'read-only open of an unmigrated v12 database', seed: 12, setup: () => undefined, expectedFound: 12, readOnly: true },
     { name: 'v11 database with stray meta table', seed: 11, setup: db => db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)'), expectedFound: 11 },
     { name: 'v11 database missing business_task_issues table', seed: 11, setup: db => db.exec('DROP TABLE business_task_issues'), expectedFound: 11 },
     { name: 'v11 database missing business_task_dependencies table', seed: 11, setup: db => db.exec('DROP TABLE business_task_dependencies'), expectedFound: 11 },
@@ -472,7 +607,8 @@ test('v9 relational constraints enforce actor roles, business task invariants, d
     dispatchedByActorId: coordinator.id,
     contextDirectory: join(dir, 'ctx-worker-1'),
     skillPath: null,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
   });
   assert.equal(worker.source.kind === 'dispatch' ? worker.source.title : null, '实现任务 1');
   assert.throws(

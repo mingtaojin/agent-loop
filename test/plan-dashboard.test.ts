@@ -357,7 +357,7 @@ test('LiveExecution, Reader, and startDashboard preserve workbench ETag 304 on s
   const worker = store.actors.createWorker({
     id: 'w-1', projectId: 'app', sourceId: 'w-1:src', prompt: 'Implement live todo',
     dispatchedAt: 20, dispatchRequestId: 'req-1', dispatchedByActorId: coord.id,
-    contextDirectory: root, skillPath: null, execution: testExecution.worker, createdAt: 20,
+    contextDirectory: root, skillPath: null, capability: testExecution.worker, placement: { kind: 'bound', node: 'local' }, createdAt: 20,
   });
   store.actors.saveTask({
     ...worker, status: 'running', executionStatus: 'running',
@@ -586,7 +586,7 @@ test('real HTTP server (compiled dist/ when present) + VM /app.js end-to-end: To
     id: 'worker-run', projectId: 'proj-1', sourceId: 'w:run', prompt: '构建工作台实时进度条',
     displayTitle: '构建工作台实时进度条',
     dispatchedAt: now - 300_000, dispatchRequestId: 'req-run', dispatchedByActorId: coord.id,
-    contextDirectory: root, skillPath: null, execution: testExecution.worker, createdAt: now - 300_000,
+    contextDirectory: root, skillPath: null, capability: testExecution.worker, placement: { kind: 'bound', node: 'win-qa-01' }, createdAt: now - 300_000,
   });
   store.actors.saveTask({
     ...wRunning, status: 'running', executionStatus: 'running',
@@ -597,7 +597,7 @@ test('real HTTP server (compiled dist/ when present) + VM /app.js end-to-end: To
     id: 'worker-done', projectId: 'proj-1', sourceId: 'w:done', prompt: '整理发布文档',
     displayTitle: '整理发布文档',
     dispatchedAt: now - 400_000, dispatchRequestId: 'req-done', dispatchedByActorId: coord.id,
-    contextDirectory: root, skillPath: null, execution: testExecution.worker, createdAt: now - 400_000,
+    contextDirectory: root, skillPath: null, capability: testExecution.worker, placement: { kind: 'bound', node: 'local' }, createdAt: now - 400_000,
   });
   store.actors.saveTask({
     ...wDone, status: 'idle', executionStatus: 'completed',

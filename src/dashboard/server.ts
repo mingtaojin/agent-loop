@@ -332,7 +332,7 @@ export async function startDashboard(options: {
         counts: { needs_decision: 0, blocked: 0, in_progress: 0, queued_waiting: 0, archived: 0 },
         items: [],
         coordinators: [],
-        workerSlots: [...(options.workerSlots?.snapshot() ?? [])],
+        workerSlots: options.workerSlots?.snapshot() ?? { nodes: [], sharedQueue: [] },
         recentReceipts: [],
       },
     };

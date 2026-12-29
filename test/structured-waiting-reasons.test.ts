@@ -171,8 +171,8 @@ test('v10 -> v11 migration adds structured waiting columns, keeps legacy waiting
 
   const versionRow = upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number };
   assert.equal(versionRow.user_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 12);
-  assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 5);
+  assert.equal(SCHEMA_VERSION, 13);
+  assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 6);
 
   assert.equal(upgraded.actors.toolContractVersion(coord.id), CURRENT_TOOL_CONTRACT_VERSION);
   assert.equal(upgraded.actors.task(coord.id).threadId, null);

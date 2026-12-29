@@ -17,7 +17,14 @@ import {
   SUPERVISORY_STATUS_META,
   type ActorSupervisoryInput,
 } from '../src/dashboard/view-model.js';
-import type { WatchdogStallState, WorkerRouteSlotInfo, WorkerSignalSnapshot, WorkerSlotQueuedInfo, WorkerSlotStatusSource } from '../src/domain.js';
+import type {
+  PhysicalNodeSlotInfo,
+  WatchdogStallState,
+  WorkerSignalSnapshot,
+  WorkerSlotPoolSnapshot,
+  WorkerSlotQueuedInfo,
+  WorkerSlotStatusSource,
+} from '../src/domain.js';
 import { createPlanUpdateEvent } from '../src/execution-events.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import { SurfaceCodex, testProject } from './coordinated-surfaces.js';
@@ -62,25 +69,25 @@ function workerSignal(patch: Partial<WorkerSignalSnapshot> = {}): WorkerSignalSn
 
 class MutableSlotSource implements WorkerSlotStatusSource {
   private rev = 0;
-  private routes: WorkerRouteSlotInfo[] = [];
+  private pool: WorkerSlotPoolSnapshot = { nodes: [], sharedQueue: [] };
 
   revision(): number { return this.rev; }
 
-  setRoutes(routes: WorkerRouteSlotInfo[]): void {
-    this.routes = routes;
+  setSnapshot(pool: WorkerSlotPoolSnapshot): void {
+    this.pool = pool;
     this.rev++;
   }
 
   queuedFor(taskId: string): WorkerSlotQueuedInfo | null {
-    for (const r of this.routes) {
-      const hit = r.queued.find(q => q.taskId === taskId);
+    for (const node of this.pool.nodes) {
+      const hit = node.queued.find(q => q.taskId === taskId);
       if (hit) return hit;
     }
-    return null;
+    return this.pool.sharedQueue.find(q => q.taskId === taskId) ?? null;
   }
 
-  snapshot(): readonly WorkerRouteSlotInfo[] {
-    return this.routes;
+  snapshot(): WorkerSlotPoolSnapshot {
+    return this.pool;
   }
 }
 
@@ -165,11 +172,18 @@ test('SUPERVISORY_STATUS_META and deriveActorSupervisory / deriveBusinessSupervi
 
   const slotQueuedView = deriveActorSupervisory(supInput({
     status: 'pending',
-    slotQueued: { taskId: 'w-q', routeKey: 'agy@mac-mini', priority: 'user_followup', queuedAt: 6_000, activeCount: 2, limit: 2 },
+    slotQueued: {
+      taskId: 'w-q',
+      node: 'mac-mini',
+      candidateNodes: ['mac-mini'],
+      priority: 'user_followup',
+      queuedAt: 6_000,
+      nodeStatuses: [{ node: 'mac-mini', activeCount: 2, limit: 2 }],
+    },
   }));
   assert.equal(slotQueuedView.status, 'queued_waiting');
   assert.equal(slotQueuedView.subStatus, 'slot_queued');
-  assert.match(slotQueuedView.detail ?? '', /agy@mac-mini/);
+  assert.match(slotQueuedView.detail ?? '', /mac-mini/);
 
   const wakeupView = deriveActorSupervisory(supInput({
     nextReminder: { dueAt: Date.UTC(2026, 0, 1, 9, 30), text: 'Check staging deploy' },
@@ -292,7 +306,7 @@ test('replacePendingRequests preserves observed_at, reader projects supervisory 
   const wAcc = store.actors.createWorker({
     id: 'w-acc', projectId: 'p1', sourceId: 'w:acc', prompt: '实现功能 A',
     dispatchedAt: 2_100, dispatchRequestId: 'req-acc', dispatchedByActorId: coord.id,
-    businessTaskId: bizAcc.id, contextDirectory: root, skillPath: null, execution: testExecution.worker, createdAt: 2_100,
+    businessTaskId: bizAcc.id, contextDirectory: root, skillPath: null, capability: testExecution.worker, placement: { kind: 'bound', node: 'local' }, createdAt: 2_100,
   });
   store.projects.assignBusinessTask('p1', bizAcc.id, wAcc.id, coord.id);
   store.actors.saveTask({ ...wAcc, status: 'idle', executionStatus: 'completed', updatedAt: 2_800 });
@@ -314,7 +328,7 @@ test('replacePendingRequests preserves observed_at, reader projects supervisory 
   const wSolo = store.actors.createWorker({
     id: 'w-solo', projectId: 'p1', sourceId: 'w:solo', prompt: '压测远端节点',
     dispatchedAt: 3_000, dispatchRequestId: 'req-solo', dispatchedByActorId: coord.id,
-    contextDirectory: root, skillPath: null, execution: testExecution.worker, createdAt: 3_000,
+    contextDirectory: root, skillPath: null, capability: testExecution.worker, placement: { kind: 'bound', node: 'local' }, createdAt: 3_000,
   });
   const req = {
     id: 'req-99', threadId: 'thr-solo', turnId: 'turn-1', kind: 'approval' as const,
@@ -389,15 +403,30 @@ test('replacePendingRequests preserves observed_at, reader projects supervisory 
   assert.ok(etag1);
   assert.equal((await fetch(`${server.url}/api/snapshot?view=workbench`, { headers: { 'if-none-match': etag1 } })).status, 304);
 
-  slots.setRoutes([{
-    routeKey: 'codex@local', limit: 2, runningTaskIds: ['w-x'], reservedTaskIds: [],
-    queued: [{ taskId: wSolo.id, routeKey: 'codex@local', priority: 'normal', queuedAt: 4_000, activeCount: 2, limit: 2 }],
-  }]);
+  slots.setSnapshot({
+    nodes: [{
+      node: 'local',
+      limit: 2,
+      runningTaskIds: ['w-x'],
+      runningByProject: { p1: 1 },
+      reservedTaskIds: [],
+      suspendedTaskIds: [],
+      queued: [{
+        taskId: wSolo.id,
+        node: 'local',
+        candidateNodes: ['local'],
+        priority: 'normal',
+        queuedAt: 4_000,
+        nodeStatuses: [{ node: 'local', activeCount: 2, limit: 2 }],
+      }],
+    }],
+    sharedQueue: [],
+  });
   const r2 = await fetch(`${server.url}/api/snapshot?view=workbench`, { headers: { 'if-none-match': etag1 } });
   assert.equal(r2.status, 200);
-  const body2 = await r2.json() as { supervisory: { workerSlots: WorkerRouteSlotInfo[] } };
-  assert.equal(body2.supervisory.workerSlots.length, 1);
-  assert.equal(body2.supervisory.workerSlots[0]?.routeKey, 'codex@local');
+  const body2 = await r2.json() as { supervisory: { workerSlots: WorkerSlotPoolSnapshot } };
+  assert.equal(body2.supervisory.workerSlots.nodes.length, 1);
+  assert.equal((body2.supervisory.workerSlots.nodes[0] as PhysicalNodeSlotInfo | undefined)?.node, 'local');
 });
 
 test('HTTP interrupt control, 409 conflict payload enrichment (decision & businessTask), and recentReceipts tracking work end-to-end', async t => {

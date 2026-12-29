@@ -1,7 +1,14 @@
 import { z } from 'zod';
-import { isWorkerSlotQueuedReason } from './execution.js';
+import {
+  formatWorkerSlotQueuedReason,
+  isWorkerSlotQueuedReason,
+  type WorkerSlotNodePressure,
+  type WorkerSlotQueuedInfo,
+} from './execution.js';
 
-export const CURRENT_TOOL_CONTRACT_VERSION = 5;
+export type { WorkerSlotNodePressure, WorkerSlotQueuedInfo };
+
+export const CURRENT_TOOL_CONTRACT_VERSION = 6;
 export const WAITING_SUMMARY_MAX_LENGTH = 80;
 
 export const idSchema = z.string().min(1).max(512)
@@ -685,6 +692,10 @@ export type ActorRuntimeStatus = 'pending' | 'running' | 'idle' | 'paused' | 'fa
 export type ActorExecutionStatus = 'unbound' | 'idle' | 'running' | 'completed' | 'interrupted' | 'failed' | 'unknown';
 export type WorkerPendingRequestKind = 'question' | 'approval' | 'permissions' | 'unsupported';
 
+export function isNativeWaitRequestKind(kind: WorkerPendingRequestKind): boolean {
+  return kind === 'approval' || kind === 'permissions' || kind === 'question';
+}
+
 export type WatchdogStallKind = 'inactivity' | 'stuck_tool';
 export type WatchdogStallLevel = 'warn' | 'hard_warn' | 'interrupted';
 
@@ -708,15 +719,6 @@ export interface WatchdogStallState {
   stuckTool: WatchdogStuckTool | null;
   interruptedAt: number | null;
   message: string;
-}
-
-export interface WorkerSlotQueuedInfo {
-  readonly taskId: string;
-  readonly routeKey: string;
-  readonly priority: 'user_followup' | 'normal';
-  readonly queuedAt: number;
-  readonly activeCount: number;
-  readonly limit: number;
 }
 
 export interface WorkerSignalSnapshot {
@@ -1123,8 +1125,8 @@ export function deriveBusinessTaskState(input: DeriveBusinessTaskStateInput): De
     if (slotQueuedWorker) {
       const q = slotQueuedWorker.slotQueued;
       const detail = q
-        ? `排队等待 ${q.routeKey} 并发槽位（${q.activeCount}/${q.limit}${q.priority === 'user_followup' ? ' · 追问优先' : ''}）`
-        : (slotQueuedWorker.reason?.trim() || '排队等待节点并发槽位');
+        ? formatWorkerSlotQueuedReason(q)
+        : (slotQueuedWorker.reason?.trim() || '排队等待物理机槽位');
       return {
         declaredStatus: 'open',
         derivedSubStatus,

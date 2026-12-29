@@ -219,7 +219,8 @@ test('plan_update preserves startedAt across merges, avoids SQLite row bloat, an
     dispatchedByActorId: 'coord-1',
     contextDirectory: join(dir, 'ctx-w1'),
     skillPath: null,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
   });
   store.actors.saveTask({ ...worker, threadId: 'thread-w1', threadBackend: 'codex', threadNode: 'local', status: 'running', executionStatus: 'running', turnId: 'turn-1', updatedAt: 100 });
 

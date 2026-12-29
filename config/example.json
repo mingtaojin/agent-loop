@@ -9,6 +9,9 @@
       "id": "example-project",
       "name": "Example Project",
       "directory": "../projects/example-project",
+      "nodePool": [
+        "local"
+      ],
       "repositories": [
         {
           "name": "example/project",
@@ -50,6 +53,9 @@
     "userOpenId": "REPLACE_WITH_YOUR_OPEN_ID"
   },
   "execution": {
+    "maxConcurrentWorkers": {
+      "local": 3
+    },
     "coordinator": {
       "backend": "codex",
       "model": "gpt-6-astra",

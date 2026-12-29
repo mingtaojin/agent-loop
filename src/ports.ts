@@ -1,6 +1,6 @@
 import type { AgentOutput, AgentInput, ApprovalAction, Attachment, CollectionRepository, ExecutionSnapshot, IncomingMessage, PendingRequest, Source, SourceComment } from './domain.js';
 import type { ExecutionEvent, ExecutionHistory } from './execution-events.js';
-import type { ProjectRole, ProjectToolCall } from './tools.js';
+import type { ProjectRole, ProjectToolCallInput } from './tools.js';
 import type { ExecutionBackend, ExecutionCapabilities, ReasoningEffort } from './execution.js';
 
 export type Activity = { kind: 'reconcile' } | RunningActivity;
@@ -18,7 +18,7 @@ export interface ProjectRequest {
   threadId: string;
   turnId: string;
   callId: string;
-  call: ProjectToolCall;
+  call: ProjectToolCallInput;
   connectionEpoch: string;
 }
 

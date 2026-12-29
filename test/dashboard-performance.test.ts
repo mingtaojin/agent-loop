@@ -31,7 +31,8 @@ function seedTask(store: ControlPlaneStore, root: string, id = 'task', patch: Pa
     dispatchedByActorId: coordinatorId,
     contextDirectory: root,
     skillPath: null,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
     createdAt: 1,
   });
   const next: Task = {
@@ -309,7 +310,8 @@ test('workbench snapshot slims closed business tasks and archived workers while 
     businessTaskId: bizActive.id,
     contextDirectory: root,
     skillPath: null,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
     createdAt: 110,
   });
   store.actors.saveTask({ ...wActiveRun, status: 'running', executionStatus: 'running', updatedAt: 120 });
@@ -327,7 +329,8 @@ test('workbench snapshot slims closed business tasks and archived workers while 
     businessTaskId: bizActive.id,
     contextDirectory: root,
     skillPath: null,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
     createdAt: 115,
   });
   store.actors.saveTask({ ...wActiveDone, status: 'idle', executionStatus: 'completed', updatedAt: 125 });
@@ -366,7 +369,8 @@ test('workbench snapshot slims closed business tasks and archived workers while 
     businessTaskId: bizClosed.id,
     contextDirectory: root,
     skillPath: null,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
     createdAt: 210,
   });
   store.actors.saveTask({ ...wClosedDone, status: 'idle', executionStatus: 'completed', updatedAt: 220 });
@@ -403,7 +407,8 @@ test('workbench snapshot slims closed business tasks and archived workers while 
     dispatchedByActorId: coord.id,
     contextDirectory: root,
     skillPath: null,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
     createdAt: 300,
   });
   store.actors.saveTask({ ...wSoloActive, status: 'running', executionStatus: 'running', updatedAt: 310 });
@@ -419,7 +424,8 @@ test('workbench snapshot slims closed business tasks and archived workers while 
     dispatchedByActorId: coord.id,
     contextDirectory: root,
     skillPath: null,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
     createdAt: 320,
   });
   store.actors.saveTask({ ...wSoloArchived, status: 'idle', executionStatus: 'completed', updatedAt: 330 });

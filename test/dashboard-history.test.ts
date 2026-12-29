@@ -27,7 +27,8 @@ function seedTask(store: ControlPlaneStore, root: string, patch: Partial<Task> =
     dispatchedByActorId: coordinatorId,
     contextDirectory: '/tmp',
     skillPath: null,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
     createdAt: 1,
   });
   const next: Task = {

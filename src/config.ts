@@ -19,6 +19,7 @@ import {
   normalizeExecutionNode,
   stripReloadableExecutionNodeFields,
   validateMaxConcurrentWorkersConfig,
+  workerCapabilityAllowlist,
   type ExecutionNodeConfig,
 } from './execution.js';
 
@@ -154,6 +155,28 @@ export const configSchema = z.strictObject({
   pollIntervalMs: positiveMilliseconds.default(30_000),
   executionPollMs: positiveMilliseconds.default(2_000),
   maxAttachmentBytes: z.number().int().positive().default(20 * 1024 * 1024),
+}).superRefine((config, context) => {
+  const nodes = config.execution.nodes ?? {};
+  const hasRemoteCapableWorker = workerCapabilityAllowlist(config.execution).some(capability => capability.backend === 'agy');
+  for (const [projectIndex, project] of config.projects.entries()) {
+    if (!project.nodePool) continue;
+    for (const [nodeIndex, node] of project.nodePool.entries()) {
+      if (node === DEFAULT_EXECUTION_NODE) continue;
+      if (!nodes[node]) {
+        context.addIssue({
+          code: 'custom',
+          path: ['projects', projectIndex, 'nodePool', nodeIndex],
+          message: `Project "${project.id}" nodePool references undeclared execution node "${node}"`,
+        });
+      } else if (!hasRemoteCapableWorker) {
+        context.addIssue({
+          code: 'custom',
+          path: ['projects', projectIndex, 'nodePool', nodeIndex],
+          message: `Project "${project.id}" nodePool includes remote node "${node}", which requires at least one worker execution profile using backend "agy"`,
+        });
+      }
+    }
+  }
 });
 
 export type Config = z.infer<typeof configSchema>;
@@ -219,6 +242,17 @@ function applyProjectGitHubFilter(
   }
 }
 
+function applyProjectNodePool(
+  project: Config['projects'][number],
+  nextNodePool: Config['projects'][number]['nodePool'],
+): void {
+  if (nextNodePool !== undefined) {
+    project.nodePool = nextNodePool;
+  } else {
+    delete project.nodePool;
+  }
+}
+
 export function applyReloadableConfig(target: Config, next: Config): void {
   if (!isDeepStrictEqual(
     stripReloadableExecutionNodeFields(target.execution.nodes),
@@ -237,6 +271,7 @@ export function applyReloadableConfig(target: Config, next: Config): void {
     project.instructions = updated.instructions;
     project.repositories = updated.repositories;
     applyProjectGitHubFilter(project, updated.githubFilter);
+    applyProjectNodePool(project, updated.nodePool);
   }
 }
 

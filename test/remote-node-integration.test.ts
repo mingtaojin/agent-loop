@@ -29,7 +29,7 @@ import { configSchema } from '../src/config.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { LiveExecution } from '../src/dashboard/live-execution.js';
 import { ProjectDashboardReader } from '../src/dashboard/reader.js';
-import { executionRouteKey, type ExecutionProfile } from '../src/execution.js';
+import { boundWorkerProfile, executionRouteKey, type ExecutionProfile } from '../src/execution.js';
 import type { RemoteFilesPort } from '../src/ports.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import { coordinatorToolCallSchema, workerToolCallSchema } from '../src/tools.js';
@@ -326,7 +326,7 @@ async function createMultiNodeFixture(t: TestContext) {
 
   const config = configSchema.parse({
     dataDir,
-    projects: [{ id: 'opentest', name: 'OpenTest', directory: projectDir, repositories: [] }],
+    projects: [{ id: 'opentest', name: 'OpenTest', directory: projectDir, repositories: [], nodePool: ['local', 'neo'] }],
     feishu: { userOpenId: 'owner-1' },
     engineering: { skillPath: skillFile },
     execution: {
@@ -449,7 +449,7 @@ test('local AGY coordinator dispatches to both local and remote neo AGY workers 
   assert.equal(localWorker.threadNode, 'local');
   assert.equal(neoWorker.threadBackend, 'agy');
   assert.equal(neoWorker.threadNode, 'neo');
-  assert.deepEqual(neoWorker.workerExecution?.profile, f.neoWorkerProfile);
+  assert.deepEqual(neoWorker.workerExecution ? boundWorkerProfile(neoWorker.workerExecution) : null, f.neoWorkerProfile);
 
   assert.equal(f.neoAgy.created.length, 1);
   const neoCreated = f.neoAgy.created[0]!;
@@ -516,7 +516,7 @@ test('local AGY coordinator dispatches to both local and remote neo AGY workers 
   await f.restart();
   const afterRestart = f.runtime.store.actors.task(neoWorker.id);
   assert.equal(afterRestart.threadNode, 'neo');
-  assert.deepEqual(afterRestart.workerExecution?.profile, f.neoWorkerProfile);
+  assert.deepEqual(afterRestart.workerExecution ? boundWorkerProfile(afterRestart.workerExecution) : null, f.neoWorkerProfile);
 
   const reader = new ProjectDashboardReader(f.runtime.store, new LiveExecution(f.runtime.executionRouter, 128, f.runtime.store));
   const overview = reader.overview();
@@ -555,7 +555,7 @@ test('CLI doctor reports configured remote nodes and migrate-execution supports 
   await mkdir(projectDir, { recursive: true });
   await writeFile(configPath, JSON.stringify({
     dataDir,
-    projects: [{ id: 'opentest', name: 'OpenTest', directory: projectDir, repositories: [] }],
+    projects: [{ id: 'opentest', name: 'OpenTest', directory: projectDir, repositories: [], nodePool: ['local', 'neo'] }],
     feishu: { userOpenId: 'owner-1' },
     execution: {
       coordinator: { backend: 'agy', model: 'gemini-4-neon', reasoningEffort: 'high' },
@@ -605,7 +605,8 @@ test('CLI doctor reports configured remote nodes and migrate-execution supports 
     id: 'worker-1', projectId: 'opentest', sourceId: 'project:opentest:dispatch:coord-1:r1', prompt: 'Work',
     dispatchedAt: 1, dispatchRequestId: 'r1', dispatchedByActorId: 'coord-1',
     contextDirectory: join(dataDir, 'tasks', 'worker-1'), skillPath: null,
-    execution: { backend: 'agy', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    capability: { backend: 'agy', model: 'gemini-4-neon', reasoningEffort: 'high' },
+    placement: { kind: 'bound', node: 'local' },
   });
   store.actors.pauseActorOffline(worker.id, 'Move to neo');
   store.close();
@@ -629,7 +630,8 @@ test('CLI doctor reports configured remote nodes and migrate-execution supports 
 
   const verifyStore = new ControlPlaneStore(dataDir, { readOnly: true });
   t.after(() => verifyStore.close());
-  assert.deepEqual(verifyStore.actors.task(worker.id).workerExecution?.profile, {
+  const verifiedExec = verifyStore.actors.task(worker.id).workerExecution;
+  assert.deepEqual(verifiedExec ? boundWorkerProfile(verifiedExec) : null, {
     backend: 'agy', node: 'neo', model: 'gemini-4-neon', reasoningEffort: 'high',
   });
   assert.equal(typeof homedir(), 'string');

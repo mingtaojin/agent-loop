@@ -124,6 +124,88 @@ export function executionProfileRoute(profile: ExecutionProfile): ExecutionRoute
   return { backend: profile.backend, node: normalizeExecutionNode(profile.node) };
 }
 
+export const workerCapabilityProfileSchema = z.strictObject({
+  backend: z.string().trim().min(1),
+  model: z.string().trim().min(1),
+  reasoningEffort: reasoningEffortSchema,
+});
+export type WorkerCapabilityProfile = z.infer<typeof workerCapabilityProfileSchema>;
+
+export function sameWorkerCapabilityProfile(
+  left: WorkerCapabilityProfile,
+  right: WorkerCapabilityProfile,
+): boolean {
+  return left.backend === right.backend
+    && left.model === right.model
+    && left.reasoningEffort === right.reasoningEffort;
+}
+
+export function workerCapabilityFromProfile(
+  profile: ExecutionProfile,
+): WorkerCapabilityProfile {
+  return {
+    backend: profile.backend,
+    model: profile.model,
+    reasoningEffort: profile.reasoningEffort,
+  };
+}
+
+export function workerCapabilityAllowlist(
+  execution: { readonly worker: readonly ExecutionProfile[] },
+): WorkerCapabilityProfile[] {
+  const seen = new Set<string>();
+  const result: WorkerCapabilityProfile[] = [];
+  for (const profile of execution.worker) {
+    const capability = workerCapabilityFromProfile(profile);
+    const identity = JSON.stringify([capability.backend, capability.model, capability.reasoningEffort]);
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    result.push(capability);
+  }
+  return result;
+}
+
+export const workerNodePoolSchema = z.array(executionNodeNameSchema).min(1).max(64)
+  .superRefine((nodes, context) => {
+    const seen = new Set<string>();
+    for (const [index, node] of nodes.entries()) {
+      if (seen.has(node)) {
+        context.addIssue({ code: 'custom', path: [index], message: `Duplicate execution node "${node}" in node pool` });
+      }
+      seen.add(node);
+    }
+  });
+export type WorkerNodePool = z.infer<typeof workerNodePoolSchema>;
+
+export const workerQueuePrioritySchema = z.enum(['high', 'normal', 'low']);
+export type WorkerQueuePriority = z.infer<typeof workerQueuePrioritySchema>;
+
+export const workerEffectiveSlotPrioritySchema = z.enum(['user_followup', 'high', 'normal', 'low']);
+export type WorkerEffectiveSlotPriority = z.infer<typeof workerEffectiveSlotPrioritySchema>;
+
+const WORKER_SLOT_PRIORITY_RANKS: Readonly<Record<WorkerEffectiveSlotPriority, 0 | 1 | 2 | 3>> = {
+  user_followup: 0,
+  high: 1,
+  normal: 2,
+  low: 3,
+};
+
+export function workerSlotPriorityRank(priority: WorkerEffectiveSlotPriority): 0 | 1 | 2 | 3 {
+  return WORKER_SLOT_PRIORITY_RANKS[priority];
+}
+
+export const workerPlacementSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('unbound'),
+    candidateNodes: workerNodePoolSchema.nullable(),
+  }),
+  z.strictObject({
+    kind: z.literal('bound'),
+    node: executionNodeNameSchema,
+  }),
+]);
+export type WorkerPlacement = z.infer<typeof workerPlacementSchema>;
+
 export const workerExecutionMigrationSchema = z.strictObject({
   from: executionProfileSchema,
   to: executionProfileSchema,
@@ -137,11 +219,30 @@ export const workerExecutionMigrationSchema = z.strictObject({
 export type WorkerExecutionMigration = z.infer<typeof workerExecutionMigrationSchema>;
 
 export const workerExecutionIdentitySchema = z.strictObject({
-  profile: executionProfileSchema,
+  capability: workerCapabilityProfileSchema,
+  placement: workerPlacementSchema,
+  queuePriority: workerQueuePrioritySchema.default('normal'),
+  queuedAt: z.number().int().nonnegative(),
   source: z.strictObject({ kind: z.literal('dispatch'), coordinatorTaskId: z.string().min(1), requestId: z.string().min(1) }),
   migrations: z.array(workerExecutionMigrationSchema).optional(),
 });
 export type WorkerExecutionIdentity = z.infer<typeof workerExecutionIdentitySchema>;
+
+export function boundWorkerProfile(identity: WorkerExecutionIdentity): ExecutionProfile | null {
+  if (identity.placement.kind !== 'bound') return null;
+  return identity.placement.node === DEFAULT_EXECUTION_NODE
+    ? { ...identity.capability }
+    : { ...identity.capability, node: identity.placement.node };
+}
+
+export function boundWorkerNode(identity: WorkerExecutionIdentity): string | null {
+  return identity.placement.kind === 'bound' ? identity.placement.node : null;
+}
+
+export function boundWorkerRoute(identity: WorkerExecutionIdentity): ExecutionRoute | null {
+  const profile = boundWorkerProfile(identity);
+  return profile ? executionProfileRoute(profile) : null;
+}
 
 export const workerExecutionProfilesSchema = z.array(executionProfileSchema).min(1)
   .superRefine((profiles, context) => {
@@ -176,20 +277,62 @@ export const maxConcurrentWorkersSchema = z.union([
 ]);
 export type MaxConcurrentWorkersConfig = z.infer<typeof maxConcurrentWorkersSchema>;
 
-export const WORKER_SLOT_QUEUED_REASON_PREFIX = '排队等待节点槽位';
+export const WORKER_SLOT_QUEUED_REASON_PREFIX = '排队等待物理机槽位';
+const LEGACY_WORKER_SLOT_QUEUED_REASON_PREFIX = '排队等待节点槽位';
+
+export interface WorkerSlotNodePressure {
+  readonly node: string;
+  readonly activeCount: number;
+  readonly limit: number;
+}
+
+export interface WorkerSlotQueuedInfo {
+  readonly taskId: string;
+  readonly node: string | null;
+  readonly candidateNodes: readonly string[];
+  readonly priority: WorkerEffectiveSlotPriority;
+  readonly queuedAt: number;
+  readonly nodeStatuses: readonly WorkerSlotNodePressure[];
+}
 
 export function isWorkerSlotQueuedReason(reason: string | null | undefined): boolean {
-  return typeof reason === 'string' && reason.startsWith(WORKER_SLOT_QUEUED_REASON_PREFIX);
+  return typeof reason === 'string'
+    && (reason.startsWith(WORKER_SLOT_QUEUED_REASON_PREFIX)
+      || reason.startsWith(LEGACY_WORKER_SLOT_QUEUED_REASON_PREFIX));
+}
+
+function workerSlotPrioritySuffix(priority: WorkerEffectiveSlotPriority): string {
+  switch (priority) {
+    case 'user_followup': return '，人工追问优先排队中';
+    case 'high': return '，高优先级排队中';
+    case 'low': return '，低优先级排队中';
+    case 'normal': return '';
+    default: {
+      const exhaustive: never = priority;
+      return exhaustive;
+    }
+  }
 }
 
 export function formatWorkerSlotQueuedReason(
-  routeKey: string,
-  activeCount: number,
-  limit: number,
-  priority: 'normal' | 'user_followup',
+  info: Pick<WorkerSlotQueuedInfo, 'node' | 'candidateNodes' | 'priority' | 'nodeStatuses'>,
 ): string {
-  const suffix = priority === 'user_followup' ? '，人工追问优先排队中' : '';
-  return `${WORKER_SLOT_QUEUED_REASON_PREFIX}（${routeKey}：${activeCount}/${limit}${suffix}）`;
+  const suffix = workerSlotPrioritySuffix(info.priority);
+  if (info.node !== null) {
+    const status = info.nodeStatuses.find(item => item.node === info.node) ?? info.nodeStatuses[0];
+    if (status) {
+      return `${WORKER_SLOT_QUEUED_REASON_PREFIX}（${info.node}：${status.activeCount}/${status.limit}${suffix}）`;
+    }
+    return `${WORKER_SLOT_QUEUED_REASON_PREFIX}（${info.node}${suffix}）`;
+  }
+  if (info.nodeStatuses.length > 0) {
+    const detail = info.nodeStatuses.map(item => `${item.node} ${item.activeCount}/${item.limit}`).join('、');
+    return `${WORKER_SLOT_QUEUED_REASON_PREFIX}（候选：${detail}${suffix}）`;
+  }
+  if (info.candidateNodes.length > 0) {
+    return `${WORKER_SLOT_QUEUED_REASON_PREFIX}（候选：${info.candidateNodes.join('、')}${suffix}）`;
+  }
+  return `${WORKER_SLOT_QUEUED_REASON_PREFIX}（等待可用物理机${suffix}）`;
 }
 
 export const executionNodeConfigSchema = z.strictObject({
@@ -229,55 +372,30 @@ export function validateMaxConcurrentWorkersConfig(
 ): string[] {
   if (maxConcurrentWorkers === undefined || typeof maxConcurrentWorkers === 'number') return [];
   const errors: string[] = [];
-  const seenCanonicalRoutes = new Set<string>();
   for (const key of Object.keys(maxConcurrentWorkers)) {
     if (key === DEFAULT_EXECUTION_NODE || Boolean(nodes[key])) {
       continue;
     }
-    try {
-      const route = parseExecutionRouteKey(key);
-      if (route.node !== DEFAULT_EXECUTION_NODE && !nodes[route.node]) {
-        errors.push(`execution.maxConcurrentWorkers references undeclared execution node "${route.node}" in key "${key}"`);
-        continue;
-      }
-      if (route.node !== DEFAULT_EXECUTION_NODE && route.backend !== 'agy') {
-        errors.push(`execution.maxConcurrentWorkers key "${key}" uses unsupported backend "${route.backend}" on remote node "${route.node}"`);
-        continue;
-      }
-      const canonical = executionRouteKey(route.backend, route.node);
-      if (seenCanonicalRoutes.has(canonical)) {
-        errors.push(`execution.maxConcurrentWorkers defines duplicate route "${canonical}" via key "${key}"`);
-        continue;
-      }
-      seenCanonicalRoutes.add(canonical);
-    } catch {
-      errors.push(`execution.maxConcurrentWorkers key "${key}" must be "${DEFAULT_EXECUTION_NODE}", a declared node name, or a supported execution route (e.g. "codex", "agy", "agy@<node>")`);
-    }
+    errors.push(
+      `execution.maxConcurrentWorkers key "${key}" is invalid; concurrency limits are configured per physical node ("${DEFAULT_EXECUTION_NODE}" or a declared node name in execution.nodes)`,
+    );
   }
   return errors;
 }
 
-export function resolveWorkerSlotLimit(
+export function resolvePhysicalNodeSlotLimit(
   execution: {
     readonly maxConcurrentWorkers?: MaxConcurrentWorkersConfig;
     readonly nodes?: Readonly<Record<string, ExecutionNodeConfig>>;
   },
-  route: ExecutionRoute,
+  node: string,
 ): number | null {
-  const normalizedNode = normalizeExecutionNode(route.node);
-  const canonicalRoute = executionRouteKey(route.backend, normalizedNode);
-  const explicitRouteAlias = `${route.backend}@${normalizedNode}`;
-  const configured = execution.maxConcurrentWorkers;
-
-  if (configured !== undefined && typeof configured !== 'number') {
-    if (configured[explicitRouteAlias] !== undefined) return configured[explicitRouteAlias]!;
-    const collidesWithRemoteNode = normalizedNode === DEFAULT_EXECUTION_NODE && Boolean(execution.nodes?.[canonicalRoute]);
-    if (!collidesWithRemoteNode && configured[canonicalRoute] !== undefined) return configured[canonicalRoute]!;
-  }
+  const normalizedNode = normalizeExecutionNode(node);
   if (normalizedNode !== DEFAULT_EXECUTION_NODE) {
     const nodeLimit = execution.nodes?.[normalizedNode]?.maxConcurrentWorkers;
     if (nodeLimit !== undefined) return nodeLimit;
   }
+  const configured = execution.maxConcurrentWorkers;
   if (configured !== undefined && typeof configured !== 'number') {
     if (configured[normalizedNode] !== undefined) return configured[normalizedNode]!;
   }
@@ -285,6 +403,12 @@ export function resolveWorkerSlotLimit(
     return configured;
   }
   return null;
+}
+
+export function configuredPhysicalNodes(
+  execution: { readonly nodes?: Readonly<Record<string, ExecutionNodeConfig>> },
+): string[] {
+  return [DEFAULT_EXECUTION_NODE, ...Object.keys(execution.nodes ?? {}).sort()];
 }
 
 export const executionNodesSchema = z.record(z.string(), executionNodeConfigSchema).superRefine((nodes, context) => {
@@ -460,6 +584,10 @@ export function validateExecutionProfileForBackend(role: string, profile: Execut
       throw error;
     }
   }
+}
+
+export function validateWorkerCapabilityProfile(role: string, capability: WorkerCapabilityProfile): void {
+  validateExecutionProfileForBackend(role, capability);
 }
 
 export function assertSupportedExecutionBackends(config: ExecutionConfig): void {

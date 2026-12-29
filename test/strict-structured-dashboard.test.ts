@@ -64,7 +64,8 @@ test('v9 -> v10 migration converts all legacy string deliverables (including rem
     dispatchedByActorId: coord.id,
     contextDirectory: join(dir, 'w1'),
     skillPath: null,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
     createdAt: 1_200,
   });
   const { businessTask: biz } = initial.projects.createBusinessTask({
@@ -121,8 +122,8 @@ test('v9 -> v10 migration converts all legacy string deliverables (including rem
   const upgraded = new ControlPlaneStore(dir);
   const versionRow = upgraded.db.prepare('PRAGMA user_version').get() as { user_version: number };
   assert.equal(versionRow.user_version, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 12);
-  assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 5);
+  assert.equal(SCHEMA_VERSION, 13);
+  assert.equal(CURRENT_TOOL_CONTRACT_VERSION, 6);
 
   // Idle coordinator rotated to upgrade to current tool contract version
   assert.equal(upgraded.actors.toolContractVersion(coord.id), CURRENT_TOOL_CONTRACT_VERSION);
@@ -278,7 +279,8 @@ test('dashboard strips all free-text fallback, prompt-regex titles, rawPrompt, t
     dispatchedByActorId: coord.id,
     contextDirectory: root,
     skillPath: null,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
     createdAt: 1_200,
   });
   store.actors.saveTask({

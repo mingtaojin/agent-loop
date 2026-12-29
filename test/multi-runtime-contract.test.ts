@@ -25,8 +25,10 @@ import {
   type Task,
 } from '../src/domain.js';
 import {
+  boundWorkerProfile,
   InvalidExecutionProfileError,
   validateExecutionProfileForBackend,
+  workerCapabilityFromProfile,
   type ExecutionBackend,
   type ExecutionCapabilities,
   type ExecutionProfile,
@@ -1352,7 +1354,7 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
 
   const restoredLegacy = loop.store.actors.task(legacyWorkerId);
   assert.equal(restoredLegacy.threadBackend, 'codex');
-  assert.deepEqual(restoredLegacy.workerExecution?.profile, codexWorkerProfile);
+  assert.deepEqual(restoredLegacy.workerExecution ? boundWorkerProfile(restoredLegacy.workerExecution) : null, codexWorkerProfile);
 
   const agyWorkerId = z.object({ taskId: z.string() }).parse(await loop.projectCall(coordId, {
     tool: 'manage_worker',
@@ -1381,7 +1383,7 @@ test('mixed heterogeneous orchestration runs agy coordinator, new agy worker, an
   const agyWorkerTask = loop.store.actors.task(agyWorkerId);
   assert.ok(agyWorkerTask.threadId);
   assert.equal(agyWorkerTask.threadBackend, 'agy');
-  assert.deepEqual(agyWorkerTask.workerExecution?.profile, agyWorkerProfile);
+  assert.deepEqual(agyWorkerTask.workerExecution ? boundWorkerProfile(agyWorkerTask.workerExecution) : null, agyWorkerProfile);
 
   const coordTask = loop.store.actors.task(coordId);
   assert.equal(coordTask.threadBackend, 'agy');
@@ -1547,7 +1549,7 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
   });
 
   const tampered = structuredClone(loop.store.actors.task(workerId));
-  tampered.workerExecution!.profile = agyWorkerProfile;
+  tampered.workerExecution!.capability = workerCapabilityFromProfile(agyWorkerProfile);
   assert.throws(() => loop.store.actors.saveTask(tampered), /Worker execution identity is immutable/);
 
   await assert.rejects(
@@ -1666,7 +1668,7 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
   assert.equal(migrated.threadId, null);
   assert.equal(migrated.threadBackend, null);
   assert.equal(migrated.executionStatus, 'unbound');
-  assert.deepEqual(migrated.workerExecution?.profile, agyWorkerProfile);
+  assert.deepEqual(migrated.workerExecution ? boundWorkerProfile(migrated.workerExecution) : null, agyWorkerProfile);
   assert.deepEqual(migrated.workerExecution?.source, originalSource, 'original workerExecution.source must be preserved');
   assert.equal(migrated.workerExecution?.migrations?.length, 1);
   const migEntry = migrated.workerExecution?.migrations?.[0];
@@ -1754,7 +1756,7 @@ test('explicit paused-task cross-backend migration (codex -> agy) enforces immut
   const afterForce = loop.store.actors.task(offlineWorkerId);
   assert.equal(afterForce.status, 'paused');
   assert.equal(afterForce.threadId, null);
-  assert.deepEqual(afterForce.workerExecution?.profile, agyWorkerProfile);
+  assert.deepEqual(afterForce.workerExecution ? boundWorkerProfile(afterForce.workerExecution) : null, agyWorkerProfile);
   assert.ok(loop.store.actors.readExecutionEvents(offlineWorkerId).some(e => e.label === '执行底座迁移' && e.text.includes('forceOfflineAbandon')));
 });
 

@@ -364,6 +364,30 @@ export interface ActorOperationalInput {
   openDecisionCount?: number;
   firstOpenDecisionTitle?: string | null;
   watchdog?: WatchdogStallState | null;
+  slotQueued?: WorkerSlotQueuedInfo | null;
+}
+
+const SLOT_PRIORITY_SHORT_LABELS: Readonly<Record<WorkerSlotQueuedInfo['priority'], string>> = {
+  user_followup: '追问优先',
+  high: '高优',
+  normal: '',
+  low: '低优',
+};
+
+export function formatSlotQueuedDetail(info: WorkerSlotQueuedInfo): string {
+  const priorityLabel = SLOT_PRIORITY_SHORT_LABELS[info.priority];
+  let targetText: string;
+  if (info.node !== null) {
+    const status = info.nodeStatuses.find(item => item.node === info.node) ?? info.nodeStatuses[0];
+    targetText = status ? `节点 ${info.node} (${status.activeCount}/${status.limit})` : `节点 ${info.node}`;
+  } else if (info.nodeStatuses.length > 0) {
+    targetText = `候选：${info.nodeStatuses.map(item => `${item.node} ${item.activeCount}/${item.limit}`).join(' → ')}`;
+  } else if (info.candidateNodes.length > 0) {
+    targetText = `候选：${info.candidateNodes.join(' → ')}`;
+  } else {
+    targetText = '等待可用物理机';
+  }
+  return priorityLabel ? `${priorityLabel} · ${targetText}` : targetText;
 }
 
 const FEISHU_CHAT_ID_PATTERN = /^oc_[A-Za-z0-9_-]+$/;
@@ -609,13 +633,16 @@ export function deriveActorOperational(input: ActorOperationalInput): ActorOpera
     };
   }
 
-  const idleSubLabel = isWorkerSlotQueuedReason(trimmedReason)
-    ? '排队等待槽位'
-    : input.nextReminder
-      ? `定时唤醒 ${formatClockHHmm(input.nextReminder.dueAt)}`
-      : input.status === 'pending'
-        ? '待启动'
-        : '运行等待';
+  const slotPriorityTag = input.slotQueued ? SLOT_PRIORITY_SHORT_LABELS[input.slotQueued.priority] : '';
+  const idleSubLabel = input.slotQueued
+    ? (slotPriorityTag ? `排队等槽位 · ${slotPriorityTag}` : '排队等槽位')
+    : isWorkerSlotQueuedReason(trimmedReason)
+      ? '排队等待槽位'
+      : input.nextReminder
+        ? `定时唤醒 ${formatClockHHmm(input.nextReminder.dueAt)}`
+        : input.status === 'pending'
+          ? '待启动'
+          : '运行等待';
 
   return {
     status: 'idle',
@@ -1063,7 +1090,6 @@ export function deriveActorSupervisory(input: ActorSupervisoryInput): Supervisor
 
   if (input.slotQueued) {
     const q = input.slotQueued;
-    const prio = q.priority === 'user_followup' ? ' · 追问优先' : '';
     return {
       status: 'queued_waiting',
       subStatus: 'slot_queued',
@@ -1072,7 +1098,7 @@ export function deriveActorSupervisory(input: ActorSupervisoryInput): Supervisor
       tone: 'calm',
       requiresTriage: false,
       agingSinceAt: q.queuedAt,
-      detail: `排队等待 ${q.routeKey} 并发槽位（${q.activeCount}/${q.limit}${prio}）`,
+      detail: formatSlotQueuedDetail(q),
     };
   }
 
@@ -1394,15 +1420,22 @@ export function deriveDecisionSummary(input: DecisionSummaryInput): DecisionSumm
     };
   }
 
+  if (sup.subStatus === 'slot_queued' && sup.detail) {
+    return {
+      text: cleanSummarySentence(sup.detail),
+      sourceKind: 'waiting_condition',
+      sourceLabel: '并发槽位调度',
+      updatedAt: sup.agingSinceAt,
+    };
+  }
+
   if (sup.status === 'queued_waiting' && sup.subStatus !== 'waiting_input' && sup.detail) {
     return {
       text: cleanSummarySentence(sup.detail),
       sourceKind: 'waiting_condition',
-      sourceLabel: sup.subStatus === 'slot_queued'
-        ? '并发槽位调度'
-        : sup.subStatus === 'scheduled_wakeup'
-          ? '自我唤醒提醒'
-          : '等待条件',
+      sourceLabel: sup.subStatus === 'scheduled_wakeup'
+        ? '自我唤醒提醒'
+        : '等待条件',
       updatedAt: sup.agingSinceAt,
     };
   }

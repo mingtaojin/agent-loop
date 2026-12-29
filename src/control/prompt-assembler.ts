@@ -97,6 +97,9 @@ export class PromptAssembler {
   executionProfile(task: Task): ExecutionProfile {
     const profile = this.projects.executionProfile(task.id);
     if (profile) return profile;
+    if (task.workerExecution?.placement.kind === 'unbound') {
+      throw new Error(`Worker ${task.id} has not been bound to an execution node yet`);
+    }
     throw new Error('Task has no execution role');
   }
 

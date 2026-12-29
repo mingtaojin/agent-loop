@@ -22,7 +22,12 @@ import {
   type ProjectRole,
   type RecordScope,
 } from './domain.js';
-import { executionProfileSchema } from './execution.js';
+import {
+  executionNodeNameSchema,
+  reasoningEffortSchema,
+  workerNodePoolSchema,
+  workerQueuePrioritySchema,
+} from './execution.js';
 
 export { idSchema, projectRoleSchema, recordScopeSchema, textSchema, versionSchema, type ProjectRole, type RecordScope };
 
@@ -374,12 +379,22 @@ const dispatchNewTaskSchema = z.strictObject({
   source: businessTaskSourceInputSchema.default({ kind: 'manual' }).describe('Provenance record for the new business task. Defaults to manual.'),
 });
 
+export const workerDispatchExecutionSchema = z.strictObject({
+  backend: z.string().trim().min(1),
+  node: executionNodeNameSchema.optional(),
+  model: z.string().trim().min(1),
+  reasoningEffort: reasoningEffortSchema,
+});
+export type WorkerDispatchExecution = z.infer<typeof workerDispatchExecutionSchema>;
+
 const dispatchWorkerActionSchema = z.strictObject({
   action: z.literal('dispatch'),
   requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
   title: z.string().trim().min(1).max(120).describe('Concise human-readable goal title for this Worker assignment (1-120 chars).'),
   prompt: textSchema.describe('Self-contained delegation brief: goal, necessary background, scope and prohibitions, existing decisions, verifiable acceptance criteria, and delivery expectations.'),
-  execution: executionProfileSchema.describe('One complete execution profile chosen from the coordinator runtime worker allowlist.'),
+  execution: workerDispatchExecutionSchema.describe('Worker capability profile chosen from workerExecutionProfiles (backend, model, reasoningEffort). Omit node to schedule across the project default nodePool, or specify node as a single-node narrowing shortcut.'),
+  priority: workerQueuePrioritySchema.default('normal').describe('Optional queue priority: "high", "normal" (default), or "low".'),
+  candidateNodes: workerNodePoolSchema.describe('Optional ordered subset of projectNodePool to narrow candidate execution nodes for this Worker. Omit to inherit projectNodePool.').optional(),
   businessTaskId: businessTaskIdSchema.describe('Existing non-closed business task ID to attach this Worker to (provide exactly one of businessTaskId or newTask).').optional(),
   newTask: dispatchNewTaskSchema.describe('Create a new open business task atomically for this Worker (provide exactly one of businessTaskId or newTask).').optional(),
   supersedeWorkerId: idSchema.describe('Optional existing worker taskId in the SAME business task to atomically mark superseded and hand off from.').optional(),
@@ -394,6 +409,15 @@ const dispatchWorkerActionSchema = z.strictObject({
       path: ['businessTaskId'],
       message: 'Provide exactly one of businessTaskId or newTask',
     });
+  }
+  if (value.execution.node !== undefined && value.candidateNodes !== undefined) {
+    if (value.candidateNodes.length !== 1 || value.candidateNodes[0] !== value.execution.node) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['candidateNodes'],
+        message: 'When both execution.node and candidateNodes are specified, candidateNodes must match [execution.node]',
+      });
+    }
   }
   if (value.supersedeWorkerId !== undefined && hasNew) {
     ctx.addIssue({
@@ -414,6 +438,29 @@ const dispatchWorkerActionSchema = z.strictObject({
     });
   }
 }).describe('Dispatch a new Worker attached to an existing or atomically created business task.');
+
+const updateQueuedWorkerActionSchema = z.strictObject({
+  action: z.literal('update_queued'),
+  requestId: idSchema.describe('Stable idempotency key; retries must use identical arguments.'),
+  workerTaskId: idSchema.describe('Owned queued unbound Worker taskId to update before it binds to a physical node.'),
+  priority: workerQueuePrioritySchema.describe('Updated queue priority ("high", "normal", or "low").').optional(),
+  prompt: textSchema.describe('Updated delegation brief delivered when this Worker starts its first turn.').optional(),
+  candidateNodes: workerNodePoolSchema.nullable().describe('Updated candidate node pool (ordered subset of projectNodePool), or null to inherit projectNodePool.').optional(),
+  hold: z.boolean().describe('Set true to hold (pause) the queued Worker out of the queue, or false to resume queueing at current time.').optional(),
+}).superRefine((value, ctx) => {
+  if (
+    value.priority === undefined
+    && value.prompt === undefined
+    && value.candidateNodes === undefined
+    && value.hold === undefined
+  ) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['workerTaskId'],
+      message: 'update_queued requires at least one of priority, prompt, candidateNodes, or hold',
+    });
+  }
+}).describe('Update priority, prompt, candidateNodes, or hold status of a queued unbound Worker before node binding.');
 
 const finishWorkerTaskUpdateSchema = z.strictObject({
   status: businessTaskOpenStatusSchema.describe('Updated business task status ("open", "waiting", or "blocked").').optional(),
@@ -527,6 +574,7 @@ const reopenWorkerActionSchema = z.strictObject({
 
 export const manageWorkerArgsSchema = z.discriminatedUnion('action', [
   dispatchWorkerActionSchema,
+  updateQueuedWorkerActionSchema,
   finishWorkerActionSchema,
   reopenWorkerActionSchema,
 ]);
@@ -619,7 +667,9 @@ export type ProjectRuleScope = z.infer<typeof projectRuleScopeSchema>;
 export type ManageProjectRuleArgs = z.infer<typeof manageProjectRuleArgsSchema>;
 export type WorkerToolCall = z.infer<typeof workerToolCallSchema>;
 export type CoordinatorToolCall = z.infer<typeof coordinatorToolCallSchema>;
+export type CoordinatorToolCallInput = z.input<typeof coordinatorToolCallSchema>;
 export type ProjectToolCall = z.infer<typeof projectToolCallSchema>;
+export type ProjectToolCallInput = z.input<typeof projectToolCallSchema>;
 
 export const coordinatorHostToolNames = [
   'send_agent_message',
@@ -668,7 +718,7 @@ const coordinatorToolDescriptions: Readonly<Record<CoordinatorHostToolName, stri
   manage_reminder: 'Schedule or cancel a one-shot self-wakeup reminder delivered back to your mailbox when due. Keep requestId stable for identical retries.',
   project_board: 'Read-only query over authoritative project state: active board, untriaged open GitHub issues, single business task detail, archived tasks, issues, comments, message delivery receipts, or rules/notes. Grants no write permissions.',
   manage_business_task: 'Create, update, close, or reopen business tasks—the single authoritative work unit. Maintain explicit title, goal, declared status (open/waiting/blocked/closed), waiting/blocking statusNote, prerequisite waitForTaskIds, summary, deliverables, linked GitHub issueIds, and explicit external GitHub Issue/PR watchRefs (watchRefs/addWatchRefs/removeWatchRefs). Keep requestId stable for identical retries.',
-  manage_worker: 'Dispatch, finish, or explicitly reopen Worker assignments. Every dispatched Worker must belong to an existing or atomically created business task, may atomically supersede a prior Worker on the same task, and finishing a Worker can atomically update or close its business task. Keep requestId stable for identical retries.',
+  manage_worker: 'Dispatch, update_queued, finish, or explicitly reopen Worker assignments. Every dispatched Worker must belong to an existing or atomically created business task (which may include watchRefs), may atomically supersede a prior Worker on the same task, and binds lazily across the project candidate nodePool (optionally narrowed via candidateNodes and prioritized via high/normal/low); queued unbound Workers can be adjusted or held with update_queued before binding. Finishing a Worker can atomically update (including watchRefs) or close its business task. Keep requestId stable for identical retries.',
   manage_decision: 'Request or resolve structured human decisions awaiting owner confirmation and optional Feishu group mirroring. Bind decisions to a businessTaskId whenever applicable and keep titles concise. Keep requestId stable for identical retries.',
   manage_project_rule: 'Upsert or archive persistent project rules (injected into hot context) and reference notes (queried on demand) by key without global version locking. Do not use rules/notes to duplicate active task ledgers. Keep requestId stable for identical retries.',
 };

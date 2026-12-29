@@ -114,7 +114,7 @@ let supView = {
   counts: { needs_decision: 0, blocked: 0, in_progress: 0, queued_waiting: 0, archived: 0 },
   items: [],
   coordinators: [],
-  workerSlots: [],
+  workerSlots: { nodes: [], sharedQueue: [] },
   recentReceipts: [],
 };
 let snapshotIndex = {
@@ -970,9 +970,12 @@ function buildFallbackSupervisory(snap) {
       version: biz.version || 1,
       supervisory: sup,
       decisionSummary: biz.decisionSummary || { text: summaryText, sourceKind: 'fallback', sourceLabel: '状态摘要', updatedAt: biz.updatedAt || null },
-      node: primary?.execution?.node || primary?.threadNode || null,
+      node: primary?.execution ? primary.execution.node : (primary?.threadNode || null),
       backend: primary?.execution?.backend || primary?.threadBackend || null,
       model: primary?.execution?.model || null,
+      ...(primary?.execution?.placementStatus ? { placementStatus: primary.execution.placementStatus } : {}),
+      ...(primary?.execution?.candidateNodes ? { candidateNodes: primary.execution.candidateNodes } : {}),
+      ...(primary?.execution?.queuePriority ? { queuePriority: primary.execution.queuePriority } : {}),
       planProgress: primary?.currentPlan ? { completed: primary.currentPlan.completedCount, total: primary.currentPlan.totalCount, currentStepTitle: primary.currentPlan.currentStepTitle, stalled: Boolean(primary.currentPlan.stalled) } : null,
       workersCount: workerCards.length,
       activeWorkerCount: workerCards.filter(w => w.status === 'running' || w.executionStatus === 'running').length,
@@ -1015,9 +1018,12 @@ function buildFallbackSupervisory(snap) {
       version: null,
       supervisory: sup,
       decisionSummary: w.decisionSummary || { text: sup.detail || w.waitingReason || '独立执行者', sourceKind: 'fallback', sourceLabel: '状态摘要', updatedAt: w.updatedAt || null },
-      node: w.execution?.node || w.threadNode || null,
+      node: w.execution ? w.execution.node : (w.threadNode || null),
       backend: w.execution?.backend || w.threadBackend || null,
       model: w.execution?.model || null,
+      ...(w.execution?.placementStatus ? { placementStatus: w.execution.placementStatus } : {}),
+      ...(w.execution?.candidateNodes ? { candidateNodes: w.execution.candidateNodes } : {}),
+      ...(w.execution?.queuePriority ? { queuePriority: w.execution.queuePriority } : {}),
       planProgress: w.currentPlan ? { completed: w.currentPlan.completedCount, total: w.currentPlan.totalCount, currentStepTitle: w.currentPlan.currentStepTitle, stalled: Boolean(w.currentPlan.stalled) } : null,
       workersCount: 1,
       activeWorkerCount: sup.status === 'in_progress' ? 1 : 0,
@@ -1083,7 +1089,7 @@ function buildFallbackSupervisory(snap) {
     };
   });
 
-  return { counts, items, coordinators, workerSlots: [], recentReceipts: [] };
+  return { counts, items, coordinators, workerSlots: { nodes: [], sharedQueue: [] }, recentReceipts: [] };
 }
 
 function rebuildIndexes() {
@@ -1133,6 +1139,8 @@ function matchesSearch(item, q) {
     ...(item.watches || []).flatMap(w => [w.ref, w.shortLabel, w.title, w.stateLabel]),
     item.supervisory?.subLabel,
     item.node,
+    item.placementStatus === 'unbound' ? '待分配' : '',
+    ...(item.candidateNodes || []),
     item.backend,
     item.businessTaskId,
     item.actorId,
@@ -1169,14 +1177,63 @@ function actionableItemsList() {
   return projectScopedItems().filter(item => Boolean(item.inlineAction) && isItemTriageable(item));
 }
 
-function renderNodeBadge(nodeName, backend) {
-  const raw = (nodeName || 'local').trim();
-  const isRemote = raw && raw.toLowerCase() !== 'local';
+const QUEUE_PRIORITY_LABELS = {
+  user_followup: '追问优先',
+  high: '高优',
+  normal: '普通',
+  low: '低优',
+};
+
+function isUnboundPlacement(nodeName, meta) {
+  if (meta && meta.placementStatus === 'unbound') return true;
+  return nodeName === null || nodeName === undefined || String(nodeName).trim() === '';
+}
+
+function formatPlacementLabel(execution, threadNode, compact) {
+  const resolvedNode = execution
+    ? (execution.placementStatus === 'unbound' ? null : (execution.node ?? threadNode ?? null))
+    : (threadNode ?? null);
+  const unbound = (execution && execution.placementStatus === 'unbound')
+    || resolvedNode === null
+    || String(resolvedNode).trim() === '';
+  if (unbound) {
+    const candidates = Array.isArray(execution?.candidateNodes) ? execution.candidateNodes.filter(Boolean) : [];
+    if (!compact && candidates.length > 0) {
+      return '待分配 (' + candidates.join('/') + ')';
+    }
+    return '待分配';
+  }
+  const raw = String(resolvedNode).trim();
+  return raw.toLowerCase() === 'local' ? '本机' : raw;
+}
+
+function renderNodeBadge(nodeName, backend, meta) {
+  if (isUnboundPlacement(nodeName, meta)) {
+    const candidates = Array.isArray(meta?.candidateNodes) ? meta.candidateNodes.filter(Boolean) : [];
+    const label = !meta?.compact && candidates.length > 0
+      ? '待分配 (' + candidates.join('/') + ')'
+      : '待分配';
+    const el = node('span', 'node-badge node-badge-unbound', label);
+    const tipParts = ['节点待分配'];
+    if (candidates.length > 0) tipParts.push('候选池：' + candidates.join(' → '));
+    if (meta?.queuePriority && QUEUE_PRIORITY_LABELS[meta.queuePriority]) {
+      tipParts.push('队列优先级：' + QUEUE_PRIORITY_LABELS[meta.queuePriority]);
+    }
+    if (backend) tipParts.push('后端：' + backend);
+    el.title = tipParts.join(' · ');
+    el.dataset.node = 'unbound';
+    el.dataset.nodeKind = 'unbound';
+    el.dataset.placementStatus = 'unbound';
+    return el;
+  }
+  const raw = String(nodeName).trim();
+  const isRemote = raw.toLowerCase() !== 'local';
   const label = isRemote ? raw : '本机';
   const el = node('span', 'node-badge ' + (isRemote ? 'node-badge-remote' : 'node-badge-local'), label);
   el.title = '运行节点：' + (isRemote ? raw + ' (远端主机)' : '本机 (local)') + (backend ? ' · ' + backend : '');
   el.dataset.node = isRemote ? raw : 'local';
   el.dataset.nodeKind = isRemote ? 'remote' : 'local';
+  el.dataset.placementStatus = 'bound';
   return el;
 }
 
@@ -2463,8 +2520,12 @@ function buildListRow(item) {
   // Col 4: Node + Live Plan Progress
   const colExec = node('div', 'col-exec');
   const execTop = node('div', 'exec-top');
-  if (item.node || item.backend) {
-    execTop.append(renderNodeBadge(item.node, item.backend));
+  if (item.node || item.placementStatus === 'unbound' || item.backend) {
+    execTop.append(renderNodeBadge(item.node, item.backend, {
+      placementStatus: item.placementStatus,
+      candidateNodes: item.candidateNodes,
+      queuePriority: item.queuePriority,
+    }));
   }
   if (item.backend) {
     execTop.append(node('span', 'muted-note mono', item.backend));
@@ -2702,8 +2763,13 @@ function renderBoardView(host, items) {
             renderAll();
           });
           foot.append(btn);
-        } else if (item.node) {
-          foot.append(renderNodeBadge(item.node, item.backend));
+        } else if (item.node || item.placementStatus === 'unbound') {
+          foot.append(renderNodeBadge(item.node, item.backend, {
+            placementStatus: item.placementStatus,
+            candidateNodes: item.candidateNodes,
+            queuePriority: item.queuePriority,
+            compact: true,
+          }));
         }
         card.append(foot);
         card.addEventListener('click', () => openItemDrawer(item, 'overview'));
@@ -2777,6 +2843,9 @@ function computeBoardHostSig(items) {
       it.decisionSummary?.text,
       it.decisionSummary?.sourceLabel,
       it.node,
+      it.placementStatus || '',
+      (it.candidateNodes || []).join('|'),
+      it.queuePriority || '',
       it.backend,
       it.planProgress?.completed,
       it.planProgress?.total,
@@ -3294,7 +3363,7 @@ function openEffortPopover(anchorEl, actorId, execution, ownerLabel, isRunning) 
   const head = node('div', 'effort-pop-head');
   head.append(
     node('div', 'effort-pop-title', '调整推理强度 · ' + ownerLabel),
-    node('div', 'effort-pop-sub', execution.model + ' · ' + (execution.node === 'local' ? '本机' : execution.node) + ' (' + execution.backend + ')'),
+    node('div', 'effort-pop-sub', execution.model + ' · ' + formatPlacementLabel(execution, null, false) + ' (' + execution.backend + ')'),
   );
   pop.append(head);
 
@@ -4025,7 +4094,16 @@ function renderL2OverviewInto(body) {
           mp.append(mBar, node('span', '', primaryPlan.completedCount + '/' + primaryPlan.totalCount + (pct === 100 ? ' ✓' : '')));
           barRight.append(mp);
         }
-        barRight.append(renderNodeBadge(primaryWorker.execution?.node || primaryWorker.threadNode, primaryWorker.execution?.backend || primaryWorker.threadBackend));
+        const primaryNode = primaryWorker.execution
+          ? primaryWorker.execution.node
+          : (primaryWorker.threadNode || null);
+        if (primaryWorker.execution || primaryNode || primaryWorker.threadBackend) {
+          barRight.append(renderNodeBadge(
+            primaryNode,
+            primaryWorker.execution?.backend || primaryWorker.threadBackend,
+            primaryWorker.execution || undefined,
+          ));
+        }
         const chip = renderModelEffortChip(primaryWorker.id, primaryWorker.execution, '当前执行者', true, isRunning);
         if (chip) barRight.append(chip);
 
@@ -4097,6 +4175,14 @@ function renderL2OverviewInto(body) {
             askPriorBtn.type = 'button';
             askPriorBtn.title = '切到该历史执行者会话核对细节或追问';
             askPriorBtn.addEventListener('click', () => selectUnifiedTarget('worker:' + pw.id, pw.id, true));
+            const pNode = pw.execution ? pw.execution.node : (pw.threadNode || null);
+            if (pw.execution?.placementStatus === 'unbound' || pNode) {
+              pRight.append(renderNodeBadge(
+                pNode,
+                pw.execution?.backend || pw.threadBackend,
+                pw.execution ? { ...pw.execution, compact: true } : undefined,
+              ));
+            }
             pRight.append(pPill, askPriorBtn);
             pTop.append(pTitleWrap, pRight);
 
@@ -4651,7 +4737,16 @@ function renderL3BodyInto(body) {
     addM('Actor ID', act.id);
     addM('状态', act.status + ' / ' + act.executionStatus);
     addM('Thread / Turn', (act.threadId || '-') + ' / ' + (act.turnId || '-'));
-    addM('后端 / 节点', (act.execution?.backend || act.threadBackend || '-') + ' @ ' + (act.execution?.node || act.threadNode || 'local'));
+    const actIsUnbound = act.execution?.placementStatus === 'unbound'
+      || (act.role === 'worker' && (act.execution ? act.execution.node == null : !act.threadNode));
+    const actNodeDisplay = actIsUnbound
+      ? formatPlacementLabel(act.execution, act.threadNode, false)
+      : (act.execution?.node || act.threadNode || 'local');
+    addM('后端 / 节点', (act.execution?.backend || act.threadBackend || '-') + ' @ ' + actNodeDisplay);
+    if (actIsUnbound && Array.isArray(act.execution?.candidateNodes) && act.execution.candidateNodes.length > 0) {
+      const prioLabel = act.execution?.queuePriority ? ' · ' + (QUEUE_PRIORITY_LABELS[act.execution.queuePriority] || act.execution.queuePriority) : '';
+      addM('候选节点池', act.execution.candidateNodes.join(' → ') + prioLabel);
+    }
     if (act.watchdog) {
       addM('看门狗', act.watchdog.level + ' · ' + act.watchdog.message);
     }
@@ -4927,7 +5022,7 @@ function computeDrawerFootSig(current, st) {
     ia: isInteractive(),
     sel: composerSelectedTargetKey,
     hist: composerPinnedHistoryWorkerId,
-    cur: current ? [current.key, current.kind, current.shortLabel, current.isHistory, current.isRunning, current.execution?.model, current.execution?.reasoningEffort] : null,
+    cur: current ? [current.key, current.kind, current.shortLabel, current.isHistory, current.isRunning, current.execution?.model, current.execution?.reasoningEffort, current.execution?.node, current.execution?.placementStatus, (current.execution?.candidateNodes || []).join('|'), current.execution?.queuePriority] : null,
     st: st ? [st.sending, st.feedback, st.feedbackTone, st.mirrorToFeishu, st.interruptCurrentTurn] : null,
   });
 }
@@ -4968,6 +5063,12 @@ function renderDrawerFooter(fromPoll) {
   targetTag.title = current.fullLabel;
   microLeft.append(targetTag);
 
+  if (current.kind === 'worker' && current.execution) {
+    microLeft.append(renderNodeBadge(current.execution.node, current.execution.backend, {
+      ...current.execution,
+      compact: true,
+    }));
+  }
   const effortChip = renderModelEffortChip(current.actorId, current.execution, current.shortLabel, true, current.isRunning);
   if (effortChip) microLeft.append(effortChip);
 
@@ -5041,7 +5142,7 @@ function computeDrawerHeadSig(title, sup, item, headerActor, srcUrl) {
     pn: item?.projectName || drawerDetail?.businessTask?.project?.name || '',
     sl: item?.sourceLabel || '',
     su: srcUrl || '',
-    ha: headerActor ? [headerActor.id, headerActor.role, headerActor.status, headerActor.executionStatus, headerActor.execution?.model, headerActor.execution?.reasoningEffort] : null,
+    ha: headerActor ? [headerActor.id, headerActor.role, headerActor.status, headerActor.executionStatus, headerActor.execution?.model, headerActor.execution?.reasoningEffort, headerActor.execution?.node, headerActor.execution?.placementStatus, (headerActor.execution?.candidateNodes || []).join('|')] : null,
   });
 }
 
@@ -5065,7 +5166,7 @@ function computeDrawerBodySig(item) {
       ss: streamState,
       ev: l3Events.map(e => [e.id, e.type, e.label, e.text, e.createdAt]),
       au: drawerDetail?.deliveryAudit || null,
-      ac: actors.map(a => [a.id, a.status, a.executionStatus, a.threadId, a.turnId, a.uncertainBarrierCount, a.watchdog?.level, a.watchdog?.message]),
+      ac: actors.map(a => [a.id, a.status, a.executionStatus, a.threadId, a.turnId, a.uncertainBarrierCount, a.watchdog?.level, a.watchdog?.message, a.execution?.node, a.execution?.placementStatus, (a.execution?.candidateNodes || []).join('|'), a.execution?.queuePriority]),
     });
   }
   const workers = drawerTarget?.kind === 'business'
@@ -5207,9 +5308,15 @@ function renderDrawer(fromPoll) {
       if (headerActor?.execution) {
         const ownerLabel = headerActor.role === 'coordinator' ? '项目协调者' : '当前执行者';
         const isRunning = headerActor.status === 'running' || headerActor.executionStatus === 'running';
+        const headerBadge = renderNodeBadge(
+          headerActor.execution.node,
+          headerActor.execution.backend,
+          headerActor.execution,
+        );
+        sub.append(node('span', 'dr-sub-sep', '·'), headerBadge);
         const chip = renderModelEffortChip(headerActor.id, headerActor.execution, ownerLabel, true, isRunning);
         if (chip) {
-          sub.append(node('span', 'dr-sub-sep', '·'), chip);
+          sub.append(chip);
         }
       }
 
@@ -5466,13 +5573,39 @@ function renderCoordModalBody(fromPoll) {
   const body = $('coord-modal-body');
   if (!body) return;
   if (fromPoll && hasActiveSelectionInside(body)) return;
+  const rawSlots = supView.workerSlots;
+  const slots = Array.isArray(rawSlots) ? rawSlots : (rawSlots?.nodes || []);
+  const sharedQueue = Array.isArray(rawSlots) ? [] : (rawSlots?.sharedQueue || []);
+  const now = currentNow();
   const sig = JSON.stringify({
     c: supView.coordinators || [],
-    s: supView.workerSlots || [],
+    s: rawSlots || [],
+    w: sharedQueue.map(q => formatDurationShort(Math.max(0, now - (q.queuedAt || now)))),
   });
   if (fromPoll && sig === lastCoordModalSig) return;
   const prevTop = Number(body.scrollTop) || 0;
   const frag = document.createDocumentFragment();
+
+  const projectNameById = new Map();
+  for (const [pid, proj] of snapshotIndex.projectById.entries()) {
+    if (proj?.name) projectNameById.set(pid, proj.name);
+  }
+  for (const c of supView.coordinators || []) {
+    if (c.projectId && c.projectName) projectNameById.set(c.projectId, c.projectName);
+  }
+
+  const resolveSharedTaskTitle = taskId => {
+    const t = snapshotIndex.taskById.get(taskId);
+    if (t && (t.displayTitle || t.title)) return t.displayTitle || t.title;
+    for (const item of supView.items || []) {
+      if (item.actorId === taskId && item.title) return item.title;
+    }
+    for (const biz of snapshot?.businessTasks || []) {
+      const w = (biz.workers || []).find(candidate => candidate.id === taskId);
+      if (w && (w.displayTitle || w.title)) return w.displayTitle || w.title;
+    }
+    return taskId.length > 16 ? taskId.slice(0, 12) + '…' : taskId;
+  };
 
   frag.append(node('div', 'form-label', '项目协调者运行态 (' + (supView.coordinators || []).length + ')'));
   if ((supView.coordinators || []).length === 0) {
@@ -5500,21 +5633,26 @@ function renderCoordModalBody(fromPoll) {
     }
   }
 
-  const slots = supView.workerSlots || [];
-  frag.append(node('div', 'form-label', 'Worker 并发槽位与排队负载 (' + slots.length + ')'));
+  frag.append(node('div', 'form-label', '物理机并发槽位 (' + slots.length + ')'));
   if (slots.length === 0) {
-    frag.append(node('div', 'muted-note', '当前无并发槽位占用或未启用路由上限。'));
+    frag.append(node('div', 'muted-note', '当前无并发槽位占用或未启用物理机上限。'));
   } else {
     for (const s of slots) {
-      const row = node('div', 'slot-row tnum');
+      const nodeName = s.node || s.routeKey || '';
+      const card = node('div', 'slot-card tnum');
+      card.dataset.slotNode = nodeName;
       const active = (s.runningTaskIds?.length || 0) + (s.reservedTaskIds?.length || 0);
       const limit = s.limit;
+      const isOvershoot = Boolean(limit && limit > 0 && active > limit);
+      const suspended = s.suspendedTaskIds?.length || 0;
       const queued = s.queued?.length || 0;
-      row.append(node('span', 'mono', s.routeKey));
+
+      const top = node('div', 'slot-card-top');
+      top.append(node('span', 'mono slot-node-name', nodeName));
       const right = node('div', 'slot-bar-wrap');
       if (limit && limit > 0) {
         const bar = node('div', 'slot-bar');
-        const fill = node('div', 'slot-bar-fill' + (active >= limit ? ' full' : ''));
+        const fill = node('div', 'slot-bar-fill' + (isOvershoot ? ' full overshoot' : active >= limit ? ' full' : ''));
         fill.style.width = Math.min(100, Math.round((active / limit) * 100)) + '%';
         bar.append(fill);
         right.append(bar);
@@ -5522,10 +5660,69 @@ function renderCoordModalBody(fromPoll) {
       } else {
         right.append(node('span', '', active + ' 运行中（不限额）'));
       }
-      if (queued > 0) right.append(node('span', 'pill warn', '排队 ' + queued));
-      row.append(right);
-      frag.append(row);
+      top.append(right);
+      card.append(top);
+
+      const metaRow = node('div', 'slot-card-meta');
+      const byProjectEntries = Object.entries(s.runningByProject || {})
+        .filter(([, count]) => Number(count) > 0)
+        .sort((a, b) => Number(b[1]) - Number(a[1]) || a[0].localeCompare(b[0]));
+      const breakdownText = byProjectEntries.length > 0
+        ? byProjectEntries.map(([pid, count]) => (projectNameById.get(pid) || pid) + ' ×' + count).join(' · ')
+        : (active > 0 ? '预占启动中' : '当前空闲');
+      metaRow.append(node('span', 'slot-breakdown', breakdownText));
+
+      const badges = node('div', 'slot-badges');
+      if (isOvershoot) {
+        const ovBadge = node('span', 'pill err', '审批恢复回弹');
+        ovBadge.dataset.slotBadge = 'overshoot';
+        badges.append(ovBadge);
+      }
+      if (suspended > 0) {
+        const suspBadge = node('span', 'pill info', '等审批已释槽 ' + suspended);
+        suspBadge.dataset.slotBadge = 'suspended';
+        badges.append(suspBadge);
+      }
+      if (queued > 0) {
+        const qBadge = node('span', 'pill warn', '本机排队 ' + queued);
+        qBadge.dataset.slotBadge = 'queued';
+        badges.append(qBadge);
+      }
+      if (badges.childNodes.length > 0) metaRow.append(badges);
+      card.append(metaRow);
+      frag.append(card);
     }
+  }
+
+  frag.append(node('div', 'form-label', sharedQueue.length > 0 ? '跨节点共享等待池 (' + sharedQueue.length + ')' : '跨节点共享等待池'));
+  if (sharedQueue.length === 0) {
+    frag.append(node('div', 'muted-note', '当前无待分配节点的共享排队任务'));
+  } else {
+    const sharedList = node('div', 'slot-shared-list');
+    for (const entry of sharedQueue) {
+      const itemEl = node('div', 'slot-shared-item tnum');
+      itemEl.dataset.sharedTaskId = entry.taskId;
+      const left = node('div', 'slot-shared-left');
+      const prioLabel = QUEUE_PRIORITY_LABELS[entry.priority] || '普通';
+      const prioTone = entry.priority === 'user_followup' ? 'err' : entry.priority === 'high' ? 'warn' : 'calm';
+      left.append(node('span', 'pill ' + prioTone, prioLabel));
+      const titleText = resolveSharedTaskTitle(entry.taskId);
+      const titleEl = node('span', 'slot-shared-title', titleText);
+      titleEl.title = titleText + ' (' + entry.taskId + ')';
+      left.append(titleEl);
+
+      const right = node('div', 'slot-shared-right');
+      const candText = Array.isArray(entry.candidateNodes) && entry.candidateNodes.length > 0
+        ? '候选：' + entry.candidateNodes.join(' → ')
+        : '候选：待定';
+      right.append(node('span', 'mono', candText));
+      const waitText = '等待 ' + formatDurationShort(Math.max(0, now - (entry.queuedAt || now)));
+      right.append(node('span', '', waitText));
+
+      itemEl.append(left, right);
+      sharedList.append(itemEl);
+    }
+    frag.append(sharedList);
   }
 
   body.replaceChildren(frag);

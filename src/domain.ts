@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { normalizeExecutionNode, workerExecutionIdentitySchema } from './execution.js';
+import {
+  DEFAULT_EXECUTION_NODE,
+  normalizeExecutionNode,
+  workerExecutionIdentitySchema,
+  workerNodePoolSchema,
+} from './execution.js';
 import {
   GITHUB_IGNORE_AUTHOR_MAX_LENGTH,
   GITHUB_IGNORE_AUTHORS_MAX,
@@ -13,6 +18,7 @@ import {
   decisionIdSchema,
   epochMillisecondsSchema,
   idSchema,
+  isNativeWaitRequestKind,
   recordSchema,
   recordScopeSchema,
   repositoryNameSchema,
@@ -79,6 +85,7 @@ export {
   externalWatchRefSchema,
   externalWatchViewSchema,
   idSchema,
+  isNativeWaitRequestKind,
   normalizeLegacyDeliverable,
   parseExternalWatchRefInput,
   projectNoteKindSchema,
@@ -145,6 +152,7 @@ export {
   type WorkerFinishOutcome,
   type WorkerPendingRequestKind,
   type WorkerSignalSnapshot,
+  type WorkerSlotNodePressure,
   type WorkerSlotQueuedInfo,
 } from './project-model.js';
 
@@ -194,11 +202,16 @@ export const projectConfigSchema = z.strictObject({
   repositories: z.array(collectionRepositorySchema).max(1_000),
   instructions: z.string().max(131_072).default(''),
   githubFilter: githubCommentFilterSchema.optional(),
+  nodePool: workerNodePoolSchema.optional(),
 }).refine(
   value => new Set(value.repositories.map(repository => repository.name.toLowerCase())).size === value.repositories.length,
   'Duplicate project repository',
 );
 export type ProjectConfig = z.infer<typeof projectConfigSchema>;
+
+export function resolveProjectNodePool(project: Pick<ProjectConfig, 'nodePool'>): readonly string[] {
+  return project.nodePool ?? [DEFAULT_EXECUTION_NODE];
+}
 
 export const sourceSchema = z.object({
   id: z.string(), repository: z.string(), number: z.number().int().positive(), url: z.string(),
@@ -500,6 +513,22 @@ export const taskSchema = Object.assign(
   },
 );
 
+export function isWorkerAwaitingNativeInput(task: Pick<Task, 'requests'>): boolean {
+  return task.requests.some(request => isNativeWaitRequestKind(request.kind));
+}
+
+export function doesWorkerOccupyNodeSlot(
+  task: Pick<Task, 'status' | 'executionStatus' | 'requests'>,
+): boolean {
+  return task.status === 'running' && task.executionStatus === 'running' && !isWorkerAwaitingNativeInput(task);
+}
+
+export function isWorkerSuspendedOnNativeInput(
+  task: Pick<Task, 'status' | 'executionStatus' | 'requests'>,
+): boolean {
+  return task.status === 'running' && task.executionStatus === 'running' && isWorkerAwaitingNativeInput(task);
+}
+
 export interface AgentOutput {
   id: string;
   threadId: string;
@@ -524,18 +553,25 @@ export interface WatchdogStatusSource {
   snapshot(): ReadonlyMap<string, WatchdogStallState>;
 }
 
-export interface WorkerRouteSlotInfo {
-  readonly routeKey: string;
+export interface PhysicalNodeSlotInfo {
+  readonly node: string;
   readonly limit: number | null;
   readonly runningTaskIds: readonly string[];
+  readonly runningByProject: Readonly<Record<string, number>>;
   readonly reservedTaskIds: readonly string[];
+  readonly suspendedTaskIds: readonly string[];
   readonly queued: readonly WorkerSlotQueuedInfo[];
+}
+
+export interface WorkerSlotPoolSnapshot {
+  readonly nodes: readonly PhysicalNodeSlotInfo[];
+  readonly sharedQueue: readonly WorkerSlotQueuedInfo[];
 }
 
 export interface WorkerSlotStatusSource {
   revision(): number;
   queuedFor(taskId: string): WorkerSlotQueuedInfo | null;
-  snapshot(): readonly WorkerRouteSlotInfo[];
+  snapshot(): WorkerSlotPoolSnapshot;
 }
 
 export interface RuntimeHeartbeat {

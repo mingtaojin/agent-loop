@@ -118,7 +118,8 @@ test('reader projects all external watch states (pending/open/draft/merged/close
     dispatchedAt: 1_050,
     dispatchRequestId: 'req-standalone',
     dispatchedByActorId: coord.id,
-    execution: testExecution.worker,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'local' },
     createdAt: 1_050,
   });
 

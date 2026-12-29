@@ -18,7 +18,7 @@ import {
 } from '../src/domain.js';
 import type { ExecutionPort } from '../src/ports.js';
 import { ControlPlaneStore, SCHEMA_VERSION } from '../src/storage/index.js';
-import type { ProjectToolCall } from '../src/tools.js';
+import type { ProjectToolCallInput } from '../src/tools.js';
 import { CodexFake, FeishuFake, GitHubFake, issue } from './fakes.js';
 import { createV4Database } from './schema-v4.js';
 import { testExecution } from './test-config.js';
@@ -93,7 +93,7 @@ async function createRuntimeFixture(t: TestContext, options: { issues?: Source[]
   await loop.tick();
   const coordinatorId = loop.store.projects.project('app')!.coordinatorTaskId;
 
-  const call = (toolCall: ProjectToolCall, callerId = coordinatorId) => loop.projectCall(callerId, toolCall);
+  const call = (toolCall: ProjectToolCallInput, callerId = coordinatorId) => loop.projectCall(callerId, toolCall);
 
   const settleWorkerIdle = async (workerId: string, finalText = 'Done') => {
     await loop.lanes.drain();
@@ -155,7 +155,14 @@ test('declared + derived state matrix covers all open sub-states, waiting, block
     ...base,
     declaredStatus: 'open',
     workers: [makeWorkerSignal({
-      slotQueued: { taskId: 'w-1', routeKey: 'codex:local', priority: 'normal', queuedAt: 900, activeCount: 2, limit: 2 },
+      slotQueued: {
+        taskId: 'w-1',
+        node: 'local',
+        candidateNodes: ['local'],
+        priority: 'normal',
+        queuedAt: 900,
+        nodeStatuses: [{ node: 'local', activeCount: 2, limit: 2 }],
+      },
     })],
   });
   assert.equal(slotQueued.derivedSubStatus, 'in_progress');

@@ -381,6 +381,11 @@ export class MailboxDriver {
             this.store.mailbox.markInput(item.id, 'delivered');
           }
           if (instructionsUpdate) this.prompts.markInstructionsDelivered(task.id, instructionsUpdate.hash);
+          if (question) {
+            task.requests = task.requests.filter(
+              req => !(req.id === question.id && req.connectionEpoch === question.connectionEpoch),
+            );
+          }
           task.status = 'running';
           task.executionStatus = 'running';
           task.reason = null;

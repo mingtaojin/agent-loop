@@ -20,7 +20,7 @@ import {
   manageDecisionArgsSchema,
   projectToolCallSchema,
   workerToolCallSchema,
-  type ProjectToolCall,
+  type ProjectToolCallInput,
 } from '../src/tools.js';
 import { CodexFake, FeishuFake, GitHubFake } from './fakes.js';
 import { testExecution } from './test-config.js';
@@ -79,7 +79,7 @@ async function fixture(t: TestContext) {
     assert.ok(state);
     return state.coordinatorTaskId;
   };
-  const call = (value: ProjectToolCall, caller = coordinator()) =>
+  const call = (value: ProjectToolCallInput, caller = coordinator()) =>
     loop.projectCall(caller, projectToolCallSchema.parse(value));
   const rawCall = (value: unknown, caller = coordinator()) =>
     loop.projects.call(caller, value);
@@ -218,7 +218,7 @@ test('coordinator manage_decision request persists, mirrors to Feishu immediatel
       ],
       mirrorToFeishu: true,
     },
-  } satisfies ProjectToolCall;
+  } satisfies ProjectToolCallInput;
 
   const first = requestReceiptSchema.parse(await f.call(requestCall));
   assert.equal(first.mirrored, true);
@@ -338,7 +338,7 @@ test('coordinator manage_decision resolve closes decisions as resolved or dismis
     /Dismissed decision cannot specify selectedOptionId/,
   );
 
-  const resolveCall: ProjectToolCall = {
+  const resolveCall: ProjectToolCallInput = {
     tool: 'manage_decision',
     arguments: {
       action: 'resolve',

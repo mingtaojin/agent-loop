@@ -33,6 +33,7 @@ import {
   externalWatchRefInputSchema,
   matchesProjectIssue,
   presentTaskSource,
+  resolveProjectNodePool,
   waitingCategoryLabel,
   type BusinessTask,
   type BusinessTaskClosureOutcome,
@@ -56,13 +57,20 @@ import {
   type WatchdogStatusSource,
   type WorkerAssignmentStatus,
   type WorkerCompletionOutcome,
-  type WorkerRouteSlotInfo,
   type WorkerSignalSnapshot,
+  type WorkerSlotPoolSnapshot,
   type WorkerSlotQueuedInfo,
   type WorkerSlotStatusSource,
 } from '../domain.js';
 import { extractHostToolMirrorName } from '../tools.js';
-import { allowedReasoningEfforts, normalizeExecutionNode, type ExecutionProfile, type ReasoningEffort } from '../execution.js';
+import {
+  allowedReasoningEfforts,
+  boundWorkerNode,
+  normalizeExecutionNode,
+  type ExecutionProfile,
+  type ReasoningEffort,
+  type WorkerQueuePriority,
+} from '../execution.js';
 import { parseStoredExecutionPlan, type VisibleExecution } from '../execution-events.js';
 import {
   WORKBENCH_APPROVAL_CHAT_ID,
@@ -344,6 +352,9 @@ export interface SupervisoryWorkItem {
   node: string | null;
   backend: string | null;
   model: string | null;
+  placementStatus?: 'bound' | 'unbound';
+  candidateNodes?: string[];
+  queuePriority?: WorkerQueuePriority;
   planProgress: { completed: number; total: number; currentStepTitle: string | null; stalled: boolean } | null;
   workersCount: number;
   activeWorkerCount: number;
@@ -401,7 +412,7 @@ export interface SupervisoryOverview {
   counts: Record<SupervisoryStatus, number>;
   items: SupervisoryWorkItem[];
   coordinators: CoordinatorHealthSummary[];
-  workerSlots: WorkerRouteSlotInfo[];
+  workerSlots: WorkerSlotPoolSnapshot;
   recentReceipts: WorkbenchReceiptItem[];
 }
 
@@ -474,10 +485,13 @@ export interface ProjectTaskCard {
 
 export interface DashboardExecutionIdentity {
   backend: string;
-  node: string;
+  node: string | null;
   model: string;
   reasoningEffort: string;
   allowedEfforts: ReasoningEffort[];
+  placementStatus?: 'bound' | 'unbound';
+  candidateNodes?: string[];
+  queuePriority?: WorkerQueuePriority;
 }
 
 export interface ProjectDashboard {
@@ -1097,7 +1111,7 @@ interface DashboardContext {
   nextReminders: Map<string, NextActorReminder>;
   taskTitles: Map<string, string>;
   watchdogStates: ReadonlyMap<string, WatchdogStallState>;
-  workerSlotSnapshot: readonly WorkerRouteSlotInfo[];
+  workerSlotSnapshot: WorkerSlotPoolSnapshot;
   slotQueuedByActor: Map<string, WorkerSlotQueuedInfo>;
 }
 
@@ -1428,12 +1442,15 @@ export class ProjectDashboardReader {
       }));
     }
     const watchdogStates = this.watchdog?.snapshot() ?? new Map<string, WatchdogStallState>();
-    const workerSlotSnapshot = this.workerSlots?.snapshot() ?? [];
+    const workerSlotSnapshot: WorkerSlotPoolSnapshot = this.workerSlots?.snapshot() ?? { nodes: [], sharedQueue: [] };
     const slotQueuedByActor = new Map<string, WorkerSlotQueuedInfo>();
-    for (const route of workerSlotSnapshot) {
-      for (const entry of route.queued) {
+    for (const node of workerSlotSnapshot.nodes) {
+      for (const entry of node.queued) {
         slotQueuedByActor.set(entry.taskId, entry);
       }
+    }
+    for (const entry of workerSlotSnapshot.sharedQueue) {
+      slotQueuedByActor.set(entry.taskId, entry);
     }
     return {
       tasks, projects, issueRefs, ownership, coordinatorChatIds, deliveryAlerts,
@@ -1888,16 +1905,41 @@ export class ProjectDashboardReader {
       role: params.role ?? (task.source.kind === 'coordinator' ? 'coordinator' : 'worker'),
       explicitTitle,
     });
-    const profile = task.workerExecution?.profile ?? null;
+    const workerExec = task.workerExecution ?? null;
     let execution: DashboardExecutionIdentity | null = null;
-    if (profile) {
-      execution = {
-        backend: profile.backend,
-        node: normalizeExecutionNode(profile.node),
-        model: profile.model,
-        reasoningEffort: profile.reasoningEffort,
-        allowedEfforts: [...allowedReasoningEfforts(profile.backend, profile.model)],
-      };
+    if (workerExec) {
+      const resolvedBoundNode = boundWorkerNode(workerExec) ?? task.threadNode;
+      const allowed = [...allowedReasoningEfforts(workerExec.capability.backend, workerExec.capability.model)];
+      if (resolvedBoundNode !== null) {
+        execution = {
+          backend: workerExec.capability.backend,
+          node: normalizeExecutionNode(resolvedBoundNode),
+          model: workerExec.capability.model,
+          reasoningEffort: workerExec.capability.reasoningEffort,
+          allowedEfforts: allowed,
+          placementStatus: 'bound',
+          queuePriority: workerExec.queuePriority,
+        };
+      } else {
+        const projectConfig = params.projectId ? this.projectConfigById.get(params.projectId) : undefined;
+        const effectiveCandidates = workerExec.placement.kind === 'unbound' && workerExec.placement.candidateNodes !== null
+          ? [...workerExec.placement.candidateNodes]
+          : projectConfig
+            ? [...resolveProjectNodePool(projectConfig)]
+            : params.slotQueued && params.slotQueued.candidateNodes.length > 0
+              ? [...params.slotQueued.candidateNodes]
+              : [...resolveProjectNodePool({})];
+        execution = {
+          backend: workerExec.capability.backend,
+          node: null,
+          model: workerExec.capability.model,
+          reasoningEffort: workerExec.capability.reasoningEffort,
+          allowedEfforts: allowed,
+          placementStatus: 'unbound',
+          candidateNodes: effectiveCandidates,
+          queuePriority: workerExec.queuePriority,
+        };
+      }
     } else if (params.role === 'coordinator' && this.coordinatorExecution) {
       const allowed = allowedReasoningEfforts(this.coordinatorExecution.backend, this.coordinatorExecution.model);
       const override = params.coordinatorReasoningEffort;
@@ -1943,6 +1985,7 @@ export class ProjectDashboardReader {
       openDecisionCount: params.openDecisions.length,
       firstOpenDecisionTitle: params.openDecisions[0]?.title ?? null,
       watchdog: params.watchdog,
+      slotQueued: params.slotQueued,
     });
     const currentPlan = deriveActorPlanView(params.planEvent, operational, task.turnId);
     const supervisory = deriveActorSupervisory({
@@ -2376,9 +2419,12 @@ export class ProjectDashboardReader {
         version: biz.version,
         supervisory: biz.supervisory,
         decisionSummary: biz.decisionSummary,
-        node: primaryWorker?.execution?.node ?? primaryWorker?.threadNode ?? null,
+        node: primaryWorker?.execution ? primaryWorker.execution.node : (primaryWorker?.threadNode ?? null),
         backend: primaryWorker?.execution?.backend ?? primaryWorker?.threadBackend ?? null,
         model: primaryWorker?.execution?.model ?? null,
+        ...(primaryWorker?.execution?.placementStatus ? { placementStatus: primaryWorker.execution.placementStatus } : {}),
+        ...(primaryWorker?.execution?.candidateNodes ? { candidateNodes: primaryWorker.execution.candidateNodes } : {}),
+        ...(primaryWorker?.execution?.queuePriority ? { queuePriority: primaryWorker.execution.queuePriority } : {}),
         planProgress: planSummaryOf(primaryWorker?.currentPlan ?? null),
         workersCount: workerCards.length,
         activeWorkerCount,
@@ -2424,9 +2470,12 @@ export class ProjectDashboardReader {
         version: null,
         supervisory: worker.supervisory,
         decisionSummary: worker.decisionSummary,
-        node: worker.execution?.node ?? worker.threadNode ?? null,
+        node: worker.execution ? worker.execution.node : (worker.threadNode ?? null),
         backend: worker.execution?.backend ?? worker.threadBackend ?? null,
         model: worker.execution?.model ?? null,
+        ...(worker.execution?.placementStatus ? { placementStatus: worker.execution.placementStatus } : {}),
+        ...(worker.execution?.candidateNodes ? { candidateNodes: worker.execution.candidateNodes } : {}),
+        ...(worker.execution?.queuePriority ? { queuePriority: worker.execution.queuePriority } : {}),
         planProgress: planSummaryOf(worker.currentPlan),
         workersCount: 1,
         activeWorkerCount: worker.supervisory.status === 'in_progress' ? 1 : 0,
@@ -2664,7 +2713,10 @@ export class ProjectDashboardReader {
       counts,
       items,
       coordinators,
-      workerSlots: [...context.workerSlotSnapshot],
+      workerSlots: {
+        nodes: [...context.workerSlotSnapshot.nodes],
+        sharedQueue: [...context.workerSlotSnapshot.sharedQueue],
+      },
       recentReceipts: this.buildRecentReceipts(context),
     };
   }

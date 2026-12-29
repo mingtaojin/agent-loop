@@ -54,7 +54,8 @@ test('actor 4-way reverse cursor pagination traverses full history without gaps 
       dispatchedAt: 1_050,
       dispatchRequestId: 'req-w1',
       dispatchedByActorId: 'coord-a',
-      execution: { backend: 'agy', node: 'local', model: 'gemini', reasoningEffort: 'high' },
+      capability: { backend: 'agy', model: 'gemini', reasoningEffort: 'high' },
+      placement: { kind: 'bound', node: 'local' },
       createdAt: 1_050,
     });
     store.actors.saveTask({
@@ -223,7 +224,8 @@ test('workbench snapshot view, ETag 304 caching, write invalidation, and busines
       dispatchRequestId: 'req-wb1',
       dispatchedByActorId: 'coord-b',
       businessTaskId: biz.id,
-      execution: { backend: 'agy', node: 'local', model: 'gemini', reasoningEffort: 'high' },
+      capability: { backend: 'agy', model: 'gemini', reasoningEffort: 'high' },
+      placement: { kind: 'bound', node: 'local' },
       createdAt: 1_100,
     });
     store.actors.saveTask({

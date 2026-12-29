@@ -332,7 +332,8 @@ async function main(): Promise<void> {
           dispatchedByActorId: coordinator.id,
           contextDirectory: join(dataDir, 'tasks', taskId),
           skillPath: null,
-          execution: { backend: 'agy', model: MODEL, reasoningEffort: EFFORT as 'default' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' },
+          capability: { backend: 'agy', model: MODEL, reasoningEffort: EFFORT as 'default' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' },
+          placement: { kind: 'bound', node: 'local' },
           createdAt: now,
         });
         worker.status = 'running';
