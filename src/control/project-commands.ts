@@ -1927,7 +1927,10 @@ export class ProjectCommandService {
         this.store.outbox.enqueue(callerId, formatDecisionFeishuNotice(decision), `decision-request:${decision.id}`);
         mirrored = true;
       }
-      return { accepted: true, decision, mirrored };
+      const groupNotice = mirrored
+        ? 'Already mirrored to the project Feishu group; do not call send_group_message for this decision.'
+        : 'Not mirrored to the project Feishu group.';
+      return { accepted: true, mirrored, groupNotice, decision };
     }
 
     if (args.outcome === 'dismissed' && args.selectedOptionId !== undefined) {

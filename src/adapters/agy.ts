@@ -2276,7 +2276,8 @@ export class AgyAppServer implements ExecutionPort {
       }
 
       const toolName = params.toolCall.name ?? '';
-      if (this.mcpBridge.isOwnMcpPermissionTool(toolName)) {
+      const sessionRole: ProjectRole | undefined = entry ? (entry.role ?? 'worker') : undefined;
+      if (this.mcpBridge.isOwnMcpPermissionTool(toolName, sessionRole)) {
         const epoch = this.epoch;
         void this.write({
           jsonrpc: '2.0',

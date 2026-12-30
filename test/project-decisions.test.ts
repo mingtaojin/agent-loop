@@ -27,8 +27,9 @@ import { testExecution } from './test-config.js';
 
 const requestReceiptSchema = z.strictObject({
   accepted: z.literal(true),
-  decision: projectDecisionSchema,
   mirrored: z.boolean(),
+  groupNotice: z.string().min(1),
+  decision: projectDecisionSchema,
 });
 
 const resolveReceiptSchema = z.strictObject({
@@ -222,6 +223,7 @@ test('coordinator manage_decision request persists, mirrors to Feishu immediatel
 
   const first = requestReceiptSchema.parse(await f.call(requestCall));
   assert.equal(first.mirrored, true);
+  assert.match(first.groupNotice, /already mirrored/i);
   assert.equal(first.decision.status, 'open');
   assert.equal(first.decision.resolution, null);
   assert.equal(first.decision.projectId, 'app');
@@ -260,6 +262,7 @@ test('coordinator manage_decision request persists, mirrors to Feishu immediatel
     },
   }));
   assert.equal(noMirror.mirrored, false);
+  assert.match(noMirror.groupNotice, /not mirrored/i);
   await f.waitForFlushes();
   assert.equal(f.feishu.sent.slice(sentBefore).filter(item => item.chatId === coordChatId).length, 1);
 

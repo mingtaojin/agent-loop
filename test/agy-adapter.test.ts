@@ -511,7 +511,7 @@ test('ACP handshake, session/new metadata & MCP config, ordered config applicati
   assert.equal(meta?.antigravity?.systemPrompt?.append, 'Follow strict coordinator contract.');
   const mcpServers = newCall.params?.mcpServers as AgyMcpServerConfig[];
   assert.equal(mcpServers.length, 1);
-  assert.equal(mcpServers[0]?.name, server.mcpBridge.serverName);
+  assert.equal(mcpServers[0]?.name, server.mcpBridge.serverNameForRole('worker'));
   assert.match(mcpServers[0]?.url ?? '', /^http:\/\/127\.0\.0\.1:\d+\/mcp\/[a-f0-9]+$/);
   assert.match(mcpServers[0]?.headers[0]?.value ?? '', /^Bearer [a-f0-9]+$/);
 
@@ -800,6 +800,7 @@ test('native permission approval lifecycle: own nonce MCP auto-approved, imperso
 
   const sessionId = await server.createThread({
     taskId: 'task-approval',
+    role: 'coordinator',
     cwd: anchorCwd,
     instructions: 'Approval test',
     model: 'gemini-4-carbon',
@@ -808,7 +809,7 @@ test('native permission approval lifecycle: own nonce MCP auto-approved, imperso
   await server.startTurn({ threadId: sessionId, deliveryId: 'appr-1', input: [{ kind: 'text', text: 'Run tools' }] });
   await waitFor(() => activeControl !== null);
 
-  const ownToolName = `mcp_${server.mcpBridge.serverName}_send_group_message`;
+  const ownToolName = `mcp_${server.mcpBridge.serverNameForRole('coordinator')}_send_group_message`;
   activeControl!.sendServerRequest('perm-own-mcp', 'session/request_permission', {
     sessionId,
     toolCall: { toolCallId: 'tc-own', name: ownToolName, kind: 'other', title: ownToolName },
@@ -2428,9 +2429,22 @@ test('role-scoped MCP server naming isolates coordinator and worker schemas and 
   const workerMcp = harness.sessions.get(workerSessionId)?.mcpServers[0];
   assert.ok(coordMcp);
   assert.ok(workerMcp);
+  const expectedCoordServerName = server.mcpBridge.serverNameForRole('coordinator');
+  const expectedWorkerServerName = server.mcpBridge.serverNameForRole('worker');
+  assert.notEqual(expectedCoordServerName, expectedWorkerServerName);
+  assert.equal(coordMcp.name, expectedCoordServerName);
+  assert.equal(workerMcp.name, expectedWorkerServerName);
   assert.notEqual(coordMcp.name, workerMcp.name, 'coordinator and worker must not share the same MCP server name');
   assert.match(coordMcp.name, /^agent_loop_[a-f0-9]+_coordinator$/);
   assert.match(workerMcp.name, /^agent_loop_[a-f0-9]+_worker$/);
+  assert.equal(server.mcpBridge.isOwnMcpPermissionTool(`mcp_${expectedCoordServerName}_manage_decision`, 'coordinator'), true);
+  assert.equal(server.mcpBridge.isOwnMcpPermissionTool(`mcp_${expectedWorkerServerName}_send_agent_message`, 'worker'), true);
+  assert.equal(server.mcpBridge.isOwnMcpPermissionTool(`mcp_${expectedWorkerServerName}_manage_decision`, 'worker'), false);
+  assert.equal(server.mcpBridge.isOwnMcpPermissionTool(`mcp_${expectedCoordServerName}_send_agent_message`, 'worker'), false);
+  assert.equal(server.mcpBridge.isOwnMcpPermissionTool(`mcp_${expectedWorkerServerName}_send_agent_message`, 'coordinator'), false);
+  assert.equal(server.mcpBridge.isOwnMcpPermissionTool(`mcp_${expectedCoordServerName}_manage_decision`), true);
+  assert.equal(server.mcpBridge.isOwnMcpPermissionTool(`mcp_${expectedWorkerServerName}_send_agent_message`), true);
+  assert.equal(server.mcpBridge.isOwnMcpPermissionTool(`mcp_${expectedWorkerServerName}_manage_decision`), false);
 
   await server.startTurn({ threadId: coordinatorSessionId, deliveryId: 'coord-iso-1', input: [{ kind: 'text', text: 'decide' }] });
   await server.startTurn({ threadId: workerSessionId, deliveryId: 'worker-iso-1', input: [{ kind: 'text', text: 'work' }] });

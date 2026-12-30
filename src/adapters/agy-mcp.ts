@@ -4,7 +4,17 @@ import type { AddressInfo } from 'node:net';
 import { z } from 'zod';
 import { errorMessage } from '../domain.js';
 import { isWildcardHost } from '../execution.js';
-import { coordinatorToolCallSchema, hostToolNames, isHostToolNameForRole, toolDescription, workerToolCallSchema, type HostToolName, type ProjectRole } from '../tools.js';
+import {
+  coordinatorHostToolNames,
+  coordinatorToolCallSchema,
+  hostToolNames,
+  isHostToolNameForRole,
+  toolDescription,
+  workerHostToolNames,
+  workerToolCallSchema,
+  type HostToolName,
+  type ProjectRole,
+} from '../tools.js';
 
 export const agyHostToolNames = hostToolNames;
 export type AgyMcpToolName = HostToolName;
@@ -142,8 +152,8 @@ async function readRequestBody(request: IncomingMessage): Promise<string> {
 }
 
 export class AgyMcpBridge {
-  readonly serverName = `agent_loop_${randomBytes(6).toString('hex')}`;
-  private readonly ownPermissionToolNames: ReadonlySet<string>;
+  private readonly serverNamePrefix = `agent_loop_${randomBytes(6).toString('hex')}`;
+  private readonly ownPermissionToolNamesByRole: Readonly<Record<ProjectRole, ReadonlySet<string>>>;
   private readonly bindings = new Map<string, AgyMcpSessionBinding>();
   private onToolCall: AgyMcpToolHandler | undefined;
   private server: Server | undefined;
@@ -157,7 +167,10 @@ export class AgyMcpBridge {
 
   constructor(onToolCall?: AgyMcpToolHandler, options: AgyMcpBridgeOptions = {}) {
     this.onToolCall = onToolCall;
-    this.ownPermissionToolNames = new Set(agyHostToolNames.map(tool => `mcp_${this.serverName}_${tool}`));
+    this.ownPermissionToolNamesByRole = {
+      coordinator: new Set(coordinatorHostToolNames.map(tool => `mcp_${this.serverNameForRole('coordinator')}_${tool}`)),
+      worker: new Set(workerHostToolNames.map(tool => `mcp_${this.serverNameForRole('worker')}_${tool}`)),
+    };
     this.listenHost = options.listenHost ?? '127.0.0.1';
     this.listenPort = options.listenPort ?? 0;
     if (!Number.isInteger(this.listenPort) || this.listenPort < 0 || this.listenPort > 65535) {
@@ -170,12 +183,20 @@ export class AgyMcpBridge {
     this.publicHost = publicHost;
   }
 
+  serverNameForRole(role: ProjectRole): string {
+    return `${this.serverNamePrefix}_${role}`;
+  }
+
   setToolHandler(handler: AgyMcpToolHandler): void {
     this.onToolCall = handler;
   }
 
-  isOwnMcpPermissionTool(toolName: string): boolean {
-    return this.ownPermissionToolNames.has(toolName);
+  isOwnMcpPermissionTool(toolName: string, role?: ProjectRole): boolean {
+    if (role !== undefined) {
+      return this.ownPermissionToolNamesByRole[role].has(toolName);
+    }
+    return this.ownPermissionToolNamesByRole.coordinator.has(toolName)
+      || this.ownPermissionToolNamesByRole.worker.has(toolName);
   }
 
   async issueSessionServer(binding: {
@@ -188,17 +209,18 @@ export class AgyMcpBridge {
     const port = await this.ensureListening();
     if (this.closed) throw new Error('Agy MCP bridge is closed');
     const token = randomBytes(32).toString('hex');
+    const role: ProjectRole = binding.role ?? 'worker';
     this.bindings.set(token, {
       threadId: binding.threadId ?? null,
       taskId: binding.taskId ?? null,
-      role: binding.role ?? 'worker',
+      role,
       connectionEpoch: binding.connectionEpoch,
     });
     return {
       token,
       config: {
         type: 'http',
-        name: this.serverName,
+        name: this.serverNameForRole(role),
         url: `http://${formatUrlHost(this.publicHost)}:${port}/mcp/${token}`,
         headers: [{ name: 'Authorization', value: `Bearer ${token}` }],
       },
