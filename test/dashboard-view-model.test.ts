@@ -13,12 +13,12 @@ import {
   type ActorOperationalInput,
   type BusinessRollupTaskInput,
 } from '../src/dashboard/view-model.js';
-import { allowedReasoningEfforts } from '../src/execution.js';
+import { allowedReasoningEfforts, formatWorkerSlotQueuedReason } from '../src/execution.js';
 import { ProjectDashboardReader } from '../src/dashboard/reader.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import { ExecutionFixture } from './execution-fixture.js';
 import { testExecution } from './test-config.js';
-import { businessTaskIdSchema, type PendingRequest, type Task, type WorkerSignalSnapshot } from '../src/domain.js';
+import { businessTaskIdSchema, deriveBusinessTaskState, type PendingRequest, type Task, type WorkerSignalSnapshot, type WorkerSlotQueuedInfo, type WorkerSlotStatusSource } from '../src/domain.js';
 
 function actorInput(patch: Partial<ActorOperationalInput> = {}): ActorOperationalInput {
   return {
@@ -738,4 +738,331 @@ test('ProjectDashboardReader projects execution profile, interruptCards, nextRem
   ]);
   assert.equal(waitingCard.supervisory.status, 'queued_waiting');
   assert.equal(waitingCard.supervisory.subStatus, 'waiting');
+});
+
+
+test('re-queued workers with status=running and executionStatus=interrupted derive slot_queued rather than running across all derivation layers', () => {
+  const queuedInfo: WorkerSlotQueuedInfo = {
+    taskId: 'w-requeued',
+    node: 'test-perf',
+    candidateNodes: ['test-perf'],
+    priority: 'normal',
+    queuedAt: 5_000,
+    nodeStatuses: [{ node: 'test-perf', activeCount: 6, limit: 6 }],
+  };
+  const formattedReason = formatWorkerSlotQueuedReason(queuedInfo);
+
+  // 1. Authoritative slotQueued signal overrides status=running + executionStatus=interrupted
+  const opWithSlot = deriveActorOperational(actorInput({
+    status: 'running',
+    executionStatus: 'interrupted',
+    slotQueued: queuedInfo,
+  }));
+  assert.equal(opWithSlot.status, 'idle');
+  assert.match(opWithSlot.subLabel, /排队等槽位/);
+
+  const supWithSlot = deriveActorSupervisory({
+    status: 'running',
+    executionStatus: 'interrupted',
+    formalCompletion: 'active',
+    reason: null,
+    requests: [],
+    recovery: { attempts: 0, lastError: null },
+    slotQueued: queuedInfo,
+    updatedAt: 5_200,
+  });
+  assert.equal(supWithSlot.status, 'queued_waiting');
+  assert.equal(supWithSlot.subStatus, 'slot_queued');
+  assert.equal(supWithSlot.subLabel, '排队等槽位');
+  assert.equal(supWithSlot.agingSinceAt, 5_000);
+  assert.match(supWithSlot.detail ?? '', /test-perf \(6\/6\)/);
+
+  const bizWithSlot = deriveBusinessTaskState({
+    declaredStatus: 'open',
+    statusNote: '',
+    closureOutcome: null,
+    summary: '',
+    statusUpdatedAt: 1_000,
+    createdAt: 1_000,
+    updatedAt: 5_200,
+    activeDependencies: [],
+    openDecisions: [],
+    workers: [
+      workerSignal({
+        taskId: 'w-requeued',
+        runtimeStatus: 'running',
+        executionStatus: 'interrupted',
+        slotQueued: queuedInfo,
+        updatedAt: 5_200,
+      }),
+    ],
+  });
+  assert.equal(bizWithSlot.derivedSubStatus, 'in_progress');
+  assert.equal(bizWithSlot.subStatus, 'slot_queued');
+  assert.equal(bizWithSlot.subLabel, '排队等槽位');
+  assert.equal(bizWithSlot.runningWorkerCount, 0);
+  assert.equal(bizWithSlot.activeWorkerCount, 1);
+
+  // 2. Reason-only fallback when slotQueued is null and executionStatus !== running
+  const opReasonOnly = deriveActorOperational(actorInput({
+    status: 'running',
+    executionStatus: 'interrupted',
+    slotQueued: null,
+    reason: formattedReason,
+  }));
+  assert.equal(opReasonOnly.status, 'idle');
+  assert.equal(opReasonOnly.subLabel, '排队等待槽位');
+
+  const supReasonOnly = deriveActorSupervisory({
+    status: 'running',
+    executionStatus: 'interrupted',
+    formalCompletion: 'active',
+    reason: formattedReason,
+    requests: [],
+    recovery: { attempts: 0, lastError: null },
+    slotQueued: null,
+    updatedAt: 5_300,
+  });
+  assert.equal(supReasonOnly.status, 'queued_waiting');
+  assert.equal(supReasonOnly.subStatus, 'slot_queued');
+  assert.equal(supReasonOnly.subLabel, '排队等槽位');
+  assert.equal(supReasonOnly.detail, formattedReason);
+
+  const bizReasonOnly = deriveBusinessTaskState({
+    declaredStatus: 'open',
+    statusNote: '',
+    closureOutcome: null,
+    summary: '',
+    statusUpdatedAt: 1_000,
+    createdAt: 1_000,
+    updatedAt: 5_300,
+    activeDependencies: [],
+    openDecisions: [],
+    workers: [
+      workerSignal({
+        taskId: 'w-requeued-reason',
+        runtimeStatus: 'running',
+        executionStatus: 'interrupted',
+        slotQueued: null,
+        reason: formattedReason,
+        updatedAt: 5_300,
+      }),
+    ],
+  });
+  assert.equal(bizReasonOnly.derivedSubStatus, 'in_progress');
+  assert.equal(bizReasonOnly.subStatus, 'slot_queued');
+  assert.equal(bizReasonOnly.subLabel, '排队等槽位');
+  assert.equal(bizReasonOnly.runningWorkerCount, 0);
+
+  // 3. Stale queued reason while actively executing (executionStatus=running, slotQueued=null) must stay running
+  const opStaleReason = deriveActorOperational(actorInput({
+    status: 'running',
+    executionStatus: 'running',
+    slotQueued: null,
+    reason: formattedReason,
+  }));
+  assert.equal(opStaleReason.status, 'running');
+  assert.equal(opStaleReason.subLabel, '推进中');
+
+  const supStaleReason = deriveActorSupervisory({
+    status: 'running',
+    executionStatus: 'running',
+    formalCompletion: 'active',
+    reason: formattedReason,
+    requests: [],
+    recovery: { attempts: 0, lastError: null },
+    slotQueued: null,
+    updatedAt: 5_400,
+  });
+  assert.equal(supStaleReason.status, 'in_progress');
+  assert.equal(supStaleReason.subStatus, 'running');
+  assert.equal(supStaleReason.subLabel, '推进中');
+
+  const bizStaleReason = deriveBusinessTaskState({
+    declaredStatus: 'open',
+    statusNote: '',
+    closureOutcome: null,
+    summary: '',
+    statusUpdatedAt: 1_000,
+    createdAt: 1_000,
+    updatedAt: 5_400,
+    activeDependencies: [],
+    openDecisions: [],
+    workers: [
+      workerSignal({
+        taskId: 'w-actually-running',
+        runtimeStatus: 'running',
+        executionStatus: 'running',
+        slotQueued: null,
+        reason: formattedReason,
+        updatedAt: 5_400,
+      }),
+    ],
+  });
+  assert.equal(bizStaleReason.subStatus, 'running');
+  assert.equal(bizStaleReason.runningWorkerCount, 1);
+
+  // 4. Business task with 1 running worker + 1 re-queued worker counts only 1 running worker
+  const bizMixed = deriveBusinessTaskState({
+    declaredStatus: 'open',
+    statusNote: '',
+    closureOutcome: null,
+    summary: '',
+    statusUpdatedAt: 1_000,
+    createdAt: 1_000,
+    updatedAt: 5_500,
+    activeDependencies: [],
+    openDecisions: [],
+    workers: [
+      workerSignal({
+        taskId: 'w-running-1',
+        runtimeStatus: 'running',
+        executionStatus: 'running',
+        slotQueued: null,
+        updatedAt: 5_500,
+      }),
+      workerSignal({
+        taskId: 'w-requeued-2',
+        runtimeStatus: 'running',
+        executionStatus: 'interrupted',
+        slotQueued: queuedInfo,
+        updatedAt: 5_500,
+      }),
+    ],
+  });
+  assert.equal(bizMixed.subStatus, 'running');
+  assert.equal(bizMixed.subLabel, '推进中');
+  assert.equal(bizMixed.runningWorkerCount, 1);
+  assert.equal(bizMixed.activeWorkerCount, 2);
+
+  const mixedRollup = deriveBusinessRollup(
+    { declaredStatus: 'open', closureOutcome: null, statusNote: '', summary: '' },
+    [opStaleReason, opWithSlot],
+  );
+  assert.equal(mixedRollup.status, 'running');
+  assert.deepEqual(mixedRollup.counts, { attention: 0, failed: 0, running: 1, idle: 1, completed: 0 });
+
+  // Blocking anomalies still outrank slot_queued
+  const supWatchdogInterrupted = deriveActorSupervisory({
+    status: 'running',
+    executionStatus: 'interrupted',
+    formalCompletion: 'active',
+    reason: formattedReason,
+    requests: [],
+    recovery: { attempts: 0, lastError: null },
+    slotQueued: queuedInfo,
+    watchdog: {
+      taskId: 'w-requeued',
+      threadId: 'thr-1',
+      turnId: 'turn-1',
+      kind: 'inactivity',
+      level: 'interrupted',
+      sinceAt: 4_000,
+      lastActivityAt: 4_000,
+      detectedAt: 4_800,
+      idleMs: 800,
+      stuckTool: null,
+      interruptedAt: 4_900,
+      message: 'Watchdog interrupted stalled turn',
+    },
+    updatedAt: 5_600,
+  });
+  assert.equal(supWatchdogInterrupted.status, 'blocked');
+  assert.equal(supWatchdogInterrupted.subStatus, 'watchdog_interrupted');
+});
+
+test('ProjectDashboardReader reports slot_queued and activeWorkerCount=0 for business tasks whose workers are re-queued after interruption', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dashboard-slot-requeue-reader-'));
+  const store = new ControlPlaneStore(root);
+  const feed = new ExecutionFixture();
+  t.after(async () => { store.close(); await rm(root, { recursive: true, force: true }); });
+
+  store.projects.ensureProjectRow({ id: 'perf', name: 'Perf', directory: root, repositories: [], instructions: '' });
+  const coord = store.actors.createCoordinator({
+    id: 'coord', projectId: 'perf', sourceId: 'coord:src', prompt: 'Coordinate Perf', contextDirectory: root, skillPath: null, createdAt: 10,
+  });
+  store.actors.saveTask({ ...coord, status: 'idle', executionStatus: 'idle', updatedAt: 20 });
+
+  const requeuedWorker = store.actors.createWorker({
+    id: 'w-requeued-904',
+    projectId: 'perf',
+    sourceId: 'w-904:src',
+    prompt: 'Run perf case #904',
+    dispatchedAt: 30,
+    dispatchRequestId: 'req-904',
+    dispatchedByActorId: coord.id,
+    contextDirectory: root,
+    skillPath: null,
+    capability: testExecution.worker,
+    placement: { kind: 'bound', node: 'test-perf' },
+    createdAt: 30,
+  });
+
+  const queuedEntry: WorkerSlotQueuedInfo = {
+    taskId: requeuedWorker.id,
+    node: 'test-perf',
+    candidateNodes: ['test-perf'],
+    priority: 'normal',
+    queuedAt: 200,
+    nodeStatuses: [{ node: 'test-perf', activeCount: 6, limit: 6 }],
+  };
+  store.actors.saveTask({
+    ...requeuedWorker,
+    status: 'running',
+    executionStatus: 'interrupted',
+    reason: formatWorkerSlotQueuedReason(queuedEntry),
+    updatedAt: 250,
+  });
+
+  const { businessTask } = store.projects.createBusinessTask({
+    projectId: 'perf',
+    coordinatorTaskId: coord.id,
+    title: 'Perf case #904',
+    source: { kind: 'manual', createdAt: 25 },
+    now: 25,
+  });
+  store.projects.assignBusinessTask('perf', businessTask.id, requeuedWorker.id, coord.id);
+
+  const workerSlots: WorkerSlotStatusSource = {
+    revision: () => 1,
+    queuedFor: taskId => (taskId === requeuedWorker.id ? queuedEntry : null),
+    snapshot: () => ({
+      nodes: [
+        {
+          node: 'test-perf',
+          limit: 6,
+          runningTaskIds: ['r1', 'r2', 'r3', 'r4', 'r5', 'r6'],
+          runningByProject: { perf: 6 },
+          reservedTaskIds: [],
+          suspendedTaskIds: [],
+          queued: [queuedEntry],
+        },
+      ],
+      sharedQueue: [],
+    }),
+  };
+
+  const reader = new ProjectDashboardReader(store, feed.execution, undefined, workerSlots);
+  const overview = reader.overview();
+
+  const workerCard = overview.tasks.find(item => item.id === requeuedWorker.id);
+  assert.ok(workerCard);
+  assert.equal(workerCard.operational.status, 'idle');
+  assert.match(workerCard.operational.subLabel, /排队等槽位/);
+  assert.equal(workerCard.supervisory.status, 'queued_waiting');
+  assert.equal(workerCard.supervisory.subStatus, 'slot_queued');
+  assert.equal(workerCard.supervisory.subLabel, '排队等槽位');
+
+  const bizCard = overview.businessTasks.find(item => item.id === businessTask.id);
+  assert.ok(bizCard);
+  assert.equal(bizCard.rollup.counts.running, 0);
+  assert.equal(bizCard.rollup.counts.idle, 1);
+  assert.equal(bizCard.supervisory.subStatus, 'slot_queued');
+  assert.equal(bizCard.supervisory.subLabel, '排队等槽位');
+
+  const supItem = overview.supervisory.items.find(item => item.businessTaskId === businessTask.id);
+  assert.ok(supItem);
+  assert.equal(supItem.supervisory.subStatus, 'slot_queued');
+  assert.equal(supItem.supervisory.subLabel, '排队等槽位');
+  assert.equal(supItem.activeWorkerCount, 0);
 });

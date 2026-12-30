@@ -86,6 +86,7 @@ export {
   externalWatchViewSchema,
   idSchema,
   isNativeWaitRequestKind,
+  isWorkerWaitingForSlot,
   normalizeLegacyDeliverable,
   parseExternalWatchRefInput,
   projectNoteKindSchema,

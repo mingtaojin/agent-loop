@@ -857,12 +857,21 @@ function formatReminderClock(epochMs: number): string {
   return `${hh}:${mm}`;
 }
 
+export function isWorkerWaitingForSlot(input: {
+  readonly slotQueued?: WorkerSlotQueuedInfo | null;
+  readonly reason?: string | null;
+  readonly executionStatus?: string | null;
+}): boolean {
+  if (input.slotQueued != null) return true;
+  if (input.executionStatus === 'running') return false;
+  return isWorkerSlotQueuedReason(input.reason?.trim() ?? '');
+}
+
 function isActiveWorkerInProgress(worker: WorkerSignalSnapshot): boolean {
   return worker.runtimeStatus === 'running'
     || worker.executionStatus === 'running'
     || worker.runtimeStatus === 'pending'
-    || worker.slotQueued !== null
-    || isWorkerSlotQueuedReason(worker.reason)
+    || isWorkerWaitingForSlot(worker)
     || worker.nextReminder !== null;
 }
 
@@ -958,7 +967,8 @@ function nativeRequestView(kind: WorkerPendingRequestKind): {
 export function deriveBusinessTaskState(input: DeriveBusinessTaskStateInput): DerivedBusinessTaskState {
   const activeWorkers = input.workers.filter(worker => worker.assignmentStatus === 'active');
   const runningWorkers = activeWorkers.filter(
-    worker => worker.runtimeStatus === 'running' || worker.executionStatus === 'running',
+    worker => !isWorkerWaitingForSlot(worker)
+      && (worker.runtimeStatus === 'running' || worker.executionStatus === 'running'),
   );
 
   if (input.declaredStatus === 'closed') {
@@ -1121,7 +1131,7 @@ export function deriveBusinessTaskState(input: DeriveBusinessTaskStateInput): De
       };
     }
 
-    const slotQueuedWorker = activeWorkers.find(worker => worker.slotQueued !== null || isWorkerSlotQueuedReason(worker.reason));
+    const slotQueuedWorker = activeWorkers.find(isWorkerWaitingForSlot);
     if (slotQueuedWorker) {
       const q = slotQueuedWorker.slotQueued;
       const detail = q
