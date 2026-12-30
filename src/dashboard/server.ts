@@ -26,10 +26,47 @@ import { reasoningEffortSchema, type ExecutionProfile } from '../execution.js';
 import { WorkbenchCommandError, type WorkbenchCommands } from './commands.js';
 import { LiveExecution } from './live-execution.js';
 import { boundedDashboardText, dashboardEvent, ProjectDashboardReader, toWorkbenchOverview } from './reader.js';
-import { dashboardHtml, dashboardCss, dashboardScript } from './page.js';
+
+export const CONTROL_PLANE_API_VERSION = 1 as const;
+
+export interface ControlPlaneApiMeta {
+  service: 'agent-loop';
+  apiVersion: typeof CONTROL_PLANE_API_VERSION;
+  mode: 'api-only';
+  interactive: boolean;
+  capabilities: {
+    snapshot: true;
+    workbenchView: true;
+    taskDetail: true;
+    businessTaskDetail: true;
+    historyPagination: true;
+    sseEvents: true;
+    projectRules: true;
+    triageIssues: true;
+    approvals: boolean;
+    decisions: boolean;
+    actorControl: boolean;
+    businessLifecycle: boolean;
+    coordinatorMessages: boolean;
+    workerMessages: boolean;
+    reasoningEffort: boolean;
+    projectRuleMutations: boolean;
+  };
+  endpoints: {
+    meta: '/api/meta';
+    snapshot: '/api/snapshot';
+    projects: '/api/projects';
+    events: '/api/events';
+  };
+  cors: {
+    enabled: boolean;
+  };
+}
 
 const MAX_POST_BODY_BYTES = 262_144;
 const GZIP_MIN_BYTES = 2_048;
+const CORS_ALLOWED_HEADERS = 'Content-Type, Idempotency-Key, If-None-Match, Last-Event-ID, X-Dashboard-View, X-Dashboard-Limit, X-Dashboard-Compact';
+const CORS_EXPOSED_HEADERS = 'ETag, X-Dashboard-Now, X-Dashboard-Runtime-Last-Seen';
 
 function acceptsGzip(request: IncomingMessage): boolean {
   const raw = request.headers['accept-encoding'];
@@ -50,11 +87,19 @@ function parseOptionalPositiveInt(raw: string | null): number | undefined {
   return Math.floor(parsed);
 }
 
-const STATIC_ASSETS = new Map([
-  ['/', { type: 'text/html; charset=utf-8', raw: Buffer.from(dashboardHtml, 'utf8'), gzip: gzipSync(Buffer.from(dashboardHtml, 'utf8')) }],
-  ['/app.css', { type: 'text/css; charset=utf-8', raw: Buffer.from(dashboardCss, 'utf8'), gzip: gzipSync(Buffer.from(dashboardCss, 'utf8')) }],
-  ['/app.js', { type: 'text/javascript; charset=utf-8', raw: Buffer.from(dashboardScript, 'utf8'), gzip: gzipSync(Buffer.from(dashboardScript, 'utf8')) }],
-]);
+function mergeVaryHeader(existing: string | undefined, addition: string): string {
+  const parts = new Set(
+    (existing ?? '')
+      .split(',')
+      .map(item => item.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  for (const item of addition.split(',')) {
+    const normalized = item.trim().toLowerCase();
+    if (normalized) parts.add(normalized);
+  }
+  return [...parts].join(', ');
+}
 
 class HttpBodyError extends Error {
   constructor(
@@ -216,12 +261,18 @@ export async function startDashboard(options: {
   heartbeat?: RuntimeHeartbeatSource;
   coordinatorExecution?: ExecutionProfile;
   projects?: readonly ProjectConfig[];
+  allowedOrigins?: readonly string[] | (() => readonly string[]);
   dataDir: string;
   port: number;
   host?: '127.0.0.1' | '0.0.0.0';
 }) {
   const execution = options.execution ?? new LiveExecution();
   const listenHost = options.host ?? '0.0.0.0';
+  const resolveAllowedOrigins = (): readonly string[] => (
+    typeof options.allowedOrigins === 'function'
+      ? options.allowedOrigins()
+      : (options.allowedOrigins ?? [])
+  );
   const networkAddresses = () => Object.values(networkInterfaces()).flatMap(addresses => (addresses ?? []).filter(address => address.family === 'IPv4' && !address.internal).map(address => address.address));
   let store: ControlPlaneStore | null = null;
   const clients = new Set<ServerResponse>();
@@ -271,9 +322,11 @@ export async function startDashboard(options: {
     const raw = Buffer.from(JSON.stringify(value), 'utf8');
     const useGzip = Boolean(request && raw.length >= GZIP_MIN_BYTES && acceptsGzip(request));
     const body = useGzip ? gzipSync(raw) : raw;
+    const existingVary = response.getHeader('vary');
+    const existingVaryStr = Array.isArray(existingVary) ? existingVary.join(', ') : (typeof existingVary === 'string' ? existingVary : undefined);
     const headers: Record<string, string> = {
       'content-type': 'application/json; charset=utf-8',
-      ...(useGzip ? { 'content-encoding': 'gzip', vary: 'accept-encoding' } : {}),
+      ...(useGzip ? { 'content-encoding': 'gzip', vary: mergeVaryHeader(existingVaryStr, 'accept-encoding') } : {}),
       ...(extraHeaders ?? {}),
     };
     response.writeHead(status, headers);
@@ -281,9 +334,11 @@ export async function startDashboard(options: {
   };
   const sendBuffer = (response: ServerResponse, status: number, contentType: string, raw: Buffer, gzip: Buffer | null, request: IncomingMessage, extraHeaders?: Record<string, string>) => {
     const useGzip = Boolean(gzip && raw.length >= GZIP_MIN_BYTES && acceptsGzip(request));
+    const existingVary = response.getHeader('vary');
+    const existingVaryStr = Array.isArray(existingVary) ? existingVary.join(', ') : (typeof existingVary === 'string' ? existingVary : undefined);
     const headers: Record<string, string> = {
       'content-type': contentType,
-      ...(useGzip ? { 'content-encoding': 'gzip', vary: 'accept-encoding' } : {}),
+      ...(useGzip ? { 'content-encoding': 'gzip', vary: mergeVaryHeader(existingVaryStr, 'accept-encoding') } : {}),
       ...(extraHeaders ?? {}),
     };
     response.writeHead(status, headers);
@@ -389,15 +444,43 @@ export async function startDashboard(options: {
     const address = server.address();
     const port = address && typeof address !== 'string' ? address.port : options.port;
     const allowedHosts = ['127.0.0.1', 'localhost', ...(listenHost === '0.0.0.0' ? ['0.0.0.0', hostname(), hostname().split('.')[0], ...networkAddresses()] : [])].map(name => name + ':' + port);
-    if (!allowedHosts.includes(host) || (request.headers.origin && request.headers.origin !== 'http://' + host)) {
+    if (!allowedHosts.includes(host)) {
       json(response, 403, { error: '仅允许监听地址上的同源访问' }); return;
+    }
+    const configuredOrigins = resolveAllowedOrigins();
+    const rawOrigin = request.headers.origin;
+    const origin = Array.isArray(rawOrigin) ? rawOrigin[0] : rawOrigin;
+    const sameOrigin = origin !== undefined && (origin === 'http://' + host || origin === 'https://' + host);
+    const corsAllowedOrigin = origin !== undefined && !sameOrigin && (configuredOrigins.includes('*') || configuredOrigins.includes(origin))
+      ? origin
+      : null;
+    if (origin !== undefined && !sameOrigin && corsAllowedOrigin === null) {
+      json(response, 403, { error: '仅允许监听地址上的同源访问或已授权跨域来源' }); return;
+    }
+    if (corsAllowedOrigin !== null) {
+      response.setHeader('access-control-allow-origin', corsAllowedOrigin);
+      response.setHeader('vary', 'origin');
+      response.setHeader('access-control-allow-methods', options.commands ? 'GET, POST, OPTIONS' : 'GET, OPTIONS');
+      response.setHeader('access-control-allow-headers', CORS_ALLOWED_HEADERS);
+      response.setHeader('access-control-expose-headers', CORS_EXPOSED_HEADERS);
+      response.setHeader('access-control-max-age', '600');
     }
     const rawSecFetchSite = request.headers['sec-fetch-site'];
     if (rawSecFetchSite !== undefined) {
       const secFetchSite = Array.isArray(rawSecFetchSite) ? rawSecFetchSite[0] : rawSecFetchSite;
-      if (secFetchSite !== 'same-origin' && secFetchSite !== 'none') {
+      if (secFetchSite !== 'same-origin' && secFetchSite !== 'none' && corsAllowedOrigin === null) {
         json(response, 403, { error: '拒绝跨站请求' }); return;
       }
+    }
+    if (request.method === 'OPTIONS') {
+      if (corsAllowedOrigin !== null || (sameOrigin && request.headers['access-control-request-method'] !== undefined)) {
+        response.setHeader('allow', options.commands ? 'GET, POST, OPTIONS' : 'GET, OPTIONS');
+        response.writeHead(204);
+        response.end();
+        return;
+      }
+      if (!options.commands) { response.setHeader('allow', 'GET'); json(response, 405, { error: '调试面板只读' }); return; }
+      response.setHeader('allow', 'GET, POST'); json(response, 405, { error: '不支持的请求方法' }); return;
     }
     if (!options.commands) {
       if (request.method !== 'GET') { response.setHeader('allow', 'GET'); json(response, 405, { error: '调试面板只读' }); return; }
@@ -562,12 +645,45 @@ export async function startDashboard(options: {
         json(response, 500, { error: errorMessage(error) }); return;
       }
     }
-    const asset = STATIC_ASSETS.get(url.pathname);
-    if (asset) {
-      sendBuffer(response, 200, asset.type, asset.raw, asset.gzip, request);
-      return;
-    }
     try {
+      if (url.pathname === '/api/meta') {
+        const interactive = Boolean(options.commands);
+        const meta: ControlPlaneApiMeta = {
+          service: 'agent-loop',
+          apiVersion: CONTROL_PLANE_API_VERSION,
+          mode: 'api-only',
+          interactive,
+          capabilities: {
+            snapshot: true,
+            workbenchView: true,
+            taskDetail: true,
+            businessTaskDetail: true,
+            historyPagination: true,
+            sseEvents: true,
+            projectRules: true,
+            triageIssues: true,
+            approvals: interactive,
+            decisions: interactive,
+            actorControl: interactive,
+            businessLifecycle: interactive,
+            coordinatorMessages: interactive,
+            workerMessages: interactive,
+            reasoningEffort: interactive,
+            projectRuleMutations: interactive,
+          },
+          endpoints: {
+            meta: '/api/meta',
+            snapshot: '/api/snapshot',
+            projects: '/api/projects',
+            events: '/api/events',
+          },
+          cors: {
+            enabled: configuredOrigins.length > 0,
+          },
+        };
+        json(response, 200, meta, request);
+        return;
+      }
       if (url.pathname === '/api/snapshot') {
         const viewParam = url.searchParams.get('view') ?? firstHeaderValue(request, 'x-dashboard-view');
         const view = viewParam === 'workbench' ? 'workbench' : 'full';
@@ -836,6 +952,8 @@ export async function startDashboard(options: {
     url: 'http://127.0.0.1:' + address.port,
     listenAddress: listenHost + ':' + address.port,
     networkUrls: listenHost === '0.0.0.0' ? networkAddresses().map(ip => 'http://' + ip + ':' + address.port) : [],
+    apiVersion: CONTROL_PLANE_API_VERSION,
+    mode: 'api-only' as const,
     close() {
       closing ??= (async () => {
         try {

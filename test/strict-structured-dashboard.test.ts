@@ -15,7 +15,6 @@ import {
   projectConfigSchema,
 } from '../src/domain.js';
 import { coordinatorToolCallSchema } from '../src/tools.js';
-import { dashboardScript } from '../src/dashboard/page.js';
 import { ProjectDashboardReader } from '../src/dashboard/reader.js';
 import { startDashboard } from '../src/dashboard/server.js';
 import { resolveStructuredActorTitle } from '../src/dashboard/view-model.js';
@@ -405,10 +404,4 @@ test('dashboard strips all free-text fallback, prompt-regex titles, rawPrompt, t
   assert.equal('taskRecords' in taskJson, false, '/api/tasks/:id must not expose retired taskRecords');
   assert.equal(Array.isArray(taskJson.directChat), true);
   assert.equal((taskJson.directChat as unknown[]).length, 2);
-
-  // 7. Frontend bundle parses cleanly and contains zero legacy regex guessing helpers
-  assert.doesNotThrow(() => new Function(dashboardScript), 'dashboardScript must be valid JavaScript');
-  assert.equal(dashboardScript.includes('classifyDeliveryRef'), false);
-  assert.equal(dashboardScript.includes('isSameStreamContent'), false);
-  assert.equal(dashboardScript.includes('deriveCleanActorTitle'), false);
 });

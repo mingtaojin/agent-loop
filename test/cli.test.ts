@@ -303,8 +303,15 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) test(`actual CLI run serves
   assert.equal(started.event, 'started'); assert.equal(started.dataDir, join(await realpath(fixture.root), 'data')); assert.equal(started.tasks, 0);
   assert.equal(started.dashboard.url, fixture.url); assert.equal(started.dashboard.listenAddress, `0.0.0.0:${fixture.port}`);
   assert.ok(Array.isArray(started.dashboard.networkUrls));
-  const page = await fetch(fixture.url);
-  assert.equal(page.status, 200); assert.match(await page.text(), /监督控制与决策分诊工作台/);
+  const rootRes = await fetch(fixture.url);
+  assert.equal(rootRes.status, 404);
+  const metaRes = await fetch(fixture.url + '/api/meta');
+  assert.equal(metaRes.status, 200);
+  const meta = await metaRes.json();
+  assert.equal(meta.service, 'agent-loop');
+  assert.equal(meta.mode, 'api-only');
+  assert.equal(meta.apiVersion, 1);
+  assert.equal(meta.interactive, true);
   const snapshot = await (await fetch(fixture.url + '/api/snapshot')).json();
   assert.equal(snapshot.runtime.pid, fixture.child.pid); assert.equal(snapshot.runtime.status, 'running');
   assert.deepEqual(snapshot.tasks, []);
@@ -344,9 +351,9 @@ for (const closeFails of [false, true]) test(`CLI startup failure closes dashboa
 test('CLI repeated signals during runtime startup close both services without announcing started', async t => {
   const fixture = await runFixture(t, { startup: 'slow' });
   await waitFor(() => access(join(fixture.root, 'feishu-started')).then(() => true, () => false));
-  await waitFor(() => fetch(fixture.url, { headers: { connection: 'close' } }).then(response => { void response.body?.cancel(); return response.status === 200; }, () => false));
+  await waitFor(() => fetch(fixture.url + '/api/meta', { headers: { connection: 'close' } }).then(response => { void response.body?.cancel(); return response.status === 200; }, () => false));
   fixture.child.kill('SIGTERM');
-  await waitFor(() => fetch(fixture.url, { headers: { connection: 'close' } }).then(response => { void response.body?.cancel(); return false; }, () => true));
+  await waitFor(() => fetch(fixture.url + '/api/meta', { headers: { connection: 'close' } }).then(response => { void response.body?.cancel(); return false; }, () => true));
   fixture.child.kill('SIGTERM');
   await writeFile(join(fixture.root, 'finish-startup'), 'yes');
   assert.deepEqual(await fixture.exited, { code: 0, signal: null });

@@ -6,19 +6,16 @@ import { once } from 'node:events';
 import { mkdtemp, mkdir, rm, access } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { Script, createContext, runInContext } from 'node:vm';
 import { networkInterfaces } from 'node:os';
 import { request } from 'node:http';
 import { createConnection } from 'node:net';
 import { test } from 'node:test';
 import { z } from 'zod';
 import { startDashboard } from '../src/dashboard/server.js';
-import { dashboardCss, dashboardHtml, dashboardScript } from '../src/dashboard/page.js';
 import { deriveActorOperational } from '../src/dashboard/view-model.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
 import { configSchema } from '../src/config.js';
 import { CodexAppServer } from './helpers/codex.js';
-import { MockNodeList } from './helpers/dom-node-list.js';
 import { ControlPlaneStore } from '../src/storage/index.js';
 import { executionEventSchema } from '../src/execution-events.js';
 import { codexExecutionEvent } from '../src/adapters/codex-events.js';
@@ -43,13 +40,17 @@ test('dashboard projects configured project coordinator and worker actors cleanl
   assert.equal(card.role, 'worker');
 });
 
-test('dashboard serves a read-only local page before the runtime database exists', async t => {
+test('dashboard serves a read-only headless API before the runtime database exists', async t => {
   const root = await mkdtemp(join(tmpdir(), 'agent-dashboard-empty-'));
   const dashboard = await startDashboard({ dataDir: join(root, 'not-created'), port: 0 });
   t.after(async () => { await dashboard.close(); await rm(root, { recursive: true, force: true }); });
-  const page = await fetch(dashboard.url);
-  assert.equal(page.status, 200); assert.match(await page.text(), /监督控制与决策分诊工作台/);
-  assert.match(page.headers.get('content-security-policy') ?? '', /frame-ancestors 'none'/);
+  assert.equal((await fetch(dashboard.url)).status, 404);
+  const metaRes = await fetch(dashboard.url + '/api/meta');
+  assert.equal(metaRes.status, 200);
+  assert.match(metaRes.headers.get('content-security-policy') ?? '', /frame-ancestors 'none'/);
+  const meta = await metaRes.json();
+  assert.equal(meta.mode, 'api-only');
+  assert.equal(meta.interactive, false);
   const data = await (await fetch(dashboard.url + '/api/snapshot')).json();
   assert.deepEqual(data.tasks, []); assert.equal(data.runtime, null);
   await assert.rejects(access(join(root, 'not-created')));
@@ -62,277 +63,8 @@ test('dashboard serves a read-only local page before the runtime database exists
   assert.equal(foreignHostStatus, 403);
   assert.equal((await fetch(dashboard.url + '/api/tasks/missing')).status, 404);
   assert.equal((await fetch(dashboard.url + '/api/events?taskId=missing&after=NaN')).status, 400);
-  assert.equal((await fetch(dashboard.url + '/app.css')).status, 200);
-  assert.match((await fetch(dashboard.url + '/app.js')).headers.get('content-type') ?? '', /javascript/);
-  assert.doesNotThrow(() => new Script(dashboardScript));
-});
-
-test('Interactive workbench UI enforces CSP/DOM safety, guards stale switches, preserves collapsed tool items, manages sticky follow, and disables writes in read-only mode', async () => {
-  assert.doesNotMatch(dashboardScript, /innerHTML|outerHTML|insertAdjacentHTML/);
-  assert.doesNotMatch(dashboardHtml, /\bstyle\s*=/);
-  assert.doesNotMatch(dashboardHtml + dashboardScript, /btn-scheme|btn-live-sim|btn-stale-sim|btn-push-sample-log|auth:ok/);
-
-  class DomElement {
-    private _children: DomElement[] = [];
-    private _text = '';
-    className = '';
-    value = '';
-    hidden = false;
-    disabled = false;
-    checked = true;
-    open = false;
-    type = '';
-    href = '';
-    target = '';
-    rel = '';
-    title = '';
-    placeholder = '';
-    scrollTop = 0;
-    scrollHeight = 600;
-    clientHeight = 200;
-    style: Record<string, string> = {};
-    dataset: Record<string, string> = {};
-    attributes = new Map<string, string>();
-    listeners = new Map<string, ((event?: unknown) => void)[]>();
-    classList = {
-      add: (name: string) => { const s = new Set(this.className.split(/\s+/).filter(Boolean)); s.add(name); this.className = [...s].join(' '); },
-      remove: (name: string) => { const s = new Set(this.className.split(/\s+/).filter(Boolean)); s.delete(name); this.className = [...s].join(' '); },
-      toggle: (name: string, force?: boolean) => {
-        const s = new Set(this.className.split(/\s+/).filter(Boolean));
-        const next = force !== undefined ? force : !s.has(name);
-        if (next) s.add(name); else s.delete(name);
-        this.className = [...s].join(' ');
-      },
-      contains: (name: string) => this.className.split(/\s+/).filter(Boolean).includes(name),
-    };
-    constructor(readonly tagName = '') {}
-    private flatten(children: DomElement[]): DomElement[] {
-      const result: DomElement[] = [];
-      for (const child of children) {
-        if (child.tagName === 'fragment') {
-          result.push(...child._children);
-          child._children = [];
-        } else {
-          result.push(child);
-        }
-      }
-      return result;
-    }
-    get childNodes(): MockNodeList<DomElement> {
-      return new MockNodeList(this._children);
-    }
-    get textContent(): string {
-      return this._children.length ? this._children.map(child => child.textContent).join('') : this._text;
-    }
-    set textContent(value: string) {
-      this._text = String(value ?? '');
-      this._children = [];
-    }
-    get innerText(): string {
-      return this._children.length ? this._children.map(child => child.innerText).join('\n') : this._text;
-    }
-    append(...children: DomElement[]) { this._children.push(...this.flatten(children)); }
-    replaceChildren(...children: DomElement[]) { this._text = ''; this._children = this.flatten(children); }
-    setAttribute(name: string, value: string) { this.attributes.set(name, value); }
-    removeAttribute(name: string) { this.attributes.delete(name); if (name === 'href') this.href = ''; }
-    addEventListener(name: string, listener: (event?: unknown) => void) {
-      const list = this.listeners.get(name) ?? [];
-      list.push(listener);
-      this.listeners.set(name, list);
-    }
-    dispatch(name: string, event?: unknown) {
-      for (const listener of this.listeners.get(name) ?? []) listener(event);
-    }
-    scrollTo(opts: { top: number }) { this.scrollTop = opts.top; }
-    descendants(): DomElement[] { return this._children.flatMap(child => [child, ...child.descendants()]); }
-  }
-
-  class FakeStream {
-    static readonly OPEN = 1;
-    static readonly CLOSED = 2;
-    readyState = 0;
-    closed = false;
-    onopen = () => {};
-    onerror = () => {};
-    listeners = new Map<string, (message: { data: string }) => void>();
-    constructor(readonly url: string) { streams.push(this); }
-    close() { this.closed = true; this.readyState = FakeStream.CLOSED; }
-    open() { this.readyState = FakeStream.OPEN; this.onopen(); }
-    addEventListener(name: string, listener: (message: { data: string }) => void) { this.listeners.set(name, listener); }
-    emit(name: string, value: unknown) { this.listeners.get(name)?.({ data: JSON.stringify(value) }); }
-  }
-
-  const streams: FakeStream[] = [];
-  const elements = new Map<string, DomElement>();
-  const getEl = (id: string) => {
-    let el = elements.get(id);
-    if (!el) { el = new DomElement('div'); elements.set(id, el); }
-    return el;
-  };
-  const docRoot = new DomElement('html');
-
-  const attentionOp = deriveActorOperational({
-    role: 'worker',
-    status: 'paused',
-    executionStatus: 'interrupted',
-    formalCompletion: 'active',
-    reason: null,
-    requests: [{ kind: 'approval', prompt: 'Approve DDL staging migration' }],
-    recovery: { attempts: 0, lastError: null },
-    chatId: 'oc_task_a',
-    sourceUrl: 'https://github.com/org/repo/issues/42',
-    interruptCards: [{ id: 'native:a', requestId: 'req-1', chatId: 'oc_task_a', cardId: 'IC-8821', status: 'pending', expiresAt: 1_900_000_000_000 }],
-  });
-  const runningOp = deriveActorOperational({
-    role: 'worker',
-    status: 'running',
-    executionStatus: 'running',
-    formalCompletion: 'active',
-    reason: null,
-    requests: [],
-    recovery: { attempts: 0, lastError: null },
-    chatId: 'oc_task_b',
-  });
-
-  const taskA = {
-    id: 'worker-a',
-    projectId: 'proj',
-    role: 'worker',
-    title: 'Worker A',
-    status: 'paused',
-    executionStatus: 'interrupted',
-    threadId: 'thr-a',
-    turnId: 'turn-a',
-    sourceUrl: 'https://github.com/org/repo/issues/42',
-    updatedAt: 100,
-    pendingRequests: [{ id: 'req-1', kind: 'approval', prompt: 'Approve DDL staging migration', threadId: 'thr-a', turnId: 'turn-a', connectionEpoch: 'ep-1', isBlocking: true }],
-    uncertainBarrierCount: 0,
-    operational: attentionOp,
-    execution: { backend: 'codex', node: 'local', model: 'gpt-5.4', reasoningEffort: 'high' },
-  };
-  const taskB = {
-    id: 'worker-b',
-    projectId: 'proj',
-    role: 'worker',
-    title: 'Worker B',
-    status: 'running',
-    executionStatus: 'running',
-    threadId: 'thr-b',
-    turnId: 'turn-b1',
-    updatedAt: 200,
-    pendingRequests: [],
-    uncertainBarrierCount: 0,
-    operational: runningOp,
-    execution: { backend: 'agy', node: 'local', model: 'gemini-4-neon', reasoningEffort: 'high' },
-  };
-
-  let releaseA!: () => void;
-  const gateA = new Promise<void>(resolve => { releaseA = resolve; });
-
-  const context = createContext({
-    document: {
-      documentElement: docRoot,
-      getElementById: getEl,
-      createElement: (tag: string) => new DomElement(tag),
-      createDocumentFragment: () => new DomElement('fragment'),
-      querySelectorAll: () => new MockNodeList<DomElement>(),
-      addEventListener() {},
-      activeElement: null,
-    },
-    window: { addEventListener() {}, removeEventListener() {}, setInterval() {}, setTimeout() {}, clearTimeout() {}, innerWidth: 1440 },
-    EventSource: FakeStream,
-    fetch: async (url: string) => {
-      if (url.startsWith('/api/snapshot')) {
-        return {
-          ok: true,
-          status: 200,
-          headers: new Map(),
-          json: async () => ({
-            interactive: false,
-            tasks: [taskA, taskB],
-            projects: [],
-            businessTasks: [],
-            unassociatedWorkers: [taskA, taskB],
-            now: 500,
-            runtime: null,
-            dataDir: '/data',
-          }),
-        };
-      }
-      if (url.startsWith('/api/tasks/worker-a')) {
-        await gateA;
-        return { ok: true, status: 200, headers: new Map(), json: async () => ({ task: taskA, threadId: 'thr-a', cursor: 'ep:1', history: { kind: 'available' }, timeline: [{ id: 'ev-a', seq: 1, taskId: 'worker-a', threadId: 'thr-a', turnId: 'turn-a', type: 'NARRATIVE', label: 'Agent', text: 'Stale response from A', createdAt: 100 }], inputs: [], outputs: [], messages: [], milestones: [], taskRecords: [], diagnostics: [] }) };
-      }
-      return {
-        ok: true,
-        status: 200,
-        headers: new Map(),
-        json: async () => ({
-          task: taskB,
-          threadId: 'thr-b',
-          cursor: 'ep:2',
-          history: { kind: 'available' },
-          timeline: [
-            { id: 'ev-b1', seq: 1, taskId: 'worker-b', threadId: 'thr-b', turnId: 'turn-b1', type: 'TOOL_CALL', kind: 'tool_end', label: '命令 · completed', text: '$ npm test', createdAt: 201 },
-            { id: 'ev-b2', seq: 2, taskId: 'worker-b', threadId: 'thr-b', turnId: 'turn-b1', type: 'TOOL_CALL', kind: 'tool_end', label: '命令 · completed', text: '$ npm run check', createdAt: 202 },
-            { id: 'ev-b3', seq: 3, taskId: 'worker-b', threadId: 'thr-b', turnId: 'turn-b1', type: 'NARRATIVE', kind: 'agent_message', label: 'AI 叙述', text: 'Checks passed for B', createdAt: 203 },
-          ],
-          inputs: [],
-          outputs: [],
-          messages: [],
-          milestones: [],
-          taskRecords: [],
-          diagnostics: [],
-        }),
-      };
-    },
-  });
-
-  runInContext(dashboardScript, context);
-  await new Promise<void>(resolve => setImmediate(resolve));
-
-  const firstSelect = runInContext('openActorDrawer("worker-a", "diagnostics")', context);
-  runInContext('openActorDrawer("worker-b", "diagnostics")', context);
-  releaseA();
-  await firstSelect;
-  await new Promise<void>(resolve => setImmediate(resolve));
-  await new Promise<void>(resolve => setImmediate(resolve));
-
-  assert.match(getEl('dr-head').textContent, /Worker B/);
-  assert.match(getEl('dr-body').innerText, /Checks passed for B/);
-  assert.doesNotMatch(getEl('dr-body').innerText, /Stale response from A/);
-
-  const toolGroupsBefore = getEl('dr-body').descendants().filter(el => el.classList.contains('tool-group'));
-  assert.equal(toolGroupsBefore.length, 1);
-  assert.equal(toolGroupsBefore[0]!.open, false);
-  assert.equal(toolGroupsBefore[0]!.descendants().filter(el => el.classList.contains('tool-item')).length, 0);
-  toolGroupsBefore[0]!.open = true;
-  toolGroupsBefore[0]!.dispatch('toggle');
-  const toolItemsBefore = toolGroupsBefore[0]!.descendants().filter(el => el.classList.contains('tool-item'));
-  assert.equal(toolItemsBefore.length, 2);
-
-  const activeStream = streams.at(-1)!;
-  activeStream.open();
-  activeStream.emit('execution', { taskId: 'worker-b', threadId: 'thr-b', key: 'live-1', turnId: 'turn-b1', kind: 'agent_message', label: 'Agent', text: 'Streaming line 1', createdAt: 204 });
-  activeStream.emit('execution', { taskId: 'worker-b', threadId: 'thr-b', key: 'live-1', turnId: 'turn-b1', kind: 'agent_message', label: 'Agent', text: 'Streaming line 1 revised', createdAt: 204 });
-  assert.match(getEl('dr-body').innerText, /Streaming line 1 revised/);
-
-  const toolGroupsAfter = getEl('dr-body').descendants().filter(el => el.classList.contains('tool-group'));
-  assert.equal(toolGroupsAfter.length, 1);
-  assert.equal(toolGroupsAfter[0]!.open, true);
-
-  runInContext('openActorDrawer("worker-a", "overview")', context);
-  await new Promise<void>(resolve => setImmediate(resolve));
-  await new Promise<void>(resolve => setImmediate(resolve));
-  const inlinePanel = getEl('dr-body').descendants().find(el => el.classList.contains('inline-panel'));
-  assert.ok(inlinePanel);
-  assert.match(inlinePanel.innerText, /Approve DDL staging migration/);
-  assert.match(inlinePanel.innerText, /只读模式/);
-  const actionButtons = inlinePanel.descendants().filter(el => el.tagName === 'button' && (el.textContent === '允许执行' || el.textContent === '拒绝执行'));
-  assert.equal(actionButtons.length, 2);
-  assert.ok(actionButtons.every(btn => btn.disabled === true));
-  const links = getEl('dr-body').descendants().filter(el => el.tagName === 'a').map(el => el.href);
-  assert.ok(links.includes('https://github.com/org/repo/issues/42'));
+  assert.equal((await fetch(dashboard.url + '/app.css')).status, 404);
+  assert.equal((await fetch(dashboard.url + '/app.js')).status, 404);
 });
 
 test('dashboard titles normalize dispatch prompts while persisted dispatch prompt stays original and workers open no Feishu groups', async t => {
@@ -473,7 +205,8 @@ test('wildcard dashboard binding accepts interface addresses and still rejects u
   t.after(async () => { await dashboard.close(); await rm(root, { recursive: true, force: true }); });
   assert.match(dashboard.listenAddress, /^0\.0\.0\.0:/);
   const port = new URL(dashboard.url).port;
-  assert.equal((await fetch(dashboard.url)).status, 200);
+  assert.equal((await fetch(dashboard.url)).status, 404);
+  assert.equal((await fetch(dashboard.url + '/api/meta')).status, 200);
   const address = Object.values(networkInterfaces()).flatMap(addresses => addresses ?? []).find(item => item.family === 'IPv4' && !item.internal);
   if (address) {
     const networkUrl = 'http://' + address.address + ':' + port;

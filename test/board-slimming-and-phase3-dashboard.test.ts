@@ -7,7 +7,6 @@ import { z } from 'zod';
 import { configSchema } from '../src/config.js';
 import { ACTIVE_BOARD_DIGEST_LIMIT, OVERFLOW_BOARD_DIGEST_LIMIT } from '../src/control/project-commands.js';
 import { ControlPlaneRuntime } from '../src/control/runtime.js';
-import { dashboardScript } from '../src/dashboard/page.js';
 import { dashboardEvent } from '../src/dashboard/reader.js';
 import { startDashboard } from '../src/dashboard/server.js';
 import { businessTaskIdSchema, type Source } from '../src/domain.js';
@@ -472,10 +471,7 @@ test('Step 2: dashboard rules hot-management API supports create, idempotent ret
   assert.equal(roWrite.status, 405);
 });
 
-test('Step 2: business task dependencies/dependents bidirectional projection and dashboardScript syntax + ADR 0028 boundary', async t => {
-  // Verify generated browser script parses cleanly without syntax errors
-  assert.doesNotThrow(() => new Function(dashboardScript));
-
+test('Step 2: business task dependencies/dependents bidirectional projection and ADR 0028 boundary', async t => {
   // Verify ADR 0028: src/dashboard never imports src/control
   const dashboardDir = resolve(process.cwd(), 'src/dashboard');
   const files = (await readdir(dashboardDir)).filter(name => name.endsWith('.ts'));
