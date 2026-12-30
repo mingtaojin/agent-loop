@@ -2396,3 +2396,117 @@ test('ControlPlaneRuntime auto-recovers a worker interrupted right after a compl
   assert.equal(finalWorker.executionStatus, 'completed');
   assert.equal(loop.store.actors.lastFinalSummary(worker.id), 'Resumed after interruption and completed the report.');
 });
+
+test('role-scoped MCP server naming isolates coordinator and worker schemas and permission auto-approval', async t => {
+  const activeControls = new Map<string, ActivePromptControl>();
+  const harness = new FakeAcpHarness({
+    onPrompt: control => {
+      activeControls.set(control.sessionId, control);
+      control.sendUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ready' } });
+    },
+  });
+  const { server, anchorCwd } = await createServer(t, harness, { requestTimeoutMs: 80 });
+
+  const coordinatorSessionId = await server.createThread({
+    taskId: 'task-coord-iso',
+    role: 'coordinator',
+    cwd: anchorCwd,
+    instructions: 'Coordinator session',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'low',
+  });
+  const workerSessionId = await server.createThread({
+    taskId: 'task-worker-iso',
+    role: 'worker',
+    cwd: anchorCwd,
+    instructions: 'Worker session',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'low',
+  });
+
+  const coordMcp = harness.sessions.get(coordinatorSessionId)?.mcpServers[0];
+  const workerMcp = harness.sessions.get(workerSessionId)?.mcpServers[0];
+  assert.ok(coordMcp);
+  assert.ok(workerMcp);
+  assert.notEqual(coordMcp.name, workerMcp.name, 'coordinator and worker must not share the same MCP server name');
+  assert.match(coordMcp.name, /^agent_loop_[a-f0-9]+_coordinator$/);
+  assert.match(workerMcp.name, /^agent_loop_[a-f0-9]+_worker$/);
+
+  await server.startTurn({ threadId: coordinatorSessionId, deliveryId: 'coord-iso-1', input: [{ kind: 'text', text: 'decide' }] });
+  await server.startTurn({ threadId: workerSessionId, deliveryId: 'worker-iso-1', input: [{ kind: 'text', text: 'work' }] });
+  await waitFor(() => activeControls.has(coordinatorSessionId) && activeControls.has(workerSessionId));
+
+  const coordControl = activeControls.get(coordinatorSessionId)!;
+  const workerControl = activeControls.get(workerSessionId)!;
+
+  const coordOwnTool = `mcp_${coordMcp.name}_manage_decision`;
+  coordControl.sendServerRequest('perm-coord-own', 'session/request_permission', {
+    sessionId: coordinatorSessionId,
+    toolCall: { toolCallId: 'tc-coord-own', name: coordOwnTool, kind: 'other', title: coordOwnTool },
+    options: [
+      { optionId: 'allow-coord-own', kind: 'allow_once' },
+      { optionId: 'reject-coord-own', kind: 'reject_once' },
+    ],
+  });
+  await waitFor(() => harness.clientResponses.some(r => r.id === 'perm-coord-own'));
+  assert.deepEqual(
+    harness.clientResponses.find(r => r.id === 'perm-coord-own')?.result,
+    { outcome: { outcome: 'selected', optionId: 'allow-coord-own' } },
+  );
+  assert.equal((await server.inspect(coordinatorSessionId)).requests.length, 0);
+
+  const workerOwnTool = `mcp_${workerMcp.name}_send_agent_message`;
+  workerControl.sendServerRequest('perm-worker-own', 'session/request_permission', {
+    sessionId: workerSessionId,
+    toolCall: { toolCallId: 'tc-worker-own', name: workerOwnTool, kind: 'other', title: workerOwnTool },
+    options: [
+      { optionId: 'allow-worker-own', kind: 'allow_once' },
+      { optionId: 'reject-worker-own', kind: 'reject_once' },
+    ],
+  });
+  await waitFor(() => harness.clientResponses.some(r => r.id === 'perm-worker-own'));
+  assert.deepEqual(
+    harness.clientResponses.find(r => r.id === 'perm-worker-own')?.result,
+    { outcome: { outcome: 'selected', optionId: 'allow-worker-own' } },
+  );
+  assert.equal((await server.inspect(workerSessionId)).requests.length, 0);
+
+  const workerCoordOnlyTool = `mcp_${workerMcp.name}_manage_decision`;
+  workerControl.sendServerRequest('perm-worker-coord-tool', 'session/request_permission', {
+    sessionId: workerSessionId,
+    toolCall: { toolCallId: 'tc-worker-coord-tool', name: workerCoordOnlyTool, kind: 'other', title: workerCoordOnlyTool },
+    options: [
+      { optionId: 'allow-wc', kind: 'allow_once' },
+      { optionId: 'reject-wc', kind: 'reject_once' },
+    ],
+  });
+  const workerCoordToolReq = (await server.inspect(workerSessionId)).requests.find(r => r.prompt.includes(workerCoordOnlyTool));
+  assert.ok(workerCoordToolReq, 'worker session must not auto-approve coordinator-only MCP tool');
+  assert.equal(harness.clientResponses.some(r => r.id === 'perm-worker-coord-tool'), false);
+
+  const workerUsingCoordServer = `mcp_${coordMcp.name}_send_agent_message`;
+  workerControl.sendServerRequest('perm-worker-coord-server', 'session/request_permission', {
+    sessionId: workerSessionId,
+    toolCall: { toolCallId: 'tc-worker-coord-server', name: workerUsingCoordServer, kind: 'other', title: workerUsingCoordServer },
+    options: [
+      { optionId: 'allow-wcs', kind: 'allow_once' },
+      { optionId: 'reject-wcs', kind: 'reject_once' },
+    ],
+  });
+  const workerCoordServerReq = (await server.inspect(workerSessionId)).requests.find(r => r.prompt.includes(workerUsingCoordServer));
+  assert.ok(workerCoordServerReq, 'worker session must not auto-approve coordinator MCP server name');
+  assert.equal(harness.clientResponses.some(r => r.id === 'perm-worker-coord-server'), false);
+
+  const coordUsingWorkerServer = `mcp_${workerMcp.name}_send_agent_message`;
+  coordControl.sendServerRequest('perm-coord-worker-server', 'session/request_permission', {
+    sessionId: coordinatorSessionId,
+    toolCall: { toolCallId: 'tc-coord-worker-server', name: coordUsingWorkerServer, kind: 'other', title: coordUsingWorkerServer },
+    options: [
+      { optionId: 'allow-cws', kind: 'allow_once' },
+      { optionId: 'reject-cws', kind: 'reject_once' },
+    ],
+  });
+  const coordWorkerServerReq = (await server.inspect(coordinatorSessionId)).requests.find(r => r.prompt.includes(coordUsingWorkerServer));
+  assert.ok(coordWorkerServerReq, 'coordinator session must not auto-approve worker MCP server name');
+  assert.equal(harness.clientResponses.some(r => r.id === 'perm-coord-worker-server'), false);
+});

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -640,4 +640,88 @@ test('AGY MCP and Codex tool JSON Schema generation exposes 8 tools to coordinat
   assert.ok(JSON.stringify(agyCoordDecisionTool.inputSchema).includes('"resolve"'));
   assert.equal(agyCoordinatorHostTools.some(tool => (tool.name as string) === 'project_action'), false);
   assert.equal(agyWorkerHostTools.some(tool => (tool.name as string) === 'project_action'), false);
+});
+
+test('manage_decision request receipt surfaces mirrored and groupNotice before decision to prevent duplicate group posts', async t => {
+  const f = await fixture(t);
+
+  const mirroredRaw = await f.call({
+    tool: 'manage_decision',
+    arguments: {
+      action: 'request',
+      requestId: 'dec-receipt-mirrored',
+      title: '确认默认镜像回执',
+      summary: '验证默认 mirrorToFeishu=true 返回置顶的防重复提示。',
+      options: [{ id: 'go', label: '继续', recommended: true }],
+    },
+  });
+  const mirroredReceipt = z.strictObject({
+    accepted: z.literal(true),
+    mirrored: z.boolean(),
+    groupNotice: z.string().min(1),
+    decision: projectDecisionSchema,
+  }).parse(mirroredRaw);
+  assert.equal(mirroredReceipt.mirrored, true);
+  assert.match(mirroredReceipt.groupNotice, /already mirrored/i);
+  assert.match(mirroredReceipt.groupNotice, /do not call send_group_message/i);
+  const mirroredKeys = Object.keys(JSON.parse(JSON.stringify(mirroredRaw)) as Record<string, unknown>);
+  assert.ok(mirroredKeys.indexOf('mirrored') < mirroredKeys.indexOf('decision'));
+  assert.ok(mirroredKeys.indexOf('groupNotice') < mirroredKeys.indexOf('decision'));
+
+  const unmirroredRaw = await f.call({
+    tool: 'manage_decision',
+    arguments: {
+      action: 'request',
+      requestId: 'dec-receipt-unmirrored',
+      title: '确认非镜像回执',
+      summary: '验证显式 mirrorToFeishu=false 返回未镜像提示。',
+      options: [{ id: 'hold', label: '暂缓' }],
+      mirrorToFeishu: false,
+    },
+  });
+  const unmirroredReceipt = z.strictObject({
+    accepted: z.literal(true),
+    mirrored: z.boolean(),
+    groupNotice: z.string().min(1),
+    decision: projectDecisionSchema,
+  }).parse(unmirroredRaw);
+  assert.equal(unmirroredReceipt.mirrored, false);
+  assert.match(unmirroredReceipt.groupNotice, /not mirrored/i);
+  const unmirroredKeys = Object.keys(JSON.parse(JSON.stringify(unmirroredRaw)) as Record<string, unknown>);
+  assert.ok(unmirroredKeys.indexOf('mirrored') < unmirroredKeys.indexOf('decision'));
+  assert.ok(unmirroredKeys.indexOf('groupNotice') < unmirroredKeys.indexOf('decision'));
+});
+
+test('manage_decision and send_group_message tool contracts and coordinator prompt forbid duplicate group messages for mirrored decisions', async () => {
+  const decisionTool = agyCoordinatorHostTools.find(tool => tool.name === 'manage_decision');
+  const groupTool = agyCoordinatorHostTools.find(tool => tool.name === 'send_group_message');
+  assert.ok(decisionTool);
+  assert.ok(groupTool);
+
+  assert.doesNotMatch(decisionTool.description, /optional Feishu group mirroring/i);
+  assert.match(decisionTool.description, /mirrorToFeishu\s*=\s*true|defaults?\s+to\s+true|by default/i);
+  assert.match(decisionTool.description, /send_group_message/i);
+  assert.match(decisionTool.description, /mirrorToFeishu\s*=\s*false/i);
+
+  const schemaJson = JSON.stringify(decisionTool.inputSchema);
+  assert.match(schemaJson, /mirrorToFeishu/);
+  const variants = (decisionTool.inputSchema.anyOf ?? decisionTool.inputSchema.oneOf ?? []) as Array<{
+    properties?: { action?: { const?: string }; mirrorToFeishu?: { description?: string; default?: unknown } };
+  }>;
+  const requestVariant = variants.find(variant => variant.properties?.action?.const === 'request');
+  assert.ok(requestVariant?.properties?.mirrorToFeishu);
+  assert.equal(requestVariant.properties.mirrorToFeishu.default, true);
+  const mirrorDesc = requestVariant.properties.mirrorToFeishu.description ?? '';
+  assert.match(mirrorDesc, /defaults?\s+to\s+true/i);
+  assert.match(mirrorDesc, /send_group_message/i);
+  assert.match(mirrorDesc, /false/i);
+
+  assert.match(groupTool.description, /manage_decision/i);
+  assert.match(groupTool.description, /mirrorToFeishu\s*=\s*false/i);
+
+  const coordinatorPrompt = await readFile(new URL('../prompts/coordinator.md', import.meta.url), 'utf8');
+  assert.match(coordinatorPrompt, /manage_decision\(action[=:]\s*"request"\)/);
+  assert.match(coordinatorPrompt, /mirrorToFeishu\s*=\s*true/);
+  assert.match(coordinatorPrompt, /mirrorToFeishu\s*=\s*false/);
+  assert.match(coordinatorPrompt, /send_group_message/);
 });
