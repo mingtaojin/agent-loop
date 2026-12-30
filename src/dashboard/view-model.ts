@@ -6,6 +6,7 @@ import {
   closureOutcomeLabel,
   deriveBusinessTaskState,
   formatWatchdogDetail,
+  isWorkerWaitingForSlot,
   waitingCategoryLabel,
   type BusinessTaskClosureOutcome,
   type BusinessTaskDeclaredStatus,
@@ -20,7 +21,6 @@ import {
   type WorkerAssignmentStatus,
   type WorkerSlotQueuedInfo,
 } from '../project-model.js';
-import { isWorkerSlotQueuedReason } from '../execution.js';
 import {
   parseStoredExecutionPlan,
   type PlanStepStatus,
@@ -568,6 +568,42 @@ export function deriveActorOperational(input: ActorOperationalInput): ActorOpera
     };
   }
 
+  if (!isFormallyCompleted && input.watchdog?.level === 'interrupted') {
+    const wd = input.watchdog;
+    const label = '超时已中断';
+    const stall: ActorStallView = {
+      kind: wd.kind,
+      level: 'interrupted',
+      sinceAt: wd.sinceAt,
+      lastActivityAt: wd.lastActivityAt,
+      idleMs: wd.idleMs,
+      label,
+      detail: wd.message,
+      stuckTool: wd.stuckTool,
+      interruptedAt: wd.interruptedAt,
+    };
+    return {
+      status: 'idle',
+      subLabel: label,
+      rank: OPERATIONAL_STATUS_META.idle.rank,
+      guidance: null,
+      stall,
+    };
+  }
+
+  if (!isFormallyCompleted && isWorkerWaitingForSlot(input)) {
+    const slotPriorityTag = input.slotQueued ? SLOT_PRIORITY_SHORT_LABELS[input.slotQueued.priority] : '';
+    const subLabel = input.slotQueued
+      ? (slotPriorityTag ? `排队等槽位 · ${slotPriorityTag}` : '排队等槽位')
+      : '排队等待槽位';
+    return {
+      status: 'idle',
+      subLabel,
+      rank: OPERATIONAL_STATUS_META.idle.rank,
+      guidance: null,
+    };
+  }
+
   if (input.status === 'running' || input.executionStatus === 'running') {
     const wd = input.watchdog;
     if (wd && (wd.level === 'warn' || wd.level === 'hard_warn')) {
@@ -610,39 +646,11 @@ export function deriveActorOperational(input: ActorOperationalInput): ActorOpera
     };
   }
 
-  if (input.watchdog?.level === 'interrupted') {
-    const wd = input.watchdog;
-    const label = '超时已中断';
-    const stall: ActorStallView = {
-      kind: wd.kind,
-      level: 'interrupted',
-      sinceAt: wd.sinceAt,
-      lastActivityAt: wd.lastActivityAt,
-      idleMs: wd.idleMs,
-      label,
-      detail: wd.message,
-      stuckTool: wd.stuckTool,
-      interruptedAt: wd.interruptedAt,
-    };
-    return {
-      status: 'idle',
-      subLabel: label,
-      rank: OPERATIONAL_STATUS_META.idle.rank,
-      guidance: null,
-      stall,
-    };
-  }
-
-  const slotPriorityTag = input.slotQueued ? SLOT_PRIORITY_SHORT_LABELS[input.slotQueued.priority] : '';
-  const idleSubLabel = input.slotQueued
-    ? (slotPriorityTag ? `排队等槽位 · ${slotPriorityTag}` : '排队等槽位')
-    : isWorkerSlotQueuedReason(trimmedReason)
-      ? '排队等待槽位'
-      : input.nextReminder
-        ? `定时唤醒 ${formatClockHHmm(input.nextReminder.dueAt)}`
-        : input.status === 'pending'
-          ? '待启动'
-          : '运行等待';
+  const idleSubLabel = input.nextReminder
+    ? `定时唤醒 ${formatClockHHmm(input.nextReminder.dueAt)}`
+    : input.status === 'pending'
+      ? '待启动'
+      : '运行等待';
 
   return {
     status: 'idle',
@@ -1036,6 +1044,20 @@ export function deriveActorSupervisory(input: ActorSupervisoryInput): Supervisor
     };
   }
 
+  if (!isFormallyCompleted && isWorkerWaitingForSlot(input)) {
+    const q = input.slotQueued ?? null;
+    return {
+      status: 'queued_waiting',
+      subStatus: 'slot_queued',
+      subLabel: '排队等槽位',
+      rank: SUPERVISORY_STATUS_META.queued_waiting.rank,
+      tone: 'calm',
+      requiresTriage: false,
+      agingSinceAt: q ? q.queuedAt : input.updatedAt,
+      detail: q ? formatSlotQueuedDetail(q) : trimmedReason,
+    };
+  }
+
   if (input.status === 'running' || input.executionStatus === 'running') {
     if (wd && wd.level === 'hard_warn') {
       const dur = formatStallDuration(wd.idleMs);
@@ -1085,33 +1107,6 @@ export function deriveActorSupervisory(input: ActorSupervisoryInput): Supervisor
       requiresTriage: false,
       agingSinceAt: input.completedAt ?? input.updatedAt,
       detail: null,
-    };
-  }
-
-  if (input.slotQueued) {
-    const q = input.slotQueued;
-    return {
-      status: 'queued_waiting',
-      subStatus: 'slot_queued',
-      subLabel: '排队等槽位',
-      rank: SUPERVISORY_STATUS_META.queued_waiting.rank,
-      tone: 'calm',
-      requiresTriage: false,
-      agingSinceAt: q.queuedAt,
-      detail: formatSlotQueuedDetail(q),
-    };
-  }
-
-  if (isWorkerSlotQueuedReason(trimmedReason)) {
-    return {
-      status: 'queued_waiting',
-      subStatus: 'slot_queued',
-      subLabel: '排队等槽位',
-      rank: SUPERVISORY_STATUS_META.queued_waiting.rank,
-      tone: 'calm',
-      requiresTriage: false,
-      agingSinceAt: input.updatedAt,
-      detail: trimmedReason,
     };
   }
 
