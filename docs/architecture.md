@@ -11,14 +11,14 @@ CLI (src/cli.ts)
  │    ├── Data Plane ACL (src/adapters/*)       [ExecutionRouter / Codex / AGY / Feishu / GitHub]
  │    └── Core Domain (src/domain.ts, tools.ts, ports.ts, execution.ts, config.ts)
  ├── Ingress (src/ingress/*)                    [GitHubIngress / FeishuIngress]
- └── Read-only Dashboard (src/dashboard/*)      [只依赖 Storage 只读视图与 Core Domain]
+ └── Control-Plane HTTP/SSE API (src/dashboard/*) [无界面 API 聚合与命令边界，不内嵌前端资源]
 ```
 
 边界约束：
 
 - `src/adapters/*` 仅依赖核心领域类型与端口契约，不引用 `src/storage/*`、`src/control/*`、`src/ingress/*` 或 `src/dashboard/*`。
 - `src/storage/*` 仅依赖核心领域类型，不引用控制逻辑或平台适配器。
-- `src/dashboard/*` 是全局只读视图，不引用 `src/control/*` 或 `src/ingress/*`，不触发执行回合或状态写入。
+- `src/dashboard/*` 仅提供无界面 HTTP/SSE 控制平面 API（读模型聚合、有界实时事件流与受控命令入口），不内嵌前端静态资源；详见 [ADR 0032](adr/0032-headless-api-and-detached-workbenches.md) 与 [控制平面 API 契约](api/control-plane-api.md)。
 - 全部源文件构成无环有向依赖图（DAG）。
 
 ## 模块职责
@@ -44,7 +44,7 @@ CLI (src/cli.ts)
 | 入口层 | `ingress/github-ingress.ts` | 按项目配置仓库轮询 Issue 与评论，记录过滤原因，仅将变化事件送入协调者信箱 |
 | 入口层 | `ingress/feishu-ingress.ts` | 飞书长连接消息路由（仅接受项目协调群）、审批卡片回调分发、断线重连后的项目协调群历史回补 |
 | 数据平面 | `adapters/execution-router.ts`、`adapters/codex.ts`、`adapters/codex-events.ts`、`adapters/agy.ts`、`adapters/agy-mcp.ts`、`adapters/ssh.ts` | 异构代理防腐层：按 `(backend, node)` 路由本机 Codex/AGY 与远端 SSH AGY 会话、按角色注入工具面（协调者 3 工具、Worker 2 工具）与角色引导、能力探测、本地回环及远端独立局域网鉴权桥与原子远端文件暂存 |
-| 只读看板 | `dashboard/live-execution.ts`、`dashboard/reader.ts`、`dashboard/page.ts`、`dashboard/server.ts` | 本机 HTTP/SSE 只读看板与有界实时执行事件缓冲 |
+| 控制面 API | `dashboard/live-execution.ts`、`dashboard/reader.ts`、`dashboard/view-model.ts`、`dashboard/commands.ts`、`dashboard/server.ts` | 纯无界面 HTTP/SSE 控制平面接口（`/api/meta`、快照、详情、规则、SSE、受控命令与热更新 CORS 白名单） |
 
 ## 按角色裁剪的工具面与星型拓扑
 

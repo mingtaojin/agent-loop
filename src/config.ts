@@ -25,6 +25,15 @@ import {
 
 const environmentName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'Use an environment variable name, not a credential');
 const positiveMilliseconds = z.number().int().positive();
+const dashboardAllowedOriginSchema = z.string().trim().min(1).refine(value => {
+  if (value === '*') return true;
+  try {
+    const parsed = new URL(value);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.origin === value;
+  } catch {
+    return false;
+  }
+}, 'Allowed origin must be "*" or an exact http(s) origin without path or trailing slash');
 
 export const watchdogConfigSchema = z.strictObject({
   enabled: z.boolean().default(true),
@@ -53,7 +62,8 @@ export const configSchema = z.strictObject({
   dashboard: z.strictObject({
     host: z.enum(['127.0.0.1', '0.0.0.0']).default('0.0.0.0'),
     port: z.number().int().min(1).max(65535).default(8787),
-  }).default({ host: '0.0.0.0', port: 8787 }),
+    allowedOrigins: z.array(dashboardAllowedOriginSchema).default([]),
+  }).prefault({}),
   engineering: z.strictObject({
     skillPath: z.string().min(1).optional(),
   }).optional(),
@@ -263,6 +273,7 @@ export function applyReloadableConfig(target: Config, next: Config): void {
   target.execution = next.execution;
   target.mailbox = next.mailbox;
   target.watchdog = next.watchdog;
+  target.dashboard.allowedOrigins = next.dashboard.allowedOrigins;
   applyPromptsConfig(target, next.prompts);
   const nextProjects = new Map(next.projects.map(project => [project.id, project]));
   for (const project of target.projects) {
